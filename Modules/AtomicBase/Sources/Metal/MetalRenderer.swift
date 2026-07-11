@@ -26,7 +26,7 @@ public enum MetalRendererError: Error {
 /// completion-based realtime path may encode supported work on the render worker.
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
-    private static let logger = AtomicLog.logger("MetalRenderer")
+    static let logger = AtomicLog.logger("MetalRenderer")
 
     /// Whether main scene geometry should be rendered as wireframe.
     public var isWireframeModeEnabled = false
@@ -90,40 +90,52 @@ public final class MetalRenderer: @MainActor Renderer {
     public var exposure: Float
     /// Tone mapping operator applied to rendered color.
     public var toneMappingMode: RendererToneMappingMode
+    /// Raster look/effect settings grouped out of the god-object. Pure value
+    /// data; the sanitizing forwarders below preserve the exact historical assign-time clamp and the
+    /// public API. Internal reads (`self.fog`, `bloom`, …) resolve through those forwarders unchanged.
+    private var lookSettings = RendererLookSettings()
     /// Atmospheric distance fog applied in the forward pass (also affects raster stills). Sanitized
     /// on assignment; default disabled.
     public var fog: RendererFogSettings {
-        didSet { fog = fog.sanitized() }
+        get { lookSettings.fog }
+        set { lookSettings.fog = newValue.sanitized() }
     }
     /// Participating media / volumetric light scattering. Sanitized on assignment; default disabled.
     public var volumetric: RendererVolumetricSettings {
-        didSet { volumetric = volumetric.sanitized() }
+        get { lookSettings.volumetric }
+        set { lookSettings.volumetric = newValue.sanitized() }
     }
     /// Planetary atmospheric scattering (Rayleigh/Mie). Sanitized on assignment; default disabled.
     public var atmosphere: RendererAtmosphereSettings {
-        didSet { atmosphere = atmosphere.sanitized() }
+        get { lookSettings.atmosphere }
+        set { lookSettings.atmosphere = newValue.sanitized() }
     }
     /// Light-source visual (disc + glare) for the primary directional light. Sanitized on assignment;
     /// default disabled.
     public var lightVisual: RendererLightVisualSettings {
-        didSet { lightVisual = lightVisual.sanitized() }
+        get { lookSettings.lightVisual }
+        set { lookSettings.lightVisual = newValue.sanitized() }
     }
     /// Live raster bloom controls. Sanitized on assignment; defaults preserve the historical bloom.
     public var bloom: RendererBloomSettings {
-        didSet { bloom = bloom.sanitized() }
+        get { lookSettings.bloom }
+        set { lookSettings.bloom = newValue.sanitized() }
     }
     /// Final-image color grading applied in the raster post pass. Sanitized on assignment; default
     /// identity/disabled.
     public var colorGrading: RendererColorGradeSettings {
-        didSet { colorGrading = colorGrading.sanitized() }
+        get { lookSettings.colorGrading }
+        set { lookSettings.colorGrading = newValue.sanitized() }
     }
     /// Live raster screen-space ambient occlusion. Sanitized on assignment; default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings {
-        didSet { ambientOcclusion = ambientOcclusion.sanitized() }
+        get { lookSettings.ambientOcclusion }
+        set { lookSettings.ambientOcclusion = newValue.sanitized() }
     }
     /// Realtime raster specular anti-aliasing. Sanitized on assignment; default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings {
-        didSet { specularAntialiasing = specularAntialiasing.sanitized() }
+        get { lookSettings.specularAntialiasing }
+        set { lookSettings.specularAntialiasing = newValue.sanitized() }
     }
     /// Anti-aliasing technique for the realtime raster viewport. Sanitized on
     /// assignment. `.msaa(n)` (default `4`) keeps the historical multisampled pipeline and routes
@@ -159,7 +171,10 @@ public final class MetalRenderer: @MainActor Renderer {
             let enableChanged = sanitized.screenSpaceGI.isEnabled != globalIlluminationStorage.screenSpaceGI.isEnabled
             globalIlluminationStorage = sanitized
             if enableChanged {
-                ssgiPass.invalidateHistory()
+                // Deferred to frame top: calling into `ssgiPass` from this setter races a worker
+                // frame that may be encoding SSGI off-main. TAA already defers the same way via
+                // `taaHistoryInvalidationPending`; this closes the matching SSGI/PT inconsistency.
+                ssgiHistoryInvalidationPending = true
             }
         }
     }
@@ -192,6 +207,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Deferred history invalidation, applied at the top of the next frame — the passes must not
     /// be mutated from a setter while a worker frame may still be encoding them.
     private var taaHistoryInvalidationPending = false
+    /// Deferred SSGI-history invalidation from a `globalIllumination` enable toggle, applied at frame
+    /// top for the same reason as ``taaHistoryInvalidationPending``: a setter must not touch
+    /// ``ssgiPass`` while a worker frame may be encoding it off-main.
+    private var ssgiHistoryInvalidationPending = false
     /// When set, the live frame path renders into this renderer-owned offscreen texture instead of a
     /// view drawable (the ``renderAccumulatedImage(scene:camera:size:frames:)`` path): the frame skips
     /// drawable acquisition, binds this texture into the drawable slots, and commits without
@@ -213,6 +232,10 @@ public final class MetalRenderer: @MainActor Renderer {
     func screenSpaceGIInjectionTextureForTesting() -> MTLTexture? {
         ssgiPass.injectionTexture
     }
+
+    /// Test seam: whether a `globalIllumination` enable toggle deferred its SSGI-history reset to the
+    /// next frame top (the fixed, race-free path) instead of mutating ``ssgiPass`` from the setter.
+    var ssgiHistoryInvalidationIsPendingForTesting: Bool { ssgiHistoryInvalidationPending }
     /// Realtime raster foreground mesh layer settings.
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Optional shader-generated viewport grid settings.
@@ -457,42 +480,46 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     var forwardDepthOnlyPipeline: MTLRenderPipelineState?
-    /// Single-sample depth resolved from the MSAA forward pass, so the post-resolve passes
-    /// (selection mask/outline, wire, overlays) keep their single-sample pipelines and depth.
-    private var resolvedDepthTexture: MTLTexture?
-    /// Renderer-owned full-drawable-size forward colour attachment for the native (full-scale) live
-    /// raster path: the MSAA colour target the forward pass renders into (its
-    /// resolve target is the drawable), or — single-sample — the colour attachment when the frame writes
-    /// the drawable directly (in which case the drawable is the attachment texture, so this stays `nil`).
-    /// Owning it here severs the live path's dependency on `MTKView.currentRenderPassDescriptor`, which
-    /// bundled this attachment with the drawable and blocked worker-side `nextDrawable()`. Reused across
-    /// frames; re-allocated when the drawable size or sample count changes. The render-scale path uses
-    /// ``scaledForwardColorTexture`` instead.
-    private var forwardColorTexture: MTLTexture?
-    /// Renderer-owned full-drawable-size forward depth attachment for the native live raster path
-    /// (paired with ``forwardColorTexture``). Replaces the view's depth attachment. Reused across frames;
-    /// re-allocated when the drawable size or sample count changes.
-    private var forwardDepthTexture: MTLTexture?
-    /// Renderer-owned MSAA colour attachment used by the forward pass when the realtime render scale is
-    /// `< 1` (`rasterResolutionScale`). At full scale the view's own drawable-tied MSAA colour attachment
-    /// is used, so this stays `nil`. Reused across frames; re-allocated when the reduced size changes.
-    private var scaledForwardColorTexture: MTLTexture?
-    /// Renderer-owned reduced-size MSAA depth attachment for the render-scale path (paired with
-    /// ``scaledForwardColorTexture``). `nil` at full scale.
-    private var scaledForwardDepthTexture: MTLTexture?
-    /// Reduced-size single-sample depth the render-scale MSAA forward pass resolves into (the analog of
-    /// ``resolvedDepthTexture`` at the reduced size). `nil` at full scale or single-sample.
-    private var scaledResolvedDepthTexture: MTLTexture?
-    /// Full-drawable-size single-sample depth used only by the render-scale path so editor chrome
-    /// (foreground layer, selection outline/wire, overlays) depth-tests at full resolution over the
-    /// upscaled scene. Filled by a full-size depth-only pre-pass; `nil` at full scale (chrome then uses
-    /// the native forward depth directly). Mirrors the path-tracer preview's chrome-depth prelude.
-    private var scaledChromeDepthTexture: MTLTexture?
-    /// Single-sample depth used only by the foreground layer after the world image is composed.
-    private var foregroundDepthTexture: MTLTexture?
-    /// Shader-readable forward depth target used as the conservative Hi-Z source. Under MSAA this keeps
-    /// all samples so `MetalHiZPyramidPass` can max-resolve them instead of relying on sample0 depth.
-    private var hiZForwardDepthTexture: MTLTexture?
+    /// Live-raster attachment allocation extracted into ``RasterTargetSet``. The
+    /// forwarders below keep every read/write site (`self.forwardDepthTexture`, …) unchanged; the 7
+    /// allocation methods now live on `rasterTargets` and are called through it.
+    private let rasterTargets: RasterTargetSet
+    private var resolvedDepthTexture: MTLTexture? {
+        get { rasterTargets.resolvedDepthTexture }
+        set { rasterTargets.resolvedDepthTexture = newValue }
+    }
+    private var forwardColorTexture: MTLTexture? {
+        get { rasterTargets.forwardColorTexture }
+        set { rasterTargets.forwardColorTexture = newValue }
+    }
+    private var forwardDepthTexture: MTLTexture? {
+        get { rasterTargets.forwardDepthTexture }
+        set { rasterTargets.forwardDepthTexture = newValue }
+    }
+    private var scaledForwardColorTexture: MTLTexture? {
+        get { rasterTargets.scaledForwardColorTexture }
+        set { rasterTargets.scaledForwardColorTexture = newValue }
+    }
+    private var scaledForwardDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledForwardDepthTexture }
+        set { rasterTargets.scaledForwardDepthTexture = newValue }
+    }
+    private var scaledResolvedDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledResolvedDepthTexture }
+        set { rasterTargets.scaledResolvedDepthTexture = newValue }
+    }
+    private var scaledChromeDepthTexture: MTLTexture? {
+        get { rasterTargets.scaledChromeDepthTexture }
+        set { rasterTargets.scaledChromeDepthTexture = newValue }
+    }
+    private var foregroundDepthTexture: MTLTexture? {
+        get { rasterTargets.foregroundDepthTexture }
+        set { rasterTargets.foregroundDepthTexture = newValue }
+    }
+    private var hiZForwardDepthTexture: MTLTexture? {
+        get { rasterTargets.hiZForwardDepthTexture }
+        set { rasterTargets.hiZForwardDepthTexture = newValue }
+    }
     private static let maxFramesInFlight = 3
     /// Per-frame buffer slot reserved for synchronous offscreen renders (`renderImage`). Those encode
     /// on the main actor while previously committed live frames may still be executing on the GPU, so
@@ -601,6 +628,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // device-supported value in {1, 2, 4}. Default `4` (universal on Apple silicon) matches the
         // historical hardcoded behavior where supported.
         self.sampleCount = Self.supportedRasterSampleCount(configuration.rasterSampleCount, device: device)
+        self.rasterTargets = RasterTargetSet(
+            device: device, colorPixelFormat: configuration.colorPixelFormat, sampleCount: self.sampleCount)
         self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
         // Per-pass GPU timing: create the timestamp-counter sampler once (nil when unsupported). The
         // opt-in flag defaults from the configuration; sampling still only happens when the sampler exists.
@@ -615,14 +644,16 @@ public final class MetalRenderer: @MainActor Renderer {
         self.pathTracerSettings = configuration.pathTracerSettings.sanitized()
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
-        self.fog = configuration.fog.sanitized()
-        self.volumetric = configuration.volumetric.sanitized()
-        self.atmosphere = configuration.atmosphere.sanitized()
-        self.lightVisual = configuration.lightVisual.sanitized()
-        self.bloom = configuration.bloom.sanitized()
-        self.colorGrading = configuration.colorGrading.sanitized()
-        self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
-        self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
+        self.lookSettings = RendererLookSettings(
+            fog: configuration.fog.sanitized(),
+            volumetric: configuration.volumetric.sanitized(),
+            atmosphere: configuration.atmosphere.sanitized(),
+            lightVisual: configuration.lightVisual.sanitized(),
+            bloom: configuration.bloom.sanitized(),
+            colorGrading: configuration.colorGrading.sanitized(),
+            ambientOcclusion: configuration.ambientOcclusion.sanitized(),
+            specularAntialiasing: configuration.specularAntialiasing.sanitized()
+        )
         self.antiAliasingStorage = configuration.antiAliasing.sanitized()
         self.foregroundLayer = configuration.foregroundLayer
         self.viewportGrid = nil
@@ -824,6 +855,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let clamped = Self.supportedRasterSampleCount(requested, device: device)
         guard clamped != sampleCount else { return }
         sampleCount = clamped
+        rasterTargets.sampleCount = clamped
         // Rebuild the forward pass's MSAA-dependent pipelines against the new sample count. Requires the
         // library + an attached view; if either is missing, `attachTo` applies the current sampleCount.
         if let library, let view {
@@ -832,7 +864,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Resolved depth is only allocated under MSAA; re-allocate at the current drawable size so
             // the post-resolve passes have a matching single-sample depth (or drop it at 1×).
             resolvedDepthTexture = nil
-            updateResolvedDepthTexture(to: view.drawableSize)
+            rasterTargets.updateResolvedDepthTexture(to: view.drawableSize)
             hiZForwardDepthTexture = nil
             // The native forward attachments are sample-count-dependent; drop them so the next frame
             // re-allocates against the new sample count.
@@ -844,8 +876,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Notifies the renderer that the drawable size changed.
     public func updateDrawableSize(to size: CGSize) {
         selectionOutlinePass.updateDrawableSize(to: size)
-        updateResolvedDepthTexture(to: size)
-        updateForegroundDepthTexture(to: size)
+        rasterTargets.updateResolvedDepthTexture(to: size)
+        rasterTargets.updateForegroundDepthTexture(to: size)
         hiZForwardDepthTexture = nil
         // The renderer-owned native forward attachments are sized from the drawable; drop them so they
         // re-allocate at the new size on the next full-scale frame.
@@ -857,270 +889,6 @@ public final class MetalRenderer: @MainActor Renderer {
         scaledForwardDepthTexture = nil
         scaledResolvedDepthTexture = nil
         scaledChromeDepthTexture = nil
-    }
-
-    /// Allocates the single-sample depth target that the MSAA forward pass resolves into,
-    /// so the post-resolve passes can depth-test against a matching single-sample texture.
-    private func updateResolvedDepthTexture(to size: CGSize) {
-        guard sampleCount > 1, size.width > 0, size.height > 0 else {
-            resolvedDepthTexture = nil
-            return
-        }
-
-        let width = Int(size.width.rounded())
-        let height = Int(size.height.rounded())
-        guard width > 0, height > 0,
-              resolvedDepthTexture?.width != width || resolvedDepthTexture?.height != height else {
-            return
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        resolvedDepthTexture = device.makeTexture(descriptor: descriptor)
-    }
-
-    @discardableResult
-    private func updateForegroundDepthTexture(to size: CGSize) -> MTLTexture? {
-        guard size.width > 0, size.height > 0 else {
-            foregroundDepthTexture = nil
-            return nil
-        }
-
-        let width = Int(size.width.rounded())
-        let height = Int(size.height.rounded())
-        guard width > 0, height > 0,
-              foregroundDepthTexture?.width != width || foregroundDepthTexture?.height != height else {
-            return foregroundDepthTexture
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float,
-            width: width,
-            height: height,
-            mipmapped: false
-        )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget]
-        foregroundDepthTexture = device.makeTexture(descriptor: descriptor)
-        foregroundDepthTexture?.label = "Foreground Layer Depth"
-        return foregroundDepthTexture
-    }
-
-    /// The renderer-owned forward-pass attachments the realtime render-scale path (`rasterResolutionScale
-    /// < 1`) renders into: a reduced-size colour attachment, its paired depth attachment, and (under
-    /// MSAA) the reduced single-sample resolved depth the post-resolve passes read.
-    private struct ScaledForwardTargets {
-        var color: MTLTexture
-        var depth: MTLTexture
-        /// The single-sample depth the post/chrome passes consume: the reduced resolved depth under MSAA,
-        /// else the reduced depth attachment itself.
-        var resolvedDepth: MTLTexture
-    }
-
-    /// Allocates (and caches) the reduced-size forward-pass attachments for the render-scale path at the
-    /// given `width`/`height` and `sampleCount`, matching the drawable colour format. Reuses the cached
-    /// textures when the size/sample count is unchanged; returns `nil` if allocation fails.
-    private func scaledForwardTargets(width: Int, height: Int, sampleCount: Int) -> ScaledForwardTargets? {
-        guard width > 0, height > 0 else { return nil }
-        let isMSAA = sampleCount > 1
-        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
-
-        if scaledForwardColorTexture?.width != width
-            || scaledForwardColorTexture?.height != height
-            || scaledForwardColorTexture?.sampleCount != sampleCount {
-            let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
-            colorDescriptor.textureType = textureType
-            colorDescriptor.sampleCount = sampleCount
-            colorDescriptor.storageMode = .private
-            colorDescriptor.usage = [.renderTarget]
-            scaledForwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
-            scaledForwardColorTexture?.label = "Scaled Forward Color"
-
-            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            depthDescriptor.textureType = textureType
-            depthDescriptor.sampleCount = sampleCount
-            depthDescriptor.storageMode = .private
-            // `.shaderRead` so the depth-aware volumetric/reduced composites and SSAO can sample it at the
-            // reduced size (single-sample only; MSAA depth resolves into `scaledResolvedDepthTexture`).
-            depthDescriptor.usage = isMSAA ? [.renderTarget] : [.renderTarget, .shaderRead]
-            scaledForwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
-            scaledForwardDepthTexture?.label = "Scaled Forward Depth"
-
-            if isMSAA {
-                let resolvedDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-                resolvedDescriptor.storageMode = .private
-                resolvedDescriptor.usage = [.renderTarget, .shaderRead]
-                scaledResolvedDepthTexture = device.makeTexture(descriptor: resolvedDescriptor)
-                scaledResolvedDepthTexture?.label = "Scaled Forward Resolved Depth"
-            } else {
-                scaledResolvedDepthTexture = nil
-            }
-        }
-
-        guard let color = scaledForwardColorTexture, let depth = scaledForwardDepthTexture else { return nil }
-        let resolvedDepth = isMSAA ? scaledResolvedDepthTexture : depth
-        guard let resolvedDepth else { return nil }
-        return ScaledForwardTargets(color: color, depth: depth, resolvedDepth: resolvedDepth)
-    }
-
-    /// The renderer-owned forward attachments for the native (full-scale) live raster path.
-    private struct NativeForwardTargets {
-        /// The MSAA colour attachment the forward pass renders into (its resolve target is the drawable);
-        /// `nil` for the single-sample path, where the drawable is the colour attachment itself.
-        var color: MTLTexture?
-        /// The forward depth attachment (MSAA under MSAA, single-sample otherwise).
-        var depth: MTLTexture
-    }
-
-    /// Allocates (and caches) the renderer-owned forward colour + depth attachments for the native
-    /// (full-scale) live raster path at the given full-drawable `width`/`height` and `sampleCount`.
-    ///
-    /// Owning these here replaces `MTKView.currentRenderPassDescriptor`, which bundled the view's MSAA
-    /// colour + depth attachments *with* the drawable and so forced main-actor drawable acquisition. The
-    /// colour attachment is allocated only under MSAA (its resolve target is the drawable, bound late);
-    /// at single-sample the drawable is the colour attachment directly, so `color` is `nil`. Depth is
-    /// always renderer-owned. Byte-identical to the former view-owned attachments: same pixel formats
-    /// (`configuration.colorPixelFormat` / `.depth32Float`), sample count, and `.private` storage.
-    ///
-    /// Reuses the cached textures when size/sample count are unchanged; returns `nil` if allocation fails.
-    ///
-    /// - Performance: allocates only when the drawable size or sample count changes; reused every other
-    ///   frame. `updateDrawableSize`/`setRasterSampleCount` drop the cache so the next frame re-allocates.
-    private func nativeForwardTargets(width: Int, height: Int, sampleCount forwardSampleCount: Int) -> NativeForwardTargets? {
-        guard width > 0, height > 0 else { return nil }
-        let isMSAA = forwardSampleCount > 1
-
-        // MSAA colour attachment (nil at single-sample: the drawable is the attachment directly).
-        if isMSAA {
-            if forwardColorTexture?.width != width
-                || forwardColorTexture?.height != height
-                || forwardColorTexture?.sampleCount != forwardSampleCount {
-                let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: configuration.colorPixelFormat, width: width, height: height, mipmapped: false)
-                colorDescriptor.textureType = .type2DMultisample
-                colorDescriptor.sampleCount = forwardSampleCount
-                colorDescriptor.storageMode = .private
-                colorDescriptor.usage = [.renderTarget]
-                forwardColorTexture = device.makeTexture(descriptor: colorDescriptor)
-                forwardColorTexture?.label = "Forward Color (MSAA)"
-            }
-        } else {
-            forwardColorTexture = nil
-        }
-
-        let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
-        if forwardDepthTexture?.width != width
-            || forwardDepthTexture?.height != height
-            || forwardDepthTexture?.sampleCount != forwardSampleCount {
-            let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            depthDescriptor.textureType = textureType
-            depthDescriptor.sampleCount = forwardSampleCount
-            depthDescriptor.storageMode = .private
-            depthDescriptor.usage = [.renderTarget, .shaderRead]
-            forwardDepthTexture = device.makeTexture(descriptor: depthDescriptor)
-            forwardDepthTexture?.label = "Forward Depth"
-        }
-
-        if isMSAA, forwardColorTexture == nil { return nil }
-        guard let depth = forwardDepthTexture else { return nil }
-        return NativeForwardTargets(color: isMSAA ? forwardColorTexture : nil, depth: depth)
-    }
-
-    /// Builds the live raster path's forward render-pass descriptor from renderer-owned attachments,
-    /// with the drawable-tied slot left unbound.
-    ///
-    /// Replaces `MTKView.currentRenderPassDescriptor`. The descriptor is complete except for the single
-    /// drawable-dependent slot — the MSAA colour `resolveTexture` (MSAA) or the colour `texture`
-    /// (single-sample) — which stays `nil` here and is bound just before execution once the drawable is
-    /// acquired (main or worker). This lets the whole snapshot/plan/build stage run without a drawable.
-    /// Byte-identical load/store policy to the former view descriptor: colour `clear`→`store` (or
-    /// `multisampleResolve` under MSAA), depth `clear`→`store`, `clearDepth` 1.0.
-    private func makeLiveForwardRenderPassDescriptor(
-        targets: NativeForwardTargets,
-        useMSAA: Bool,
-        background: SceneBackground
-    ) -> MTLRenderPassDescriptor {
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].loadAction = .clear
-        descriptor.colorAttachments[0].clearColor = clearColor(for: background)
-        if useMSAA, let color = targets.color {
-            descriptor.colorAttachments[0].texture = color
-            // Resolve target (the drawable) bound late.
-            descriptor.colorAttachments[0].storeAction = .multisampleResolve
-        } else {
-            // Colour attachment texture (the drawable) bound late.
-            descriptor.colorAttachments[0].storeAction = .store
-        }
-        descriptor.depthAttachment.texture = targets.depth
-        descriptor.depthAttachment.loadAction = .clear
-        descriptor.depthAttachment.clearDepth = 1.0
-        descriptor.depthAttachment.storeAction = .store
-        return descriptor
-    }
-
-    /// Allocates (and caches) the full-drawable-size single-sample depth target the render-scale path
-    /// uses for editor chrome + the foreground layer, so they depth-test at full resolution over the
-    /// upscaled scene. Single-sample (chrome/foreground draw single-sample). Returns `nil` on failure.
-    private func scaledChromeDepthTexture(width: Int, height: Int) -> MTLTexture? {
-        guard width > 0, height > 0 else { return nil }
-        if scaledChromeDepthTexture?.width != width || scaledChromeDepthTexture?.height != height {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
-            descriptor.storageMode = .private
-            descriptor.usage = [.renderTarget]
-            scaledChromeDepthTexture = device.makeTexture(descriptor: descriptor)
-            scaledChromeDepthTexture?.label = "Scaled Chrome Depth"
-        }
-        return scaledChromeDepthTexture
-    }
-
-    /// Allocates a depth target that the forward pass can render into and the Hi-Z builder can read.
-    /// This is separate from `resolvedDepthTexture`: post/chrome still consume the sample0-resolved
-    /// single-sample depth, while Hi-Z consumes this conservative source (MSAA max over samples).
-    private func updateHiZForwardDepthTexture(matching source: MTLTexture?, sampleCount depthSampleCount: Int) -> MTLTexture? {
-        guard let source, source.width > 0, source.height > 0 else {
-            hiZForwardDepthTexture = nil
-            return nil
-        }
-
-        let depthSampleCount = max(1, depthSampleCount)
-        let textureType: MTLTextureType = depthSampleCount > 1 ? .type2DMultisample : .type2D
-        if let texture = hiZForwardDepthTexture,
-           texture.width == source.width,
-           texture.height == source.height,
-           texture.pixelFormat == source.pixelFormat,
-           texture.sampleCount == depthSampleCount,
-           texture.textureType == textureType {
-            return texture
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: source.pixelFormat,
-            width: source.width,
-            height: source.height,
-            mipmapped: false
-        )
-        descriptor.textureType = textureType
-        descriptor.sampleCount = depthSampleCount
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
-            hiZForwardDepthTexture = nil
-            return nil
-        }
-        texture.label = depthSampleCount > 1 ? "Hi-Z Forward MSAA Depth" : "Hi-Z Forward Depth"
-        hiZForwardDepthTexture = texture
-        return texture
     }
 
     /// Releases everything the renderer holds so it can deallocate on document/window close: drops the
@@ -1367,7 +1135,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// roughness + metallic + depth), a copy of the scene color, then a ray-march pass that additively
     /// blends reflections back in. No-op unless ``screenSpaceReflection`` is enabled. Runs after the
     /// forward pass and before foreground/post so reflections are tone-mapped and bloomed with the scene.
-    private func encodeScreenSpaceReflections(
+    func encodeScreenSpaceReflections(
         snapshot: RenderFrameSnapshot,
         frameUniforms: inout GPUFrameUniforms,
         colorTexture: MTLTexture,
@@ -1758,12 +1526,12 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableHeight = rasterFrameSnapshot.target.height
         let scaledRenderWidth = max(1, Int((Float(drawableWidth) * rasterScale).rounded()))
         let scaledRenderHeight = max(1, Int((Float(drawableHeight) * rasterScale).rounded()))
-        let scaledTargets: ScaledForwardTargets? = (
+        let scaledTargets: RasterTargetSet.ScaledForwardTargets? = (
             rasterScale < 1
             && sceneColorActive
             && reducedResolutionCompositePass != nil
             && (scaledRenderWidth < drawableWidth || scaledRenderHeight < drawableHeight)
-        ) ? scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
+        ) ? rasterTargets.scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
           : nil
         let usesRasterRenderScale = scaledTargets != nil
         if !usesRasterRenderScale {
@@ -1790,7 +1558,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // resolved depth would trip Metal's attachment-size validation. A full-size depth-only pre-pass
         // (below) fills this; at full scale chrome uses the native forward depth directly.
         let chromeDepthTexture: MTLTexture? = usesRasterRenderScale
-            ? scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
+            ? rasterTargets.scaledChromeDepthTexture(width: drawableWidth, height: drawableHeight)
             : nil
 
         // Build the forward render-pass descriptor from renderer-owned attachments
@@ -1816,7 +1584,7 @@ public final class MetalRenderer: @MainActor Renderer {
             rpd.depthAttachment.storeAction = .store
             nativeForwardColor = nil
         } else {
-            guard let targets = nativeForwardTargets(
+            guard let targets = rasterTargets.nativeForwardTargets(
                 width: drawableWidth,
                 height: drawableHeight,
                 sampleCount: useMSAA ? sampleCount : 1
@@ -1825,10 +1593,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 cmd.commit()
                 return
             }
-            rpd = makeLiveForwardRenderPassDescriptor(
+            rpd = rasterTargets.makeLiveForwardRenderPassDescriptor(
                 targets: targets,
                 useMSAA: useMSAA,
-                background: submission.environment.background
+                clearColor: clearColor(for: submission.environment.background)
             )
             nativeForwardColor = targets.color
         }
@@ -1895,7 +1663,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let forwardResolvedDepth = usesRasterRenderScale ? scaledTargets?.resolvedDepth : resolvedDepthTexture
         let hiZDepthSource: MTLTexture?
         if needsHiZDepthSource {
-            let hiZForwardDepth = updateHiZForwardDepthTexture(
+            let hiZForwardDepth = rasterTargets.updateHiZForwardDepthTexture(
                 matching: rpd.depthAttachment.texture,
                 sampleCount: useMSAA ? sampleCount : 1
             )
@@ -1985,6 +1753,12 @@ public final class MetalRenderer: @MainActor Renderer {
             if taaHistoryInvalidationPending {
                 taaHistoryInvalidationPending = false
                 restartTemporalHistory()
+            }
+            // SSGI enable toggled since the last frame: drop only its history here (frame top, no
+            // worker in flight), matching the old setter's SSGI-only semantics without the race.
+            if ssgiHistoryInvalidationPending {
+                ssgiHistoryInvalidationPending = false
+                ssgiPass.invalidateHistory()
             }
             // Content discontinuities: a different scene object or a camera teleport restarts
             // accumulation instead of reprojecting across the cut (per-pixel off-screen rejection
@@ -2168,1227 +1942,38 @@ public final class MetalRenderer: @MainActor Renderer {
     ///
     /// - Returns: the compiled graph + its execute closure, or `nil` if compile / transient allocation
     ///   failed (the reason is written to `statsBox.stats.frameStatus`; the caller commits the buffer).
-    func assembleFrameGraph(
-        inputs: MetalFrameGraphBuilder.FrameGraphInputs,
-        context: MetalFrameContext,
-        statsBox: MetalFrameStatsBox
-    ) -> MetalFrameGraphBuilder.CompiledFrameGraph? {
-        // Alias the frame-planning inputs back to the local names the moved node bodies use, so the
-        // relocated graph code stays byte-identical to its former inline form.
-        let cmd = inputs.commandBuffer
-        let rpd = inputs.renderPassDescriptor
-        let rasterFrameSnapshot = inputs.rasterFrameSnapshot
-        let submission = inputs.submission
-        let shadowFrame = inputs.shadowFrame
-        let shadowStage = inputs.shadowStage
-        let viewProjectionMatrix = inputs.viewProjectionMatrix
-        let vp = inputs.vp
-        let cameraPosition = inputs.cameraPosition
-        let frameSlot = inputs.frameSlot
-        let drawableSize = inputs.drawableSize
-        let sceneColorActive = inputs.sceneColorActive
-        let usesRefractionSplit = inputs.usesRefractionSplit
-        let usesWeightedOIT = inputs.usesWeightedOIT
-        let useMSAA = inputs.useMSAA
-        let runsHiZPyramid = inputs.runsHiZPyramid
-        let runsHiZVisibility = inputs.runsHiZVisibility
-        let hiZCullingSignature = inputs.hiZCullingSignature
-        let hiZCulledObjectIDs = inputs.hiZCulledObjectIDs
-        let hiZDepthSource = inputs.hiZDepthSource
-        let usesRasterRenderScale = inputs.usesRasterRenderScale
-        let renderWidth = inputs.renderWidth
-        let renderHeight = inputs.renderHeight
-        let renderViewportSize = inputs.renderViewportSize
-        let chromeDepthTexture = inputs.chromeDepthTexture
-        let postForwardDepth = inputs.postForwardDepth
-        let forwardPipeline = inputs.forwardPipeline
-        let temporalDitherFrame = inputs.temporalDitherFrame
-                let graph = RenderGraph()
-        let drawableResource = graph.importResource("drawable")
-        // The scene+post colour pipeline runs at the render (reduced) size; every graph transient
-        // (scene colour, refraction, OIT, SSR, volumetrics, reduced-res shells) derives from these, so
-        // sizing them here scales the whole raster pipeline. Equals the drawable size at full scale.
-        let graphWidth = renderWidth
-        let graphHeight = renderHeight
-        let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
-        let foregroundForwardPass = forwardPass
-        let foregroundPipeline = drawsForegroundLayer ? foregroundForwardPass.singleSamplePipeline : nil
-        let foregroundTransparentPipeline = drawsForegroundLayer
-            ? foregroundForwardPass.transparentPipelineForRenderPass(useMSAA: false)
-            : nil
-        let foregroundDepthTexture = drawsForegroundLayer
-            ? updateForegroundDepthTexture(to: drawableSize)
-            : nil
-        func transientDescriptor(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> RenderGraph.RenderGraphTextureDescriptor {
-            RenderGraph.RenderGraphTextureDescriptor(
-                width: graphWidth,
-                height: graphHeight,
-                format: format.rawValue,
-                usage: usage.rawValue
-            )
-        }
-        // Declare the colour pipeline's intermediate targets as graph transients (realised from the
-        // pool after compile). Refraction is a shader-read copy of the scene colour; the weighted-OIT
-        // accumulation/revealage targets are written by the transparent pass and read by post.
-        // HDR ordering: while active, the scene color (and its refraction copy — a blit, so the
-        // formats must match) is the scene-referred HDR transient; the display-referred path keeps
-        // the drawable format byte-identical.
-        let hdrOrderingActive = inputs.hdrOrderingActive
-        let sceneColorFormat = hdrOrderingActive ? Self.hdrSceneColorFormat : configuration.colorPixelFormat
-        let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
-            ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(sceneColorFormat, [.renderTarget, .shaderRead]))
-            : nil
-        // Render scale: the post pass writes into this reduced-size drawable-format target (instead of
-        // straight to the drawable), which a final upscale pass magnifies to the full-resolution drawable.
-        // Declared at the reduced graph size; `nil` at full scale (post writes the drawable directly).
-        let scaledPostOutputResource: RenderGraph.ResourceHandle? = usesRasterRenderScale
-            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
-            : nil
-        let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
-            ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(sceneColorFormat, [.shaderRead]))
-            : nil
-        let oitAccumulationResource: RenderGraph.ResourceHandle? = usesWeightedOIT
-            ? graph.declareTransient("oitAccumulation", descriptor: transientDescriptor(.rgba16Float, [.renderTarget, .shaderRead]))
-            : nil
-        let oitRevealageResource: RenderGraph.ResourceHandle? = usesWeightedOIT
-            ? graph.declareTransient("oitRevealage", descriptor: transientDescriptor(.r8Unorm, [.renderTarget, .shaderRead]))
-            : nil
-        // Transparent shells flagged for reduced resolution render into a smaller HDR target, then
-        // composite back into scene color. Requires the HDR scene-color path (post ready).
-        let reducedScale = sceneColorActive
-            ? forwardPass.reducedResolutionScale(in: rasterFrameSnapshot)
-            : nil
-        let reducedUpsampleFilter = reducedScale != nil
-            ? forwardPass.reducedResolutionUpsampleFilter(in: rasterFrameSnapshot)
-            : .bilinear
-        let usesReducedResolution = reducedScale != nil && reducedResolutionCompositePass != nil
-        let reducedWidth = max(1, Int((Float(graphWidth) * (reducedScale ?? 1)).rounded()))
-        let reducedHeight = max(1, Int((Float(graphHeight) * (reducedScale ?? 1)).rounded()))
-        let reducedColorResource: RenderGraph.ResourceHandle? = usesReducedResolution
-            ? graph.declareTransient("reducedResolutionColor", descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.rgba16Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
-            : nil
-        // The composite's `.depthAware` upsample samples the reduced depth in the fragment, so the
-        // texture needs `.shaderRead` on top of `.renderTarget` (follow-up: render-target-only
-        // usage tripped Metal's draw validation on the live path).
-        let reducedDepthResource: RenderGraph.ResourceHandle? = usesReducedResolution
-            ? graph.declareTransient("reducedResolutionDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                width: reducedWidth, height: reducedHeight, format: MTLPixelFormat.depth32Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
-            : nil
-        // Deferred reduced-resolution volumetrics: the medium is marched in its own pass at
-        // `volumetric.resolutionScale × native` against the resolved opaque depth, then composited
-        // source-over into scene color before the transparent pass/SSR/post. Requires the HDR
-        // scene-color path and a shader-readable resolved depth; otherwise the frame keeps the
-        // inline in-fragment march (same integral, native-res cost). Debug views bypass the
-        // deferred pass because the inline path never fogs them.
-        let volumetricSettings = rasterFrameSnapshot.settings.volumetric
-        let usesDeferredVolumetrics = volumetricSettings.isEnabled
-            && sceneColorActive
-            && volumetricPass != nil
-            && reducedResolutionCompositePass != nil
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
-            && postForwardDepth?.usage.contains(.shaderRead) == true
-        let volumetricWidth = max(1, Int((Float(graphWidth) * volumetricSettings.resolutionScale).rounded()))
-        let volumetricHeight = max(1, Int((Float(graphHeight) * volumetricSettings.resolutionScale).rounded()))
-        let volumetricScatterResource: RenderGraph.ResourceHandle? = usesDeferredVolumetrics
-            ? graph.declareTransient("volumetricScatter", descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                width: volumetricWidth, height: volumetricHeight, format: MTLPixelFormat.rgba16Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
-            : nil
-        // Marched device depth for the depth-aware upsample, written as a second color attachment
-        // (the fullscreen march has no depth attachment of its own).
-        let volumetricDepthResource: RenderGraph.ResourceHandle? = usesDeferredVolumetrics
-            ? graph.declareTransient("volumetricDepth", descriptor: RenderGraph.RenderGraphTextureDescriptor(
-                width: volumetricWidth, height: volumetricHeight, format: MTLPixelFormat.r32Float.rawValue,
-                usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue))
-            : nil
-        // Reduced-resolution SSAO: the estimator runs in its own pass at
-        // `ambientOcclusion.resolutionScale × native` against the resolved opaque depth, and the post
-        // composite reconstructs the full-resolution factor with a depth-aware bilateral upsample.
-        // Requires the HDR scene-color path (post pass) and a shader-readable resolved depth;
-        // otherwise the frame keeps the inline full-resolution estimate. Debug views bypass it (the
-        // inline estimator already no-ops there). At `resolutionScale == 1` the reduced pass is
-        // skipped entirely, so the historical full-resolution path is byte-for-byte unchanged.
-        let ambientOcclusionSettings = rasterFrameSnapshot.settings.ambientOcclusion
-        // The dedicated AO pass runs for a reduced-resolution estimate, for the denoise filter
-        // (which needs a texture to blur, even at resolutionScale == 1), or for the temporal
-        // accumulation under TAA (the animated dither needs converging on the scalar AO signal —
-        // the color-space TAA clamp downstream rejects its swings on grazing regions as shimmer).
-        // With none of the three, the composite keeps the inline full-resolution estimate — the
-        // historical byte-identical path (TAA-off frames never take the temporal branch).
-        let usesDedicatedAO = ambientOcclusionSettings.isEnabled
-            && (ambientOcclusionSettings.usesReducedResolution
-                || ambientOcclusionSettings.usesDenoise
-                || inputs.taaActive)
-            && sceneColorActive
-            && ambientOcclusionPass != nil
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
-            && postForwardDepth?.usage.contains(.shaderRead) == true
-        let aoDenoiseActive = usesDedicatedAO && ambientOcclusionSettings.usesDenoise
-        let aoTemporalActive = usesDedicatedAO && inputs.taaActive
-        if !aoTemporalActive {
-            // TAA toggled off (or AO inactive this frame): stale history must not blend into the
-            // next temporal frame.
-            ambientOcclusionPass?.resetHistory()
-        }
-        let aoWidth = max(1, Int((Float(graphWidth) * ambientOcclusionSettings.resolutionScale).rounded()))
-        let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
-        let aoTextureDescriptor = RenderGraph.RenderGraphTextureDescriptor(
-            width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
-            usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue)
-        let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesDedicatedAO
-            ? graph.declareTransient("ambientOcclusion", descriptor: aoTextureDescriptor)
-            : nil
-        let ambientOcclusionTemporalResource: RenderGraph.ResourceHandle? = aoTemporalActive
-            ? graph.declareTransient("ambientOcclusionTemporal", descriptor: aoTextureDescriptor)
-            : nil
-        let ambientOcclusionDenoisedResource: RenderGraph.ResourceHandle? = aoDenoiseActive
-            ? graph.declareTransient("ambientOcclusionDenoised", descriptor: aoTextureDescriptor)
-            : nil
-        // Declared here (not inside the TAA block) so the AO temporal pass can order itself after
-        // the velocity writer; the TAA/velocity passes reuse this handle.
-        let velocityMotionResource: RenderGraph.ResourceHandle? = inputs.taaActive
-            ? graph.declareTransient("velocityMotion")
-            : nil
-        let forwardTarget = sceneColorResource ?? drawableResource
-        // Abstract dependency marker: the shadows node "writes" the shadow maps, the forward node
-        // "reads" them, so the graph orders shadows first. (Shadow maps are persistent pass-owned
-        // caches, not pooled transients, so this resource carries no descriptor.)
-        let shadowMapsResource = graph.declareTransient("shadowMaps")
-        // Abstract dependency marker for the forward depth attachment. The depth texture itself is
-        // persistent/renderer-owned (or MTKView-owned), but Hi-Z must be ordered immediately after the
-        // forward pass instead of depending on the colour target, which transparent/post/chrome also
-        // mutate later in the graph.
-        let forwardDepthResource = graph.declareTransient("forwardDepth")
-        let worldColorCompleteResource = graph.declareTransient("worldColorComplete")
-        let foregroundCompleteResource = drawsForegroundLayer
-            ? graph.declareTransient("foregroundComplete")
-            : nil
-
-        // Frame uniforms depend on shadow output (spot view-projections), so the shadows node
-        // builds the bindings + uniforms after rendering shadows. Declared uninitialised here only
-        // so the colour nodes can capture them; the shadows node — which the graph orders first —
-        // assigns them before any colour node runs, so there is no throwaway pre-computation.
-        // Ray-traced shadows (Hybrid RT-on-raster): plan which lights trace this frame. Inactive
-        // (no `.rayTraced` light / unsupported device / master-off) keeps the shadow-map path, so the
-        // default frame is byte-identical. The mask itself is traced by the `rtShadows` node below.
-        let rtShadowMaskResource = graph.declareTransient("rtShadowMask")
-        graph.addPass("shadows", writes: [shadowMapsResource]) { [self] in
-            guard context.pipelineFailure == nil else { return }
-            encodeShadows(
-                snapshot: rasterFrameSnapshot,
-                shadowFrame: shadowFrame,
-                shadowStage: shadowStage,
-                commandBuffer: cmd,
-                stats: &statsBox.stats
-            )
-            context.rtShadowPlan = planRayTracedShadows(
-                lights: rasterFrameSnapshot.lights,
-                settings: rasterFrameSnapshot.settings.shadowSettings
-            )
-            context.forwardEnvironment = forwardEnvironmentBindings()
-            context.forwardShadows = forwardShadowBindings(
-                for: shadowStage,
-                rtShadowLayers: context.rtShadowPlan.layerForLightIndex
-            )
-            context.forwardOptions = forwardRenderOptions(from: rasterFrameSnapshot.settings)
-            context.frameUniforms = forwardPass.makeFrameUniforms(
-                snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
-                time: rasterFrameSnapshot.time,
-                shadowFrame: shadowFrame, environment: context.forwardEnvironment,
-                shadows: context.forwardShadows, options: context.forwardOptions
-            )
-            if hdrOrderingActive {
-                // HDR ordering: every world-content writer that shares these frame uniforms
-                // (forward, sky, particles, section-cut caps, transparents) emits scene-referred
-                // linear HDR; the post composite applies exposure + tone mapping at the end.
-                context.frameUniforms.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
-            }
-            // Animated volumetric dither: slide the march's gradient-noise pattern per frame so the
-            // TAA history averages it out (a static pattern converges to the same noise — the
-            // viewport shimmer). Zero when TAA is off, keeping TAA-off frames byte-identical.
-            context.frameUniforms.volumetricRender.y = inputs.temporalDitherFrame
-            // SSGI injection: bind *last* frame's accumulated bounce (the `ssgi` node writes
-            // this frame's output after the TAA resolve, for the next frame). No output yet
-            // (first frame, post-invalidation) leaves the flag zero — ambient/IBL only.
-            if inputs.ssgiActive, let injection = ssgiPass.injectionTexture {
-                context.forwardEnvironment.ssgiTexture = injection
-                context.frameUniforms.ssgiOptions = SIMD4<Float>(
-                    1,
-                    rasterFrameSnapshot.settings.globalIllumination.screenSpaceGI.intensity,
-                    1 / Float(max(graphWidth, 1)),
-                    1 / Float(max(graphHeight, 1))
-                )
-            }
-        }
-
-        // RT shadow mask: an early depth prepass + a compute trace/denoise through the shared TLAS,
-        // ordered before forward (writes the mask the forward node reads). Skipped entirely when the
-        // plan is inactive. On a per-frame failure (no accel structure / depth) the frame safely keeps
-        // the shadow-map path (mask layers stay -1, mask stays a placeholder).
-        graph.addPass("rtShadows", reads: [shadowMapsResource], writes: [rtShadowMaskResource]) { [self] in
-            guard context.pipelineFailure == nil, context.rtShadowPlan.isActive else { return }
-            guard let result = encodeRayTracedShadowMask(
-                plan: context.rtShadowPlan,
-                snapshot: rasterFrameSnapshot,
-                submission: submission,
-                viewProjection: vp,
-                width: graphWidth,
-                height: graphHeight,
-                frameSlot: frameSlot,
-                commandBuffer: cmd,
-                stats: &statsBox.stats
-            ) else {
-                // Fallback: drop RT for this frame so forward samples shadow maps instead.
-                context.forwardShadows.rtShadowLayers = []
-                context.frameUniforms.rtShadowOptions = .zero
-                return
-            }
-            context.forwardShadows.rtShadowMaskTexture = result.mask
-            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), 0, 0)
-        }
-
-        let forwardWrites = [forwardTarget, forwardDepthResource]
-            + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
-        graph.addPass("forward", reads: [shadowMapsResource, rtShadowMaskResource], writes: forwardWrites) { [self] in
-            guard context.pipelineFailure == nil else { return }
-            // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
-            // before the forward render encoder; the transparent node reuses the same bindings.
-            if useGPULightTiling, context.lightTiles == nil {
-                context.lightTiles = forwardPass.computeForwardLightTilesGPU(
-                    snapshot: rasterFrameSnapshot,
-                    viewProjection: vp,
-                    viewportSize: renderViewportSize,
-                    frameSlot: frameSlot,
-                    commandBuffer: cmd
-                )
-                statsBox.stats.usedGPULightTiling = context.lightTiles != nil
-            }
-            if sceneColorActive {
-                guard let graphSceneColor = context.sceneColor else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                // Retarget the colour attachment from the classic post-pass texture (bound during
-                // prep) to the graph-owned transient, keeping the same MSAA resolve/store policy.
-                if useMSAA {
-                    rpd.colorAttachments[0].storeAction = .multisampleResolve
-                    rpd.colorAttachments[0].resolveTexture = graphSceneColor
-                } else {
-                    rpd.colorAttachments[0].texture = graphSceneColor
-                    rpd.colorAttachments[0].resolveTexture = nil
-                    rpd.colorAttachments[0].storeAction = .store
-                }
-            }
-            guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                context.pipelineFailure = .failedRenderEncoding
-                return
-            }
-            forwardPass.drawSkyIfNeeded(
-                sceneEnvironment: submission.environment,
-                environment: context.forwardEnvironment,
-                frameUniforms: context.frameUniforms,
-                viewProjection: viewProjectionMatrix,
-                cameraPosition: cameraPosition,
-                lights: rasterFrameSnapshot.lights,
-                atmosphere: rasterFrameSnapshot.settings.atmosphere,
-                atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
-                encoder: enc,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
-            )
-            // context.frameUniforms is an IUO assigned by the shadows node; take a local for the
-            // inout call, then write it back so the transparent node sees this pass's mutations.
-            var forwardFrameU = context.frameUniforms!
-            // Deferred volumetrics own the medium for opaque pixels — zero the inline flag for this
-            // encode only. The write-back below restores it so the transparent pass still marches
-            // inline for the medium in front of transparent surfaces.
-            if usesDeferredVolumetrics {
-                forwardFrameU.volumetricParams.x = 0
-            }
-            // HDR ordering: every pipeline binding into the HDR scene color needs the
-            // format-matched variant (the passed-in `forwardPipeline` already is one).
-            let inlineTransparentPipeline = hdrOrderingActive
-                ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
-                : forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA)
-            forwardPass.encodeForwardPass(
-                snapshot: rasterFrameSnapshot,
-                frameUniforms: &forwardFrameU,
-                pipeline: forwardPipeline,
-                transparentPipeline: inlineTransparentPipeline,
-                viewportSize: renderViewportSize,
-                drawsViewportGrid: true,
-                environment: context.forwardEnvironment,
-                shadows: context.forwardShadows,
-                options: context.forwardOptions,
-                encoder: enc,
-                stats: &statsBox.stats,
-                frameSlot: frameSlot,
-                layerMode: usesRefractionSplit ? .opaqueOnly : .all,
-                precomputedTileBindings: context.lightTiles,
-                hiZCulledObjectIDs: hiZCulledObjectIDs,
-                sampleCount: useMSAA ? sampleCount : 1,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
-            )
-            forwardFrameU.volumetricParams = context.frameUniforms.volumetricParams
-            context.frameUniforms = forwardFrameU
-            // Light-source visual: disc + HDR glare for the primary directional light, drawn after
-            // opaque + sky so scene geometry occludes it, before bloom/tone mapping so the glare blooms.
-            forwardPass.drawLightVisualIfNeeded(
-                settings: rasterFrameSnapshot.settings.lightVisual,
-                lights: rasterFrameSnapshot.lights,
-                viewProjection: viewProjectionMatrix,
-                cameraForward: rasterFrameSnapshot.camera.forward,
-                encoder: enc,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
-                sampleCount: useMSAA ? sampleCount : 1
-            )
-            particlePass.encode(
-                batches: rasterFrameSnapshot.particleBatches,
-                frameUniforms: forwardFrameU,
-                cameraRight: rasterFrameSnapshot.camera.right,
-                cameraUp: rasterFrameSnapshot.camera.up,
-                colorFormat: sceneColorFormat,
-                depthFormat: .depth32Float,
-                sampleCount: useMSAA ? sampleCount : 1,
-                resourceCache: resourceCache,
-                stats: &statsBox.stats,
-                encoder: enc
-            )
-            enc.endEncoding()
-        }
-
-        // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and
-        // before post/chrome. The logical `hizPyramid`
-        // resource carries ordering intent. Under MSAA this uses the renderer-owned
-        // shader-readable depth target above, preserving all samples for a conservative max resolve.
-        if runsHiZPyramid, let hizDepth = hiZDepthSource {
-            // Imported (not transient): the pyramid is a pass-owned persistent target, and importing
-            // it marks hizBuild as a graph output so the compiler never culls it as a dead pass when
-            // the pyramid is built without classification.
-            let hizPyramidResource = graph.importResource("hizPyramid")
-            graph.addPass("hizBuild", reads: [forwardDepthResource], writes: [hizPyramidResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)
-                statsBox.stats.hizPyramidWidth = hiZPyramidPass.width
-                statsBox.stats.hizPyramidHeight = hiZPyramidPass.height
-                statsBox.stats.hizPyramidMipCount = hiZPyramidPass.mipCount
-            }
-
-            if runsHiZVisibility {
-                // Classify each frustum-visible render item against the pyramid (visible /
-                // occluded / unknown) on the GPU. Ordered after hizBuild (reads the pyramid);
-                // imported output so the compiler keeps it. This only runs when culling consumes
-                // previous-frame visibility; standalone pyramid builds stay cheap otherwise.
-                let hizVisibilityResource = graph.importResource("hizVisibility")
-                graph.addPass("hizVisibility", reads: [hizPyramidResource], writes: [hizVisibilityResource]) { [self] in
-                    guard context.pipelineFailure == nil, let pyramid = hiZPyramidPass.pyramidTexture else { return }
-                    let projector = ScreenSpaceProjector(
-                        viewProjectionMatrix: viewProjectionMatrix,
-                        width: hiZPyramidPass.width, height: hiZPyramidPass.height)
-                    hiZCullingCoordinator.classifyAndRecord(
-                        snapshot: rasterFrameSnapshot,
-                        projector: projector,
-                        visibilityPass: hiZVisibilityPass,
-                        pyramid: pyramid,
-                        mip0Width: hiZPyramidPass.width,
-                        mip0Height: hiZPyramidPass.height,
-                        mipCount: hiZPyramidPass.mipCount,
-                        frameSlot: frameSlot,
-                        signature: hiZCullingSignature,
-                        commandBuffer: cmd)
-                    statsBox.stats.hizVisibleCount = Int(hiZVisibilityPass.lastCounts.visible)
-                    statsBox.stats.hizOccludedCount = Int(hiZVisibilityPass.lastCounts.occluded)
-                    statsBox.stats.hizUnknownCount = Int(hiZVisibilityPass.lastCounts.unknown)
-                }
-            }
-        }
-
-        // Deferred volumetrics: march the medium at reduced resolution against the resolved opaque
-        // depth, then composite source-over into scene color. Added before the transparent pass so
-        // the refraction copy / OIT composite see a volumetric-correct background; transparent
-        // fragments keep the inline march for the medium in front of them.
-        if usesDeferredVolumetrics,
-           let volumetricScatterResource,
-           let volumetricDepthResource,
-           let sceneColorResource,
-           let volumetricFullDepth = postForwardDepth {
-            graph.addPass("volumetrics", reads: [shadowMapsResource, forwardDepthResource], writes: [volumetricScatterResource, volumetricDepthResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let volumetricPass,
-                      let graphVolumetricScatter = context.volumetricScatter,
-                      let graphVolumetricDepth = context.volumetricDepth,
-                      let lightBuffer = forwardPass.makeVolumetricLightBuffer(
-                          snapshot: rasterFrameSnapshot,
-                          shadows: context.forwardShadows,
-                          frameSlot: frameSlot
-                      ) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                volumetricPass.encode(
-                    sceneDepth: volumetricFullDepth,
-                    directionalShadowTexture: context.forwardShadows.directionalDepthTexture,
-                    pointShadowCubeArray: context.forwardShadows.pointShadowCubeArray,
-                    spotShadowDepthArray: context.forwardShadows.spotShadowDepthArray,
-                    lightBuffer: lightBuffer,
-                    frameUniforms: context.frameUniforms,
-                    inverseViewProjection: viewProjectionMatrix.inverse.metalSIMD,
-                    colorTarget: graphVolumetricScatter,
-                    depthTarget: graphVolumetricDepth,
-                    commandBuffer: cmd
-                )
-                statsBox.stats.usedDeferredVolumetrics = true
-            }
-            graph.addPass("volumetricComposite", reads: [volumetricScatterResource, volumetricDepthResource], writes: [sceneColorResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let graphVolumetricScatter = context.volumetricScatter,
-                      let graphVolumetricDepth = context.volumetricDepth,
-                      let graphSceneColor = context.sceneColor else { return }
-                reducedResolutionCompositePass?.encode(
-                    source: graphVolumetricScatter,
-                    sourceDepth: graphVolumetricDepth,
-                    fullDepth: volumetricFullDepth,
-                    target: graphSceneColor,
-                    filter: volumetricSettings.upsampleFilter,
-                    depthSigma: 0.01,
-                    commandBuffer: cmd
-                )
-            }
-        }
-
-        if usesRefractionSplit,
-           let sceneColorResource,
-           let refractionResource {
-            let transparentWrites = [sceneColorResource, refractionResource]
-                + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-            graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let graphSceneColor = context.sceneColor,
-                let graphRefraction = context.refraction,
-                rasterPostProcessPass.copySceneColorToRefractionSource(
-                    sceneColorTexture: graphSceneColor,
-                    refractionSourceTexture: graphRefraction,
-                    commandBuffer: cmd
-                ),
-                // HDR ordering: the non-OIT transparent path renders into the HDR scene color, so
-                // both the base and transparent binds need format-matched variants. The weighted-OIT
-                // path renders into its own fixed-format accumulation/revealage targets, so its
-                // pipeline is format-independent and unchanged.
-                let singleSamplePipeline = hdrOrderingActive
-                    ? forwardPass.formatMatchedOpaquePipeline(colorFormat: sceneColorFormat)
-                    : forwardPass.singleSamplePipeline,
-                let postForwardDepth,
-                let transparentPipeline = usesWeightedOIT
-                    ? forwardPass.transparentWeightedOITPipelineForRenderPass()
-                    : (hdrOrderingActive
-                        ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
-                        : forwardPass.transparentPipelineForRenderPass(useMSAA: false)) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-
-                let transparentDescriptor: MTLRenderPassDescriptor
-                if usesWeightedOIT, let graphOITTargets = context.oitTargets {
-                    transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
-                        targets: graphOITTargets,
-                        depthTexture: postForwardDepth
-                    )
-                } else {
-                    transparentDescriptor = makeDrawableLoadRenderPassDescriptor(
-                        drawableTexture: graphSceneColor,
-                        depthTexture: postForwardDepth
-                    )
-                }
-                guard let transparentEncoder = cmd.makeRenderCommandEncoder(descriptor: transparentDescriptor) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-
-                var transparentFrameU = context.frameUniforms!
-                forwardPass.encodeForwardPass(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &transparentFrameU,
-                    pipeline: usesWeightedOIT ? transparentPipeline : singleSamplePipeline,
-                    transparentPipeline: transparentPipeline,
-                    viewportSize: renderViewportSize,
-                    drawsViewportGrid: false,
-                    separateReducedResolution: usesReducedResolution,
-                    environment: context.forwardEnvironment,
-                    shadows: context.forwardShadows,
-                    options: context.forwardOptions,
-                    encoder: transparentEncoder,
-                    stats: &statsBox.stats,
-                    frameSlot: frameSlot,
-                    layerMode: .transparentOnly,
-                    refractionTexture: context.refraction,
-                    precomputedTileBindings: context.lightTiles,
-                    sampleCount: 1,
-                    usesWeightedOIT: usesWeightedOIT,
-                    targetColorFormat: hdrOrderingActive && !usesWeightedOIT ? sceneColorFormat : nil
-                )
-                context.frameUniforms = transparentFrameU
-                transparentEncoder.endEncoding()
-            }
-        }
-
-        // Draw the reduced-resolution-flagged shells into the smaller HDR target, then composite the
-        // result source-over into scene color at full resolution (before SSR/post/tone-map).
-        if usesReducedResolution,
-           let reducedColorResource,
-           let reducedDepthResource,
-           let sceneColorResource {
-            graph.addPass("reducedResolutionTransparent", writes: [reducedColorResource, reducedDepthResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let graphReducedColor = context.reducedColor,
-                      let graphReducedDepth = context.reducedDepth,
-                      let transparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                // Light tiling for the reduced pass: fragment coordinates here are reduced-space, so
-                // the full-resolution bindings (context.lightTiles) would index the wrong tiles. Bin the
-                // lights over the reduced grid instead (encoded on cmd before the render encoder),
-                // into the dedicated reduced-grid buffers so this frame slot's full-resolution
-                // bindings stay immutable. nil -> encodeForwardPass CPU-bins on the same reduced ring.
-                let reducedLightTiles = useGPULightTiling
-                    ? forwardPass.computeReducedResolutionLightTilesGPU(
-                        snapshot: rasterFrameSnapshot,
-                        viewProjection: vp,
-                        viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
-                        frameSlot: frameSlot,
-                        commandBuffer: cmd
-                    )
-                    : nil
-                let rpd = MTLRenderPassDescriptor()
-                rpd.colorAttachments[0].texture = graphReducedColor
-                rpd.colorAttachments[0].loadAction = .clear
-                rpd.colorAttachments[0].storeAction = .store
-                rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                rpd.depthAttachment.texture = graphReducedDepth
-                rpd.depthAttachment.loadAction = .clear
-                // The `.depthAware` composite samples this depth after the pass — `.dontCare` would
-                // leave it undefined (follow-up; bilinear never reads it, so skip the store).
-                rpd.depthAttachment.storeAction = reducedUpsampleFilter == .depthAware ? .store : .dontCare
-                rpd.depthAttachment.clearDepth = 1.0
-                guard let reducedEncoder = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                var reducedFrameU = context.frameUniforms!
-                // The reduced side target is HDR (RGBA16Float), a different pixel format than
-                // the drawable `transparentPipeline` was built for. Hand the target's actual format to
-                // the forward pass so it binds format-matching stock and registered-material pipelines
-                // (avoids a Metal pipeline/framebuffer format mismatch). Derived from the texture, not
-                // hardcoded, so the target format is the single source of truth.
-                forwardPass.encodeForwardPass(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &reducedFrameU,
-                    pipeline: transparentPipeline,
-                    transparentPipeline: transparentPipeline,
-                    viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
-                    drawsViewportGrid: false,
-                    separateReducedResolution: true,
-                    environment: context.forwardEnvironment,
-                    shadows: context.forwardShadows,
-                    options: context.forwardOptions,
-                    encoder: reducedEncoder,
-                    stats: &statsBox.stats,
-                    frameSlot: frameSlot,
-                    layerMode: .reducedResolutionOnly,
-                    refractionTexture: nil,
-                    precomputedTileBindings: reducedLightTiles,
-                    sampleCount: 1,
-                    usesWeightedOIT: false,
-                    targetColorFormat: graphReducedColor.pixelFormat
-                )
-                reducedEncoder.endEncoding()
-            }
-            graph.addPass("reducedResolutionComposite", reads: [reducedColorResource], writes: [sceneColorResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let graphReducedColor = context.reducedColor,
-                      let graphReducedDepth = context.reducedDepth,
-                      let graphSceneColor = context.sceneColor else { return }
-                reducedResolutionCompositePass?.encode(
-                    source: graphReducedColor,
-                    sourceDepth: graphReducedDepth,
-                    fullDepth: graphReducedDepth,
-                    target: graphSceneColor,
-                    filter: reducedUpsampleFilter,
-                    depthSigma: 0.01,
-                    commandBuffer: cmd
-                )
-            }
-        }
-
-        // Reduced-resolution SSAO: estimate occlusion at `ambientOcclusion.resolutionScale × native`
-        // against the resolved opaque depth. The post composite reads this factor and upsamples it,
-        // so it must be ordered before the post pass (the read edge below enforces that).
-        if usesDedicatedAO,
-           let ambientOcclusionResource,
-           let aoFullDepth = postForwardDepth {
-            let usesReducedResolution = ambientOcclusionSettings.usesReducedResolution
-            graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass, let graphAmbientOcclusion = context.ambientOcclusion else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let projection = rasterFrameSnapshot.camera.projectionMatrix
-                let aoUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
-                    aoParams: ambientOcclusionSettings.gpuParams,
-                    bloomParams: .zero,
-                    bloomOptions: .zero,
-                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame)
-                )
-                ambientOcclusionPass.encode(
-                    sceneDepth: aoFullDepth,
-                    target: graphAmbientOcclusion,
-                    postUniforms: aoUniforms,
-                    commandBuffer: cmd
-                )
-                statsBox.stats.usedReducedResolutionAmbientOcclusion = usesReducedResolution
-            }
-        }
-
-        if aoTemporalActive,
-           let ambientOcclusionResource,
-           let ambientOcclusionTemporalResource,
-           let velocityMotionResource {
-            graph.addPass(
-                "aoTemporal",
-                reads: [ambientOcclusionResource, velocityMotionResource],
-                writes: [ambientOcclusionTemporalResource]
-            ) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass,
-                      let graphAmbientOcclusion = context.ambientOcclusion,
-                      let graphTemporal = context.ambientOcclusionTemporal else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let projection = rasterFrameSnapshot.camera.projectionMatrix
-                let aoUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
-                    aoParams: ambientOcclusionSettings.gpuParams,
-                    bloomParams: .zero,
-                    bloomOptions: .zero,
-                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame)
-                )
-                // Missing motion target (first frame edge) → fall back to the raw estimate so the
-                // composite never reads an unwritten transient. Written as direct statements, not
-                // an Optional.map closure: a closure formed inside this @MainActor-typed graph
-                // closure reifies MainActor isolation, and the stdlib's dynamic check then aborts
-                // on the render worker (dispatch_assert_queue_fail — editor crash on scene open).
-                var accumulated = false
-                if let motion = velocityPass.motionTexture {
-                    accumulated = ambientOcclusionPass.encodeTemporal(
-                        current: graphAmbientOcclusion,
-                        motion: motion,
-                        target: graphTemporal,
-                        feedback: 0.9,
-                        postUniforms: aoUniforms,
-                        commandBuffer: cmd
-                    )
-                }
-                if !accumulated, let blit = cmd.makeBlitCommandEncoder() {
-                    blit.label = "AO Temporal Fallback Copy"
-                    blit.copy(from: graphAmbientOcclusion, to: graphTemporal)
-                    blit.endEncoding()
-                }
-            }
-        }
-
-        if aoDenoiseActive,
-           let ambientOcclusionResource,
-           let ambientOcclusionDenoisedResource,
-           let aoFullDepth = postForwardDepth {
-            // The blur runs on the temporally accumulated signal when available (stable input →
-            // stable output); otherwise on the raw estimate.
-            let denoiseSourceResource = ambientOcclusionTemporalResource ?? ambientOcclusionResource
-            graph.addPass(
-                "aoDenoise",
-                reads: [denoiseSourceResource],
-                writes: [ambientOcclusionDenoisedResource]
-            ) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass,
-                      let denoiseSource = aoTemporalActive
-                          ? context.ambientOcclusionTemporal
-                          : context.ambientOcclusion,
-                      let graphDenoised = context.ambientOcclusionDenoised else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let projection = rasterFrameSnapshot.camera.projectionMatrix
-                var aoUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
-                    aoParams: ambientOcclusionSettings.gpuParams,
-                    bloomParams: .zero,
-                    bloomOptions: .zero,
-                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame)
-                )
-                aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
-                ambientOcclusionPass.encodeDenoise(
-                    source: denoiseSource,
-                    sceneDepth: aoFullDepth,
-                    target: graphDenoised,
-                    postUniforms: aoUniforms,
-                    commandBuffer: cmd
-                )
-            }
-        }
-
-        if let sceneColorResource {
-            let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
-                ? postForwardDepth
-                : nil
-            if screenSpaceReflection.isEnabled {
-                // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
-                // resource orders this after the forward/transparent writers and before the post read.
-                graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [self] in
-                    guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
-                    var ssrFrameUniforms = context.frameUniforms!
-                    encodeScreenSpaceReflections(
-                        snapshot: rasterFrameSnapshot,
-                        frameUniforms: &ssrFrameUniforms,
-                        colorTexture: graphSceneColor,
-                        width: graphWidth,
-                        height: graphHeight,
-                        viewProjection: viewProjectionMatrix,
-                        cameraPosition: cameraPosition,
-                        environment: context.forwardEnvironment,
-                        shadows: context.forwardShadows,
-                        options: context.forwardOptions,
-                        frameSlot: frameSlot,
-                        commandBuffer: cmd,
-                        stats: &statsBox.stats)
-                }
-            }
-
-            // Weighted-OIT HDR compose (HDR ordering): fold the transparent layer into the HDR
-            // scene color *before* the TAA resolve — transparents get temporal history, and the
-            // compose happens in scene-referred HDR ahead of the deferred tone map (closing the
-            // "OIT composites after the resolve" residual on this path). Declared after SSR so
-            // reflections keep sampling the opaque-only scene color, matching the classic order.
-            // On success the post composite must skip its own OIT compose (`oitComposedIntoScene`);
-            // on failure the frame falls back to the classic in-composite compose, still correct.
-            if hdrOrderingActive, usesWeightedOIT,
-               let oitAccumulationResource, let oitRevealageResource {
-                graph.addPass("oitCompose", reads: [oitAccumulationResource, oitRevealageResource, sceneColorResource], writes: [sceneColorResource]) { [self] in
-                    guard context.pipelineFailure == nil,
-                          let graphSceneColor = context.sceneColor,
-                          let graphOITTargets = context.oitTargets else { return }
-                    context.oitComposedIntoScene = rasterPostProcessPass.encodeWeightedOITCompose(
-                        targets: graphOITTargets,
-                        into: graphSceneColor,
-                        commandBuffer: cmd
-                    )
-                }
-            }
-
-            // TAA: velocity target + temporal resolve, after every world-content
-            // writer (forward/transparent/volumetrics/SSR/OIT-compose) and before post. The
-            // resolve output (the new history) *becomes* the frame's scene color for the post
-            // chain — no copy. With HDR ordering active the resolve runs on scene-referred HDR
-            // (luminance-weighted blend) and weighted OIT was composed into the scene color above;
-            // without it (display-referred fallback) OIT still composites in the post pass and
-            // bypasses the resolve. Both passes write renderer-owned render targets — never uploads.
-            if inputs.taaActive, let velocityMotionResource {
-                // Abstract dependency token (declared with the AO resources): orders taa — and the
-                // AO temporal accumulation — after the velocity writer.
-                graph.addPass("velocity", writes: [velocityMotionResource]) { [self] in
-                    guard context.pipelineFailure == nil else { return }
-                    let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
-                    velocityPass.encode(
-                        items: opaqueItems,
-                        viewProjection: inputs.unjitteredViewProjectionMatrix,
-                        width: graphWidth,
-                        height: graphHeight,
-                        resourceCache: resourceCache,
-                        hiZCulledObjectIDs: inputs.hiZCulledObjectIDs,
-                        commandBuffer: cmd,
-                        stats: &statsBox.stats
-                    )
-                }
-                graph.addPass("taa", reads: [sceneColorResource, velocityMotionResource], writes: [sceneColorResource]) { [self] in
-                    guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
-                    guard let motion = velocityPass.motionTexture,
-                          let motionDepth = velocityPass.depthTexture,
-                          let resolved = temporalAAPass.encode(
-                              sceneColor: graphSceneColor,
-                              motion: motion,
-                              motionDepth: motionDepth,
-                              width: graphWidth,
-                              height: graphHeight,
-                              feedback: inputs.taaFeedback,
-                              hdrResolve: hdrOrderingActive,
-                              commandBuffer: cmd
-                          ) else {
-                        // No resolve this frame (allocation failure): post reads the unresolved
-                        // scene color — a correct, just unsmoothed, frame.
-                        return
-                    }
-                    context.sceneColor = resolved
-                    statsBox.stats.usedTemporalAntiAliasing = true
-                }
-
-                // SSGI: gather one-bounce diffuse GI from this frame's TAA-resolved
-                // scene-referred HDR color against the velocity pass's jitter-free opaque depth,
-                // accumulate temporally (own history, TAA invalidation triggers), and upsample
-                // depth-aware to the full-resolution injection texture the *next* frame's forward
-                // pass samples (one frame of latency — absorbed by the temporal chain; see
-                // SSGI.metal). Imported resource: nothing reads the output this frame, so the
-                // import keeps the compiler from culling the pass. Render targets only — never
-                // uploads (the zero-upload idle assertions hold).
-                if inputs.ssgiActive {
-                    let ssgiOutputResource = graph.importResource("ssgiOutput")
-                    graph.addPass("ssgi", reads: [sceneColorResource, velocityMotionResource], writes: [ssgiOutputResource]) { [self] in
-                        guard context.pipelineFailure == nil,
-                              let resolvedColor = context.sceneColor,
-                              let motion = velocityPass.motionTexture,
-                              let depth = velocityPass.depthTexture else { return }
-                        let encoded = ssgiPass.encode(
-                            resolvedSceneColor: resolvedColor,
-                            sceneDepth: depth,
-                            motion: motion,
-                            unjitteredViewProjection: inputs.unjitteredViewProjectionMatrix,
-                            cameraPosition: cameraPosition,
-                            projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix,
-                            width: graphWidth,
-                            height: graphHeight,
-                            settings: rasterFrameSnapshot.settings.globalIllumination.screenSpaceGI,
-                            feedback: inputs.taaFeedback,
-                            commandBuffer: cmd
-                        )
-                        statsBox.stats.usedScreenSpaceGI = encoded
-                    }
-                }
-            }
-
-            // Every AO stage's output must be declared read here even though only one handle is
-            // bound: an unread write would get its producing pass culled from the plan.
-            let postReads = [sceneColorResource]
-                + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource,
-                   ambientOcclusionTemporalResource, ambientOcclusionDenoisedResource].compactMap { $0 }
-            // At full scale the post pass writes the drawable directly (and marks the world colour done).
-            // Under render scale it writes the reduced-size drawable-format target instead, and a
-            // following upscale pass magnifies it to the full-resolution drawable.
-            let postWrites: [RenderGraph.ResourceHandle] = usesRasterRenderScale
-                ? [scaledPostOutputResource!]
-                : [drawableResource, worldColorCompleteResource]
-            graph.addPass("post", reads: postReads, writes: postWrites) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                guard let graphSceneColor = context.sceneColor else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                statsBox.stats.usedHDRSceneColor = hdrOrderingActive
-                // The post pass writes at the render (reduced) size into the scaled target, or full size
-                // into the drawable; the upscale to the drawable is a separate pass under render scale.
-                let postTarget = usesRasterRenderScale ? context.scaledPostOutput : context.drawableTexture
-                guard let postTarget else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let postUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
-                    gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
-                    aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
-                    bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
-                    bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions,
-                    aoWorldParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
-                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
-                    aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
-                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
-                    // Dedicated AO texture active this frame (reduced estimate and/or denoise) →
-                    // composite reads/upsamples it; otherwise mode 0 keeps the inline full-resolution
-                    // estimate. At resolutionScale 1 the "upsample" is a texel-aligned identity read.
-                    aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
-                        reducedActive: usesDedicatedAO),
-                    aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame),
-                    // HDR ordering: the scene color is scene-referred HDR — the composite applies
-                    // exposure + tone mapping at the end (after AO/bloom, before grade). `.zero`
-                    // keeps the classic display-referred composite byte-identical.
-                    viewTransformParams: hdrOrderingActive
-                        ? SIMD4<Float>(1,
-                                       rasterFrameSnapshot.settings.exposure,
-                                       Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
-                                       0)
-                        : .zero,
-                    // Vignette: neutral (intensity 0) by default → byte-identical.
-                    vignette: rasterFrameSnapshot.settings.colorGrading.gpuVignette
-                )
-                // With HDR ordering, OIT was already composed into the scene color before the TAA
-                // resolve — hand the composite no OIT targets (it then samples inert placeholders)
-                // so the transparent layer is not composed twice. The display-referred path (and
-                // the fallback when the compose pass could not encode) keeps the classic compose.
-                let postOITTargets = usesWeightedOIT && !context.oitComposedIntoScene
-                    ? context.oitTargets
-                    : nil
-                let bloomTexture = rasterFrameSnapshot.settings.bloom.usesMipChain
-                    ? rasterPostProcessPass.encodeBloomMipChain(
-                        sceneColorTexture: graphSceneColor,
-                        weightedOITTargets: postOITTargets,
-                        drawableSize: CGSize(width: postTarget.width, height: postTarget.height),
-                        postUniforms: postUniforms,
-                        commandBuffer: cmd)
-                    : nil
-                if !rasterPostProcessPass.render(
-                    sceneColorTexture: graphSceneColor,
-                    drawableTexture: postTarget,
-                    weightedOITTargets: postOITTargets,
-                    depthTexture: rasterPostDepthTexture,
-                    bloomTexture: bloomTexture,
-                    ambientOcclusionTexture: usesDedicatedAO
-                        ? (aoDenoiseActive
-                            ? context.ambientOcclusionDenoised
-                            : (aoTemporalActive ? context.ambientOcclusionTemporal : context.ambientOcclusion))
-                        : nil,
-                    postUniforms: postUniforms,
-                    commandBuffer: cmd
-                ) {
-                    context.pipelineFailure = .failedRenderEncoding
-                }
-            }
-
-            // Render scale: upscale the reduced post output to the full-resolution drawable. Reuses the
-            // Reduced-resolution composite (bilinear, source-over into the cleared drawable), which
-            // fills the whole drawable — so editor chrome (foreground + grid/gizmo/selection/overlays)
-            // then draws crisp at full resolution on top. This is the single scene/chrome resolution
-            // boundary: scene + post reduced, everything after it full-res.
-            if usesRasterRenderScale, let scaledPostOutputResource {
-                graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) { [self] in
-                    guard context.pipelineFailure == nil else { return }
-                    guard let graphScaledPostOutput = context.scaledPostOutput,
-                          let drawableTexture = context.drawableTexture else {
-                        context.pipelineFailure = .failedRenderEncoding
-                        return
-                    }
-                    // The drawable is cleared then composited source-over; the reduced output is opaque
-                    // (alpha 1 from the post pass), so a bilinear magnify fully covers the drawable.
-                    let upscaleDescriptor = MTLRenderPassDescriptor()
-                    upscaleDescriptor.colorAttachments[0].texture = drawableTexture
-                    upscaleDescriptor.colorAttachments[0].loadAction = .clear
-                    upscaleDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                    upscaleDescriptor.colorAttachments[0].storeAction = .store
-                    guard let clearEncoder = cmd.makeRenderCommandEncoder(descriptor: upscaleDescriptor) else {
-                        context.pipelineFailure = .failedRenderEncoding
-                        return
-                    }
-                    clearEncoder.endEncoding()
-                    // `.bilinear`: a plain magnify of the fully-covered reduced image (no depth edges to
-                    // preserve — the whole frame is the "shell"). Depth textures are unread for bilinear.
-                    reducedResolutionCompositePass?.encode(
-                        source: graphScaledPostOutput,
-                        sourceDepth: graphScaledPostOutput,
-                        fullDepth: graphScaledPostOutput,
-                        target: drawableTexture,
-                        filter: .bilinear,
-                        depthSigma: 0.01,
-                        commandBuffer: cmd
-                    )
-                }
-            }
-        }
-
-        if drawsForegroundLayer, let foregroundCompleteResource {
-            graph.addPass("foreground", reads: [worldColorCompleteResource], writes: [drawableResource, foregroundCompleteResource]) {
-                guard context.pipelineFailure == nil else { return }
-                guard let drawableTexture = context.drawableTexture else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                // HDR ordering: the foreground layer draws into the display-referred drawable
-                // *after* the post tone map, so its writers must tone-map inline — clear the
-                // frame-uniform deferral flag for this encode only.
-                var foregroundFrameUniforms = context.frameUniforms!
-                foregroundFrameUniforms.viewTransformOptions = .zero
-                guard Self.encodeForegroundLayer(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: foregroundFrameUniforms,
-                    drawableTexture: drawableTexture,
-                    drawableSize: drawableSize,
-                    depthTexture: foregroundDepthTexture,
-                    forwardPass: foregroundForwardPass,
-                    pipeline: foregroundPipeline,
-                    transparentPipeline: foregroundTransparentPipeline,
-                    environment: context.forwardEnvironment,
-                    shadows: context.forwardShadows,
-                    options: context.forwardOptions,
-                    precomputedTileBindings: context.lightTiles,
-                    frameSlot: frameSlot,
-                    commandBuffer: cmd,
-                    stats: &statsBox.stats
-                ) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-            }
-        }
-
-        let chromeInputResource = foregroundCompleteResource ?? worldColorCompleteResource
-
-        // Render scale: a full-drawable-size depth-only pre-pass so editor chrome depth-tests at full
-        // resolution over the upscaled scene (mirrors the path-tracer preview's chrome-depth prelude —
-        // the reduced scene depth would be the wrong size for the full-res chrome attachments). Runs
-        // after the upscale (reads worldColorComplete for ordering) and before editor chrome.
-        var chromeDepthResource: RenderGraph.ResourceHandle?
-        if usesRasterRenderScale, let chromeDepthTexture, let forwardDepthOnlyPipeline {
-            let resource = graph.declareTransient("chromeDepthPrepass")
-            chromeDepthResource = resource
-            graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) { [self] in
-                guard context.pipelineFailure == nil else { return }
-                let depthDescriptor = MTLRenderPassDescriptor()
-                depthDescriptor.depthAttachment.texture = chromeDepthTexture
-                depthDescriptor.depthAttachment.loadAction = .clear
-                depthDescriptor.depthAttachment.storeAction = .store
-                depthDescriptor.depthAttachment.clearDepth = 1.0
-                guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                var depthPrepassFrameU = context.frameUniforms!
-                forwardPass.encodeDepthPrepass(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &depthPrepassFrameU,
-                    pipeline: forwardDepthOnlyPipeline,
-                    viewportSize: drawableSize,
-                    encoder: depthEncoder,
-                    stats: &statsBox.stats,
-                    frameSlot: frameSlot
-                )
-                depthEncoder.endEncoding()
-            }
-        }
-
-        // Chrome depth-tests against the full-size prepass depth under render scale (only when the
-        // prepass actually ran — else draw chrome depth-less rather than against an unfilled texture),
-        // otherwise the native forward depth. Foreground keeps its own full-size cleared depth either way.
-        let chromeDepth = usesRasterRenderScale
-            ? (chromeDepthResource != nil ? chromeDepthTexture : nil)
-            : postForwardDepth
-        // Order chrome after the last drawable writer (foreground → upscale/post) for colour, and after
-        // the chrome-depth prepass (render scale) for its depth attachment.
-        let chromeReads = [chromeInputResource] + [chromeDepthResource].compactMap { $0 }
-        graph.addPass("editorChrome", reads: chromeReads, writes: [drawableResource]) { [self] in
-            guard context.pipelineFailure == nil else { return }
-            guard let drawableTexture = context.drawableTexture else {
-                context.pipelineFailure = .failedRenderEncoding
-                return
-            }
-            encodeEditorChrome(
-                snapshot: rasterFrameSnapshot,
-                frameUniforms: context.frameUniforms,
-                viewProjectionMatrix: viewProjectionMatrix,
-                drawableTexture: drawableTexture,
-                depthTexture: chromeDepth,
-                drawableSize: drawableSize,
-                frameSlot: frameSlot,
-                commandBuffer: cmd,
-                stats: &statsBox.stats
-            )
-        }
-
-        // Compile first so the transient pool can realise the planned slots, then bind the
-        // graph-owned intermediate textures before executing the pass closures.
-        do {
-            let plan = try graph.compile()
-            let slotTextures = graphTransientPool.textures(for: plan.slotDescriptors)
-            if !plan.slotDescriptors.isEmpty && slotTextures == nil {
-                Self.logger.error(
-                    "Transient texture pool failed to allocate \(plan.slotDescriptors.count) frame intermediates"
-                )
-                statsBox.stats.frameStatus = .failedTransientAllocation
-                return nil
-            }
-            func resolve(_ handle: RenderGraph.ResourceHandle?) -> MTLTexture? {
-                guard let handle,
-                      let slot = plan.transientSlots[handle],
-                      let slotTextures,
-                      slot < slotTextures.count else { return nil }
-                return slotTextures[slot]
-            }
-            context.sceneColor = resolve(sceneColorResource)
-            context.scaledPostOutput = resolve(scaledPostOutputResource)
-            context.refraction = resolve(refractionResource)
-            context.reducedColor = resolve(reducedColorResource)
-            context.reducedDepth = resolve(reducedDepthResource)
-            context.volumetricScatter = resolve(volumetricScatterResource)
-            context.volumetricDepth = resolve(volumetricDepthResource)
-            context.ambientOcclusion = resolve(ambientOcclusionResource)
-            context.ambientOcclusionTemporal = resolve(ambientOcclusionTemporalResource)
-            context.ambientOcclusionDenoised = resolve(ambientOcclusionDenoisedResource)
-            if let accumulation = resolve(oitAccumulationResource),
-               let revealage = resolve(oitRevealageResource) {
-                context.oitTargets = MetalRasterPostProcessPass.WeightedOITTargets(
-                    accumulationTexture: accumulation,
-                    revealageTexture: revealage
-                )
-            }
-            // Per-pass GPU timing (opt-in, device-gated). Allocate one timestamp sample buffer sized to
-            // the executing pass count + 1 boundary; the graph's `boundary` hook stamps a timestamp
-            // before each pass and after the last, and records the executed pass names in order. The
-            // completion handler resolves the timestamps to per-pass milliseconds and parks them for the
-            // next frame's stats. When sampling is off/unsupported, `runGraph` is the plain execution
-            // loop (byte-identical) — no sample buffer, no blit encoders, no completion work.
-            let passTimingContext: MetalPassTimingSampler.PassTimingFrameContext? = {
-                guard collectsPassTimings,
-                      let sampler = passTimingSampler,
-                      let sampleBuffer = sampler.makeSampleBuffer(count: plan.order.count + 1),
-                      plan.order.count + 1 <= sampleBuffer.sampleCount else { return nil }
-                return MetalPassTimingSampler.PassTimingFrameContext(sampler: sampler, sampleBuffer: sampleBuffer)
-            }()
-            let runGraph: () -> Void = {
-                guard let ctx = passTimingContext else {
-                    graph.execute(plan)
-                    return
-                }
-                graph.execute(plan) { _, next in
-                    // A boundary is stamped before every pass and once after the last. `next` is the
-                    // pass about to run (nil at the trailing boundary); record it so bucket `i` maps to
-                    // the pass between sample `i` and `i + 1`.
-                    self.passTimingSampler?.sampleBoundary(
-                        into: cmd, sampleBuffer: ctx.sampleBuffer, index: ctx.sampleCount)
-                    if let next { ctx.passNames.append(next) }
-                    ctx.sampleCount += 1
-                }
-            }
-            if let ctx = passTimingContext {
-                let store = gpuPassTiming
-                cmd.addCompletedHandler { completedBuffer in
-                    let frameGPUSeconds = completedBuffer.gpuEndTime - completedBuffer.gpuStartTime
-                    store.record(passTimings: ctx.sampler.resolve(
-                        sampleBuffer: ctx.sampleBuffer,
-                        sampleCount: ctx.sampleCount,
-                        frameGPUSeconds: frameGPUSeconds,
-                        passNames: ctx.passNames
-                    ))
-                }
-            }
-
-            return MetalFrameGraphBuilder.CompiledFrameGraph(graph: graph, plan: plan, execute: runGraph)
-        } catch {
-            Self.logger.error("Render graph compile failed: \(error)")
-            context.pipelineFailure = .failedRenderGraphCompile
-            return nil
-        }
+    /// Bundles the renderer-owned raster passes for the frame-graph assembler (decomposition Slice 5
+    /// dependency-injection surface). Built fresh per assembly so lazily-configured optional passes
+    /// reflect their current value. See ``RasterPassBundle``.
+    var rasterPasses: RasterPassBundle {
+        RasterPassBundle(
+            forwardPass: forwardPass,
+            hiZPyramidPass: hiZPyramidPass,
+            hiZVisibilityPass: hiZVisibilityPass,
+            hiZCullingCoordinator: hiZCullingCoordinator,
+            velocityPass: velocityPass,
+            temporalAAPass: temporalAAPass,
+            ssgiPass: ssgiPass,
+            ambientOcclusionPass: ambientOcclusionPass,
+            volumetricPass: volumetricPass,
+            reducedResolutionCompositePass: reducedResolutionCompositePass,
+            rasterPostProcessPass: rasterPostProcessPass,
+            particlePass: particlePass,
+            environmentCoordinator: environmentCoordinator,
+            rasterTargets: rasterTargets,
+            resourceCache: resourceCache,
+            graphTransientPool: graphTransientPool,
+            passTimingSampler: passTimingSampler,
+            sampleCount: sampleCount,
+            useGPULightTiling: useGPULightTiling,
+            collectsPassTimings: collectsPassTimings,
+            configuration: configuration,
+            screenSpaceReflection: screenSpaceReflection,
+            gpuPassTiming: gpuPassTiming,
+            forwardDepthOnlyPipeline: forwardDepthOnlyPipeline
+        )
     }
+
 
     /// `updatesShadowSlotOwners` must be true for live viewport frames (slot ownership advances to
     /// the next frame) and false for offscreen stills, which reuse the live assignment without
@@ -3486,7 +2071,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// `FrameUniforms.spotShadowViewProj` — and it sets the point/spot slice tables the forward pass
     /// reads. Writes the shadow-map textures owned by the shadow passes. Extracted as a discrete
     /// stage so both the classic orchestration and the render-graph path drive it as one unit.
-    private func encodeShadows(
+    func encodeShadows(
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         shadowStage: ShadowStagePlan,
@@ -3553,7 +2138,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// (grid/gizmos), drawn over the resolved drawable. Reads the drawable colour and post-forward
     /// depth, writes the drawable. Extracted as a discrete stage so both the classic orchestration
     /// and the render-graph path can drive it as one unit.
-    private func encodeEditorChrome(
+    func encodeEditorChrome(
         snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         viewProjectionMatrix: Matrix4x4,
@@ -4316,7 +2901,7 @@ public final class MetalRenderer: @MainActor Renderer {
             let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)
             let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)
             let foregroundDepthTexture = drawsForegroundLayer
-                ? updateForegroundDepthTexture(to: foregroundDrawableSize)
+                ? rasterTargets.updateForegroundDepthTexture(to: foregroundDrawableSize)
                 : nil
             guard Self.encodeForegroundLayer(
                 snapshot: rasterFrameSnapshot,
@@ -4578,12 +3163,12 @@ public final class MetalRenderer: @MainActor Renderer {
         return commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
     }
 
-    private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
+    nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool {
         snapshot.settings.foregroundLayer.isEnabled
             && snapshot.visibleItems.hot.contains { $0.renderLayer == .foreground }
     }
 
-    private nonisolated static func encodeForegroundLayer(
+    nonisolated static func encodeForegroundLayer(
         snapshot: RenderFrameSnapshot,
         frameUniforms: GPUFrameUniforms,
         drawableTexture: MTLTexture,
@@ -4636,7 +3221,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return true
     }
 
-    private func makeDrawableLoadRenderPassDescriptor(
+    func makeDrawableLoadRenderPassDescriptor(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture?
     ) -> MTLRenderPassDescriptor {
@@ -4652,7 +3237,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return descriptor
     }
 
-    private nonisolated static func makeForegroundLayerRenderPassDescriptor(
+    nonisolated static func makeForegroundLayerRenderPassDescriptor(
         drawableTexture: MTLTexture,
         depthTexture: MTLTexture
     ) -> MTLRenderPassDescriptor {

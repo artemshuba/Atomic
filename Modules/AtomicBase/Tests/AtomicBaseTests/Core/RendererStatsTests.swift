@@ -604,16 +604,24 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let runsHiZPyramid = framePlan.runsHiZPyramid"))
         XCTAssertTrue(source.contains("let runsHiZVisibility = framePlan.runsHiZVisibility"))
 
-        guard let pyramidStart = source.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
-              let transparentStart = source.range(
+        // The Hi-Z graph block moved into MetalFrameGraphBuilder.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        let builder = try String(contentsOf: builderURL, encoding: .utf8)
+        guard let pyramidStart = builder.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
+              let transparentStart = builder.range(
                 of: "if usesRefractionSplit,",
-                range: pyramidStart.upperBound..<source.endIndex
+                range: pyramidStart.upperBound..<builder.endIndex
               ) else {
-            XCTFail("MetalRenderer Hi-Z graph block must stay visible to the source guard")
+            XCTFail("Hi-Z graph block must stay visible to the source guard")
             return
         }
 
-        let pyramidBlock = source[pyramidStart.lowerBound..<transparentStart.lowerBound]
+        let pyramidBlock = builder[pyramidStart.lowerBound..<transparentStart.lowerBound]
         XCTAssertTrue(pyramidBlock.contains("hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)"))
         XCTAssertTrue(pyramidBlock.contains("if runsHiZVisibility {"))
         // Classification lives in the coordinator now; the renderer must invoke it only inside
@@ -687,7 +695,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(source.contains("shadowCasterGeneration(_ submission"))
 
         guard let shadowStart = source.range(
-            of: "private func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
+            of: "func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
         ),
               let chromeStart = source.range(
                 of: "/// Editor-chrome composition stage",
@@ -720,7 +728,7 @@ final class RendererStatsTests: XCTestCase {
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         guard let chromeStart = source.range(
-            of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
+            of: "func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
               let previewStart = source.range(
                 of: "private func renderPathTracerPreview(",
@@ -775,14 +783,21 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
         // The worker-side mesh upload now accumulates into the shared frame stats box
         // (the graph pass closures, which live in MetalFrameGraphBuilder, cannot capture renderFrame's
-        // `inout` stats). `graph.execute` moved into `assembleFrameGraph` — still in MetalRenderer.swift.
-        // Slot-keyed streaming upload (perf: reuse streaming mesh buffers by frame slot): the worker
-        // upload passes the frame slot through and still accumulates into the shared stats box.
+        // `inout` stats). Slot-keyed streaming upload (perf: reuse streaming mesh buffers by frame
+        // slot): the worker upload passes the frame slot through and still accumulates into the box.
         XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers("))
         XCTAssertTrue(source.contains("for: meshUploadRequests,"))
         XCTAssertTrue(source.contains("frameSlot: frameSlot,"))
         XCTAssertTrue(source.contains("stats: &statsBox.stats"))
-        XCTAssertTrue(source.contains("graph.execute(plan)"))
+        // `graph.execute` now lives in the assembled graph's execute closure, moved into
+        // MetalFrameGraphBuilder.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        XCTAssertTrue(try String(contentsOf: builderURL, encoding: .utf8).contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
         // The raster path's synchronous worker encode moved into MetalFramePacer.submit.
@@ -805,26 +820,38 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
+        // The foreground graph pass + its depth allocation moved into MetalFrameGraphBuilder;
+        // renderFrame keeps only the `Self.`-qualified eligibility check and
+        // the still-`nonisolated static` helpers. The worker-isolation invariant still holds in the
+        // moved pass — it invokes only those helpers (via the `MetalRenderer.` qualifier the move
+        // introduced) and never the main-actor depth allocator or an instance `self`.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        let builder = try String(contentsOf: builderURL, encoding: .utf8)
+
         XCTAssertTrue(source.contains("let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)"))
-        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
-        XCTAssertTrue(source.contains("private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
-        XCTAssertTrue(source.contains("private nonisolated static func encodeForegroundLayer("))
-        XCTAssertTrue(source.contains("private nonisolated static func makeForegroundLayerRenderPassDescriptor("))
-
-        guard let foregroundPassStart = source.range(of: "graph.addPass(\"foreground\"") else {
-            XCTFail("MetalRenderer foreground pass must stay visible to this worker-isolation guard")
+        XCTAssertTrue(builder.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? rasterTargets.updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
+        XCTAssertTrue(source.contains("nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
+        XCTAssertTrue(source.contains("nonisolated static func encodeForegroundLayer("))
+        XCTAssertTrue(source.contains("nonisolated static func makeForegroundLayerRenderPassDescriptor("))
+        guard let foregroundPassStart = builder.range(of: "graph.addPass(\"foreground\"") else {
+            XCTFail("Foreground pass must stay visible to this worker-isolation guard")
             return
         }
-        guard let chromeInputStart = source.range(
+        guard let chromeInputStart = builder.range(
             of: "let chromeInputResource",
-            range: foregroundPassStart.upperBound..<source.endIndex
+            range: foregroundPassStart.upperBound..<builder.endIndex
         ) else {
-            XCTFail("MetalRenderer editor chrome pass marker must stay visible to this worker-isolation guard")
+            XCTFail("Editor chrome pass marker must stay visible to this worker-isolation guard")
             return
         }
-        let foregroundPass = source[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
+        let foregroundPass = builder[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
 
-        XCTAssertTrue(foregroundPass.contains("Self.encodeForegroundLayer("))
+        XCTAssertTrue(foregroundPass.contains("MetalRenderer.encodeForegroundLayer("))
         XCTAssertFalse(foregroundPass.contains("hasForegroundLayerItems(in:"))
         XCTAssertFalse(foregroundPass.contains("updateForegroundDepthTexture(to:"))
         XCTAssertFalse(foregroundPass.contains("[self]"))

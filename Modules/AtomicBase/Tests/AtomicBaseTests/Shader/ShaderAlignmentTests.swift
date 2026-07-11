@@ -269,9 +269,10 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {
+        // The forward/transparent graph passes moved into MetalFrameGraphBuilder.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
         let opaqueRange = try XCTUnwrap(rendererSource.range(of: "layerMode: usesRefractionSplit ? .opaqueOnly : .all"))
@@ -323,9 +324,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(factorySource.contains("descriptor.colorAttachments[1].pixelFormat = .r8Unorm"))
         XCTAssertTrue(factorySource.contains("destinationRGBBlendFactor = .oneMinusSourceColor"))
 
+        // The weighted-OIT graph passes moved into MetalFrameGraphBuilder.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
@@ -351,13 +353,16 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("post.bloomParams.z"))
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
 
+        // The post + editor-chrome graph passes moved into MetalFrameGraphBuilder;
+        // the invariant is unchanged — the `post` node is added before the `editorChrome`
+        // node, so post-processing runs before the editor overlays composited on top.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
-        let postRange = try XCTUnwrap(rendererSource.range(of: "rasterPostProcessPass.render"))
-        let selectionRange = try XCTUnwrap(rendererSource.range(of: "selectionOutlinePass.render"))
+        let postRange = try XCTUnwrap(rendererSource.range(of: "graph.addPass(\"post\""))
+        let selectionRange = try XCTUnwrap(rendererSource.range(of: "graph.addPass(\"editorChrome\""))
         XCTAssertLessThan(
             rendererSource.distance(from: rendererSource.startIndex, to: postRange.lowerBound),
             rendererSource.distance(from: rendererSource.startIndex, to: selectionRange.lowerBound)

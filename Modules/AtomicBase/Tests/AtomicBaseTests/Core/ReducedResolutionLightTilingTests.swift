@@ -288,12 +288,13 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
     /// the `reducedResolutionTransparent` node must bin over the reduced grid and must not reuse the
     /// full-resolution `graphLightTiles`.
     func testReducedResolutionGraphNodeDoesNotReuseFullResolutionTileBindingsSourceGuard() throws {
+        // The reduced-resolution graph nodes moved into MetalFrameGraphBuilder.
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         let nodeStart = try XCTUnwrap(source.range(of: "graph.addPass(\"reducedResolutionTransparent\""))
