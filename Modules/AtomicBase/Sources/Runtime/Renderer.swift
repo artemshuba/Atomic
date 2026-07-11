@@ -2120,7 +2120,9 @@ public struct RendererStats: Equatable, Sendable {
     public var drawnMeshInstanceCount: Int = 0
     /// Largest logical instance count represented by one physical raster mesh draw this frame.
     public var largestInstanceBatch: Int = 0
-    /// Bytes of the frame-slot draw-uniform ring populated for raster instancing this frame.
+    /// Peak used-byte footprint of any frame-slot draw-uniform binding prepared for raster
+    /// instancing this frame. This is not cumulative CPU upload traffic: separate pass encoders may
+    /// rewrite the same immutable snapshot payload byte-identically.
     public var instanceBufferByteCount: Int = 0
     /// Logical mesh instances that used scalar submission because batching was disabled/ineligible or
     /// the draw-uniform upload could not be represented or allocated.
