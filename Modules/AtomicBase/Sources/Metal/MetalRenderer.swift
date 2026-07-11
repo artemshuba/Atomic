@@ -90,40 +90,52 @@ public final class MetalRenderer: @MainActor Renderer {
     public var exposure: Float
     /// Tone mapping operator applied to rendered color.
     public var toneMappingMode: RendererToneMappingMode
+    /// Raster look/effect settings grouped out of the god-object. Pure value
+    /// data; the sanitizing forwarders below preserve the exact historical assign-time clamp and the
+    /// public API. Internal reads (`self.fog`, `bloom`, …) resolve through those forwarders unchanged.
+    private var lookSettings = RendererLookSettings()
     /// Atmospheric distance fog applied in the forward pass (also affects raster stills). Sanitized
     /// on assignment; default disabled.
     public var fog: RendererFogSettings {
-        didSet { fog = fog.sanitized() }
+        get { lookSettings.fog }
+        set { lookSettings.fog = newValue.sanitized() }
     }
     /// Participating media / volumetric light scattering. Sanitized on assignment; default disabled.
     public var volumetric: RendererVolumetricSettings {
-        didSet { volumetric = volumetric.sanitized() }
+        get { lookSettings.volumetric }
+        set { lookSettings.volumetric = newValue.sanitized() }
     }
     /// Planetary atmospheric scattering (Rayleigh/Mie). Sanitized on assignment; default disabled.
     public var atmosphere: RendererAtmosphereSettings {
-        didSet { atmosphere = atmosphere.sanitized() }
+        get { lookSettings.atmosphere }
+        set { lookSettings.atmosphere = newValue.sanitized() }
     }
     /// Light-source visual (disc + glare) for the primary directional light. Sanitized on assignment;
     /// default disabled.
     public var lightVisual: RendererLightVisualSettings {
-        didSet { lightVisual = lightVisual.sanitized() }
+        get { lookSettings.lightVisual }
+        set { lookSettings.lightVisual = newValue.sanitized() }
     }
     /// Live raster bloom controls. Sanitized on assignment; defaults preserve the historical bloom.
     public var bloom: RendererBloomSettings {
-        didSet { bloom = bloom.sanitized() }
+        get { lookSettings.bloom }
+        set { lookSettings.bloom = newValue.sanitized() }
     }
     /// Final-image color grading applied in the raster post pass. Sanitized on assignment; default
     /// identity/disabled.
     public var colorGrading: RendererColorGradeSettings {
-        didSet { colorGrading = colorGrading.sanitized() }
+        get { lookSettings.colorGrading }
+        set { lookSettings.colorGrading = newValue.sanitized() }
     }
     /// Live raster screen-space ambient occlusion. Sanitized on assignment; default disabled.
     public var ambientOcclusion: RendererAmbientOcclusionSettings {
-        didSet { ambientOcclusion = ambientOcclusion.sanitized() }
+        get { lookSettings.ambientOcclusion }
+        set { lookSettings.ambientOcclusion = newValue.sanitized() }
     }
     /// Realtime raster specular anti-aliasing. Sanitized on assignment; default enabled.
     public var specularAntialiasing: RendererSpecularAntialiasingSettings {
-        didSet { specularAntialiasing = specularAntialiasing.sanitized() }
+        get { lookSettings.specularAntialiasing }
+        set { lookSettings.specularAntialiasing = newValue.sanitized() }
     }
     /// Anti-aliasing technique for the realtime raster viewport. Sanitized on
     /// assignment. `.msaa(n)` (default `4`) keeps the historical multisampled pipeline and routes
@@ -626,14 +638,16 @@ public final class MetalRenderer: @MainActor Renderer {
         self.pathTracerSettings = configuration.pathTracerSettings.sanitized()
         self.exposure = configuration.exposure
         self.toneMappingMode = configuration.toneMappingMode
-        self.fog = configuration.fog.sanitized()
-        self.volumetric = configuration.volumetric.sanitized()
-        self.atmosphere = configuration.atmosphere.sanitized()
-        self.lightVisual = configuration.lightVisual.sanitized()
-        self.bloom = configuration.bloom.sanitized()
-        self.colorGrading = configuration.colorGrading.sanitized()
-        self.ambientOcclusion = configuration.ambientOcclusion.sanitized()
-        self.specularAntialiasing = configuration.specularAntialiasing.sanitized()
+        self.lookSettings = RendererLookSettings(
+            fog: configuration.fog.sanitized(),
+            volumetric: configuration.volumetric.sanitized(),
+            atmosphere: configuration.atmosphere.sanitized(),
+            lightVisual: configuration.lightVisual.sanitized(),
+            bloom: configuration.bloom.sanitized(),
+            colorGrading: configuration.colorGrading.sanitized(),
+            ambientOcclusion: configuration.ambientOcclusion.sanitized(),
+            specularAntialiasing: configuration.specularAntialiasing.sanitized()
+        )
         self.antiAliasingStorage = configuration.antiAliasing.sanitized()
         self.foregroundLayer = configuration.foregroundLayer
         self.viewportGrid = nil
