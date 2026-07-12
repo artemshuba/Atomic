@@ -1189,9 +1189,12 @@ public final class MetalRenderer: @MainActor Renderer {
     /// blur is active), then the ray-march. With `motion` supplied (live TAA path) and
     /// ``RendererScreenSpaceReflectionSettings/isTemporalStabilizationEnabled`` the march writes the
     /// dedicated reflection target, accumulates over the velocity-reprojected history, and
-    /// composites; otherwise the direct additive blend runs unchanged. No-op unless
-    /// ``screenSpaceReflection`` is enabled. Runs after the forward pass and before foreground/post
-    /// so reflections are tone-mapped and bloomed with the scene.
+    /// composites; otherwise the direct additive blend runs unchanged. With `submission` supplied
+    /// and ``RendererScreenSpaceReflectionSettings/isRayTracedFallbackEnabled`` on a
+    /// ray-tracing-capable device, marches that miss trace the shared acceleration structure
+    /// instead of fading (stage 2). No-op unless ``screenSpaceReflection`` is enabled. Runs after
+    /// the forward pass and before foreground/post so reflections are tone-mapped and bloomed with
+    /// the scene.
     func encodeScreenSpaceReflections(
         snapshot: RenderFrameSnapshot,
         frameUniforms: inout GPUFrameUniforms,
@@ -1207,7 +1210,9 @@ public final class MetalRenderer: @MainActor Renderer {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats,
         motion: MTLTexture? = nil,
-        temporalFeedback: Float = 0
+        temporalFeedback: Float = 0,
+        submission: SceneRenderSubmission? = nil,
+        rayTracedFallback: MetalScreenSpaceReflectionPass.RayTracedFallbackResources? = nil
     ) {
         let settings = screenSpaceReflection
         guard settings.isEnabled,
@@ -1218,6 +1223,11 @@ public final class MetalRenderer: @MainActor Renderer {
                   width: width, height: height, pixelFormat: colorTexture.pixelFormat) else {
             return
         }
+
+        // Ray-traced miss fallback (stage 2): the caller prepares the resources on the main actor
+        // (`prepareScreenSpaceReflectionRayTracedResources`) — geometry snapshotting is
+        // main-actor-isolated, and this encode body runs on the render worker on live frames.
+        stats.usedRayTracedReflectionFallback = rayTracedFallback != nil
 
         // 1) G-buffer prepass: opaque geometry -> packed normal/roughness/metallic + depth.
         let gBufferDescriptor = screenSpaceReflectionPass.makeGBufferRenderPassDescriptor(
@@ -1263,12 +1273,35 @@ public final class MetalRenderer: @MainActor Renderer {
             blit.endEncoding()
         }
 
-        let uniforms = GPUSSRUniforms(
+        var uniforms = GPUSSRUniforms(
             viewProj: viewProjection.metalSIMD,
             invViewProj: viewProjection.inverse.metalSIMD,
             cameraPos: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
             params0: SIMD4<Float>(settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
             params1: SIMD4<Float>(settings.edgeFade, Float(settings.stepCount), settings.coneBlurStrength, 0))
+        if rayTracedFallback != nil {
+            // Hit-shading inputs: the brightest directional light (one occlusion-tested N·L at the
+            // hit) and the frame's constant ambient; the jitter frame index drives the roughness
+            // cone only under the temporal chain (sharp otherwise — unaveraged jitter just shimmers).
+            let sun = submission?.lights
+                .filter { $0.type == .directional }
+                .max { $0.intensity < $1.intensity }
+            let jitterFrame: Float = (motion != nil && settings.isTemporalStabilizationEnabled)
+                ? screenSpaceReflectionPass.nextRayTracedJitterFrame() : -1
+            uniforms.rtOptions = SIMD4<Float>(
+                1,
+                jitterFrame,
+                (rayTracedFallback?.irradianceTexture != nil) ? 1 : 0,
+                0)
+            if let sun {
+                let direction = sun.direction.normalized()
+                uniforms.rtSunDirection = SIMD4<Float>(direction.x, direction.y, direction.z, 1)
+                uniforms.rtSunColor = SIMD4<Float>(
+                    sun.color.x * sun.intensity, sun.color.y * sun.intensity, sun.color.z * sun.intensity, 0)
+            }
+            let ambient = frameUniforms.ambientColorAndLightCount
+            uniforms.rtAmbient = SIMD4<Float>(ambient.x, ambient.y, ambient.z, 0)
+        }
 
         // 3) Temporally stabilized path (live TAA frames): trace to the dedicated
         //    reflection target, accumulate over the velocity-reprojected history, composite. Any
@@ -1280,6 +1313,7 @@ public final class MetalRenderer: @MainActor Renderer {
                motion: motion,
                uniforms: uniforms,
                feedback: temporalFeedback,
+               rayTracedFallback: rayTracedFallback,
                commandBuffer: commandBuffer) {
             stats.usedScreenSpaceReflectionTemporal = true
             return
@@ -1292,9 +1326,42 @@ public final class MetalRenderer: @MainActor Renderer {
         ssrDescriptor.colorAttachments[0].storeAction = .store
         if let ssrEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: ssrDescriptor) {
             screenSpaceReflectionPass.encodeReflections(
-                colorSource: colorSource, uniforms: uniforms, encoder: ssrEncoder)
+                colorSource: colorSource,
+                uniforms: uniforms,
+                rayTracedFallback: rayTracedFallback,
+                encoder: ssrEncoder)
             ssrEncoder.endEncoding()
         }
+    }
+
+    /// Prepares the SSR ray-traced fallback's per-frame resources (shared acceleration frame +
+    /// material triangles + diffuse-IBL cube). Main-actor: geometry snapshotting walks live scene
+    /// objects. Call during frame assembly and pass the result into
+    /// ``encodeScreenSpaceReflections``; returns `nil` when the fallback is off, the device lacks
+    /// ray tracing, or the scene has no traceable geometry (the march-only frame, stat false).
+    func prepareScreenSpaceReflectionRayTracedResources(
+        submission: SceneRenderSubmission,
+        camera: RenderCameraSnapshot,
+        volumetric: RendererVolumetricSettings,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalScreenSpaceReflectionPass.RayTracedFallbackResources? {
+        let settings = screenSpaceReflection
+        guard settings.isEnabled,
+              settings.isRayTracedFallbackEnabled,
+              pathTracerCoordinator.supportsHardwareRayTracing else {
+            return nil
+        }
+        let sceneSnapshot = SceneRenderSnapshot(
+            submission: submission, camera: camera, volumetric: volumetric)
+        guard let prepared = pathTracerCoordinator.prepareRasterRTReflectionResourcesIfNeeded(
+            snapshot: sceneSnapshot, commandBuffer: commandBuffer) else {
+            return nil
+        }
+        let environment = forwardEnvironmentBindings()
+        return MetalScreenSpaceReflectionPass.RayTracedFallbackResources(
+            accelerationFrame: prepared.accelerationFrame,
+            triangleBuffer: prepared.triangleBuffer,
+            irradianceTexture: environment.hasDiffuseIBL ? environment.irradianceTexture : nil)
     }
 
     private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
@@ -1415,9 +1482,14 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
         sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
-        // Only the path-tracer path consumes `sceneItems`; the realtime raster path draws from
-        // `renderItems`, so skip building the full pre-cull set otherwise (big per-frame ARC saving).
-        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
+        // Only the path-tracer path consumes `sceneItems` — plus the SSR ray-traced miss fallback,
+        // whose shared acceleration structure builds from the full pre-cull set. The realtime
+        // raster draw path itself reads `renderItems`, so skip building the full set otherwise
+        // (big per-frame ARC saving).
+        let ssrRayTracedFallbackActive = screenSpaceReflection.isEnabled
+            && screenSpaceReflection.isRayTracedFallbackEnabled
+            && pathTracerCoordinator.supportsHardwareRayTracing
+        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer || ssrRayTracedFallbackActive
         let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -3165,7 +3237,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
-                stats: &stats
+                stats: &stats,
+                submission: submission,
+                rayTracedFallback: prepareScreenSpaceReflectionRayTracedResources(
+                    submission: submission,
+                    camera: rasterFrameSnapshot.camera,
+                    volumetric: rasterFrameSnapshot.settings.volumetric,
+                    commandBuffer: commandBuffer)
             )
 
             let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)

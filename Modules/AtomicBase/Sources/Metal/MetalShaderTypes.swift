@@ -389,6 +389,15 @@ struct GPUSSRUniforms {
     var params0: SIMD4<Float>
     /// x = edge fade, y = step count, z = cone-blur strength (0 = legacy sharp), w = reserved.
     var params1: SIMD4<Float>
+    /// Ray-traced miss fallback (stage 2): x = enabled (0/1), y = temporal jitter frame index
+    /// (−1 = no jitter, sharp rays), z = diffuse-IBL bound (0/1), w = reserved.
+    var rtOptions: SIMD4<Float> = .zero
+    /// xyz = brightest directional light's world direction (from the light), w = 1 when present.
+    var rtSunDirection: SIMD4<Float> = .zero
+    /// rgb = that light's color × intensity, w = reserved.
+    var rtSunColor: SIMD4<Float> = .zero
+    /// rgb = constant ambient light applied at RT hit points, w = reserved.
+    var rtAmbient: SIMD4<Float> = .zero
 }
 
 

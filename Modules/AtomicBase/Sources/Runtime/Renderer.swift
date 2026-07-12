@@ -616,6 +616,17 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// temporal AA is active; otherwise (and for offscreen stills) the direct additive composite
     /// runs unchanged. Default `true`.
     public var isTemporalStabilizationEnabled: Bool
+    /// Whether reflection rays that the screen-space march cannot resolve — geometry offscreen,
+    /// behind the camera, or occluded on screen — fall back to a hardware ray trace through the
+    /// shared acceleration structure. Hits are
+    /// shaded approximately (explicit emission + base color × [constant ambient + diffuse IBL +
+    /// one occlusion-tested directional light]; textures contribute their base-color factor only),
+    /// then run the same reflectivity/fade/temporal chain as march hits. Under the temporal
+    /// stabilizer, rough surfaces jitter the ray inside the cone-blur lobe and converge to a
+    /// blurred reflection. Requires hardware ray tracing (`MTLDevice.supportsRaytracing`);
+    /// unsupported devices and disabled frames keep the march-only behavior byte-identically.
+    /// Default `false`.
+    public var isRayTracedFallbackEnabled: Bool
 
     /// Creates sanitized screen-space reflection settings.
     public init(
@@ -627,7 +638,8 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         edgeFade: Float = 0.1,
         stepCount: Int = 64,
         coneBlurStrength: Float = 1,
-        isTemporalStabilizationEnabled: Bool = true
+        isTemporalStabilizationEnabled: Bool = true,
+        isRayTracedFallbackEnabled: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(1, intensity))
@@ -638,6 +650,7 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         self.stepCount = max(8, min(256, stepCount))
         self.coneBlurStrength = max(0, min(4, coneBlurStrength))
         self.isTemporalStabilizationEnabled = isTemporalStabilizationEnabled
+        self.isRayTracedFallbackEnabled = isRayTracedFallbackEnabled
     }
 
     /// Returns a sanitized copy of these settings.
@@ -651,7 +664,8 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
             edgeFade: edgeFade,
             stepCount: stepCount,
             coneBlurStrength: coneBlurStrength,
-            isTemporalStabilizationEnabled: isTemporalStabilizationEnabled
+            isTemporalStabilizationEnabled: isTemporalStabilizationEnabled,
+            isRayTracedFallbackEnabled: isRayTracedFallbackEnabled
         )
     }
 }
@@ -2110,6 +2124,12 @@ public struct RendererStats: Equatable, Sendable {
     /// is off, TAA is not active, stabilization is disabled, or the chain could not encode (the
     /// direct additive composite ran instead). Diagnostics only.
     public var usedScreenSpaceReflectionTemporal = false
+    /// True when this frame's SSR bound the hardware ray-traced miss fallback
+    /// (``RendererScreenSpaceReflectionSettings/isRayTracedFallbackEnabled``): the shared
+    /// acceleration structure + material triangles were prepared and the march's misses traced.
+    /// False when the fallback is off, the device lacks ray tracing, or the scene had no traceable
+    /// geometry. Diagnostics only.
+    public var usedRayTracedReflectionFallback = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
