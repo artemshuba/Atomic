@@ -980,15 +980,6 @@ struct MetalFrameGraphBuilder {
                 } else {
                     ssrReads = [sceneColorResource]
                 }
-                // Ray-traced miss fallback (stage 2): the acceleration frame + material triangles
-                // are prepared HERE, at main-actor assembly time — geometry snapshotting is
-                // main-actor-isolated and the node body below runs on the render worker. The
-                // acceleration builds encode onto the frame's command buffer ahead of every pass.
-                let ssrRayTracedResources = renderer.prepareScreenSpaceReflectionRayTracedResources(
-                    submission: submission,
-                    camera: rasterFrameSnapshot.camera,
-                    volumetric: rasterFrameSnapshot.settings.volumetric,
-                    commandBuffer: cmd)
                 graph.addPass("ssr", reads: ssrReads, writes: [sceneColorResource]) { [renderer] in
                     guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
                     var ssrFrameUniforms = context.frameUniforms!
@@ -1008,8 +999,7 @@ struct MetalFrameGraphBuilder {
                         stats: &statsBox.stats,
                         motion: ssrTemporalActive ? velocityPass.motionTexture : nil,
                         temporalFeedback: inputs.taaFeedback,
-                        submission: submission,
-                        rayTracedFallback: ssrRayTracedResources)
+                        submission: submission)
                 }
             }
 

@@ -1211,8 +1211,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats,
         motion: MTLTexture? = nil,
         temporalFeedback: Float = 0,
-        submission: SceneRenderSubmission? = nil,
-        rayTracedFallback: MetalScreenSpaceReflectionPass.RayTracedFallbackResources? = nil
+        submission: SceneRenderSubmission? = nil
     ) {
         let settings = screenSpaceReflection
         guard settings.isEnabled,
@@ -1224,9 +1223,22 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        // Ray-traced miss fallback (stage 2): the caller prepares the resources on the main actor
-        // (`prepareScreenSpaceReflectionRayTracedResources`) — geometry snapshotting is
-        // main-actor-isolated, and this encode body runs on the render worker on live frames.
+        // Ray-traced miss fallback (stage 2). The geometry snapshot was captured on the main actor
+        // at frame capture (`RenderFrameSnapshot.ssrRayTracedSceneSnapshot` — snapshotting walks
+        // live objects); preparing the GPU resources from it (shared acceleration frame + material
+        // triangles over value data) is worker-safe, so it happens here on both the live worker
+        // and the offscreen main paths. Unavailable → march-only frame.
+        var rayTracedFallback: MetalScreenSpaceReflectionPass.RayTracedFallbackResources?
+        if settings.isRayTracedFallbackEnabled,
+           let sceneSnapshot = snapshot.ssrRayTracedSceneSnapshot,
+           pathTracerCoordinator.supportsHardwareRayTracing,
+           let prepared = pathTracerCoordinator.prepareRasterRTReflectionResourcesIfNeeded(
+               snapshot: sceneSnapshot, commandBuffer: commandBuffer) {
+            rayTracedFallback = MetalScreenSpaceReflectionPass.RayTracedFallbackResources(
+                accelerationFrame: prepared.accelerationFrame,
+                triangleBuffer: prepared.triangleBuffer,
+                irradianceTexture: environment.hasDiffuseIBL ? environment.irradianceTexture : nil)
+        }
         stats.usedRayTracedReflectionFallback = rayTracedFallback != nil
 
         // 1) G-buffer prepass: opaque geometry -> packed normal/roughness/metallic + depth.
@@ -1332,36 +1344,6 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: ssrEncoder)
             ssrEncoder.endEncoding()
         }
-    }
-
-    /// Prepares the SSR ray-traced fallback's per-frame resources (shared acceleration frame +
-    /// material triangles + diffuse-IBL cube). Main-actor: geometry snapshotting walks live scene
-    /// objects. Call during frame assembly and pass the result into
-    /// ``encodeScreenSpaceReflections``; returns `nil` when the fallback is off, the device lacks
-    /// ray tracing, or the scene has no traceable geometry (the march-only frame, stat false).
-    func prepareScreenSpaceReflectionRayTracedResources(
-        submission: SceneRenderSubmission,
-        camera: RenderCameraSnapshot,
-        volumetric: RendererVolumetricSettings,
-        commandBuffer: MTLCommandBuffer
-    ) -> MetalScreenSpaceReflectionPass.RayTracedFallbackResources? {
-        let settings = screenSpaceReflection
-        guard settings.isEnabled,
-              settings.isRayTracedFallbackEnabled,
-              pathTracerCoordinator.supportsHardwareRayTracing else {
-            return nil
-        }
-        let sceneSnapshot = SceneRenderSnapshot(
-            submission: submission, camera: camera, volumetric: volumetric)
-        guard let prepared = pathTracerCoordinator.prepareRasterRTReflectionResourcesIfNeeded(
-            snapshot: sceneSnapshot, commandBuffer: commandBuffer) else {
-            return nil
-        }
-        let environment = forwardEnvironmentBindings()
-        return MetalScreenSpaceReflectionPass.RayTracedFallbackResources(
-            accelerationFrame: prepared.accelerationFrame,
-            triangleBuffer: prepared.triangleBuffer,
-            irradianceTexture: environment.hasDiffuseIBL ? environment.irradianceTexture : nil)
     }
 
     private func forwardRenderSettingsSnapshot() -> RenderFrameSettingsSnapshot {
@@ -1596,7 +1578,8 @@ public final class MetalRenderer: @MainActor Renderer {
             camera: camera,
             settings: forwardRenderSettingsSnapshot(),
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-            time: Float(time)
+            time: Float(time),
+            capturesScreenSpaceReflectionRayTracedSnapshot: ssrRayTracedFallbackActive
         )
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
@@ -2936,7 +2919,10 @@ public final class MetalRenderer: @MainActor Renderer {
                     colorPixelFormatRawValue: colorFormat.rawValue,
                     depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
                 ),
-                time: options.shaderTimeOverride ?? Float(time)
+                time: options.shaderTimeOverride ?? Float(time),
+                capturesScreenSpaceReflectionRayTracedSnapshot: screenSpaceReflection.isEnabled
+                    && screenSpaceReflection.isRayTracedFallbackEnabled
+                    && pathTracerCoordinator.supportsHardwareRayTracing
             )
             // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
             // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
@@ -3238,12 +3224,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats,
-                submission: submission,
-                rayTracedFallback: prepareScreenSpaceReflectionRayTracedResources(
-                    submission: submission,
-                    camera: rasterFrameSnapshot.camera,
-                    volumetric: rasterFrameSnapshot.settings.volumetric,
-                    commandBuffer: commandBuffer)
+                submission: submission
             )
 
             let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)

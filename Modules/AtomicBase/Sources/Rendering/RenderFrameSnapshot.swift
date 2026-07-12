@@ -732,8 +732,16 @@ public struct RenderFrameSnapshot: Sendable {
     public let sceneVertexCount: Int
     /// Total scene triangle count reported by collection.
     public let sceneTriangleCount: Int
+    /// Geometry snapshot for the SSR ray-traced miss fallback's shared acceleration structure +
+    /// material triangles, captured here (main actor — geometry snapshotting walks live objects)
+    /// so the render worker can prepare the GPU resources without touching isolated state. `nil`
+    /// unless requested at capture (the fallback enabled on a ray-tracing device); requires the
+    /// collector to have built `sceneItems` this frame.
+    public let ssrRayTracedSceneSnapshot: SceneRenderSnapshot?
 
     /// Captures one render submission into a worker-safe frame snapshot.
+    /// `capturesScreenSpaceReflectionRayTracedSnapshot` additionally captures
+    /// ``ssrRayTracedSceneSnapshot`` for fallback-enabled frames.
     @MainActor
     public init(
         submission: SceneRenderSubmission,
@@ -741,10 +749,17 @@ public struct RenderFrameSnapshot: Sendable {
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         settings: RenderFrameSettingsSnapshot? = nil,
         target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
-        time: Float = 0
+        time: Float = 0,
+        capturesScreenSpaceReflectionRayTracedSnapshot: Bool = false
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
+        self.ssrRayTracedSceneSnapshot = capturesScreenSpaceReflectionRayTracedSnapshot
+            ? SceneRenderSnapshot(
+                submission: submission,
+                camera: self.camera,
+                volumetric: self.settings.volumetric)
+            : nil
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
         var texturePins = DynamicTextureFramePinRegistry()
