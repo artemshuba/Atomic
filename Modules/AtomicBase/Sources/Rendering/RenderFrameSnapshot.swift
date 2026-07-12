@@ -732,16 +732,17 @@ public struct RenderFrameSnapshot: Sendable {
     public let sceneVertexCount: Int
     /// Total scene triangle count reported by collection.
     public let sceneTriangleCount: Int
-    /// Geometry snapshot for the SSR ray-traced miss fallback's shared acceleration structure +
-    /// material triangles, captured here (main actor — geometry snapshotting walks live objects)
-    /// so the render worker can prepare the GPU resources without touching isolated state. `nil`
-    /// unless requested at capture (the fallback enabled on a ray-tracing device); requires the
-    /// collector to have built `sceneItems` this frame.
-    public let ssrRayTracedSceneSnapshot: SceneRenderSnapshot?
+    /// Geometry snapshot for the hybrid RT-on-raster consumers — the SSR ray-traced miss
+    /// fallback's shared acceleration structure + material triangles, and the ray-traced shadow
+    /// mask's TLAS — captured here (main actor — geometry snapshotting walks live objects) so the
+    /// render worker can prepare the GPU resources without touching isolated state. `nil` unless
+    /// requested at capture (a consumer enabled on a ray-tracing device); requires the collector
+    /// to have built `sceneItems` this frame.
+    public let rayTracedSceneSnapshot: SceneRenderSnapshot?
 
     /// Captures one render submission into a worker-safe frame snapshot.
-    /// `capturesScreenSpaceReflectionRayTracedSnapshot` additionally captures
-    /// ``ssrRayTracedSceneSnapshot`` for fallback-enabled frames.
+    /// `capturesRayTracedSceneSnapshot` additionally captures ``rayTracedSceneSnapshot`` for
+    /// frames with an active hybrid RT-on-raster consumer (SSR fallback / ray-traced shadows).
     @MainActor
     public init(
         submission: SceneRenderSubmission,
@@ -750,11 +751,11 @@ public struct RenderFrameSnapshot: Sendable {
         settings: RenderFrameSettingsSnapshot? = nil,
         target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
         time: Float = 0,
-        capturesScreenSpaceReflectionRayTracedSnapshot: Bool = false
+        capturesRayTracedSceneSnapshot: Bool = false
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
-        self.ssrRayTracedSceneSnapshot = capturesScreenSpaceReflectionRayTracedSnapshot
+        self.rayTracedSceneSnapshot = capturesRayTracedSceneSnapshot
             ? SceneRenderSnapshot(
                 submission: submission,
                 camera: self.camera,

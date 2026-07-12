@@ -406,7 +406,6 @@ struct MetalFrameGraphBuilder {
             guard let result = renderer.encodeRayTracedShadowMask(
                 plan: context.rtShadowPlan,
                 snapshot: rasterFrameSnapshot,
-                submission: submission,
                 viewProjection: vp,
                 width: graphWidth,
                 height: graphHeight,
@@ -421,6 +420,7 @@ struct MetalFrameGraphBuilder {
             }
             context.forwardShadows.rtShadowMaskTexture = result.mask
             context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), 0, 0)
+            statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 
         let forwardWrites = [forwardTarget, forwardDepthResource]
@@ -998,8 +998,7 @@ struct MetalFrameGraphBuilder {
                         commandBuffer: cmd,
                         stats: &statsBox.stats,
                         motion: ssrTemporalActive ? velocityPass.motionTexture : nil,
-                        temporalFeedback: inputs.taaFeedback,
-                        submission: submission)
+                        temporalFeedback: inputs.taaFeedback)
                 }
             }
 

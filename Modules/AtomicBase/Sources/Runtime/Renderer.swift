@@ -2130,6 +2130,12 @@ public struct RendererStats: Equatable, Sendable {
     /// False when the fallback is off, the device lacks ray tracing, or the scene had no traceable
     /// geometry. Diagnostics only.
     public var usedRayTracedReflectionFallback = false
+    /// Number of lights whose shadows were traced into the ray-traced shadow mask this frame.
+    /// `0` when no light opts into `.rayTraced`, the device lacks ray
+    /// tracing, or the frame fell back to shadow maps (no acceleration structure / no depth — the
+    /// documented safe fallback), so a non-zero value certifies the mask was actually traced.
+    /// Diagnostics only.
+    public var rayTracedShadowLightCount = 0
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.
