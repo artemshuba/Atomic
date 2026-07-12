@@ -498,6 +498,12 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Ray-traced shadow mask pass. `nil` until the shader library is
     /// configured or on a device without hardware ray tracing.
     var rtShadowPass: MetalRTShadowPass?
+    /// Sticky memory of "last frame's light set planned ray-traced shadows". The live collect reads
+    /// it *before* lights are known, so steady-state RT frames build `sceneItems` (the TLAS input)
+    /// in the one normal collect; the discovery frame re-collects once instead of shipping a frame
+    /// on the silent shadow-map fallback. False whenever no light opts into `.rayTraced`, keeping
+    /// the default raster frame on the historical skip-`sceneItems` path.
+    var collectsSceneItemsForRayTracedShadows = false
     /// RT-shadows depth prepass target (renderer-owned, resized on demand); scene depth the RT-shadow
     /// compute pass reconstructs world position from. Built only when a ray-traced shadow light exists.
     var rtShadowDepthTexture: MTLTexture?
@@ -1224,13 +1230,13 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         // Ray-traced miss fallback (stage 2). The geometry snapshot was captured on the main actor
-        // at frame capture (`RenderFrameSnapshot.ssrRayTracedSceneSnapshot` — snapshotting walks
+        // at frame capture (`RenderFrameSnapshot.rayTracedSceneSnapshot` — snapshotting walks
         // live objects); preparing the GPU resources from it (shared acceleration frame + material
         // triangles over value data) is worker-safe, so it happens here on both the live worker
         // and the offscreen main paths. Unavailable → march-only frame.
         var rayTracedFallback: MetalScreenSpaceReflectionPass.RayTracedFallbackResources?
         if settings.isRayTracedFallbackEnabled,
-           let sceneSnapshot = snapshot.ssrRayTracedSceneSnapshot,
+           let sceneSnapshot = snapshot.rayTracedSceneSnapshot,
            pathTracerCoordinator.supportsHardwareRayTracing,
            let prepared = pathTracerCoordinator.prepareRasterRTReflectionResourcesIfNeeded(
                snapshot: sceneSnapshot, commandBuffer: commandBuffer) {
@@ -1464,15 +1470,36 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
         sceneRenderCollector.useSpatialIndex = useSpatialIndex
         sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
-        // Only the path-tracer path consumes `sceneItems` — plus the SSR ray-traced miss fallback,
-        // whose shared acceleration structure builds from the full pre-cull set. The realtime
-        // raster draw path itself reads `renderItems`, so skip building the full set otherwise
-        // (big per-frame ARC saving).
+        // Only the path-tracer path consumes `sceneItems` — plus the hybrid RT-on-raster consumers
+        // (SSR ray-traced miss fallback, ray-traced shadows), whose shared acceleration structures
+        // build from the full pre-cull set. The realtime raster draw path itself reads
+        // `renderItems`, so skip building the full set otherwise (big per-frame ARC saving).
         let ssrRayTracedFallbackActive = screenSpaceReflection.isEnabled
             && screenSpaceReflection.isRayTracedFallbackEnabled
             && pathTracerCoordinator.supportsHardwareRayTracing
-        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer || ssrRayTracedFallbackActive
-        let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
+            || ssrRayTracedFallbackActive
+            || collectsSceneItemsForRayTracedShadows
+        var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
+        // decision depends on the *light set*, which is only known after collection: the frame that
+        // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps
+        // steady-state RT frames single-collect. No `.rayTraced` caster keeps the historical
+        // skip-`sceneItems` path byte-identical.
+        var wantsRayTracedShadows = false
+        if renderMode != .pathTracer {
+            // Cheap pre-gate before the plan (which allocates its layer arrays): a light set with
+            // no `.rayTraced` caster can never produce an active plan, so the default frame stays
+            // allocation-free here.
+            wantsRayTracedShadows = submission.lights.contains(
+                where: { $0.castsShadows && $0.shadowTechnique == .rayTraced }
+            ) && planRayTracedShadows(lights: submission.lights, settings: shadowSettings).isActive
+            if wantsRayTracedShadows && !sceneRenderCollector.collectsSceneItems {
+                sceneRenderCollector.collectsSceneItems = true
+                submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            }
+            collectsSceneItemsForRayTracedShadows = wantsRayTracedShadows
+        }
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
         frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
@@ -1579,7 +1606,7 @@ public final class MetalRenderer: @MainActor Renderer {
             settings: forwardRenderSettingsSnapshot(),
             target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
             time: Float(time),
-            capturesScreenSpaceReflectionRayTracedSnapshot: ssrRayTracedFallbackActive
+            capturesRayTracedSceneSnapshot: ssrRayTracedFallbackActive || wantsRayTracedShadows
         )
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
@@ -2920,9 +2947,11 @@ public final class MetalRenderer: @MainActor Renderer {
                     depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
                 ),
                 time: options.shaderTimeOverride ?? Float(time),
-                capturesScreenSpaceReflectionRayTracedSnapshot: screenSpaceReflection.isEnabled
+                capturesRayTracedSceneSnapshot: (screenSpaceReflection.isEnabled
                     && screenSpaceReflection.isRayTracedFallbackEnabled
-                    && pathTracerCoordinator.supportsHardwareRayTracing
+                    && pathTracerCoordinator.supportsHardwareRayTracing)
+                    || submission.lights.contains(
+                        where: { $0.castsShadows && $0.shadowTechnique == .rayTraced })
             )
             // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
             // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
@@ -3052,7 +3081,6 @@ public final class MetalRenderer: @MainActor Renderer {
             if rtShadowPlan.isActive, let rtResult = encodeRayTracedShadowMask(
                 plan: rtShadowPlan,
                 snapshot: rasterFrameSnapshot,
-                submission: submission,
                 viewProjection: viewProjectionMatrix.metalSIMD,
                 width: target.renderWidth,
                 height: target.renderHeight,
@@ -3062,6 +3090,7 @@ public final class MetalRenderer: @MainActor Renderer {
             ) {
                 forwardShadows.rtShadowMaskTexture = rtResult.mask
                 frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), 0, 0)
+                stats.rayTracedShadowLightCount = rtResult.layerCount
             }
 
             // Forward pass into the supersampled target, no editor chrome.

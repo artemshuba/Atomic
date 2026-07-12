@@ -105,11 +105,15 @@ extension MetalRenderer {
     /// `nil` when the accel structure or depth prepass is unavailable this frame (the caller then keeps
     /// the shadow-map path — a documented safe fallback). The depth prepass uses the shared
     /// `forwardDepthOnlyPipeline`; the accel frame comes from the path tracer's shared builder.
+    ///
+    /// The TLAS geometry comes from `snapshot.rayTracedSceneSnapshot`, captured at main-actor frame
+    /// capture (building it here would walk live Node/Material references and trip MainActor
+    /// isolation on the render worker — the same trap the SSR fallback's snapshot capture solves).
+    /// A frame captured without it (no consumer requested `sceneItems`) keeps the shadow-map path.
     @MainActor
     func encodeRayTracedShadowMask(
         plan: RTShadowPlan,
         snapshot: RenderFrameSnapshot,
-        submission: SceneRenderSubmission,
         viewProjection: simd_float4x4,
         width: Int,
         height: Int,
@@ -117,12 +121,12 @@ extension MetalRenderer {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> (mask: MTLTexture, layerCount: Int)? {
-        guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0 else {
+        guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0,
+              let sceneSnapshot = snapshot.rayTracedSceneSnapshot else {
             return nil
         }
 
         // Shared acceleration structure (same builder as the path tracer). No RT lights → never called.
-        let sceneSnapshot = SceneRenderSnapshot(submission: submission, camera: snapshot.camera, volumetric: snapshot.settings.volumetric)
         guard let accelerationFrame = pathTracerCoordinator.prepareRasterRTAccelerationIfNeeded(
             snapshot: sceneSnapshot, commandBuffer: commandBuffer
         ) else {

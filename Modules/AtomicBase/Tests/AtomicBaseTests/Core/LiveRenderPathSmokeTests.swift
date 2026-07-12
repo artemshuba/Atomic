@@ -643,6 +643,66 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(stats.frameStatus, .rendered)
     }
 
+    // MARK: - Ray-traced shadows engage on the live path
+
+    /// A live raster frame whose light set opts into `.rayTraced` must actually trace the RT shadow
+    /// mask (`rayTracedShadowLightCount > 0`), not silently fall back to shadow maps. Regression: the
+    /// live collect skipped `sceneItems` for every raster frame (they were treated as path-tracer-only),
+    /// so the shared TLAS had no geometry, `encodeRayTracedShadowMask` returned nil every frame, and
+    /// live RT shadows silently degraded to the shadow-map fallback. The offscreen still path always
+    /// collected `sceneItems`, so the `rt_shadow_soft` golden never saw the gap — only the live path
+    /// (this test) exercises it.
+    func testLiveRasterFrameTracesRayTracedShadowMask() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        try XCTSkipUnless(renderer.device.supportsRaytracing, "No hardware ray tracing")
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+        scene.addLight(
+            name: "RTKey", type: .directional, intensity: 1,
+            castsShadows: true, shadowTechnique: .rayTraced, angularRadius: 0.02,
+            rotation: Vector3(-0.9, 0.6, 0)
+        )
+
+        // Warm-up: pipeline/library load creates `rtShadowPass`; the shared BLAS/TLAS builds inline
+        // in the first traced frame's command buffer.
+        for _ in 0..<3 {
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+        try XCTSkipUnless(renderer.rtShadowPass?.isSupported == true,
+                          "RT shadow pass unsupported on this device")
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(
+            stats.rayTracedShadowLightCount, 1,
+            "live raster frame with a .rayTraced light must trace the RT shadow mask, not silently fall back to shadow maps"
+        )
+    }
+
+    /// Byte-identical-default control: a live scene with no `.rayTraced` light must never trace the
+    /// mask (the RT plan stays inactive and the frame keeps the pure shadow-map path).
+    func testLiveRasterFrameWithoutRayTracedLightsKeepsShadowMapPath() throws {
+        let view = try makeHostedView(size: 256)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        for _ in 0..<2 {
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.rayTracedShadowLightCount, 0,
+                       "no .rayTraced light in the scene: the mask must not be traced")
+    }
+
     // MARK: - Path-tracer preview smoke
 
     func testPathTracerPreviewFramePathRenders() throws {
