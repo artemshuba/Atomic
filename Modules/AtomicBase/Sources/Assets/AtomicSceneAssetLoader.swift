@@ -378,6 +378,7 @@ private struct RendererScreenSpaceReflectionSettingsFile: Decodable {
     var stepCount: Int?
     var coneBlurStrength: Float?
     var isTemporalStabilizationEnabled: Bool?
+    var isRayTracedFallbackEnabled: Bool?
 
     func makeScreenSpaceReflection(
         defaults: RendererScreenSpaceReflectionSettings
@@ -392,7 +393,9 @@ private struct RendererScreenSpaceReflectionSettingsFile: Decodable {
             stepCount: stepCount ?? defaults.stepCount,
             coneBlurStrength: coneBlurStrength ?? defaults.coneBlurStrength,
             isTemporalStabilizationEnabled: isTemporalStabilizationEnabled
-                ?? defaults.isTemporalStabilizationEnabled
+                ?? defaults.isTemporalStabilizationEnabled,
+            isRayTracedFallbackEnabled: isRayTracedFallbackEnabled
+                ?? defaults.isRayTracedFallbackEnabled
         )
     }
 }

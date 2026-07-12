@@ -159,16 +159,32 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// The `f_ssr` fragment specialized for `rayTracedFallback` (function constant 0). `f_ssr`
+    /// declares the RT bindings behind the constant, so it must always be built through the
+    /// constant-values form; the `false` variant compiles the fallback out entirely.
+    private static func makeSSRFragmentFunction(
+        library: MTLLibrary,
+        rayTracedFallback: Bool
+    ) throws -> MTLFunction {
+        let constants = MTLFunctionConstantValues()
+        var fallback = rayTracedFallback
+        constants.setConstantValue(&fallback, type: .bool, index: 0)
+        return try library.makeFunction(name: "f_ssr", constantValues: constants)
+    }
+
     /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
     /// whose reflected color is additively blended onto the resolved scene color.
+    /// `rayTracedFallback` selects the hardware-miss-fallback variant (stage 2).
     static func makeScreenSpaceReflectionPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        colorPixelFormat: MTLPixelFormat
+        colorPixelFormat: MTLPixelFormat,
+        rayTracedFallback: Bool = false
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.fragmentFunction = try makeSSRFragmentFunction(
+            library: library, rayTracedFallback: rayTracedFallback)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add
@@ -184,13 +200,16 @@ enum MetalPipelineFactory {
     /// but writing the premultiplied reflection contribution into the dedicated
     /// ``MetalScreenSpaceReflectionPass/reflectionPixelFormat`` target with no blending, so the
     /// temporal stabilizer can filter it before the composite.
+    /// `rayTracedFallback` selects the hardware-miss-fallback variant (stage 2).
     static func makeScreenSpaceReflectionTracePipelineState(
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        rayTracedFallback: Bool = false
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.fragmentFunction = try makeSSRFragmentFunction(
+            library: library, rayTracedFallback: rayTracedFallback)
         descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }

@@ -998,7 +998,8 @@ struct MetalFrameGraphBuilder {
                         commandBuffer: cmd,
                         stats: &statsBox.stats,
                         motion: ssrTemporalActive ? velocityPass.motionTexture : nil,
-                        temporalFeedback: inputs.taaFeedback)
+                        temporalFeedback: inputs.taaFeedback,
+                        submission: submission)
                 }
             }
 
