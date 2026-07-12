@@ -1195,8 +1195,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// blur is active), then the ray-march. With `motion` supplied (live TAA path) and
     /// ``RendererScreenSpaceReflectionSettings/isTemporalStabilizationEnabled`` the march writes the
     /// dedicated reflection target, accumulates over the velocity-reprojected history, and
-    /// composites; otherwise the direct additive blend runs unchanged. With `submission` supplied
-    /// and ``RendererScreenSpaceReflectionSettings/isRayTracedFallbackEnabled`` on a
+    /// composites; otherwise the direct additive blend runs unchanged. With the frame's
+    /// ``RenderFrameSnapshot/rayTracedSceneSnapshot`` captured and
+    /// ``RendererScreenSpaceReflectionSettings/isRayTracedFallbackEnabled`` on a
     /// ray-tracing-capable device, marches that miss trace the shared acceleration structure
     /// instead of fading (stage 2). No-op unless ``screenSpaceReflection`` is enabled. Runs after
     /// the forward pass and before foreground/post so reflections are tone-mapped and bloomed with
@@ -1216,8 +1217,7 @@ public final class MetalRenderer: @MainActor Renderer {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats,
         motion: MTLTexture? = nil,
-        temporalFeedback: Float = 0,
-        submission: SceneRenderSubmission? = nil
+        temporalFeedback: Float = 0
     ) {
         let settings = screenSpaceReflection
         guard settings.isEnabled,
@@ -1301,9 +1301,17 @@ public final class MetalRenderer: @MainActor Renderer {
             // Hit-shading inputs: the brightest directional light (one occlusion-tested N·L at the
             // hit) and the frame's constant ambient; the jitter frame index drives the roughness
             // cone only under the temporal chain (sharp otherwise — unaveraged jitter just shimmers).
-            let sun = submission?.lights
-                .filter { $0.type == .directional }
-                .max { $0.intensity < $1.intensity }
+            // Read from the captured value snapshot, never the live submission (this runs on the
+            // render worker), and written as direct statements, not filter/max closures: a closure
+            // formed inside this @MainActor-typed method reifies MainActor isolation and aborts on
+            // the worker (same trap as the aoTemporal fallback; feature-sweep ssr.rtFallback 133).
+            var sun: RenderLight?
+            if let lights = snapshot.rayTracedSceneSnapshot?.lights {
+                for light in lights where light.type == .directional {
+                    if let current = sun, current.intensity >= light.intensity { continue }
+                    sun = light
+                }
+            }
             let jitterFrame: Float = (motion != nil && settings.isTemporalStabilizationEnabled)
                 ? screenSpaceReflectionPass.nextRayTracedJitterFrame() : -1
             uniforms.rtOptions = SIMD4<Float>(
@@ -3252,8 +3260,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
-                stats: &stats,
-                submission: submission
+                stats: &stats
             )
 
             let foregroundDrawableSize = CGSize(width: target.renderWidth, height: target.renderHeight)
