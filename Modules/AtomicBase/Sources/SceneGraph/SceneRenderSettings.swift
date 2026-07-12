@@ -18,6 +18,13 @@ public struct SceneRenderSettings: Sendable, Equatable {
     public var colorGrading: RendererColorGradeSettings
     /// Screen-space contact shadowing in the raster post stack.
     public var ambientOcclusion: RendererAmbientOcclusionSettings
+    /// Raster global-illumination approximations authored for the scene — today screen-space diffuse
+    /// GI. Default off, and screen-space GI additionally requires the temporal AA path at render
+    /// time (a per-viewport display choice), so a scene that never authored it stays byte-identical.
+    public var globalIllumination: RendererGlobalIlluminationSettings
+    /// Screen-space reflections in the raster post stack. Default off, so scenes that never
+    /// authored it stay byte-identical.
+    public var screenSpaceReflection: RendererScreenSpaceReflectionSettings
     /// Participating media / volumetric scattering the scene's lighting was authored against
     /// (light shafts, haze). Default disabled — matching the renderer default, so scenes that never
     /// authored volumetrics stay byte-identical.
@@ -37,6 +44,8 @@ public struct SceneRenderSettings: Sendable, Equatable {
         bloom: RendererBloomSettings = RendererBloomSettings(),
         colorGrading: RendererColorGradeSettings = RendererColorGradeSettings(),
         ambientOcclusion: RendererAmbientOcclusionSettings = RendererAmbientOcclusionSettings(),
+        globalIllumination: RendererGlobalIlluminationSettings = RendererGlobalIlluminationSettings(),
+        screenSpaceReflection: RendererScreenSpaceReflectionSettings = RendererScreenSpaceReflectionSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
         shadow: RendererShadowSettings = RendererShadowSettings()
@@ -47,6 +56,8 @@ public struct SceneRenderSettings: Sendable, Equatable {
         self.bloom = bloom.sanitized()
         self.colorGrading = colorGrading.sanitized()
         self.ambientOcclusion = ambientOcclusion.sanitized()
+        self.globalIllumination = globalIllumination.sanitized()
+        self.screenSpaceReflection = screenSpaceReflection.sanitized()
         self.volumetric = volumetric
         self.fog = fog
         self.shadow = shadow
@@ -61,6 +72,8 @@ public struct SceneRenderSettings: Sendable, Equatable {
             bloom: bloom,
             colorGrading: colorGrading,
             ambientOcclusion: ambientOcclusion,
+            globalIllumination: globalIllumination,
+            screenSpaceReflection: screenSpaceReflection,
             volumetric: volumetric,
             fog: fog,
             shadow: shadow

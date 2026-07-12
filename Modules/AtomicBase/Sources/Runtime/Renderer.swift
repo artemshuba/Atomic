@@ -2684,6 +2684,10 @@ public protocol Renderer: AnyObject {
     /// ``RendererAntiAliasingMode/temporal``). The offscreen still path ignores it. A default
     /// (all-off, no-op) is provided, so only backends with a raster GI path need to override.
     var globalIllumination: RendererGlobalIlluminationSettings { get set }
+    /// Screen-space reflections for the realtime raster viewport (Raster GI lane R1), applied in the
+    /// raster post pass. Default off; the offscreen still path ignores it. A default (all-off, no-op)
+    /// is provided, so only backends with an SSR path need to override.
+    var screenSpaceReflection: RendererScreenSpaceReflectionSettings { get set }
     /// Realtime-raster render scale in `0.5...1`. When `< 1` the opaque/forward and raster post passes
     /// render at `scale × native` and upscale to the drawable; editor chrome (grid/gizmo/selection/
     /// overlays/handles) still draws at full drawable resolution on top. `1` (default) is byte-identical
@@ -2969,6 +2973,8 @@ public extension Renderer {
             colorGrading = RendererColorGradeSettings(isEnabled: false)
         }
         ambientOcclusion = sanitized.ambientOcclusion
+        globalIllumination = sanitized.globalIllumination
+        screenSpaceReflection = sanitized.screenSpaceReflection
         volumetric = sanitized.volumetric
         fog = sanitized.fog
         shadowSettings = sanitized.shadow
@@ -3112,6 +3118,13 @@ public extension Renderer {
     /// stored property.
     var globalIllumination: RendererGlobalIlluminationSettings {
         get { RendererGlobalIlluminationSettings() }
+        set {}
+    }
+
+    /// Default: no screen-space reflections. Backends with an SSR path override this with a stored
+    /// property.
+    var screenSpaceReflection: RendererScreenSpaceReflectionSettings {
+        get { RendererScreenSpaceReflectionSettings() }
         set {}
     }
 
