@@ -41,7 +41,7 @@ struct SSRUniforms {
     float4x4 invViewProj;
     float4 cameraPos;   // xyz = world camera position
     float4 params0;     // x = intensity, y = maxRayDistance, z = thickness, w = maxRoughness
-    float4 params1;     // x = edgeFade, y = stepCount
+    float4 params1;     // x = edgeFade, y = stepCount, z = cone-blur strength (0 = legacy sharp), w = reserved
 };
 
 struct SSROut {
@@ -126,15 +126,41 @@ fragment float4 f_ssr(SSROut in [[stage_in]],
 
         // Hit: the ray has passed behind the scene surface within the thickness tolerance.
         if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < thickness) {
-            float3 reflected = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0));
+            float coneBlur = U.params1.z;
+            float3 reflected;
+            if (coneBlur > 0.0) {
+                // Roughness cone blur: approximate the GGX lobe as a cone whose
+                // half-angle tangent grows with squared roughness; its screen-space footprint at
+                // the hit picks the prefiltered scene-color mip (the colorSource copy carries a
+                // mip chain regenerated after every blit while the blur is active). The trilinear
+                // sampler blends between mips, so LOD varies smoothly with roughness/distance.
+                constexpr sampler trilinearSampler(coord::normalized, address::clamp_to_edge,
+                                                   filter::linear, mip_filter::linear);
+                float2 screenSize = float2(sceneColor.get_width(), sceneColor.get_height());
+                float pixelDistance = length((sampleUV - in.uv) * screenSize);
+                float tanHalfAngle = roughness * roughness * coneBlur;
+                float radiusPixels = tanHalfAngle * pixelDistance;
+                float maxLod = float(sceneColor.get_num_mip_levels()) - 1.0;
+                float lod = clamp(log2(max(radiusPixels, 1.0)), 0.0, max(maxLod, 0.0));
+                reflected = max(sceneColor.sample(trilinearSampler, sampleUV, level(lod)).rgb, float3(0.0));
+            } else {
+                reflected = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0));
+            }
 
             // Reflectivity: metals reflect fully, dielectrics by Fresnel (Schlick).
             float fresnel = pow(saturate(1.0 - max(dot(-V, N), 0.0)), 5.0);
             float reflectivity = mix(fresnel, 1.0, metallic);
 
-            // Fades: rougher surfaces reflect less, and reflections fade toward screen edges and as the
-            // ray nears its maximum length.
-            float roughnessFade = 1.0 - saturate(roughness / max(maxRoughness, 0.0001));
+            // Fades: reflections fade toward screen edges and as the ray nears its maximum length.
+            // Roughness: with cone blur the mip chain *represents* rough lobes, so strength holds
+            // until near the cutoff and then fades out; the legacy sharp path keeps its linear fade
+            // (rougher surfaces reflect less) so cone blur 0 is byte-identical to the old behavior.
+            float roughnessFade;
+            if (coneBlur > 0.0) {
+                roughnessFade = 1.0 - smoothstep(0.8 * maxRoughness, maxRoughness, roughness);
+            } else {
+                roughnessFade = 1.0 - saturate(roughness / max(maxRoughness, 0.0001));
+            }
             float2 edgeDistance = min(sampleUV, 1.0 - sampleUV);
             float edge = saturate(min(edgeDistance.x, edgeDistance.y) / max(edgeFade, 0.0001));
             float distanceFade = 1.0 - saturate(float(i) / float(stepCount));
@@ -145,4 +171,17 @@ fragment float4 f_ssr(SSROut in [[stage_in]],
     }
 
     return float4(0.0);
+}
+
+// --- Temporal-stabilization composite ---
+//
+// On the live TAA path the ray-march above writes its premultiplied contribution into a dedicated
+// reflection target instead of blending into the scene color; the shared temporal accumulator
+// (`f_ssgi_temporal` — velocity reprojection, 3×3 min-max clamp, Karis feedback) filters it, and
+// this pass additively blends the stabilized result into the scene color — the same one/one blend
+// the direct path uses, so the two paths agree except for the history filtering.
+fragment float4 f_ssr_compose(SSROut in [[stage_in]],
+                              texture2d<float> reflection [[texture(0)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return reflection.sample(pointSampler, in.uv);
 }

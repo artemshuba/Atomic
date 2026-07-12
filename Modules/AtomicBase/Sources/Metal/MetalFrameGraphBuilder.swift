@@ -969,7 +969,18 @@ struct MetalFrameGraphBuilder {
             if screenSpaceReflection.isEnabled {
                 // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
                 // resource orders this after the forward/transparent writers and before the post read.
-                graph.addPass("ssr", reads: [sceneColorResource], writes: [sceneColorResource]) { [renderer] in
+                // With TAA active and stabilization on, the node also reads the velocity target
+                // (ordering it after the velocity pass) so the march's contribution accumulates over
+                // the reprojected history before compositing.
+                let ssrTemporalActive = inputs.taaActive
+                    && screenSpaceReflection.isTemporalStabilizationEnabled
+                let ssrReads: [RenderGraph.ResourceHandle]
+                if ssrTemporalActive, let velocityMotionResource {
+                    ssrReads = [sceneColorResource, velocityMotionResource]
+                } else {
+                    ssrReads = [sceneColorResource]
+                }
+                graph.addPass("ssr", reads: ssrReads, writes: [sceneColorResource]) { [renderer] in
                     guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
                     var ssrFrameUniforms = context.frameUniforms!
                     renderer.encodeScreenSpaceReflections(
@@ -985,7 +996,9 @@ struct MetalFrameGraphBuilder {
                         options: context.forwardOptions,
                         frameSlot: frameSlot,
                         commandBuffer: cmd,
-                        stats: &statsBox.stats)
+                        stats: &statsBox.stats,
+                        motion: ssrTemporalActive ? velocityPass.motionTexture : nil,
+                        temporalFeedback: inputs.taaFeedback)
                 }
             }
 

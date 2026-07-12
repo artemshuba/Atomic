@@ -387,7 +387,7 @@ struct GPUSSRUniforms {
     var cameraPos: SIMD4<Float>
     /// x = intensity, y = max ray distance, z = thickness, w = max roughness.
     var params0: SIMD4<Float>
-    /// x = edge fade, y = step count.
+    /// x = edge fade, y = step count, z = cone-blur strength (0 = legacy sharp), w = reserved.
     var params1: SIMD4<Float>
 }
 

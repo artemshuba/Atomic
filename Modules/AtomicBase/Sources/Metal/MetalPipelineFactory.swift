@@ -180,6 +180,43 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// SSR trace-to-target variant: the same fullscreen ray-march (`v_ssr` + `f_ssr`),
+    /// but writing the premultiplied reflection contribution into the dedicated
+    /// ``MetalScreenSpaceReflectionPass/reflectionPixelFormat`` target with no blending, so the
+    /// temporal stabilizer can filter it before the composite.
+    static func makeScreenSpaceReflectionTracePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// SSR temporal composite: additively blends the temporally stabilized reflection
+    /// texture into the scene color (`f_ssr_compose`), format-matched to the destination like the
+    /// direct ray-march pipeline — the same one/one blend, applied after history filtering.
+    static func makeScreenSpaceReflectionCompositePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr_compose")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Light-source visual: a fullscreen-triangle disc + HDR glare drawn into scene color with
     /// a depth attachment (so a read-only depth test can occlude it behind geometry) and additive HDR
     /// blending (so the glare accumulates over the scene and bloom feathers it).
