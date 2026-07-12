@@ -278,6 +278,8 @@ private struct SceneRenderSettingsFile: Decodable {
     var bloom: RendererBloomSettingsFile?
     var colorGrading: RendererColorGradeSettingsFile?
     var ambientOcclusion: RendererAmbientOcclusionSettingsFile?
+    var globalIllumination: RendererGlobalIlluminationSettingsFile?
+    var screenSpaceReflection: RendererScreenSpaceReflectionSettingsFile?
     var volumetric: RendererVolumetricSettingsFile?
     var fog: RendererFogSettingsFile?
     var shadow: RendererShadowSettingsFile?
@@ -330,6 +332,13 @@ private struct SceneRenderSettingsFile: Decodable {
 
         let shadowSettings = shadow?.makeShadow(defaults: defaults.shadow) ?? defaults.shadow
 
+        let globalIlluminationSettings = globalIllumination?.makeGlobalIllumination(
+            defaults: defaults.globalIllumination
+        ) ?? defaults.globalIllumination
+        let screenSpaceReflectionSettings = screenSpaceReflection?.makeScreenSpaceReflection(
+            defaults: defaults.screenSpaceReflection
+        ) ?? defaults.screenSpaceReflection
+
         return try SceneRenderSettings(
             includesPostProcessing: includesPostProcessing ?? defaults.includesPostProcessing,
             exposure: exposure ?? defaults.exposure,
@@ -337,6 +346,8 @@ private struct SceneRenderSettingsFile: Decodable {
             bloom: bloomSettings,
             colorGrading: colorGradingSettings,
             ambientOcclusion: ambientOcclusionSettings,
+            globalIllumination: globalIlluminationSettings,
+            screenSpaceReflection: screenSpaceReflectionSettings,
             volumetric: volumetricSettings,
             fog: fogSettings,
             shadow: shadowSettings
@@ -353,6 +364,69 @@ private struct SceneRenderSettingsFile: Decodable {
             return .acesApproximation
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
+        }
+    }
+}
+
+private struct RendererScreenSpaceReflectionSettingsFile: Decodable {
+    var isEnabled: Bool?
+    var intensity: Float?
+    var maxRayDistance: Float?
+    var thickness: Float?
+    var maxRoughness: Float?
+    var edgeFade: Float?
+    var stepCount: Int?
+
+    func makeScreenSpaceReflection(
+        defaults: RendererScreenSpaceReflectionSettings
+    ) -> RendererScreenSpaceReflectionSettings {
+        RendererScreenSpaceReflectionSettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            intensity: intensity ?? defaults.intensity,
+            maxRayDistance: maxRayDistance ?? defaults.maxRayDistance,
+            thickness: thickness ?? defaults.thickness,
+            maxRoughness: maxRoughness ?? defaults.maxRoughness,
+            edgeFade: edgeFade ?? defaults.edgeFade,
+            stepCount: stepCount ?? defaults.stepCount
+        )
+    }
+}
+
+private struct RendererGlobalIlluminationSettingsFile: Decodable {
+    var screenSpaceGI: RendererScreenSpaceGISettingsFile?
+
+    func makeGlobalIllumination(
+        defaults: RendererGlobalIlluminationSettings
+    ) -> RendererGlobalIlluminationSettings {
+        RendererGlobalIlluminationSettings(
+            screenSpaceGI: screenSpaceGI?.makeScreenSpaceGI(defaults: defaults.screenSpaceGI)
+                ?? defaults.screenSpaceGI
+        )
+    }
+}
+
+private struct RendererScreenSpaceGISettingsFile: Decodable {
+    var isEnabled: Bool?
+    var intensity: Float?
+    var radius: Float?
+    var quality: String?
+
+    func makeScreenSpaceGI(defaults: RendererScreenSpaceGISettings) -> RendererScreenSpaceGISettings {
+        RendererScreenSpaceGISettings(
+            isEnabled: isEnabled ?? defaults.isEnabled,
+            intensity: intensity ?? defaults.intensity,
+            radius: radius ?? defaults.radius,
+            quality: makeQuality(defaultValue: defaults.quality)
+        )
+    }
+
+    // Lenient like the other optional world-look blocks: an unknown tier falls back to the default
+    // rather than failing the load.
+    private func makeQuality(defaultValue: RendererScreenSpaceGIQuality) -> RendererScreenSpaceGIQuality {
+        switch quality {
+        case "balanced": return .balanced
+        case "high": return .high
+        default: return defaultValue
         }
     }
 }
