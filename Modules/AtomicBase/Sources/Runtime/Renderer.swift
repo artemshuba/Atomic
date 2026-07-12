@@ -602,6 +602,20 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     public var edgeFade: Float
     /// Number of ray-march steps. Clamped to `8...256`.
     public var stepCount: Int
+    /// Roughness cone-blur strength (stage 1a). While `> 0`, the ray-march samples a
+    /// roughness-scaled mip of the prefiltered scene-color copy — rough surfaces get blurred
+    /// reflections instead of fading toward the sharp-only cutoff — and the roughness fade holds
+    /// full strength until near ``maxRoughness``. `0` restores the legacy sharp march + linear
+    /// fade exactly (no mip generation is encoded). Scales the cone's tangent, so values above 1
+    /// exaggerate the blur. Clamped `0...4`, default `1`.
+    public var coneBlurStrength: Float
+    /// Whether the live TAA path stabilizes reflections temporally (stage 1b): the
+    /// march writes a dedicated reflection target that accumulates over a velocity-reprojected
+    /// history (the SSGI pattern — 3×3 min-max clamp, Karis luminance-weighted feedback, shared
+    /// TAA invalidation triggers) before compositing into the scene color. Engages only while
+    /// temporal AA is active; otherwise (and for offscreen stills) the direct additive composite
+    /// runs unchanged. Default `true`.
+    public var isTemporalStabilizationEnabled: Bool
 
     /// Creates sanitized screen-space reflection settings.
     public init(
@@ -611,7 +625,9 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         thickness: Float = 0.5,
         maxRoughness: Float = 0.6,
         edgeFade: Float = 0.1,
-        stepCount: Int = 64
+        stepCount: Int = 64,
+        coneBlurStrength: Float = 1,
+        isTemporalStabilizationEnabled: Bool = true
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(1, intensity))
@@ -620,6 +636,8 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         self.maxRoughness = max(0, min(1, maxRoughness))
         self.edgeFade = max(0, min(0.5, edgeFade))
         self.stepCount = max(8, min(256, stepCount))
+        self.coneBlurStrength = max(0, min(4, coneBlurStrength))
+        self.isTemporalStabilizationEnabled = isTemporalStabilizationEnabled
     }
 
     /// Returns a sanitized copy of these settings.
@@ -631,7 +649,9 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
             thickness: thickness,
             maxRoughness: maxRoughness,
             edgeFade: edgeFade,
-            stepCount: stepCount
+            stepCount: stepCount,
+            coneBlurStrength: coneBlurStrength,
+            isTemporalStabilizationEnabled: isTemporalStabilizationEnabled
         )
     }
 }
@@ -2084,6 +2104,12 @@ public struct RendererStats: Equatable, Sendable {
     /// not active (SSGI requires the temporal chain), or the pass could not encode. Diagnostics
     /// only.
     public var usedScreenSpaceGI = false
+    /// True when this frame's SSR ran the temporally stabilized path (trace to the dedicated
+    /// reflection target + history accumulation + composite —
+    /// ``RendererScreenSpaceReflectionSettings/isTemporalStabilizationEnabled``); false when SSR
+    /// is off, TAA is not active, stabilization is disabled, or the chain could not encode (the
+    /// direct additive composite ran instead). Diagnostics only.
+    public var usedScreenSpaceReflectionTemporal = false
     /// Completed-frame rate reported by the renderer.
     public var framesPerSecond: Double
     /// CPU wall time for the current frame.

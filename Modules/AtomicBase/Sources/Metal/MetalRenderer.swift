@@ -241,6 +241,16 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Test seam: whether a `globalIllumination` enable toggle deferred its SSGI-history reset to the
     /// next frame top (the fixed, race-free path) instead of mutating ``ssgiPass`` from the setter.
     var ssgiHistoryInvalidationIsPendingForTesting: Bool { ssgiHistoryInvalidationPending }
+
+    /// Test seam: the temporally accumulated SSR contribution (premultiplied HDR reflection rgb +
+    /// strength), or `nil` before the stabilized path has produced a frame since the last
+    /// invalidation. Feeds the `[STABILITY]` probe; not used on the render path.
+    func screenSpaceReflectionAccumulationTextureForTesting() -> MTLTexture? {
+        screenSpaceReflectionPass.accumulatedReflectionTextureForTesting
+    }
+
+    /// Test seam: whether an SSR settings change deferred its history reset to the next frame top.
+    var ssrHistoryInvalidationIsPendingForTesting: Bool { ssrHistoryInvalidationPending }
     /// Realtime raster foreground mesh layer settings.
     public var foregroundLayer: RendererForegroundLayerSettings
     /// Optional shader-generated viewport grid settings.
@@ -285,8 +295,17 @@ public final class MetalRenderer: @MainActor Renderer {
     /// `renderer.screenSpaceReflection.stepCount = 1_000_000`) cannot push out-of-range values into the
     /// shader. (Assigning within `didSet` does not re-trigger the observer.)
     public var screenSpaceReflection = RendererScreenSpaceReflectionSettings() {
-        didSet { screenSpaceReflection = screenSpaceReflection.sanitized() }
+        didSet {
+            screenSpaceReflection = screenSpaceReflection.sanitized()
+            // Any settings change restarts the temporal reflection accumulation at the next frame
+            // top (the race-free deferred path, mirroring `ssgiHistoryInvalidationPending`), so a
+            // parameter edit never blends two looks across the history.
+            if screenSpaceReflection != oldValue { ssrHistoryInvalidationPending = true }
+        }
     }
+    /// Deferred SSR-history reset consumed at the next frame top (no worker in flight), set by
+    /// ``screenSpaceReflection`` changes — the same deferred-invalidation scheme SSGI uses.
+    private var ssrHistoryInvalidationPending = false
     /// Shadow-map quality and enablement settings.
     ///
     /// The local-light shadow budgets (`maxPointShadowLights`/`maxSpotShadowLights`) are init-time:
@@ -1166,9 +1185,13 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Encodes screen-space reflections into `colorTexture`: a G-buffer prepass (opaque normal +
-    /// roughness + metallic + depth), a copy of the scene color, then a ray-march pass that additively
-    /// blends reflections back in. No-op unless ``screenSpaceReflection`` is enabled. Runs after the
-    /// forward pass and before foreground/post so reflections are tone-mapped and bloomed with the scene.
+    /// roughness + metallic + depth), a copy of the scene color (mip chain regenerated while cone
+    /// blur is active), then the ray-march. With `motion` supplied (live TAA path) and
+    /// ``RendererScreenSpaceReflectionSettings/isTemporalStabilizationEnabled`` the march writes the
+    /// dedicated reflection target, accumulates over the velocity-reprojected history, and
+    /// composites; otherwise the direct additive blend runs unchanged. No-op unless
+    /// ``screenSpaceReflection`` is enabled. Runs after the forward pass and before foreground/post
+    /// so reflections are tone-mapped and bloomed with the scene.
     func encodeScreenSpaceReflections(
         snapshot: RenderFrameSnapshot,
         frameUniforms: inout GPUFrameUniforms,
@@ -1182,7 +1205,9 @@ public final class MetalRenderer: @MainActor Renderer {
         options: MetalForwardRenderPass.RenderOptions,
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        motion: MTLTexture? = nil,
+        temporalFeedback: Float = 0
     ) {
         let settings = screenSpaceReflection
         guard settings.isEnabled,
@@ -1229,21 +1254,43 @@ public final class MetalRenderer: @MainActor Renderer {
                 to: colorSource,
                 destinationSlice: 0, destinationLevel: 0,
                 destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            // Cone blur: the march samples a roughness-scaled mip of this copy, so
+            // regenerate the chain after every blit while the blur is active. Strength 0 skips
+            // this entirely — only level 0 is written and sampled, the legacy sharp path.
+            if settings.coneBlurStrength > 0, colorSource.mipmapLevelCount > 1 {
+                blit.generateMipmaps(for: colorSource)
+            }
             blit.endEncoding()
         }
 
-        // 3) Ray-march reflections, additively blended into the scene color.
+        let uniforms = GPUSSRUniforms(
+            viewProj: viewProjection.metalSIMD,
+            invViewProj: viewProjection.inverse.metalSIMD,
+            cameraPos: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
+            params0: SIMD4<Float>(settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
+            params1: SIMD4<Float>(settings.edgeFade, Float(settings.stepCount), settings.coneBlurStrength, 0))
+
+        // 3) Temporally stabilized path (live TAA frames): trace to the dedicated
+        //    reflection target, accumulate over the velocity-reprojected history, composite. Any
+        //    failure falls through to the direct path — stabilization is lost, reflections are not.
+        if let motion, settings.isTemporalStabilizationEnabled,
+           screenSpaceReflectionPass.encodeTemporalReflections(
+               colorSource: colorSource,
+               sceneColor: colorTexture,
+               motion: motion,
+               uniforms: uniforms,
+               feedback: temporalFeedback,
+               commandBuffer: commandBuffer) {
+            stats.usedScreenSpaceReflectionTemporal = true
+            return
+        }
+
+        // 3b) Direct path: ray-march reflections, additively blended into the scene color.
         let ssrDescriptor = MTLRenderPassDescriptor()
         ssrDescriptor.colorAttachments[0].texture = colorTexture
         ssrDescriptor.colorAttachments[0].loadAction = .load
         ssrDescriptor.colorAttachments[0].storeAction = .store
         if let ssrEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: ssrDescriptor) {
-            let uniforms = GPUSSRUniforms(
-                viewProj: viewProjection.metalSIMD,
-                invViewProj: viewProjection.inverse.metalSIMD,
-                cameraPos: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
-                params0: SIMD4<Float>(settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
-                params1: SIMD4<Float>(settings.edgeFade, Float(settings.stepCount), 0, 0))
             screenSpaceReflectionPass.encodeReflections(
                 colorSource: colorSource, uniforms: uniforms, encoder: ssrEncoder)
             ssrEncoder.endEncoding()
@@ -1781,12 +1828,14 @@ public final class MetalRenderer: @MainActor Renderer {
         // float precision.
         var temporalDitherFrame: Float = 0
         if taaRequested {
-            /// Restarts accumulation and re-arms the bounded settle window. SSGI shares the TAA
-            /// invalidation triggers (same discontinuities invalidate both histories).
+            /// Restarts accumulation and re-arms the bounded settle window. SSGI and the SSR
+            /// stabilizer share the TAA invalidation triggers (same discontinuities invalidate
+            /// all three histories).
             func restartTemporalHistory() {
                 velocityPass.invalidateHistory()
                 temporalAAPass.invalidateHistory()
                 ssgiPass.invalidateHistory()
+                screenSpaceReflectionPass.invalidateHistory()
                 taaPreviousViewProjection = nil
                 taaSettleFramesRemaining = Self.taaSettleFrameCount
             }
@@ -1799,6 +1848,12 @@ public final class MetalRenderer: @MainActor Renderer {
             if ssgiHistoryInvalidationPending {
                 ssgiHistoryInvalidationPending = false
                 ssgiPass.invalidateHistory()
+            }
+            // SSR settings changed since the last frame: drop only its history (same deferred,
+            // race-free frame-top scheme), so parameter edits restart accumulation cleanly.
+            if ssrHistoryInvalidationPending {
+                ssrHistoryInvalidationPending = false
+                screenSpaceReflectionPass.invalidateHistory()
             }
             // Content discontinuities: a different scene object or a camera teleport restarts
             // accumulation instead of reprojecting across the cut (per-pixel off-screen rejection
@@ -1832,11 +1887,12 @@ public final class MetalRenderer: @MainActor Renderer {
             taaSettleFramesRemaining = 0
             if taaWasActiveLastFrame {
                 // TAA bypassed this frame (mode switch, debug view, missing scene color): drop
-                // the history so a later frame never reprojects stale content. SSGI depends on
-                // the TAA chain, so its history (and injection output) drops with it.
+                // the history so a later frame never reprojects stale content. SSGI and the SSR
+                // stabilizer depend on the TAA chain, so their histories drop with it.
                 velocityPass.invalidateHistory()
                 temporalAAPass.invalidateHistory()
                 ssgiPass.invalidateHistory()
+                screenSpaceReflectionPass.invalidateHistory()
                 taaPreviousViewProjection = nil
             }
         }
