@@ -607,6 +607,10 @@ public final class MetalRenderer: @MainActor Renderer {
     // Weak: a dead scene's reused heap address must not masquerade as "same scene".
     private weak var lastPrunedScene: Scene?
     private var lastPrunedSceneContentRevision: UInt64?
+    /// Last live-path raster frame snapshot, reused (item stores only) on a `collect` cache hit so a
+    /// static viewport skips the per-item SoA rebuild. Correctness rests on the collector's cache-hit
+    /// flag guaranteeing the submission is unchanged; a miss rebuilds from scratch.
+    private var lastCapturedRasterFrameSnapshot: RenderFrameSnapshot?
     /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
     /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
     /// total against these to publish a per-frame recompute count on `RendererStats`, then advances
@@ -1608,14 +1612,33 @@ public final class MetalRenderer: @MainActor Renderer {
             on: cmd,
             frameSlot: frameSlot,
             gpuFrameTime: gpuFrameTime)
-        let capturedRasterFrameSnapshot = RenderFrameSnapshot(
-            submission: submission,
-            camera: camera,
-            settings: forwardRenderSettingsSnapshot(),
-            target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-            time: Float(time),
-            capturesRayTracedSceneSnapshot: ssrRayTracedFallbackActive || wantsRayTracedShadows
-        )
+        // Snapshot capture: on a collect cache hit the submission + camera are byte-identical to
+        // last frame, so reuse the previous snapshot's per-item SoA stores (the ~9 ms build) and
+        // refresh only settings/target/time. Gated to the common non-RT path (the ray-traced scene
+        // snapshot re-derives from the submission; leave it to the full capture).
+        let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
+        let capturedRasterFrameSnapshot: RenderFrameSnapshot
+        if sceneRenderCollector.lastCollectWasCacheHit,
+           !capturesRayTracedSnapshot,
+           let previous = lastCapturedRasterFrameSnapshot,
+           previous.rayTracedSceneSnapshot == nil {
+            capturedRasterFrameSnapshot = RenderFrameSnapshot(
+                reusingItemStoresFrom: previous,
+                settings: forwardRenderSettingsSnapshot(),
+                target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+                time: Float(time)
+            )
+        } else {
+            capturedRasterFrameSnapshot = RenderFrameSnapshot(
+                submission: submission,
+                camera: camera,
+                settings: forwardRenderSettingsSnapshot(),
+                target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
+                time: Float(time),
+                capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot
+            )
+        }
+        lastCapturedRasterFrameSnapshot = capturedRasterFrameSnapshot
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: capturedRasterFrameSnapshot,

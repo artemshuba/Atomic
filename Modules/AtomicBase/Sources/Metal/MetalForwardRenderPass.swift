@@ -1019,7 +1019,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.encoderState.setDepthStencilState(depthState, on: encoder)
         drawEncoder.encoderState.setCullMode(.none, on: encoder)
         drawEncoder.encoderState.setTriangleFillMode(.fill, on: encoder)
-        encoder.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0)
+        drawEncoder.encoderState.setVertexBuffer(viewportGridPlaneVertexBuffer, offset: 0, index: 0, on: encoder)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&gridUniforms, length: MemoryLayout<GPUViewportGridUniforms>.stride, index: 1)

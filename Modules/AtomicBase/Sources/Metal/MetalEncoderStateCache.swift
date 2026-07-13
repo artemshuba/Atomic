@@ -18,6 +18,11 @@ final class MetalEncoderStateCache {
     /// unconditionally (none exist in the forward path today).
     private static let trackedFragmentSlots = 32
 
+    /// Vertex buffer slots tracked for dedupe. The forward draw loop binds the mesh vertex buffer
+    /// (0) and the shared instance-uniform buffer (2); the latter is identical for every instanced
+    /// draw in a pass, so deduping collapses ~1,600 redundant `setVertexBuffer` calls to one.
+    private static let trackedVertexSlots = 4
+
     private var encoderID: ObjectIdentifier?
     private var pipelineID: ObjectIdentifier?
     private var cullMode: MTLCullMode?
@@ -26,6 +31,8 @@ final class MetalEncoderStateCache {
     /// Outer `nil` = slot untouched on this encoder; inner value = identity of the bound texture
     /// (`.some(nil)` after an explicit nil bind).
     private var fragmentTextures = [ObjectIdentifier??](repeating: nil, count: trackedFragmentSlots)
+    /// Bound vertex-buffer identity + offset per tracked slot (`nil` = slot untouched this encoder).
+    private var vertexBuffers = [(id: ObjectIdentifier, offset: Int)?](repeating: nil, count: trackedVertexSlots)
     private var hasSanitizedStandardMaterialSlots = false
     /// When set (by a pass whose fragment shader consumes no material textures — the SSR G-buffer
     /// prepass), `setFragmentTexture` becomes a no-op: the pipeline would never sample the slot,
@@ -46,8 +53,32 @@ final class MetalEncoderStateCache {
         for index in fragmentTextures.indices {
             fragmentTextures[index] = nil
         }
+        for index in vertexBuffers.indices {
+            vertexBuffers[index] = nil
+        }
         hasSanitizedStandardMaterialSlots = false
         suppressFragmentTextures = false
+    }
+
+    /// Binds a vertex buffer, skipping the call when the same buffer+offset is already bound at
+    /// `index` on this encoder. Untracked indices (≥ `trackedVertexSlots`) always bind through.
+    func setVertexBuffer(_ buffer: MTLBuffer, offset: Int, index: Int, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        guard index >= 0, index < Self.trackedVertexSlots else {
+            encoder.setVertexBuffer(buffer, offset: offset, index: index)
+            return
+        }
+        let entry = (id: ObjectIdentifier(buffer), offset: offset)
+        if let existing = vertexBuffers[index], existing == entry { return }
+        vertexBuffers[index] = entry
+        encoder.setVertexBuffer(buffer, offset: offset, index: index)
+    }
+
+    /// Invalidates the tracked vertex-buffer slot at `index` (e.g. after a `setVertexBytes` at the
+    /// same index, which replaces the binding out of band).
+    func invalidateVertexBuffer(index: Int) {
+        guard index >= 0, index < Self.trackedVertexSlots else { return }
+        vertexBuffers[index] = nil
     }
 
     /// One-shot claim used by the material binder to lay placeholder textures over the standard

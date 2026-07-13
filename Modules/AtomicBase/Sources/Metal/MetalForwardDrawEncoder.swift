@@ -683,9 +683,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             clipControl: clipControl
         )
         encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+        // `setVertexBytes` replaces the index-2 binding out of band; drop the tracked instance
+        // buffer so a following instanced draw re-binds it.
+        encoderState.invalidateVertexBuffer(index: 2)
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
-        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+        encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
 
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(
@@ -743,8 +746,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
-        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-        encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 2)
+        encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
+        // Identical for every instanced draw in the pass — deduped to a single bind by encoderState.
+        encoderState.setVertexBuffer(instanceBuffer, offset: 0, index: 2, on: encoder)
         if let indexBuffer = buffers.indexBuffer {
             encoder.drawIndexedPrimitives(
                 type: .triangle,
