@@ -794,6 +794,43 @@ public struct RenderFrameSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
+    /// Reuses the expensive per-item stores of `previous` while refreshing only the cheap per-frame
+    /// scalars (`settings`, `target`, `time`, and the settings-derived `volumetric`).
+    ///
+    /// Valid **only** when this frame's submission and camera are byte-identical to `previous`'s —
+    /// i.e. `SceneRenderCollector.collect` returned a cache hit. The hot/cold SoA item stores,
+    /// texture pins, lights, environment, clip, and scene stats are then exactly what a full capture
+    /// would produce, so copying them (COW/ARC share, no O(N) rebuild) skips the ~9 ms item-store
+    /// construction on a static viewport. The caller must additionally guarantee `previous` carries
+    /// no ray-traced scene snapshot (that path re-derives from the submission and is left to the
+    /// full initializer).
+    init(
+        reusingItemStoresFrom previous: RenderFrameSnapshot,
+        settings: RenderFrameSettingsSnapshot,
+        target: RenderFrameTargetSnapshot,
+        time: Float
+    ) {
+        self.camera = previous.camera
+        self.settings = settings
+        self.rayTracedSceneSnapshot = nil
+        self.target = target
+        self.time = time.isFinite ? max(0, time) : 0
+        self.visibleItems = previous.visibleItems
+        self.shadowItems = previous.shadowItems
+        self.particleBatches = previous.particleBatches
+        self.activeTextureReferences = previous.activeTextureReferences
+        self.lights = previous.lights
+        self.environment = previous.environment
+        self.ambientLight = previous.ambientLight
+        self.clipPlane = previous.clipPlane
+        self.clipCapMaterial = previous.clipCapMaterial
+        self.volumetric = settings.volumetric
+        self.visitedNodeCount = previous.visitedNodeCount
+        self.culledMeshCount = previous.culledMeshCount
+        self.sceneVertexCount = previous.sceneVertexCount
+        self.sceneTriangleCount = previous.sceneTriangleCount
+    }
+
     /// Collects a scene and captures the resulting worker-safe frame snapshot.
     @MainActor
     public static func make(

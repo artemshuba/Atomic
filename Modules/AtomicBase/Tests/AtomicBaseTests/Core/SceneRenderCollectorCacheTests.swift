@@ -129,4 +129,41 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
         _ = collector.collect(scene: scene, camera: camera)
         XCTAssertFalse(collector.lastCollectWasCacheHit)
     }
+
+    /// The snapshot item-store reuse init copies every submission-derived field from the previous
+    /// snapshot (valid only on a collect hit, where they are identical) and swaps only the cheap
+    /// per-frame scalars. Guards the ~9 ms item-store skip on a static viewport.
+    func testSnapshotReuseCopiesStoresAndRefreshesScalars() throws {
+        let (scene, camera) = try makeSceneWithCamera()
+        scene.addMesh(name: "B", mesh: Primitives.cube(), material: BasicMaterial(color: Vector3(0.3, 0.3, 0.3)), position: Vector3(0.5, 0, 0))
+        let collector = SceneRenderCollector()
+        let submission = collector.collect(scene: scene, camera: camera)
+
+        let full = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: RenderFrameSettingsSnapshot(exposure: 1.0),
+            target: RenderFrameTargetSnapshot(width: 128, height: 128),
+            time: 1.0
+        )
+        let reused = RenderFrameSnapshot(
+            reusingItemStoresFrom: full,
+            settings: RenderFrameSettingsSnapshot(exposure: 3.0),
+            target: RenderFrameTargetSnapshot(width: 256, height: 256),
+            time: 2.0
+        )
+
+        // Expensive stores + submission-derived fields are shared verbatim.
+        XCTAssertEqual(reused.visibleItems.count, full.visibleItems.count)
+        XCTAssertEqual(reused.shadowItems.count, full.shadowItems.count)
+        XCTAssertEqual(reused.visibleItems.hot.map(\.mesh.meshID), full.visibleItems.hot.map(\.mesh.meshID))
+        XCTAssertEqual(reused.lights.count, full.lights.count)
+        XCTAssertEqual(reused.environment, full.environment)
+        XCTAssertEqual(reused.sceneTriangleCount, full.sceneTriangleCount)
+        XCTAssertEqual(reused.activeTextureReferences, full.activeTextureReferences)
+        // Cheap per-frame scalars are refreshed to the new values.
+        XCTAssertEqual(reused.settings.exposure, 3.0)
+        XCTAssertEqual(reused.target.width, 256)
+        XCTAssertEqual(reused.time, 2.0)
+    }
 }
