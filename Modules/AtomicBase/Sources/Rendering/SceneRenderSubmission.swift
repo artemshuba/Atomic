@@ -381,6 +381,44 @@ public final class SceneRenderCollector {
     }
     private var collectedLightCandidates: [LightCandidate] = []
 
+    /// Everything `collect` reads that can change its output. When the key is unchanged frame to
+    /// frame, the graph walk + frustum cull + per-item build + render-state sort are pure waste (the
+    /// submission is byte-identical), so `collect` returns the previously built ``reusableSubmission``
+    /// untouched. Scene mutations (content/geometry/transform revisions), a camera move, an
+    /// environment/clip edit, or a collector-config change all shift the key and force a full rebuild.
+    ///
+    /// Correctness rests on the same content-revision authority the renderer already relies on for
+    /// cache pruning and the path-tracer material atlas: a material/mesh/light change must bump a
+    /// scene revision (the editor reassigns `MeshComponent.material`, which does). In-place mutation
+    /// of a material object with no revision bump is already an unsupported live-update path here, so
+    /// this cache does not weaken any existing guarantee. Not revision-tracked scene fields
+    /// (environment, clip plane/cap) and collector config are compared by value instead.
+    private struct CollectCacheKey: Equatable {
+        let sceneID: ObjectIdentifier
+        let contentRevision: UInt64
+        let geometryRevision: UInt64
+        let renderTransformRevision: UInt64
+        let viewMatrix: simd_float4x4
+        let projectionMatrix: simd_float4x4
+        let collectsSceneItems: Bool
+        let useSpatialIndex: Bool
+        let cullsLightsOutsideFrustum: Bool
+        let maxLights: Int
+        let renderItemSortMode: RenderItemSortMode
+        let defaultAmbientLight: Vector3
+        let environment: SceneEnvironment
+        let clipPlane: ClipPlane?
+        let clipCapMaterial: ClipCapMaterial
+    }
+    private var lastCollectKey: CollectCacheKey?
+    /// Diagnostic: whether the most recent ``collect`` returned the cached submission without
+    /// rebuilding. Test seam for the cache-hit/invalidation suite; not read on the render path.
+    public private(set) var lastCollectWasCacheHit = false
+    /// Drops the collect cache so the next ``collect`` rebuilds unconditionally. Called on reset paths.
+    public func invalidateCollectCache() {
+        lastCollectKey = nil
+    }
+
     /// Creates a scene render collector.
     public init(
         maxLights: Int = 8,
@@ -397,6 +435,32 @@ public final class SceneRenderCollector {
     /// Collects `scene` as seen through `camera` into a reusable submission. See
     /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
+        // Cache early-out: an unchanged scene + camera + config reproduces a byte-identical
+        // submission, so skip the whole walk/cull/build/sort and return last frame's buffer.
+        let cacheKey = CollectCacheKey(
+            sceneID: ObjectIdentifier(scene),
+            contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
+            renderTransformRevision: scene.revisions.renderTransformRevision,
+            viewMatrix: camera.viewMatrix.simdMatrix,
+            projectionMatrix: camera.projectionMatrix.simdMatrix,
+            collectsSceneItems: collectsSceneItems,
+            useSpatialIndex: useSpatialIndex,
+            cullsLightsOutsideFrustum: cullsLightsOutsideFrustum,
+            maxLights: maxLights,
+            renderItemSortMode: renderItemSortMode,
+            defaultAmbientLight: defaultAmbientLight,
+            environment: scene.environment,
+            clipPlane: scene.clipPlane,
+            clipCapMaterial: scene.clipCapMaterial
+        )
+        if let lastCollectKey, lastCollectKey == cacheKey {
+            lastCollectWasCacheHit = true
+            return reusableSubmission
+        }
+        lastCollectKey = cacheKey
+        lastCollectWasCacheHit = false
+
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
