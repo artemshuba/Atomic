@@ -38,6 +38,15 @@ final class MetalVelocityPass: @unchecked Sendable {
 
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
+    /// Instanced velocity vertex variant (`v_velocity_instanced`); reads the per-object uniforms as
+    /// a buffer indexed by `instance_id`. Adjacent same-mesh opaque runs draw as one call.
+    private var instancedPipeline: MTLRenderPipelineState?
+    /// Frame-slot-isolated draw-uniform ring for the instanced path (velocity carries model +
+    /// prevModel, so it cannot share the forward `MetalDrawUniformRing`).
+    private var uniformRing: MetalVelocityUniformRing?
+    /// Reused planning + packing scratch (caller-owned like the forward encoder's slots).
+    private var runsScratch: [RasterInstanceBatchRun] = []
+    private var uniformScratch: [GPUVelocityDrawUniforms] = []
     private var depthState: MTLDepthStencilState?
     /// The motion target written by the last ``encode`` (valid after a successful encode).
     private(set) var motionTexture: MTLTexture?
@@ -61,6 +70,9 @@ final class MetalVelocityPass: @unchecked Sendable {
     @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeVelocityPipelineState(device: device, library: library)
+        instancedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
+            device: device, library: library, instanced: true)
+        uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
         depthDescriptor.isDepthWriteEnabled = true
@@ -71,6 +83,7 @@ final class MetalVelocityPass: @unchecked Sendable {
     func reset() {
         motionTexture = nil
         depthTexture = nil
+        uniformRing?.reset()
         invalidateHistory()
     }
 
@@ -149,6 +162,8 @@ final class MetalVelocityPass: @unchecked Sendable {
         height: Int,
         resourceCache: MetalResourceCache,
         hiZCulledObjectIDs: Set<UInt64>? = nil,
+        frameSlot: Int = 0,
+        usesInstancing: Bool = false,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
@@ -199,6 +214,19 @@ final class MetalVelocityPass: @unchecked Sendable {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUVelocityFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUVelocityFrameUniforms>.stride, index: 1)
 
+        // Instanced path (mirrors the forward encoder): pack the per-object uniforms once, plan
+        // maximal same-mesh runs, and draw each run as one instanced call. Any precondition failure
+        // (no ring, corrupt snapshot index, over-limit upload) falls through to the scalar loop, so
+        // motion is never dropped — the output is byte-identical either way (same per-vertex math).
+        if usesInstancing,
+           encodeInstancedRuns(
+               items: items, deltas: deltas, frameSlot: frameSlot,
+               encoder: encoder, resourceCache: resourceCache,
+               hiZCulledObjectIDs: hiZCulledObjectIDs, stats: &stats) {
+            encoder.endEncoding()
+            return true
+        }
+
         var encodedCullMode: MTLCullMode?
         for (index, item) in items.enumerated() {
             if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
@@ -230,6 +258,97 @@ final class MetalVelocityPass: @unchecked Sendable {
             stats.drawCallCount += 1
         }
         encoder.endEncoding()
+        return true
+    }
+
+    /// Packs the per-object velocity uniforms once and draws the planner's runs (instanced runs as
+    /// one call, ineligible/singleton runs scalar). Returns `false` — having drawn nothing — when a
+    /// precondition fails (no ring/pipeline, a snapshot whose `instanceBufferIndex != position`, no
+    /// eligible item, or an over-limit upload), so the caller runs the scalar loop; `true` after
+    /// drawing every non-culled item. The per-vertex math is identical to the scalar path, so the
+    /// motion output is byte-identical.
+    private func encodeInstancedRuns(
+        items: [RasterRenderItemHot],
+        deltas: [Int: Matrix4x4],
+        frameSlot: Int,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        hiZCulledObjectIDs: Set<UInt64>?,
+        stats: inout RendererStats
+    ) -> Bool {
+        guard let instancedPipeline, let pipeline, let uniformRing, !items.isEmpty else { return false }
+        // One dense upload can serve every run's `firstInstance` as its `baseInstance` only if the
+        // immutable `instanceBufferIndex == position` invariant holds (the forward encoder's
+        // contract). Bail to scalar otherwise.
+        var hasEligibleItem = false
+        for (index, item) in items.enumerated() {
+            guard item.instanceBufferIndex == index else { return false }
+            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible
+        }
+        guard hasEligibleItem else { return false }
+
+        uniformScratch.removeAll(keepingCapacity: true)
+        uniformScratch.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            let model = item.worldMatrix
+            let prevModel = deltas[index].map { $0 * model } ?? model
+            uniformScratch.append(GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD))
+        }
+        guard let binding = uniformRing.upload(uniformScratch, frameSlot: frameSlot) else { return false }
+
+        RasterInstanceBatchPlanner.fillRuns(items: items, excludedObjectIDs: hiZCulledObjectIDs, into: &runsScratch)
+
+        var encodedCullMode: MTLCullMode?
+        var boundPipelineID: ObjectIdentifier?
+        for run in runsScratch {
+            let firstItem = items[run.itemRange.lowerBound]
+            let cullMode = MetalMaterialBinder.metalCullMode(for: firstItem.cullMode)
+            if cullMode != encodedCullMode {
+                encoder.setCullMode(cullMode)
+                encodedCullMode = cullMode
+            }
+            switch run.mode {
+            case .instanced:
+                guard firstItem.vertexCount > 0,
+                      let buffers = resourceCache.cachedBuffers(for: firstItem.mesh) else { continue }
+                let id = ObjectIdentifier(instancedPipeline)
+                if boundPipelineID != id { encoder.setRenderPipelineState(instancedPipeline); boundPipelineID = id }
+                // Whole-buffer bind + `baseInstance` (Metal's `instance_id` includes it), matching
+                // the forward encoder — no per-run offset, so one upload serves the frame.
+                encoder.setVertexBuffer(binding.buffer, offset: 0, index: 2)
+                encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                if let indexBuffer = buffers.indexBuffer {
+                    encoder.drawIndexedPrimitives(
+                        type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                        indexBuffer: indexBuffer, indexBufferOffset: 0,
+                        instanceCount: run.instanceCount, baseVertex: 0, baseInstance: run.firstInstance)
+                } else {
+                    encoder.drawPrimitives(
+                        type: .triangle, vertexStart: 0, vertexCount: firstItem.vertexCount,
+                        instanceCount: run.instanceCount, baseInstance: run.firstInstance)
+                }
+                stats.drawCallCount += 1
+            case .scalar:
+                let id = ObjectIdentifier(pipeline)
+                if boundPipelineID != id { encoder.setRenderPipelineState(pipeline); boundPipelineID = id }
+                for index in run.itemRange {
+                    let item = items[index]
+                    guard item.vertexCount > 0,
+                          let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                    var draw = uniformScratch[index]
+                    encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
+                    encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                    if let indexBuffer = buffers.indexBuffer {
+                        encoder.drawIndexedPrimitives(
+                            type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                            indexBuffer: indexBuffer, indexBufferOffset: 0)
+                    } else {
+                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.vertexCount)
+                    }
+                    stats.drawCallCount += 1
+                }
+            }
+        }
         return true
     }
 }

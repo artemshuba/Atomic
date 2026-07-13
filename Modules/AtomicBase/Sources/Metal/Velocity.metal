@@ -47,9 +47,10 @@ struct VelocityInOut {
     float4 prevClip;
 };
 
-vertex VelocityInOut v_velocity(VelocityVSIn in [[stage_in]],
-                                constant VelocityFrameUniforms& frame [[buffer(1)]],
-                                constant VelocityDrawUniforms& draw [[buffer(2)]]) {
+// Shared projection so the scalar and instanced entry points are byte-identical per vertex.
+static inline VelocityInOut velocity_project(VelocityVSIn in,
+                                             constant VelocityFrameUniforms& frame,
+                                             VelocityDrawUniforms draw) {
     VelocityInOut out;
     float4 world = draw.model * float4(in.position, 1.0);
     float4 prevWorld = draw.prevModel * float4(in.position, 1.0);
@@ -57,6 +58,22 @@ vertex VelocityInOut v_velocity(VelocityVSIn in [[stage_in]],
     out.curClip = out.position;
     out.prevClip = frame.prevViewProj * prevWorld;
     return out;
+}
+
+vertex VelocityInOut v_velocity(VelocityVSIn in [[stage_in]],
+                                constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                constant VelocityDrawUniforms& draw [[buffer(2)]]) {
+    return velocity_project(in, frame, draw);
+}
+
+// Instanced variant: the per-object uniforms are a buffer indexed by `instance_id` (the scalar
+// path binds a one-element buffer via setVertexBytes, so `instance_id` is 0 there). Adjacent
+// same-mesh opaque items are drawn as one instanced call using the shared forward instance planner.
+vertex VelocityInOut v_velocity_instanced(VelocityVSIn in [[stage_in]],
+                                          constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                          device const VelocityDrawUniforms* draws [[buffer(2)]],
+                                          uint instanceID [[instance_id]]) {
+    return velocity_project(in, frame, draws[instanceID]);
 }
 
 fragment float4 f_velocity(VelocityInOut in [[stage_in]],

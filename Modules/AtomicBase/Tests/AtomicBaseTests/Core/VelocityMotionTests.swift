@@ -301,6 +301,102 @@ final class VelocityMotionTests: XCTestCase {
 
     // MARK: - Helpers
 
+    // MARK: - Instanced velocity parity
+
+    /// A grid of cubes sharing one mesh + one material, so the collector marks them instance-eligible
+    /// and the planner batches adjacent same-mesh runs.
+    private func makeInstancedScene(cubeCount: Int) -> (scene: Scene, camera: CameraComponent) {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: .zero, fov: 60)
+        let camera = cameraNode.getComponent(CameraComponent.self)!
+        let mesh = Primitives.cube(size: 0.6)
+        let material = BasicMaterial(color: Vector3(0.6, 0.6, 0.6))
+        for i in 0..<cubeCount {
+            let x = Float(i % 5) - 2
+            let y = Float(i / 5) - 1
+            scene.addMesh(name: "Cube\(i)", mesh: mesh, material: material, position: Vector3(x, y, 0))
+        }
+        return (scene, camera)
+    }
+
+    private func snapshot(scene: Scene, camera: CameraComponent) -> RenderFrameSnapshot {
+        RenderFrameSnapshot(
+            submission: SceneRenderCollector().collect(scene: scene, camera: camera),
+            camera: camera,
+            target: RenderFrameTargetSnapshot(width: targetSize, height: targetSize))
+    }
+
+    /// Encodes one velocity frame with an explicit instancing choice and returns the physical draw count.
+    @discardableResult
+    private func encodeFrame(_ harness: Harness, snapshot: RenderFrameSnapshot, usesInstancing: Bool) throws -> Int {
+        var stats = RendererStats()
+        let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+        let encoded = harness.pass.encode(
+            items: snapshot.visibleItems.hot,
+            viewProjection: snapshot.camera.viewProjectionMatrix,
+            width: targetSize, height: targetSize,
+            resourceCache: harness.resourceCache,
+            frameSlot: 0, usesInstancing: usesInstancing,
+            commandBuffer: cmd, stats: &stats)
+        XCTAssertTrue(encoded)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return stats.drawCallCount
+    }
+
+    private func readFullMotion(_ harness: Harness) throws -> [SIMD2<Float>] {
+        let texture = try XCTUnwrap(harness.pass.motionTexture)
+        let bytesPerRow = texture.width * 2 * MemoryLayout<Float16>.stride
+        let buffer = try XCTUnwrap(harness.device.makeBuffer(length: bytesPerRow * texture.height, options: .storageModeShared))
+        let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: bytesPerRow,
+                  destinationBytesPerImage: bytesPerRow * texture.height)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        let count = texture.width * texture.height
+        let pointer = buffer.contents().bindMemory(to: Float16.self, capacity: count * 2)
+        return (0..<count).map { SIMD2<Float>(Float(pointer[$0 * 2]), Float(pointer[$0 * 2 + 1])) }
+    }
+
+    /// The instanced velocity path (adjacent same-mesh runs as one draw) must produce byte-identical
+    /// motion to the scalar path — the per-vertex projection math is shared — while collapsing the
+    /// draw count. Camera translates between frame 1 and frame 2, so motion is non-zero everywhere
+    /// geometry covers; both paths must agree pixel-for-pixel.
+    func testInstancedVelocityMatchesScalarAndCollapsesDraws() throws {
+        let cubeCount = 15
+
+        // Scalar reference: fresh pass, frame 1 (near) then frame 2 (translated camera).
+        let scalarHarness = try makeHarness()
+        let (scalarScene, scalarCamera) = makeInstancedScene(cubeCount: cubeCount)
+        uploadBuffers(scalarHarness, scene: scalarScene)
+        try encodeFrame(scalarHarness, snapshot: snapshot(scene: scalarScene, camera: scalarCamera), usesInstancing: false)
+        scalarCamera.node?.position = Vector3(0.7, 0.3, 8)
+        let scalarDraws = try encodeFrame(scalarHarness, snapshot: snapshot(scene: scalarScene, camera: scalarCamera), usesInstancing: false)
+        let scalarMotion = try readFullMotion(scalarHarness)
+
+        // Instanced: identical scene + camera path, instancing on.
+        let instHarness = try makeHarness()
+        let (instScene, instCamera) = makeInstancedScene(cubeCount: cubeCount)
+        uploadBuffers(instHarness, scene: instScene)
+        try encodeFrame(instHarness, snapshot: snapshot(scene: instScene, camera: instCamera), usesInstancing: true)
+        instCamera.node?.position = Vector3(0.7, 0.3, 8)
+        let instDraws = try encodeFrame(instHarness, snapshot: snapshot(scene: instScene, camera: instCamera), usesInstancing: true)
+        let instMotion = try readFullMotion(instHarness)
+
+        XCTAssertEqual(scalarDraws, cubeCount, "scalar path draws one call per cube")
+        XCTAssertLessThan(instDraws, scalarDraws, "instancing must collapse adjacent same-mesh cubes into fewer draws")
+        XCTAssertGreaterThan(instMotion.reduce(0) { $0 + abs($1.x) + abs($1.y) }, 0, "camera motion must be non-zero")
+        XCTAssertEqual(instMotion.count, scalarMotion.count)
+        for i in 0..<instMotion.count {
+            XCTAssertEqual(instMotion[i].x, scalarMotion[i].x, accuracy: 0.001, "motion.x differs at pixel \(i)")
+            XCTAssertEqual(instMotion[i].y, scalarMotion[i].y, accuracy: 0.001, "motion.y differs at pixel \(i)")
+        }
+    }
+
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
         for bundle in [Bundle(for: VelocityMotionTests.self), Bundle.main] {
             if let url = bundle.url(forResource: "Atomic_AtomicBase", withExtension: "bundle"),

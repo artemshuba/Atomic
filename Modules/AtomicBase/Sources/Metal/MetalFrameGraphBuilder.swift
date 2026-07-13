@@ -1043,6 +1043,8 @@ struct MetalFrameGraphBuilder {
                         height: graphHeight,
                         resourceCache: resourceCache,
                         hiZCulledObjectIDs: inputs.hiZCulledObjectIDs,
+                        frameSlot: frameSlot,
+                        usesInstancing: rasterFrameSnapshot.settings.usesInstancedMeshDrawing,
                         commandBuffer: cmd,
                         stats: &statsBox.stats
                     )
