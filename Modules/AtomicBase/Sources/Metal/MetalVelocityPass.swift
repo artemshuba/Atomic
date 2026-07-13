@@ -202,7 +202,9 @@ final class MetalVelocityPass: @unchecked Sendable {
             return false
         }
         encoder.label = "Velocity"
-        encoder.setRenderPipelineState(pipeline)
+        // Each draw path sets its own pipeline (the instanced path switches per run), so this pass
+        // does not pre-bind one here — that would be a redundant-state validation warning when the
+        // first run rebinds the same scalar pipeline.
         encoder.setDepthStencilState(depthState)
         encoder.setFrontFacing(.counterClockwise) // engine-wide winding (matches the forward pass)
 
@@ -227,6 +229,7 @@ final class MetalVelocityPass: @unchecked Sendable {
             return true
         }
 
+        encoder.setRenderPipelineState(pipeline)
         var encodedCullMode: MTLCullMode?
         for (index, item) in items.enumerated() {
             if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
