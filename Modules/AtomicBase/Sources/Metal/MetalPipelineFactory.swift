@@ -119,11 +119,12 @@ enum MetalPipelineFactory {
     /// multisampled forward pass — the same structure as the SSR G-buffer prepass.
     static func makeVelocityPipelineState(
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        instanced: Bool = false
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_velocity")
+        descriptor.vertexFunction = library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity")
         descriptor.fragmentFunction = library.makeFunction(name: "f_velocity")
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
