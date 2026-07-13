@@ -108,7 +108,7 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
     }
 
     /// Two distinct scenes with identical (zero) revisions must not false-hit through one collector:
-    /// the key carries scene identity.
+    /// the weak scene guard rejects a mismatched object.
     func testDifferentSceneIsNotAFalseHit() throws {
         let (sceneA, cameraA) = try makeSceneWithCamera()
         let (sceneB, cameraB) = try makeSceneWithCamera()
@@ -116,6 +116,32 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
         _ = collector.collect(scene: sceneA, camera: cameraA)
         _ = collector.collect(scene: sceneB, camera: cameraB)
         XCTAssertFalse(collector.lastCollectWasCacheHit, "a different scene must not hit scene A's cache")
+    }
+
+    /// Regression for the `AreaLightRenderTests` gate failure: a fresh `Scene` allocated where a
+    /// just-collected one was freed can reuse its heap address and carry identical revisions/camera/
+    /// environment, so an `ObjectIdentifier`-based key would false-hit and reuse the dead scene's
+    /// submission. The weak scene guard rejects the reused address; here the second scene differs
+    /// only in a light property (not revision-distinguishable across separate scenes), so a false
+    /// hit would silently return the first scene's lights.
+    func testReusedSceneAddressDoesNotFalseHit() throws {
+        let collector = SceneRenderCollector()
+
+        func collectSceneWithLight(intensity: Float) throws -> [RenderLight] {
+            let scene = Scene()
+            let cameraNode = scene.addCamera(position: Vector3(0, 3, 5), lookAt: .zero, fov: 50)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            scene.addLight(type: .point, intensity: intensity, range: 20, position: Vector3(0, 2, 0))
+            scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8), position: .zero)
+            // The scene is released at the end of this scope; the next call may reuse its address.
+            return collector.collect(scene: scene, camera: camera).lights
+        }
+
+        let dark = try collectSceneWithLight(intensity: 0)
+        let lit = try collectSceneWithLight(intensity: 4)
+        XCTAssertFalse(collector.lastCollectWasCacheHit, "a distinct scene must never hit, even at a reused address")
+        XCTAssertEqual(dark.first?.intensity, 0)
+        XCTAssertEqual(lit.first?.intensity, 4, "the second collect must reflect its own scene's light, not a stale submission")
     }
 
     /// `invalidateCollectCache()` forces the next collect to rebuild.

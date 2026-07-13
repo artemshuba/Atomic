@@ -394,7 +394,6 @@ public final class SceneRenderCollector {
     /// this cache does not weaken any existing guarantee. Not revision-tracked scene fields
     /// (environment, clip plane/cap) and collector config are compared by value instead.
     private struct CollectCacheKey: Equatable {
-        let sceneID: ObjectIdentifier
         let contentRevision: UInt64
         let geometryRevision: UInt64
         let renderTransformRevision: UInt64
@@ -411,12 +410,20 @@ public final class SceneRenderCollector {
         let clipCapMaterial: ClipCapMaterial
     }
     private var lastCollectKey: CollectCacheKey?
+    /// The scene the cache key was built from, held **weakly**: a freed scene's reused heap address
+    /// must not masquerade as "same scene". A fresh `Scene` allocated where a just-collected one was
+    /// freed can carry identical revisions/camera/environment (e.g. two structurally identical test
+    /// scenes differing only in a light's intensity), so an `ObjectIdentifier` in the key would false
+    /// hit; requiring `lastCollectedScene === scene` closes that (the weak ref nils on dealloc). Same
+    /// guard the renderer's cache-prune uses.
+    private weak var lastCollectedScene: Scene?
     /// Diagnostic: whether the most recent ``collect`` returned the cached submission without
     /// rebuilding. Test seam for the cache-hit/invalidation suite; not read on the render path.
     public private(set) var lastCollectWasCacheHit = false
     /// Drops the collect cache so the next ``collect`` rebuilds unconditionally. Called on reset paths.
     public func invalidateCollectCache() {
         lastCollectKey = nil
+        lastCollectedScene = nil
     }
 
     /// Creates a scene render collector.
@@ -438,7 +445,6 @@ public final class SceneRenderCollector {
         // Cache early-out: an unchanged scene + camera + config reproduces a byte-identical
         // submission, so skip the whole walk/cull/build/sort and return last frame's buffer.
         let cacheKey = CollectCacheKey(
-            sceneID: ObjectIdentifier(scene),
             contentRevision: scene.revisions.contentRevision,
             geometryRevision: scene.revisions.geometryRevision,
             renderTransformRevision: scene.revisions.renderTransformRevision,
@@ -454,11 +460,12 @@ public final class SceneRenderCollector {
             clipPlane: scene.clipPlane,
             clipCapMaterial: scene.clipCapMaterial
         )
-        if let lastCollectKey, lastCollectKey == cacheKey {
+        if lastCollectedScene === scene, let lastCollectKey, lastCollectKey == cacheKey {
             lastCollectWasCacheHit = true
             return reusableSubmission
         }
         lastCollectKey = cacheKey
+        lastCollectedScene = scene
         lastCollectWasCacheHit = false
 
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
