@@ -93,7 +93,24 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder
     ) {
         sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
-        var uniforms = MaterialUniforms.surface(
+        // Decode the material's sRGB->linear colours once per encoder, not per draw. The render-item
+        // sort key orders draws into material-contiguous runs (material outranks mesh), so this cache
+        // hits for every draw after a material's first. The GPU bind is still issued every draw.
+        var uniforms: MaterialUniforms
+        if let cached = state.cachedBasicMaterialUniforms(for: material) {
+            uniforms = cached
+        } else {
+            uniforms = Self.makeSurfaceUniforms(for: material)
+            state.storeBasicMaterialUniforms(uniforms, for: material)
+        }
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    /// Builds the decoded fragment ``MaterialUniforms`` for a basic-material surface. A pure function
+    /// of the snapshot — memoized per encoder by ``bindBasicMaterial`` so the sRGB->linear colour
+    /// decode (nine colours worth of `pow`) runs once per material instead of once per draw.
+    private static func makeSurfaceUniforms(for material: RenderBasicMaterialSnapshot) -> MaterialUniforms {
+        MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
             roughness: material.surface.roughness,
@@ -120,7 +137,6 @@ final class MetalMaterialBinder: @unchecked Sendable {
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor
         )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
     private func bindGridMaterial(

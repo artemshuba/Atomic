@@ -39,6 +39,12 @@ final class MetalEncoderStateCache {
     /// and every bind would be an unused-binding validation warning. Reset by `begin(_:)`.
     var suppressFragmentTextures = false
 
+    /// Last basic-material snapshot bound on the current encoder and the `MaterialUniforms` it decoded
+    /// to. Lets ``MetalMaterialBinder`` reuse the decode across a material-contiguous run of draws.
+    /// Reset by ``begin(_:)`` with the rest of the encoder state.
+    private var lastBasicMaterial: RenderBasicMaterialSnapshot?
+    private var lastBasicMaterialUniforms: MaterialUniforms?
+
     /// Starts tracking a fresh encoder, dropping all cached state.
     func begin(_ encoder: MTLRenderCommandEncoder) {
         encoderID = ObjectIdentifier(encoder)
@@ -58,6 +64,8 @@ final class MetalEncoderStateCache {
         }
         hasSanitizedStandardMaterialSlots = false
         suppressFragmentTextures = false
+        lastBasicMaterial = nil
+        lastBasicMaterialUniforms = nil
     }
 
     /// Binds a vertex buffer, skipping the call when the same buffer+offset is already bound at
@@ -88,6 +96,20 @@ final class MetalEncoderStateCache {
         if hasSanitizedStandardMaterialSlots { return false }
         hasSanitizedStandardMaterialSlots = true
         return true
+    }
+
+    /// Returns the cached decoded uniforms for `material` if it is byte-for-byte the last basic
+    /// material bound on this encoder, else `nil`. A cheap `Equatable` compare (~value fields) that
+    /// avoids re-running the material's sRGB->linear colour decode on every draw of a run.
+    func cachedBasicMaterialUniforms(for material: RenderBasicMaterialSnapshot) -> MaterialUniforms? {
+        guard let last = lastBasicMaterial, last == material else { return nil }
+        return lastBasicMaterialUniforms
+    }
+
+    /// Records the decoded uniforms for `material` so the next draw of the same material reuses them.
+    func storeBasicMaterialUniforms(_ uniforms: MaterialUniforms, for material: RenderBasicMaterialSnapshot) {
+        lastBasicMaterial = material
+        lastBasicMaterialUniforms = uniforms
     }
 
     func setRenderPipelineState(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {
