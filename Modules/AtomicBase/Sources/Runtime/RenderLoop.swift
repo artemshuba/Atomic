@@ -147,12 +147,17 @@ public final class RenderLoop {
     /// every frame-rendered observer. Tells the renderer to release its resources too. After this the
     /// loop is inert and must not be ticked again. Idempotent.
     public func teardown() {
+        teardownHostState()
+        renderer.teardown()
+    }
+
+    /// Drops loop/host state while leaving renderer teardown to the owning backend lifecycle.
+    package func teardownHostState() {
         renderRequestHandler = nil
         continuousRenderingRequestHandler = nil
         renderCameraOverride = nil
         scene = nil
         frameRendered.removeAllObservers()
-        renderer.teardown()
     }
 
     /// Requests one host-view redraw when the attached `SceneView` is in on-demand mode.

@@ -77,6 +77,18 @@ final class RendererBackendBoundaryTests: XCTestCase {
         XCTAssertFalse(target.contains("RawValue"))
     }
 
+    func testNeutralSceneRuntimeDoesNotSelectOrConstructMetalBackend() throws {
+        let runtimeSource = try source("Runtime/SceneRuntime.swift")
+        XCTAssertFalse(runtimeSource.contains("MetalRenderer"))
+        XCTAssertFalse(runtimeSource.contains("MetalRenderBackendFactory"))
+
+        let backendSource = try source("Rendering/RenderBackend.swift")
+        XCTAssertTrue(backendSource.contains("package protocol RenderBackendFactory"))
+        XCTAssertTrue(backendSource.contains("package protocol RenderBackend"))
+        XCTAssertFalse(backendSource.contains("import Metal"))
+        XCTAssertFalse(backendSource.contains("import MetalKit"))
+    }
+
     func testNeutralValuesPreserveMetalDefaultsAtTheBackendAdapter() {
         XCTAssertEqual(RendererColorFormat.automatic.metalPixelFormat, .bgra8Unorm_srgb)
         XCTAssertEqual(RendererColorFormat.sdr.metalPixelFormat, .bgra8Unorm_srgb)
