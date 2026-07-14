@@ -54,6 +54,10 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// meshes render whole). Reused across frames like the other split buffers.
     private var clipParticipatingOpaqueItems: [RasterRenderItemHot] = []
     private var clipExemptOpaqueItems: [RasterRenderItemHot] = []
+    /// GPU buffers for each distinct mesh in the pass being encoded, indexed by
+    /// ``RasterRenderItemHot/meshSlot``. Resolved once per pass by ``resolveMeshBufferSlots(for:)``;
+    /// storage is reused across frames.
+    private var meshBufferSlots: [GPUMeshBuffers?] = []
 
     /// The plane equation captured at the start of the current forward pass, restored by
     /// ``bindClipPlane(enabled:into:encoder:)`` when re-enabling the cut after a whole-mesh group.
@@ -322,6 +326,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         scalarClipControl: SIMD4<Float>
     ) where Items.Element == RasterRenderItemHot, Items.Index == Int {
         guard !items.isEmpty else { return }
+        resolveMeshBufferSlots(for: items)
         guard let instanceFrame else {
             for item in items where excludedObjectIDs?.contains(item.visibilityObjectID) != true {
                 drawMesh(
@@ -642,6 +647,35 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
     }
 
+    /// Resolves each distinct mesh's GPU buffers once per pass into a slot-indexed array, so the draw
+    /// loop reads an array element instead of taking the resource-cache lock and hashing the mesh key
+    /// on every draw (the profiled item-6 hotspot: 1,600 locked UUID-keyed lookups per grid10k frame
+    /// collapse to one per distinct mesh). Reuses its storage across frames.
+    private func resolveMeshBufferSlots<Items: RandomAccessCollection>(
+        for items: Items
+    ) where Items.Element == RasterRenderItemHot {
+        meshBufferSlots.removeAll(keepingCapacity: true)
+        for item in items {
+            let slot = Int(item.meshSlot)
+            if slot >= meshBufferSlots.count {
+                meshBufferSlots.append(
+                    contentsOf: repeatElement(nil, count: slot - meshBufferSlots.count + 1)
+                )
+            }
+            if meshBufferSlots[slot] == nil {
+                meshBufferSlots[slot] = resourceCache.cachedBuffers(for: item.mesh)
+            }
+        }
+    }
+
+    /// Buffers resolved for `slot` this pass, or `nil` when the mesh has no cached GPU buffers — the
+    /// draw is then skipped, exactly as the old per-draw cache lookup skipped a miss.
+    private func meshBufferSlot(_ slot: UInt32) -> GPUMeshBuffers? {
+        let index = Int(slot)
+        guard index >= 0, index < meshBufferSlots.count else { return nil }
+        return meshBufferSlots[index]
+    }
+
     private func drawMesh(
         item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
@@ -689,7 +723,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // buffer so a following instanced draw re-binds it.
         encoderState.invalidateVertexBuffer(index: 2)
 
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
+        guard let buffers = meshBufferSlot(item.meshSlot) else { return }
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
 
         if let indexBuffer = buffers.indexBuffer {
@@ -747,7 +781,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
         }
 
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh) else { return }
+        guard let buffers = meshBufferSlot(item.meshSlot) else { return }
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
         // Identical for every instanced draw in the pass — deduped to a single bind by encoderState.
         encoderState.setVertexBuffer(instanceBuffer, offset: 0, index: 2, on: encoder)

@@ -71,6 +71,10 @@ public struct RasterRenderItemHot: Sendable {
     let instanceBufferIndex: Int
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
+    /// Dense per-collect identity of ``mesh`` (see ``RenderItem/meshIdentitySlot``). A raster pass
+    /// resolves each mesh's GPU buffers once per frame into an array indexed by this slot, so the
+    /// draw loop indexes an array instead of locking the resource cache and hashing ``mesh`` per draw.
+    let meshSlot: UInt32
     /// Whether this mesh uses an index buffer or sequential vertex triples.
     let geometryKind: RasterGeometryKind
     /// Number of mesh vertices at snapshot time.
@@ -120,6 +124,7 @@ public struct RasterRenderItemHot: Sendable {
         self.visibilityObjectID = item.node.visibilityID
         self.instanceBufferIndex = coldIndex
         self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
+        self.meshSlot = item.meshIdentitySlot
         self.geometryKind = item.mesh.indices.isEmpty ? .nonIndexed : .indexed
         self.vertexCount = item.mesh.vertices.count
         self.triangleCount = item.mesh.indices.isEmpty

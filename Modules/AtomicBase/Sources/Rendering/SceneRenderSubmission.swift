@@ -77,6 +77,11 @@ public struct RenderItem {
     /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
     /// compatibility keys without retaining the live material object.
     var materialIdentitySlot: UInt32
+    /// Dense identity of this item's mesh within the collector invocation. Lets a raster pass resolve
+    /// each mesh's GPU buffers once per frame into a slot-indexed array instead of hashing the mesh
+    /// key into the resource cache on every draw. Only the collector assigns a real slot; manually
+    /// created items keep `0` and must not be fed to a slot-indexed draw path.
+    var meshIdentitySlot: UInt32
     /// Explicit opt-in for automatic instance batching. Publicly/manual-created items default to
     /// `false`; only the collector turns this on after resolving all render-state metadata.
     var isInstanceBatchEligible: Bool
@@ -105,6 +110,7 @@ public struct RenderItem {
         self.renderLayer = renderLayer
         self.ignoresClipPlane = ignoresClipPlane
         self.materialIdentitySlot = 0
+        self.meshIdentitySlot = 0
         self.isInstanceBatchEligible = false
         self.renderSortKey = .traversal(renderLayer: renderLayer, traversalIndex: traversalIndex)
     }
@@ -673,6 +679,7 @@ public final class SceneRenderCollector {
             ignoresClipPlane: ignoresClipPlane
         )
         renderItem.materialIdentitySlot = materialIdentitySlot
+        renderItem.meshIdentitySlot = meshSortSlot(for: mesh.id)
         renderItem.isInstanceBatchEligible = true
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
