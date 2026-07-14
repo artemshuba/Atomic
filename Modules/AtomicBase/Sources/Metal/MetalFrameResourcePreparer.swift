@@ -10,6 +10,9 @@ import Foundation
 final class MetalFrameResourcePreparer {
     private let resourceCache: MetalResourceCache
     private let selectionWirePass: MetalSelectionWirePass
+    /// Per-walk memo of the resource-cache verdict for each distinct mesh, indexed by
+    /// ``RasterRenderItemHot/meshSlot`` (`nil` = not looked up yet this walk). Storage is reused.
+    private var meshSlotVerdicts: [Bool?] = []
 
     init(resourceCache: MetalResourceCache, selectionWirePass: MetalSelectionWirePass) {
         self.resourceCache = resourceCache
@@ -26,6 +29,7 @@ final class MetalFrameResourcePreparer {
     ) -> [MetalMeshBufferUploadRequest] {
         guard !submission.renderItems.isEmpty, !snapshot.visibleItems.hot.isEmpty else { return [] }
 
+        meshSlotVerdicts.removeAll(keepingCapacity: true)
         var requests: [MetalMeshBufferUploadRequest] = []
         for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems.hot) {
             guard !item.mesh.vertices.isEmpty else { continue }
@@ -38,7 +42,25 @@ final class MetalFrameResourcePreparer {
                culledObjectIDs.contains(snapshotItem.visibilityObjectID) {
                 continue
             }
-            appendUploadRequestIfNeeded(
+            // Items overwhelmingly share meshes (grid10k: 10,000 items over 100 meshes), and the real
+            // lookup below locks the resource cache and hashes a UUID key. Do it once per distinct
+            // mesh and replay the memoized verdict for the rest — per-item hit/miss stats stay exactly
+            // as before, but ~10k locked, hashed lookups per frame collapse to one per distinct mesh.
+            let slot = Int(snapshotItem.meshSlot)
+            if slot >= meshSlotVerdicts.count {
+                meshSlotVerdicts.append(
+                    contentsOf: repeatElement(nil, count: slot - meshSlotVerdicts.count + 1)
+                )
+            }
+            if let memoizedHit = meshSlotVerdicts[slot] {
+                if memoizedHit {
+                    stats.meshCacheHitCount += 1
+                } else {
+                    stats.meshCacheMissCount += 1
+                }
+                continue
+            }
+            meshSlotVerdicts[slot] = appendUploadRequestIfNeeded(
                 for: item.mesh,
                 requestedKeys: &requestedKeys,
                 requests: &requests,
@@ -90,20 +112,27 @@ final class MetalFrameResourcePreparer {
         return requests
     }
 
+    /// Requests a GPU upload for `mesh` when the cache holds no valid buffers for it.
+    ///
+    /// - Returns: `true` when the cache already had valid buffers (a hit), so a caller walking many
+    ///   items that share one mesh can memoize the verdict instead of repeating the lookup — which
+    ///   locks the resource cache and hashes a UUID-keyed ``RenderMeshResourceKey``.
+    @discardableResult
     private func appendUploadRequestIfNeeded(
         for mesh: Mesh,
         requestedKeys: inout Set<RenderMeshResourceKey>,
         requests: inout [MetalMeshBufferUploadRequest],
         stats: inout RendererStats
-    ) {
+    ) -> Bool {
         let key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
         if resourceCache.hasValidBuffers(for: key) {
             stats.meshCacheHitCount += 1
-            return
+            return true
         }
 
         stats.meshCacheMissCount += 1
-        guard requestedKeys.insert(key).inserted else { return }
+        guard requestedKeys.insert(key).inserted else { return false }
         requests.append(MetalMeshBufferUploadRequest(mesh: mesh))
+        return false
     }
 }
