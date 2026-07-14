@@ -18,12 +18,10 @@ package struct MetalRenderBackendFactory: RenderBackendFactory {
 
     @MainActor
     package static func adapting(_ renderer: any Renderer) -> any RenderBackend {
-        let isMetalRenderer = renderer is MetalRenderer
+        let metalRenderer = renderer as? MetalRenderer
         return RendererBackedBackend(
-            id: RenderBackendID(rawValue: isMetalRenderer ? "metal" : "injected.renderer"),
-            capabilities: isMetalRenderer
-                ? capabilities(for: renderer.device)
-                : RendererCapabilities(),
+            id: RenderBackendID(rawValue: metalRenderer == nil ? "injected.renderer" : "metal"),
+            capabilities: metalRenderer.map { capabilities(for: $0.device) } ?? RendererCapabilities(),
             renderer: renderer
         )
     }

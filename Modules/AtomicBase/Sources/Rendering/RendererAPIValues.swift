@@ -73,6 +73,41 @@ public struct RendererCapabilities: Equatable, Sendable {
     }
 }
 
+/// Layout of a file-backed renderer environment.
+///
+/// The value is semantic: backends decide how to decode and upload the referenced asset without
+/// exposing a native texture object to the host.
+public enum RendererEnvironmentLayout: String, Hashable, Sendable, Codable, CaseIterable {
+    /// Latitude/longitude 2D image, normally an HDR Radiance or OpenEXR asset.
+    case equirectangular
+    /// Six-face cubemap container or a backend-supported cubemap strip.
+    case cubemap
+}
+
+/// Backend-neutral reference to an environment image and its prepared-IBL cache location.
+public struct RendererEnvironmentReference: Hashable, Sendable, Codable {
+    /// Source image owned by the host's asset pipeline.
+    public var url: URL
+    /// How the source image maps onto the environment.
+    public var layout: RendererEnvironmentLayout
+    /// Encoding used when the referenced source is not intrinsically linear HDR data.
+    public var colorEncoding: ColorEncoding
+    /// Optional directory for backend-generated irradiance and prefiltered reflection assets.
+    public var cacheDirectory: URL?
+
+    public init(
+        url: URL,
+        layout: RendererEnvironmentLayout = .equirectangular,
+        colorEncoding: ColorEncoding = .linear,
+        cacheDirectory: URL? = nil
+    ) {
+        self.url = url.standardizedFileURL
+        self.layout = layout
+        self.colorEncoding = colorEncoding
+        self.cacheDirectory = cacheDirectory?.standardizedFileURL
+    }
+}
+
 /// Opaque generational reference to a backend-owned presentation surface.
 public struct RenderSurfaceHandle: Hashable, Sendable, Codable {
     public var backendID: RenderBackendID

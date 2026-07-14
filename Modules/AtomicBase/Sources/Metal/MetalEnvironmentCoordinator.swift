@@ -5,9 +5,8 @@ import Metal
 /// identity, the IBL (irradiance/prefiltered/BRDF) and atmospheric-transmittance-LUT preparation
 /// passes and their gated preparation, and the scene-driven managed background cubemap.
 ///
-/// `MetalRenderer` keeps thin public forwarders (`environmentTexture`, `environmentCacheDirectory`,
-/// `environmentIntensity`, `environmentIBLPreparationState`, `setEnvironmentTexture`,
-/// `setEnvironmentCubemap`) that delegate here, so the host API is unchanged. This concentrates the
+/// `MetalRenderer` keeps thin forwarders for the portable environment reference and its optional
+/// native Metal conveniences. This concentrates the
 /// "what environment are we lit by, and is its IBL/LUT prepared" bookkeeping the frame path
 /// previously kept as ~half a dozen renderer stored properties.
 ///
@@ -25,6 +24,10 @@ final class MetalEnvironmentCoordinator {
 
     /// Loader for a `SceneBackground.cubemap` environment; created lazily on first use.
     private lazy var textureLoader = TextureLoader(device: device)
+
+    /// Portable file-backed source selected by the host. Native texture injection and scene-owned
+    /// cubemaps deliberately clear this value because they do not represent the same contract.
+    private(set) var reference: RendererEnvironmentReference?
 
     /// The current HDR/environment texture (equirectangular 2D or `.typeCube`). Setting it clears the
     /// cache identity + IBL state when removed, and marks IBL as preparing when replaced, then
@@ -89,6 +92,35 @@ final class MetalEnvironmentCoordinator {
     /// behavior: clears IBL state when the texture is removed, and marks it preparing (invalidating
     /// the prepared environment when the underlying texture changed) when a new source arrives.
     func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
+        reference = nil
+        setEnvironmentTextureStorage(texture, sourceURL: sourceURL)
+    }
+
+    /// Loads the portable environment reference and performs backend-native upload internally.
+    func setEnvironment(_ reference: RendererEnvironmentReference?) throws {
+        guard let reference else {
+            self.reference = nil
+            cacheDirectory = nil
+            setEnvironmentTextureStorage(nil, sourceURL: nil)
+            return
+        }
+
+        let texture: MTLTexture
+        switch reference.layout {
+        case .equirectangular:
+            texture = try textureLoader.loadEquirectangularEnvironment(from: reference.url)
+        case .cubemap:
+            texture = try textureLoader.loadCubemap(
+                from: reference.url,
+                colorEncoding: reference.colorEncoding
+            )
+        }
+        cacheDirectory = reference.cacheDirectory
+        setEnvironmentTextureStorage(texture, sourceURL: reference.url)
+        self.reference = reference
+    }
+
+    private func setEnvironmentTextureStorage(_ texture: MTLTexture?, sourceURL: URL?) {
         let previousSourceURL = self.sourceURL
         let previousSourceTextureIdentifier = sourceTextureIdentifier
         let newSourceTextureIdentifier = texture.map(ObjectIdentifier.init)

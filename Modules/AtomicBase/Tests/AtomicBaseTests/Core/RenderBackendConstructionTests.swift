@@ -45,9 +45,10 @@ final class RenderBackendConstructionTests: XCTestCase {
         XCTAssertTrue(
             runtime.rendererCapabilities.supportedSampleCounts.contains(runtime.renderer.rasterSampleCount)
         )
+        let metalRenderer = try XCTUnwrap(runtime.renderer as? MetalRenderer)
         XCTAssertEqual(
             runtime.rendererCapabilities.supportsRayTracing,
-            runtime.renderer.device.supportsRaytracing
+            metalRenderer.device.supportsRaytracing
         )
     }
 }

@@ -4,14 +4,6 @@ import XCTest
 
 final class RendererBackendBoundaryTests: XCTestCase {
     func testNeutralSourceDirectoriesDoNotGainNativeGPUImports() throws {
-        let allowedImports: Set<String> = [
-            "Assets/AssetLoading.swift",
-            "Runtime/Renderer.swift",
-            "Runtime/SceneRuntime.swift",
-            "Runtime/SceneView.swift",
-            "Runtime/RenderViewSurfaceView.swift",
-        ]
-
         let importedFiles = try neutralSwiftFiles().compactMap { url -> String? in
             let source = try String(contentsOf: url, encoding: .utf8)
             guard source.split(separator: "\n").contains(where: {
@@ -20,23 +12,10 @@ final class RendererBackendBoundaryTests: XCTestCase {
             return relativeSourcePath(url)
         }
 
-        XCTAssertTrue(
-            Set(importedFiles).isSubset(of: allowedImports),
-            "A neutral source outside the R1 allowlist imported Metal or MetalKit: \(importedFiles)"
-        )
+        XCTAssertTrue(importedFiles.isEmpty, "Neutral sources imported Metal or MetalKit: \(importedFiles)")
     }
 
-    func testExistingNativeGPUReferencesAreAllowlistedAndCannotGrow() throws {
-        // R1 freezes the existing debt while later slices remove it. A lower count is deliberately
-        // accepted so R3-R6 can shrink this table without first updating the test.
-        let maximumNativeCodeLines = [
-            "Assets/AssetLoading.swift": 1,
-            "Runtime/Renderer.swift": 18,
-            "Runtime/SceneRuntime.swift": 1,
-            "Runtime/SceneView.swift": 19,
-            "Runtime/RenderViewSurfaceView.swift": 14,
-        ]
-
+    func testNeutralSourcesContainNoNativeGPUCode() throws {
         for url in neutralSwiftFiles() {
             let relativePath = relativeSourcePath(url)
             let source = try String(contentsOf: url, encoding: .utf8)
@@ -49,13 +28,21 @@ final class RendererBackendBoundaryTests: XCTestCase {
                 ) != nil
             }.count
 
-            let allowedCount = maximumNativeCodeLines[relativePath] ?? 0
-            XCTAssertLessThanOrEqual(
-                nativeCodeLineCount,
-                allowedCount,
-                "New native GPU API leaked into neutral source: \(relativePath)"
-            )
+            XCTAssertEqual(nativeCodeLineCount, 0, "Native GPU API leaked into neutral source: \(relativePath)")
         }
+    }
+
+    func testRecordingBackendAndItsProofTestImportNoNativeGPUFramework() throws {
+        let backend = try source("Rendering/RecordingRenderBackend.swift")
+        XCTAssertFalse(backend.contains("import Metal"))
+        XCTAssertFalse(backend.contains("import MetalKit"))
+
+        let testURL = sourcesRoot()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Tests/AtomicBaseTests/Core/RecordingRenderBackendTests.swift")
+        let proof = try String(contentsOf: testURL, encoding: .utf8)
+        XCTAssertFalse(proof.contains("import Metal"))
+        XCTAssertFalse(proof.contains("import MetalKit"))
     }
 
     func testConfigurationAndFrameTargetContractsAreBackendNeutral() throws {

@@ -1,3 +1,4 @@
+// Metal-backed SwiftUI host adapter.
 import MetalKit
 import QuartzCore
 import SwiftUI
@@ -63,8 +64,12 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
         mtkView.delegate = context.coordinator
         context.coordinator.attach(to: mtkView, renderingMode: renderingMode)
 
+        guard let renderer = runtime.renderer as? any MetalRendererHost else {
+            assertionFailure("SceneView requires a Metal-compatible renderer host")
+            return mtkView
+        }
         do {
-            try runtime.renderer.attachTo(view: mtkView)
+            try renderer.attachTo(view: mtkView)
         } catch {
             assertionFailure("Failed to attach renderer to MTKView: \(error)")
         }

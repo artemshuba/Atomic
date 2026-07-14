@@ -16,8 +16,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             AtomicMeshAssetLoader(),
             AtomicSceneAssetLoader()
         ])
-        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(
             AssetLoadRequest(url: sceneURL, requestedKind: .scene),
@@ -809,8 +808,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             AtomicMeshAssetLoader(),
             AtomicSceneAssetLoader()
         ])
-        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(
             AssetLoadRequest(url: sceneURL, requestedKind: .scene),

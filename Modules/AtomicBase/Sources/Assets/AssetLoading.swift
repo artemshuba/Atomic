@@ -1,5 +1,4 @@
 import Foundation
-import Metal
 
 /// A request to load an asset from `url`, optionally asserting its kind and choosing a cache policy.
 public struct AssetLoadRequest: Sendable {
@@ -73,22 +72,19 @@ public enum LoadedAsset {
     }
 }
 
-/// Services handed to an ``AssetLoader``: the renderer (and its device) plus the registry, so a
-/// loader can resolve nested references (e.g. a scene loading its meshes and materials).
+/// Narrow services handed to an ``AssetLoader``.
+///
+/// Loaded assets are value-first engine data. GPU upload belongs to the selected render backend, so
+/// loaders receive no renderer or native device. The registry remains available for resolving
+/// nested references such as a scene's meshes and materials.
 public struct AssetLoadingContext {
-    /// Renderer requesting the load.
-    public let renderer: any Renderer
     /// Registry coordinating this load.
     public let registry: AssetRegistry
-    /// Metal device exposed by the renderer for texture/mesh resource creation.
-    public let device: MTLDevice
 
-    /// Creates an asset loading context for a renderer and registry.
+    /// Creates a value-first loading context.
     @MainActor
-    public init(renderer: any Renderer, registry: AssetRegistry) {
-        self.renderer = renderer
+    public init(registry: AssetRegistry) {
         self.registry = registry
-        self.device = renderer.device
     }
 }
 

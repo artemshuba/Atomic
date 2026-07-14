@@ -4,7 +4,7 @@ import Foundation
 public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
 public extension SceneRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {
-        let loadingContext = AssetLoadingContext(renderer: renderer, registry: resources)
+        let loadingContext = AssetLoadingContext(registry: resources)
         return try await resources.load(request, context: loadingContext)
     }
 

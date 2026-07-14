@@ -1,3 +1,4 @@
+// Metal-backed presentation adapter for an opaque render-view surface.
 import MetalKit
 import SwiftUI
 

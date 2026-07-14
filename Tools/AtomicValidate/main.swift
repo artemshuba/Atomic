@@ -60,18 +60,12 @@ enum AtomicValidateCLI {
         checkTextureReferences(sceneURL: sceneURL, validation: &validation)
 
         // Load through the engine's loaders, exactly like a host would.
-        let renderer: MetalRenderer
-        do {
-            renderer = try MetalRenderer()
-        } catch {
-            report(fatal: "MetalRenderer unavailable: \(error)", wantsJSON: wantsJSON)
-        }
         let registry = AssetRegistry(loaders: [
             AtomicMeshAssetLoader(),
             AtomicMaterialAssetLoader(),
             AtomicSceneAssetLoader()
         ])
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let sceneAsset: SceneAsset
         do {
             let loaded = try await registry.load(
@@ -94,6 +88,12 @@ enum AtomicValidateCLI {
         inspect(scene: scene, validation: &validation)
 
         if wantsSmoke {
+            let renderer: MetalRenderer
+            do {
+                renderer = try MetalRenderer()
+            } catch {
+                report(fatal: "MetalRenderer unavailable for smoke render: \(error)", wantsJSON: wantsJSON)
+            }
             // Render with the scene-authored look (exposure/tonemap/post/volumetrics/shadows) —
             // the same application step the editor performs on load.
             renderer.applySceneRenderSettings(scene.renderSettings)

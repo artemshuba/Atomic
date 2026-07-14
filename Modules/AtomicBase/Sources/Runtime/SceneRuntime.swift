@@ -1,8 +1,6 @@
 import Foundation
-import Metal
 
-/// The services a ``SceneRuntimeBuilder`` can use while constructing a scene: the active
-/// ``Renderer`` and the ``AssetRegistry`` to load meshes, materials, and textures from.
+/// The services a ``SceneRuntimeBuilder`` can use while constructing a scene.
 @MainActor
 public struct SceneRuntimeContext {
     /// The renderer that will draw scenes built in this context.
@@ -10,15 +8,6 @@ public struct SceneRuntimeContext {
     /// The registry used to resolve and load assets referenced by the scene.
     public let resources: AssetRegistry
 
-    /// The Metal device backing the renderer, for callers that need to create GPU resources.
-    public var device: MTLDevice {
-        renderer.device
-    }
-
-    /// A texture loader bound to the renderer's device.
-    public var textureLoader: TextureLoader {
-        TextureLoader(device: device)
-    }
 }
 
 /// Builds the initial ``Scene`` for a ``SceneRuntime``, given access to the renderer and assets.

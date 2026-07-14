@@ -273,7 +273,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// site. `rgba16Float`/`rgba32Float` sources are accepted for HDR range.
     public var environmentTexture: MTLTexture? {
         get { environmentCoordinator.environmentTexture }
-        set { environmentCoordinator.environmentTexture = newValue }
+        set { environmentCoordinator.setEnvironmentTexture(newValue, sourceURL: nil) }
+    }
+    /// Portable environment asset currently selected by the host.
+    public var environmentReference: RendererEnvironmentReference? {
+        environmentCoordinator.reference
     }
     /// Directory used to cache generated IBL textures for the current environment.
     public var environmentCacheDirectory: URL? {
@@ -763,6 +767,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// ``setEnvironmentCubemap(_:sourceURL:)``.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
         environmentCoordinator.setEnvironmentTexture(texture, sourceURL: sourceURL)
+    }
+
+    /// Loads or clears an environment through the backend-neutral asset-reference contract.
+    public func setEnvironment(_ reference: RendererEnvironmentReference?) throws {
+        try environmentCoordinator.setEnvironment(reference)
     }
 
     /// Sets a 6-face cubemap as the HDR environment, validating the texture type at the call site.

@@ -5,8 +5,6 @@
 //  Created by Artem Shuba on 31/08/2025.
 //
 
-import Metal
-import MetalKit
 import Foundation
 
 /// Diagnostic output channels exposed by renderers for editor and host debugging.
@@ -696,7 +694,7 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// one occlusion-tested directional light]; textures contribute their base-color factor only),
     /// then run the same reflectivity/fade/temporal chain as march hits. Under the temporal
     /// stabilizer, rough surfaces jitter the ray inside the cone-blur lobe and converge to a
-    /// blurred reflection. Requires hardware ray tracing (`MTLDevice.supportsRaytracing`);
+    /// blurred reflection. Requires ``RendererCapabilities/supportsRayTracing``;
     /// unsupported devices and disabled frames keep the march-only behavior byte-identically.
     /// Default `false`.
     @RenderSetting(
@@ -2249,8 +2247,8 @@ public struct RendererStats: Equatable, Sendable {
     ///
     /// Measures only the drawable acquisition that happens on the main actor: eager acquisition (up
     /// front) or late-main acquisition (just before submission). With worker-side drawable acquisition
-    /// (the default async path, `MetalRenderer.usesWorkerDrawableAcquisition`), the `CAMetalLayer`
-    /// `nextDrawable()` wait happens on the render worker instead, so this is `0` for those frames — the
+    /// (the default async path), the native drawable-pool wait happens on the render worker instead,
+    /// so this is `0` for those frames — the
     /// main thread no longer blocks on the drawable pool, which is the point of moving acquisition
     /// off-main. It stays an honest measure of *main-thread* drawable stall in every mode.
     public var cpuDrawableWaitTimeSeconds: Double
@@ -2268,7 +2266,7 @@ public struct RendererStats: Equatable, Sendable {
     /// path, status bookkeeping plus `present`/`commit`; excludes the async dispatch back to main,
     /// stats finalization, and the host completion callback.
     public var cpuMainCompletionTimeSeconds: Double = 0
-    /// Time the asynchronous render worker spent waiting in `CAMetalLayer.nextDrawable()`. Kept
+    /// Time the asynchronous render worker spent waiting for the native drawable pool. Kept
     /// separate from ``cpuDrawableWaitTimeSeconds``, which remains an honest main-thread stall metric.
     public var cpuWorkerDrawableWaitTimeSeconds: Double = 0
     /// Active render-worker time spent preparing GPU resources, encoding the live raster graph, and
@@ -2634,77 +2632,6 @@ public struct RenderedImage: Sendable {
     }
 }
 
-/// Persistent GPU target for an interactive secondary camera view.
-///
-/// Unlike ``RenderedImage``, this surface never reads pixels back to the CPU. A renderer writes into
-/// its private color/depth textures and increments ``revision`` after submitting the command buffer;
-/// ``RenderViewSurfaceView`` then presents the latest color texture directly on the GPU.
-///
-/// Surfaces are renderer-owned: create one through ``Renderer/makeRenderViewSurface(size:)`` and only
-/// pass it back to that renderer. Width and height are physical pixels, not SwiftUI points.
-@MainActor
-public final class RenderViewSurface {
-    /// Physical texture width in pixels.
-    public let width: Int
-    /// Physical texture height in pixels.
-    public let height: Int
-    /// Increments after each successfully submitted render.
-    public private(set) var revision: UInt64 = 0
-
-    let device: MTLDevice
-    let commandQueue: MTLCommandQueue
-    let colorTexture: MTLTexture
-    let depthTexture: MTLTexture
-    let presentationPipeline: MTLRenderPipelineState
-    let dynamicTextureResourceScopeID = UUID()
-    var releaseDynamicTextureResourceScope: (@Sendable (UUID) -> Void)?
-    private var submittedCommandBuffer: MTLCommandBuffer?
-
-    deinit {
-        releaseDynamicTextureResourceScope?(dynamicTextureResourceScopeID)
-    }
-
-    /// Whether this surface currently owns the renderer's dedicated interactive offscreen slot.
-    public var isRenderInFlight: Bool {
-        guard let submittedCommandBuffer else { return false }
-        switch submittedCommandBuffer.status {
-        case .completed, .error:
-            return false
-        default:
-            return true
-        }
-    }
-
-    init(
-        width: Int,
-        height: Int,
-        device: MTLDevice,
-        commandQueue: MTLCommandQueue,
-        colorTexture: MTLTexture,
-        depthTexture: MTLTexture,
-        presentationPipeline: MTLRenderPipelineState
-    ) {
-        self.width = width
-        self.height = height
-        self.device = device
-        self.commandQueue = commandQueue
-        self.colorTexture = colorTexture
-        self.depthTexture = depthTexture
-        self.presentationPipeline = presentationPipeline
-    }
-
-    func canSubmitRender() -> Bool {
-        guard !isRenderInFlight else { return false }
-        submittedCommandBuffer = nil
-        return true
-    }
-
-    func markRenderSubmitted(commandBuffer: MTLCommandBuffer) {
-        submittedCommandBuffer = commandBuffer
-        revision &+= 1
-    }
-}
-
 /// Options for renderer-owned offscreen still rendering.
 ///
 /// The legacy `renderImage(..., supersampleFactor:)` API forwards to this contract with
@@ -2802,14 +2729,11 @@ public enum RendererEnvironmentIBLPreparationState: Sendable, Equatable {
 
 /// The host-facing rendering interface the engine drives each frame, plus the editor-facing
 /// settings a host can toggle. Most settings have default (no-op) implementations in the extension
-/// below, so a backend (or a test stub) only needs to provide the core: ``device``, ``stats``,
-/// ``attachTo(view:)``, ``updateDrawableSize(to:)``, ``clearResourceCache()``, the
-/// `setEnvironmentTexture` pair, and the two `render` entry points. ``MetalRenderer`` is the
-/// production implementation.
+/// below, so a backend (or a test stub) only needs to provide the core lifecycle and frame entry
+/// points. Native surface attachment and native-resource conveniences belong to backend-specific
+/// protocols rather than this portable facade.
 @MainActor
 public protocol Renderer: AnyObject {
-    /// The Metal device backing this renderer.
-    var device: MTLDevice { get }
     /// Whether realtime raster rendering should draw meshes in wireframe.
     var isWireframeModeEnabled: Bool { get set }
     /// Current high-level renderer mode.
@@ -2884,10 +2808,8 @@ public protocol Renderer: AnyObject {
     var handles: HandleSet? { get set }
     /// Optional object outline settings.
     var objectOutlines: RendererObjectOutlineSettings? { get set }
-    /// Active HDR environment texture.
-    var environmentTexture: MTLTexture? { get set }
-    /// Cache directory for prepared environment IBL resources.
-    var environmentCacheDirectory: URL? { get set }
+    /// Active file-backed environment reference, if one was supplied through the portable API.
+    var environmentReference: RendererEnvironmentReference? { get }
     /// Preparation state for environment IBL resources.
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState { get }
     /// Environment lighting intensity multiplier.
@@ -2941,8 +2863,6 @@ public protocol Renderer: AnyObject {
     /// (static-shadow caching). A default (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
 
-    /// Binds the renderer to a Metal view and creates view-dependent resources.
-    func attachTo(view: MTKView) throws
     /// Updates render targets for a new drawable size (in pixels).
     func updateDrawableSize(to size: CGSize)
     /// Drops cached GPU resources (mesh buffers, textures); call when switching scenes.
@@ -2952,10 +2872,8 @@ public protocol Renderer: AnyObject {
     /// this the renderer must not be used again. A default drops the resource caches; view-backed
     /// renderers override to also detach the view. Idempotent.
     func teardown()
-    /// Sets the HDR environment texture directly, recording its source URL for IBL caching.
-    func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?)
-    /// Loads and sets the HDR environment texture from `url`, caching prepared IBL maps under `cacheDirectory`.
-    func setEnvironmentTexture(from url: URL, cacheDirectory: URL?) throws
+    /// Loads or clears a file-backed environment through the active backend's asset boundary.
+    func setEnvironment(_ reference: RendererEnvironmentReference?) throws
     /// Renders `scene` through its active camera into the attached view.
     func render(scene: Scene)
     /// Renders `scene`, overriding the camera with `cameraOverride` (e.g. the editor viewport camera).
@@ -2969,18 +2887,6 @@ public protocol Renderer: AnyObject {
     /// immediately and call `completion` later on the main actor once their worker has submitted the
     /// frame and published `stats`.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void)
-
-    /// Allocates a persistent GPU color/depth target for an interactive secondary camera view.
-    /// Returns `nil` when the backend does not support render-to-texture views.
-    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface?
-
-    /// Submits a raster render of `scene` through `camera` into `surface` without CPU readback.
-    /// Returns after command-buffer submission, not GPU completion. The surface and its presenter use
-    /// the renderer's command queue, so a following presentation observes the completed write.
-    /// The Metal backend currently uses copy-safe scalar mesh submission for this asynchronous path;
-    /// automatic mesh instancing remains enabled for live frames and synchronous raster stills.
-    @discardableResult
-    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
     /// supersampled by `supersampleFactor` and box-downsampled, with no editor
@@ -3142,13 +3048,6 @@ public extension Renderer {
         render(scene: scene, cameraOverride: cameraOverride)
         completion(.presented)
     }
-
-    /// Default renderers do not expose interactive render-to-texture views.
-    func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? { nil }
-
-    /// Default renderers do not expose interactive render-to-texture views.
-    @discardableResult
-    func renderView(scene: Scene, camera: Node, to surface: RenderViewSurface) -> Bool { false }
 
     /// Default offscreen image rendering is unsupported.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage? {
@@ -3400,21 +3299,12 @@ public extension Renderer {
         set {}
     }
 
-    /// Default environment texture storage for simple/stub renderers.
-    var environmentTexture: MTLTexture? {
-        get { nil }
-        set {}
-    }
-
-    /// Default environment cache directory storage for simple/stub renderers.
-    var environmentCacheDirectory: URL? {
-        get { nil }
-        set {}
-    }
+    /// Default environment reference for simple/stub renderers.
+    var environmentReference: RendererEnvironmentReference? { nil }
 
     /// Default environment IBL preparation state for simple/stub renderers.
     var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState {
-        environmentTexture == nil ? .none : .ready
+        environmentReference == nil ? .none : .ready
     }
 
     /// Default environment lighting intensity for simple/stub renderers.
@@ -3448,19 +3338,8 @@ public extension Renderer {
     /// Default resource cache clear is a no-op.
     func clearResourceCache() {}
 
-    /// Default environment texture setter stores nothing for simple/stub renderers.
-    func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
-        environmentTexture = texture
-    }
-
-    /// Default file-backed environment texture loader.
-    func setEnvironmentTexture(from url: URL, cacheDirectory: URL? = nil) throws {
-        if let cacheDirectory {
-            environmentCacheDirectory = cacheDirectory
-        }
-        let texture = try TextureLoader(device: device).loadEquirectangularEnvironment(from: url)
-        setEnvironmentTexture(texture, sourceURL: url)
-    }
+    /// Default environment reference setter is a no-op for simple/stub renderers.
+    func setEnvironment(_ reference: RendererEnvironmentReference?) throws {}
 
     /// Default camera-override render path falls back to the scene's active camera.
     func render(scene: Scene, cameraOverride: Node?) {
