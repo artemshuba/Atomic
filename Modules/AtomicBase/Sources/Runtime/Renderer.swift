@@ -28,31 +28,45 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
 }
 
 /// Tone-mapping operator applied when converting the linear HDR result to display output.
-public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable {
+public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// No tone mapping (clamp).
     case none = 0
     /// Reinhard operator.
     case reinhard = 1
     /// Approximate ACES filmic curve.
     case acesApproximation = 2
+
+    public var renderSettingTitle: String {
+        switch self {
+        case .none: "None"
+        case .reinhard: "Reinhard"
+        case .acesApproximation: "ACES Approximation"
+        }
+    }
 }
 
 /// Atmospheric distance fog for the realtime raster path. Blends shaded radiance toward ``color`` by
 /// world-space camera distance, so corridors and large rooms read with depth. Fog is evaluated in the
 /// forward shader before tone mapping, so it also applies to raster still output (`renderImage`).
 /// Values are clamped on init; the default is disabled and leaves rendering byte-identical.
+@RenderSettings(title: "Fog", namespace: "fog")
 public struct RendererFogSettings: Equatable, Sendable {
     /// Whether fog is applied. When `false`, output matches the no-fog path exactly.
+    @RenderSetting(title: "Fog")
     public var isEnabled: Bool
     /// Linear RGB in-scatter color that distant surfaces fade toward.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var color: Vector3
     /// Exponential density. The fog factor grows as `1 - exp(-(density * (distance - startDistance))²)`,
     /// so larger values thicken fog nearer the camera. Clamped to be non-negative.
+    @RenderSetting(min: 0, max: 1, step: 0.005, visibleWhen: "isEnabled")
     public var density: Float
     /// World-space distance from the camera before fog begins. Clamped to be non-negative.
+    @RenderSetting(min: 0, max: 100, step: 0.1, visibleWhen: "isEnabled")
     public var startDistance: Float
     /// Upper bound on fog opacity in `0...1`. Below 1 keeps distant geometry partly visible instead of
     /// fully dissolving into ``color``.
+    @RenderSetting(min: 0, max: 1, step: 0.01, visibleWhen: "isEnabled")
     public var maxOpacity: Float
 
     /// Creates sanitized distance-fog settings.
@@ -101,27 +115,38 @@ extension RendererFogSettings {
 /// The default is disabled and preserves current output. The first implementation is a lightweight
 /// single-scattering raymarch; the public contract is intentionally renderer-level so a later froxel
 /// or path-traced implementation can replace the internals without changing host code.
+@RenderSettings(title: "Volumetric", namespace: "volumetric")
 public struct RendererVolumetricSettings: Equatable, Sendable {
     /// Whether the participating medium is evaluated.
+    @RenderSetting(title: "Volumetric")
     public var isEnabled: Bool
     /// Scattering coefficient/density. Higher values thicken shafts and haze. Clamped non-negative.
+    @RenderSetting(min: 0, max: 1, step: 0.005, visibleWhen: "isEnabled")
     public var scattering: Float
     /// Absorption coefficient. Together with scattering this forms extinction. Clamped non-negative.
+    @RenderSetting(min: 0, max: 1, step: 0.005, visibleWhen: "isEnabled")
     public var absorption: Float
     /// Henyey-Greenstein phase asymmetry in `[-0.95, 0.95]`; positive values favor forward scatter.
+    @RenderSetting(min: -0.95, max: 0.95, step: 0.01, visibleWhen: "isEnabled")
     public var anisotropy: Float
     /// Constant ambient in-scatter color used for sky/fill contribution when the medium is lit.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var ambientColor: Vector3
     /// Multiplier for ``ambientColor``.
+    @RenderSetting(min: 0, max: 8, step: 0.05, visibleWhen: "isEnabled")
     public var ambientIntensity: Float
     /// Maximum world-space distance through the medium. Clamped to a small positive value.
+    @RenderSetting(min: 0.001, max: 500, step: 0.1, visibleWhen: "isEnabled")
     public var maxDistance: Float
     /// Raymarch sample count. Higher values reduce banding at increased cost. Clamped to `1...32`.
+    @RenderSetting(min: 1, max: 32, step: 1, visibleWhen: "isEnabled")
     public var sampleCount: Int
     /// Optional exponential height falloff. `0` disables height shaping; positive values make density
     /// decrease above ``height``.
+    @RenderSetting(min: 0, max: 4, step: 0.01, visibleWhen: "isEnabled")
     public var heightFalloff: Float
     /// Reference world-space height for ``heightFalloff``.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var height: Float
     /// Resolution of the deferred volumetric pass relative to the native target, clamped to
     /// `0.25...1`. The live raster path evaluates the volumetric integral in its own
@@ -134,16 +159,19 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     ///
     /// Default `0.5` — a deliberate default migration from the original inline implementation; see
     /// the release changelog. `1` keeps the deferred pass at full resolution.
+    @RenderSetting(min: 0.25, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var resolutionScale: Float
     /// Per-pixel jitter of the raymarch start in `0...1`, using interleaved gradient noise. `1`
     /// (default) offsets each pixel's march start by up to one step length, replacing the visible
     /// layer banding of the fixed step grid with unstructured noise; `0` restores centered,
     /// unjittered steps (the original behavior). Applies to both the deferred pass and the inline
     /// fallback/still paths.
+    @RenderSetting(min: 0, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var jitterStrength: Float
     /// Filter used to composite the reduced-resolution volumetric result back to full resolution.
     /// Default ``RendererUpsampleFilter/depthAware``, which keeps opaque edges crisp; use
     /// ``RendererUpsampleFilter/bilinear`` to trade edge fidelity for a slightly cheaper composite.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var upsampleFilter: RendererUpsampleFilter
 
     /// Creates sanitized volumetric media settings.
@@ -227,7 +255,7 @@ extension RendererVolumetricSettings {
 /// existing scenes keep their look; hosts can disable or tune it without changing material emission.
 /// Offscreen stills apply bloom only when ``RenderImageOptions/includesPostProcessing`` is enabled.
 /// Bloom blur algorithm.
-public enum BloomQuality: Int, Sendable, Equatable {
+public enum BloomQuality: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// Single-pass fixed-offset kernel (default; the historical behavior). Cheap, but a large ``radius``
     /// undersamples and shows concentric rings around bright points.
     case fixedKernel
@@ -237,7 +265,7 @@ public enum BloomQuality: Int, Sendable, Equatable {
 }
 
 /// Upsample filter used to composite a reduced-resolution side target back to full resolution.
-public enum RendererUpsampleFilter: Sendable, Equatable {
+public enum RendererUpsampleFilter: CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// Plain bilinear magnification. Cheapest; can soften edges against opaque geometry.
     case bilinear
     /// Bilateral upsample weighted by full-resolution depth, so edges against opaque geometry stay crisp.
@@ -300,21 +328,28 @@ public struct RendererReducedResolutionSettings: Equatable, Sendable {
     var effectiveShaderMaterialUpsampleFilter: RendererUpsampleFilter { .bilinear }
 }
 
+@RenderSettings(title: "Bloom", namespace: "bloom")
 public struct RendererBloomSettings: Equatable, Sendable {
     /// Whether bloom is applied in the raster post pass.
+    @RenderSetting(title: "Bloom")
     public var isEnabled: Bool
     /// Luminance threshold where bloom starts. Clamped to `0...16`.
+    @RenderSetting(min: 0, max: 16, step: 0.05, visibleWhen: "isEnabled")
     public var threshold: Float
     /// Bloom multiplier. `1` preserves Atomic's historical conservative bloom strength. Clamped to
     /// `0...8`.
+    @RenderSetting(min: 0, max: 8, step: 0.05, visibleWhen: "isEnabled")
     public var intensity: Float
     /// Blur spread. For ``BloomQuality/fixedKernel`` this scales the fixed sample kernel; for
     /// ``BloomQuality/mipChain`` it scales the upsample filter width (smooth wide glow). Clamped to
     /// `0.25...8`.
+    @RenderSetting(min: 0.25, max: 8, step: 0.05, visibleWhen: "isEnabled")
     public var radius: Float
     /// Smooth transition width above ``threshold``. Clamped to `0.001...8`.
+    @RenderSetting(min: 0.001, max: 8, step: 0.01, visibleWhen: "isEnabled")
     public var softKnee: Float
     /// Blur algorithm. Defaults to ``BloomQuality/fixedKernel`` (byte-for-byte the historical bloom).
+    @RenderSetting(visibleWhen: "isEnabled")
     public var quality: BloomQuality
 
     /// Creates sanitized bloom settings.
@@ -355,28 +390,37 @@ public struct RendererBloomSettings: Equatable, Sendable {
 /// saturation → lift, then clamp to `0...1`. Offscreen stills apply grading only when
 /// ``RenderImageOptions/includesPostProcessing`` is enabled. Values are clamped on init; the default
 /// is identity and disabled.
+@RenderSettings(title: "Color Grading", namespace: "colorGrading")
 public struct RendererColorGradeSettings: Equatable, Sendable {
     /// Whether grading is applied. When `false`, the post pass leaves the composited image unchanged.
+    @RenderSetting(title: "Grade")
     public var isEnabled: Bool
     /// Per-channel multiplicative tint (white balance). `(1, 1, 1)` is neutral.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var tint: Vector3
     /// Saturation: `0` is grayscale, `1` is unchanged, `>1` boosts. Clamped to `0...4`.
+    @RenderSetting(min: 0, max: 4, step: 0.05, visibleWhen: "isEnabled")
     public var saturation: Float
     /// Contrast about mid-gray (0.5): `1` is unchanged. Clamped to `0...4`.
+    @RenderSetting(min: 0, max: 4, step: 0.05, visibleWhen: "isEnabled")
     public var contrast: Float
     /// Lift added to all channels after grading, raising the black floor. Clamped to `-1...1`.
+    @RenderSetting(min: -1, max: 1, step: 0.01, visibleWhen: "isEnabled")
     public var lift: Float
     /// Vignette strength. `0` (the default) is off — the final composite is
     /// byte-identical to a build without vignette, so the raster path is unchanged. `1` fully darkens
     /// the corners to black. Clamped to `0...1`. Applied last in the shared post composite (after the
     /// bloom composite, tone mapping, and grading), so it works on both the raster and path-tracer
     /// still paths regardless of whether ``isEnabled`` grading is on.
+    @RenderSetting(title: "Vignette", min: 0, max: 1, step: 0.01)
     public var vignetteIntensity: Float
     /// Corner-normalized radius where the vignette darkening completes: `1` reaches the image corners,
     /// smaller values pull the darkening toward the center. Clamped to `0.1...1.5`.
+    @RenderSetting(title: "Vignette Radius", min: 0.1, max: 1.5, step: 0.01)
     public var vignetteRadius: Float
     /// Smoothstep falloff width inward from ``vignetteRadius`` (larger = softer, wider gradient).
     /// Clamped to `0.01...1.5`.
+    @RenderSetting(title: "Vignette Softness", min: 0.01, max: 1.5, step: 0.01)
     public var vignetteSoftness: Float
 
     /// Creates sanitized colour-grading settings.
@@ -416,7 +460,7 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
 }
 
 /// How ``RendererAmbientOcclusionSettings`` interprets the sampling radius.
-public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
+public enum RendererAmbientOcclusionRadiusMode: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// ``RendererAmbientOcclusionSettings/radius`` is a fixed distance in output pixels
     /// (historical behavior, byte-for-byte unchanged). Occlusion reach shrinks in world space as
     /// output resolution grows or geometry recedes from the camera.
@@ -431,7 +475,7 @@ public enum RendererAmbientOcclusionRadiusMode: Int, Sendable, Equatable {
 }
 
 /// The estimator the screen-space ambient occlusion evaluates.
-public enum RendererAmbientOcclusionTechnique: Int, CaseIterable, Sendable, Equatable {
+public enum RendererAmbientOcclusionTechnique: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// The historical paired-sample concavity estimator (pixel- or world-radius mode) —
     /// byte-for-byte the pre-item-25 output. Default this release; GTAO promotion is a later,
     /// separate decision.
@@ -445,10 +489,17 @@ public enum RendererAmbientOcclusionTechnique: Int, CaseIterable, Sendable, Equa
     /// (``RendererAntiAliasingMode/temporal``) the per-pixel sampling noise accumulates over the
     /// TAA history for free; standalone it dithers like the SSAO slot does today.
     case gtao = 1
+
+    public var renderSettingTitle: String {
+        switch self {
+        case .ssao: "SSAO"
+        case .gtao: "GTAO"
+        }
+    }
 }
 
 /// Quality tier for ``RendererAmbientOcclusionTechnique/gtao`` (slice/step budget per pixel).
-public enum RendererAmbientOcclusionQuality: Int, Sendable, Equatable {
+public enum RendererAmbientOcclusionQuality: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// 2 horizon slices × 4 steps per side (16 depth taps) — the reduced-resolution default.
     case balanced = 0
     /// 3 horizon slices × 6 steps per side (36 depth taps) — for stills or full-resolution AO.
@@ -465,29 +516,36 @@ public enum RendererAmbientOcclusionQuality: Int, Sendable, Equatable {
 /// before editor/host overlays. Offscreen stills apply AO only when
 /// ``RenderImageOptions/includesPostProcessing`` is enabled. It is intentionally conservative: the
 /// default is disabled and leaves existing scenes unchanged.
+@RenderSettings(title: "Ambient Occlusion", namespace: "ambientOcclusion")
 public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// Whether screen-space AO is applied in the live raster post pass.
+    @RenderSetting(title: "AO")
     public var isEnabled: Bool
     /// Multiplier for the darkening amount. Clamped to `0...2`.
+    @RenderSetting(title: "AO Intensity", min: 0, max: 2, step: 0.05, visibleWhen: "isEnabled")
     public var intensity: Float
     /// Sampling radius in output pixels, used when ``radiusMode`` is
     /// ``RendererAmbientOcclusionRadiusMode/pixels``. Clamped to `1...24`.
+    @RenderSetting(title: "Pixel Radius", min: 1, max: 24, step: 0.5, visibleWhen: "isEnabled")
     public var radius: Float
     /// Minimum depth delta before a neighboring pixel can occlude the current pixel. Clamped to be
     /// non-negative; larger values reduce halos and false contact shadows. In
     /// ``RendererAmbientOcclusionRadiusMode/pixels`` mode this compares nonlinear device depth
     /// (typical values ~0.002); in ``RendererAmbientOcclusionRadiusMode/world`` mode it is a
     /// view-space distance in metres (typical values 0.005–0.05).
+    @RenderSetting(min: 0, max: 0.1, step: 0.001, visibleWhen: "isEnabled")
     public var bias: Float
     /// How the sampling radius is interpreted. Defaults to
     /// ``RendererAmbientOcclusionRadiusMode/pixels``, which preserves the historical output
     /// exactly; ``RendererAmbientOcclusionRadiusMode/world`` reads ``worldRadius`` instead of
     /// ``radius``.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var radiusMode: RendererAmbientOcclusionRadiusMode
     /// Sampling radius in world units (metres), used when ``radiusMode`` is
     /// ``RendererAmbientOcclusionRadiusMode/world``. Clamped to `0.01...10`. The per-fragment
     /// projected radius is bounded to a sane pixel range (1...64 px) so cost and cache behavior
     /// stay bounded when geometry is very close to the camera.
+    @RenderSetting(min: 0.01, max: 10, step: 0.05, visibleWhen: "isEnabled")
     public var worldRadius: Float
     /// Resolution of the ambient-occlusion estimate relative to the native target, clamped to
     /// `0.25...1`. When below `1`, the live raster path evaluates SSAO in its own reduced-resolution
@@ -502,12 +560,14 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// shader-readable resolved depth, rendering falls back to the inline full-resolution estimate
     /// regardless of this value. Offscreen stills (`renderImage`) always evaluate AO inline at full
     /// resolution (quality path).
+    @RenderSetting(min: 0.25, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var resolutionScale: Float
     /// Filter used to reconstruct the full-resolution AO factor from the reduced-resolution pass.
     /// Default ``RendererUpsampleFilter/depthAware``, which weights the reduced taps by resolved
     /// depth so contact darkening stays crisp against silhouette edges; use
     /// ``RendererUpsampleFilter/bilinear`` for a slightly cheaper, softer upsample. Only consulted
     /// when ``resolutionScale`` is below `1`.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var upsampleFilter: RendererUpsampleFilter
     /// Depth-aware spatial denoise applied to the AO factor before the composite, clamped to
     /// `0...1`. `0` (default) skips the filter entirely — the estimator's raw interleaved-gradient
@@ -517,13 +577,16 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// The estimators are dithered by design (games always pair them with exactly this filter);
     /// without it, high `intensity` values expose raw noise TAA alone cannot settle, because the
     /// neighborhood clamp keeps rejecting a high-variance history.
+    @RenderSetting(title: "Denoise", min: 0, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var denoiseStrength: Float
     /// The occlusion estimator. Default ``RendererAmbientOcclusionTechnique/ssao`` preserves the
     /// historical output byte-for-byte; ``RendererAmbientOcclusionTechnique/gtao`` upgrades the
     /// kernel to horizon-slice sampling with cosine-weighted visibility and reuses the
     /// same intensity/world-radius/reduced-resolution/upsample plumbing.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var technique: RendererAmbientOcclusionTechnique
     /// GTAO slice/step budget (``technique`` == `.gtao` only). Default `.balanced`.
+    @RenderSetting(visibleWhen: "isEnabled")
     public var quality: RendererAmbientOcclusionQuality
 
     /// Creates sanitized ambient-occlusion settings.
@@ -586,21 +649,29 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
 /// the depth buffer. It uses a G-buffer prepass (world normal + roughness + metallic) and the captured
 /// scene color, so it adds cost only while ``isEnabled``. Reflections are screen-space, so geometry
 /// outside the frame or behind other geometry cannot be reflected — the renderer fades those misses.
+@RenderSettings(title: "Screen-Space Reflections", namespace: "screenSpaceReflection")
 public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// Whether SSR is applied in the live raster post pass.
+    @RenderSetting(title: "SSR")
     public var isEnabled: Bool
     /// Overall reflection strength. Clamped to `0...1`.
+    @RenderSetting(title: "SSR Intensity", min: 0, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var intensity: Float
     /// Maximum reflection ray distance in world units. Clamped to be positive.
+    @RenderSetting(title: "SSR Distance", min: 0.01, max: 100, step: 0.1, visibleWhen: "isEnabled")
     public var maxRayDistance: Float
     /// Depth-comparison tolerance (world units) for accepting a ray hit. Clamped to be positive.
+    @RenderSetting(min: 0.0001, max: 5, step: 0.01, visibleWhen: "isEnabled")
     public var thickness: Float
     /// Surfaces rougher than this get no reflection (SSR cannot represent very blurry reflections
     /// cheaply). Clamped to `0...1`.
+    @RenderSetting(title: "SSR Max Roughness", min: 0, max: 1, step: 0.05, visibleWhen: "isEnabled")
     public var maxRoughness: Float
     /// Fraction of the screen edge over which reflections fade out, to hide ray exits. Clamped `0...0.5`.
+    @RenderSetting(min: 0, max: 0.5, step: 0.01, visibleWhen: "isEnabled")
     public var edgeFade: Float
     /// Number of ray-march steps. Clamped to `8...256`.
+    @RenderSetting(min: 8, max: 256, step: 1, visibleWhen: "isEnabled")
     public var stepCount: Int
     /// Roughness cone-blur strength (stage 1a). While `> 0`, the ray-march samples a
     /// roughness-scaled mip of the prefiltered scene-color copy — rough surfaces get blurred
@@ -608,6 +679,7 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// full strength until near ``maxRoughness``. `0` restores the legacy sharp march + linear
     /// fade exactly (no mip generation is encoded). Scales the cone's tangent, so values above 1
     /// exaggerate the blur. Clamped `0...4`, default `1`.
+    @RenderSetting(title: "SSR Cone Blur", min: 0, max: 4, step: 0.05, visibleWhen: "isEnabled")
     public var coneBlurStrength: Float
     /// Whether the live TAA path stabilizes reflections temporally (stage 1b): the
     /// march writes a dedicated reflection target that accumulates over a velocity-reprojected
@@ -615,6 +687,7 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// TAA invalidation triggers) before compositing into the scene color. Engages only while
     /// temporal AA is active; otherwise (and for offscreen stills) the direct additive composite
     /// runs unchanged. Default `true`.
+    @RenderSetting(title: "SSR Temporal", visibleWhen: "isEnabled")
     public var isTemporalStabilizationEnabled: Bool
     /// Whether reflection rays that the screen-space march cannot resolve — geometry offscreen,
     /// behind the camera, or occluded on screen — fall back to a hardware ray trace through the
@@ -626,6 +699,11 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// blurred reflection. Requires hardware ray tracing (`MTLDevice.supportsRaytracing`);
     /// unsupported devices and disabled frames keep the march-only behavior byte-identically.
     /// Default `false`.
+    @RenderSetting(
+        title: "SSR RT Fallback",
+        visibleWhen: "isEnabled",
+        help: "Requires hardware ray tracing."
+    )
     public var isRayTracedFallbackEnabled: Bool
 
     /// Creates sanitized screen-space reflection settings.
@@ -742,7 +820,7 @@ public struct RendererAntiAliasingSettings: Equatable, Sendable {
 }
 
 /// Quality tier for ``RendererScreenSpaceGISettings`` (ray/step budget per half-resolution pixel).
-public enum RendererScreenSpaceGIQuality: Int, Sendable, Equatable {
+public enum RendererScreenSpaceGIQuality: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
     /// 4 hemisphere rays × 12 march steps — the realtime default.
     case balanced = 0
     /// 8 hemisphere rays × 16 march steps — for slower cameras or higher-end devices.
@@ -769,16 +847,21 @@ public enum RendererScreenSpaceGIQuality: Int, Sendable, Equatable {
 ///   occluders and hidden emitters contribute nothing, and the injected bounce lags one frame
 ///   (standard for forward SSGI; the temporal accumulation absorbs it). The offscreen still path
 ///   (`renderImage`) ignores it. Default **off** — output is byte-identical until enabled.
+@RenderSettings(title: "Screen-Space GI", namespace: "screenSpaceGI")
 public struct RendererScreenSpaceGISettings: Equatable, Sendable {
     /// Whether screen-space diffuse GI is gathered and injected. Default `false`.
+    @RenderSetting(title: "SSGI", help: "Requires Temporal AA in the viewport.")
     public var isEnabled: Bool
     /// Multiplier on the injected bounce irradiance. Clamped to `0...8`. Default `1` (energy from
     /// the lit scene color, unscaled).
+    @RenderSetting(title: "SSGI Intensity", min: 0, max: 8, step: 0.05, visibleWhen: "isEnabled")
     public var intensity: Float
     /// Gather radius in world metres — how far a bounce ray may travel. Clamped to `0.1...100`.
     /// Default `3` (room-scale bounce).
+    @RenderSetting(title: "SSGI Radius", min: 0.1, max: 100, step: 0.1, visibleWhen: "isEnabled")
     public var radius: Float
     /// Ray/step budget per half-resolution pixel. Default ``RendererScreenSpaceGIQuality/balanced``.
+    @RenderSetting(title: "SSGI Quality", visibleWhen: "isEnabled")
     public var quality: RendererScreenSpaceGIQuality
 
     /// Creates sanitized screen-space GI settings.
@@ -803,6 +886,7 @@ public struct RendererScreenSpaceGISettings: Equatable, Sendable {
 /// Global-illumination techniques for the realtime raster viewport.
 /// Groups the GI approximations that sit on the temporal
 /// foundation (TAA/velocity/HDR ordering); today that is screen-space diffuse GI.
+@RenderSettings(title: "Global Illumination", namespace: "globalIllumination")
 public struct RendererGlobalIlluminationSettings: Equatable, Sendable {
     /// Screen-space diffuse GI. Default off.
     public var screenSpaceGI: RendererScreenSpaceGISettings
@@ -1447,32 +1531,42 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
 
 /// Shadow-mapping configuration shared by the directional (cascaded), spot, and point shadow
 /// passes. All values are clamped to safe ranges on init.
+@RenderSettings(title: "Shadows", namespace: "shadow")
 public struct RendererShadowSettings: Equatable, Sendable {
     /// Whether shadow mapping is enabled.
+    @RenderSetting(title: "Shadows")
     public var isEnabled: Bool
     /// Directional cascade shadow-map resolution (per cascade slice).
+    @RenderSetting(title: "Map Size", min: 128, max: 8192, step: 128, visibleWhen: "isEnabled")
     public var mapSize: Int
     /// Constant depth bias used for shadow-map comparisons.
+    @RenderSetting(min: 0, max: 0.05, step: 0.0001, visibleWhen: "isEnabled")
     public var bias: Float
     /// Slope-scaled depth bias used for shadow-map rendering.
+    @RenderSetting(min: 0, max: 0.05, step: 0.0001, visibleWhen: "isEnabled")
     public var slopeBias: Float
     /// Shadow darkness multiplier in `0...1`.
+    @RenderSetting(min: 0, max: 1, step: 0.01, visibleWhen: "isEnabled")
     public var strength: Float
     /// PCF kernel radius in shadow-map texels — the softness of the penumbra. 0 is a hard
     /// edge; larger values spread the soft falloff. Sampled as a fixed-tap Poisson disk, so
     /// cost is constant regardless of radius.
+    @RenderSetting(min: 0, max: 16, step: 0.1, visibleWhen: "isEnabled")
     public var softness: Float
     /// Number of cascaded shadow maps for the directional light (1...`maxCascades`). More
     /// cascades pack texel density near the camera, keeping shadows crisp when zoomed in; each
     /// adds one depth-only pass and one slice of the shadow map array.
+    @RenderSetting(min: 1, max: 4, step: 1, visibleWhen: "isEnabled")
     public var cascadeCount: Int
     /// Offsets the shadow lookup along the surface normal by this many shadow-map texels (resolution-
     /// aware: scaled by each cascade's world texel size) to remove acne. Kept modest: because the
     /// offset moves the sample sideways along the surface, too large a value leaks light at concave
     /// corners (the thin-wall-joint artifact), so it is tuned just high enough to clear acne.
+    @RenderSetting(min: 0, max: 8, step: 0.01, visibleWhen: "isEnabled")
     public var normalBias: Float
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
+    @RenderSetting(title: "Spot Map Size", min: 128, max: 4096, step: 128, visibleWhen: "isEnabled")
     public var spotShadowMapSize: Int
     /// Budget of simultaneous shadow-casting point lights; each granted caster owns one slice of
     /// the shared shadow cube array. Clamped to `1...16` on init.
@@ -1490,12 +1584,14 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// - Important: GPU memory scales linearly with the budget. One cube slice at the fixed 1024²
     ///   face resolution is 6 × 1024² × 4 bytes ≈ 24 MB, so a budget of 16 reserves ≈ 384 MB once
     ///   the first shadow-casting point light appears (the array stays unallocated until then).
+    @RenderSettingIgnored
     public var maxPointShadowLights: Int
     /// Budget of simultaneous shadow-casting spot lights (one perspective shadow map each).
     /// Clamped to `1...4` on init: the forward shader's `FrameUniforms.spotShadowViewProj[4]` —
     /// part of the public append-only surface-shader ABI — caps the spot budget at 4, so raising it
     /// is an ABI change, not a configuration change. Init-time and oversubscription semantics match
     /// ``maxPointShadowLights-swift.property``.
+    @RenderSettingIgnored
     public var maxSpotShadowLights: Int
 
     /// Renderer/device master enable for ray-traced shadows. When `true`
@@ -1504,14 +1600,17 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// When `false`, the device lacks ray tracing, or no `.rayTraced` light is present, every light falls
     /// back to its shadow map (silent, documented fallback) and no acceleration structure is built.
     /// Default `true`; the per-light flag is the actual switch, so this default changes no existing scene.
+    @RenderSetting(title: "Allow RT Shadows", visibleWhen: "isEnabled")
     public var allowsRayTracedShadows: Bool
     /// Occlusion rays traced per pixel per ray-traced light (`1...8`, default 2). Soft-shadow penumbra
     /// width comes from the light's angular radius / source radius; more samples reduce penumbra noise at
     /// linear cost. Denoised by ``rayTracedShadowDenoise`` when enabled.
+    @RenderSetting(title: "RT Samples", min: 1, max: 8, step: 1, visibleWhen: "isEnabled")
     public var rayTracedShadowSamplesPerLight: Int
     /// Whether the ray-traced shadow mask is spatially denoised (a cheap edge-aware blur) before forward
     /// shading samples it. Default `true`. Temporal accumulation is the documented upgrade path once a
     /// history/TAA path exists; this slice is spatial-only.
+    @RenderSetting(title: "RT Denoise", visibleWhen: "isEnabled")
     public var rayTracedShadowDenoise: Bool
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
@@ -1823,13 +1922,13 @@ public struct RendererForegroundLayerSettings: Equatable, Sendable {
     }
 }
 
-/// Immutable-at-construction renderer setup: clear color, output pixel format, initial render mode,
+/// Immutable-at-construction renderer setup: clear color, output format, initial render mode,
 /// preview/quality/shadow defaults, exposure, and tone mapping. Pass one to `MetalRenderer(configuration:)`.
 public struct RenderConfiguration {
     /// Background clear color, stored linear (decoded from `clearColorEncoding` on init).
-    public var clearColor: MTLClearColor
-    /// Drawable colour pixel format.
-    public var colorPixelFormat: MTLPixelFormat
+    public var clearColor: LinearRGBA
+    /// Semantic drawable colour format resolved by the active backend.
+    public var colorFormat: RendererColorFormat
     /// Initial renderer mode.
     public var renderMode: RendererMode
     /// Initial backend preference for path-tracer output.
@@ -1887,9 +1986,9 @@ public struct RenderConfiguration {
 
     /// Creates renderer configuration, decoding clear colour and applying preset overrides.
     public init(
-        clearColor: MTLClearColor = MTLClearColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
+        clearColor: LinearRGBA = LinearRGBA(red: 0.07, green: 0.07, blue: 0.09, alpha: 1),
         clearColorEncoding: ColorEncoding = .sRGB,
-        colorPixelFormat: MTLPixelFormat = .bgra8Unorm_srgb,
+        colorFormat: RendererColorFormat = .sdr,
         renderMode: RendererMode = .realtime,
         pathTracerBackend: RayTracingBackend = .automatic,
         pathTracerMaximumDimension: Int = 720,
@@ -1914,7 +2013,7 @@ public struct RenderConfiguration {
         antiAliasing: RendererAntiAliasingSettings? = nil
     ) {
         self.clearColor = clearColorEncoding.decodeToLinear(clearColor)
-        self.colorPixelFormat = colorPixelFormat
+        self.colorFormat = colorFormat
         self.renderMode = renderMode
         self.pathTracerBackend = pathTracerBackend
         self.pathTracerMaximumDimension = max(32, pathTracerMaximumDimension)
@@ -1963,12 +2062,12 @@ public struct RenderConfiguration {
 }
 
 public extension ColorEncoding {
-    /// Decodes an ``MTLClearColor`` from this encoding into linear colour space.
-    func decodeToLinear(_ color: MTLClearColor) -> MTLClearColor {
-        MTLClearColor(
-            red: Double(decodeToLinear(Float(color.red))),
-            green: Double(decodeToLinear(Float(color.green))),
-            blue: Double(decodeToLinear(Float(color.blue))),
+    /// Decodes a backend-neutral RGBA value from this encoding into linear colour space.
+    func decodeToLinear(_ color: LinearRGBA) -> LinearRGBA {
+        LinearRGBA(
+            red: decodeToLinear(color.red),
+            green: decodeToLinear(color.green),
+            blue: decodeToLinear(color.blue),
             alpha: color.alpha
         )
     }

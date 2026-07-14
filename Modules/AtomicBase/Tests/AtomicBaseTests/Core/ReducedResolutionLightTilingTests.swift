@@ -283,7 +283,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
         )
 
         let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: RenderConfiguration().colorPixelFormat,
+            pixelFormat: RenderConfiguration().metalColorPixelFormat,
             width: Int(reducedViewport.width),
             height: Int(reducedViewport.height),
             mipmapped: false
@@ -431,7 +431,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
         let reducedFormat: MTLPixelFormat = .rgba16Float
         try pass.configureCore(
             library: makeAtomicBaseLibrary(device: device),
-            configuration: RenderConfiguration(colorPixelFormat: drawableFormat)
+            configuration: RenderConfiguration(colorFormat: .sdr)
         )
 
         let shaderID = "atomic.test.reduced.shell"

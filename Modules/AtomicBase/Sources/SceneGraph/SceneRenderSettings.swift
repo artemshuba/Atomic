@@ -5,12 +5,16 @@ import Foundation
 /// These settings are intentionally separate from transient render-output choices such as still
 /// resolution or path-tracer sample count. They describe how the scene wants to be viewed: exposure,
 /// tone mapping, and the beauty post stack used by viewport-compatible still renders.
+@RenderSettings(title: "Render Settings", namespace: "scene.render")
 public struct SceneRenderSettings: Sendable, Equatable {
     /// Whether hosts should run the shared post stack for beauty/preview stills by default.
+    @RenderSetting(title: "Post")
     public var includesPostProcessing: Bool
     /// Exposure value in EV. Clamped to a finite range so bad scene files cannot poison renderer state.
+    @RenderSetting(title: "Exposure", min: -16, max: 16, step: 0.05)
     public var exposure: Float
     /// Tone-mapping operator used by raster stills and as an explicit override for path-traced stills.
+    @RenderSetting(title: "Tone Map")
     public var toneMappingMode: RendererToneMappingMode
     /// Bloom parameters for bright emissive and HDR highlights.
     public var bloom: RendererBloomSettings
@@ -85,4 +89,3 @@ public struct SceneRenderSettings: Sendable, Equatable {
         return max(-16, min(16, value))
     }
 }
-

@@ -6,7 +6,7 @@ final class RendererStatsTests: XCTestCase {
     func testRenderConfigurationDefaultsToSRGBOutputWithLinearClearColor() {
         let configuration = RenderConfiguration()
 
-        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(configuration.colorFormat, .sdr)
         XCTAssertEqual(configuration.renderMode, .realtime)
         XCTAssertEqual(configuration.pathTracerBackend, .automatic)
         XCTAssertEqual(configuration.pathTracerSettings.upscalerMode, .native)
@@ -30,9 +30,9 @@ final class RendererStatsTests: XCTestCase {
 
     func testRenderConfigurationCanAcceptLinearClearColor() {
         let configuration = RenderConfiguration(
-            clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
+            clearColor: LinearRGBA(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
             clearColorEncoding: .linear,
-            colorPixelFormat: .bgra8Unorm,
+            colorFormat: .sdrLinear,
             renderMode: .pathTracer,
             pathTracerBackend: .compute,
             debugViewMode: .normals,
@@ -48,7 +48,7 @@ final class RendererStatsTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
+        XCTAssertEqual(configuration.colorFormat, .sdrLinear)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
         XCTAssertEqual(configuration.pathTracerBackend, .compute)
         XCTAssertEqual(configuration.debugViewMode, .normals)

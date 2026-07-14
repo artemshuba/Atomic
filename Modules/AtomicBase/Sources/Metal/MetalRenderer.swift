@@ -197,7 +197,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private static let taaSettleFrameCount = 12
     /// HDR ordering: the scene-color transient's format while the HDR pipeline is active
     /// (TAA/SSGI) — scene-referred linear HDR, precise enough for temporal accumulation. The
-    /// display-referred path keeps `configuration.colorPixelFormat` unchanged.
+    /// display-referred path keeps the native format resolved from `configuration.colorFormat` unchanged.
     nonisolated static let hdrSceneColorFormat: MTLPixelFormat = .rgba16Float
     /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
     /// check (compared before jitter so jitter itself never re-arms the window).
@@ -663,7 +663,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // historical hardcoded behavior where supported.
         self.sampleCount = Self.supportedRasterSampleCount(configuration.rasterSampleCount, device: device)
         self.rasterTargets = RasterTargetSet(
-            device: device, colorPixelFormat: configuration.colorPixelFormat, sampleCount: self.sampleCount)
+            device: device, colorPixelFormat: configuration.metalColorPixelFormat, sampleCount: self.sampleCount)
         self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
         // Per-pass GPU timing: create the timestamp-counter sampler once (nil when unsupported). The
         // opt-in flag defaults from the configuration; sampling still only happens when the sampler exists.
@@ -836,7 +836,7 @@ public final class MetalRenderer: @MainActor Renderer {
         downsamplePipeline = try MetalPipelineFactory.makeDownsamplePipelineState(
             device: device,
             library: lib,
-            colorPixelFormat: configuration.colorPixelFormat
+            colorPixelFormat: configuration.metalColorPixelFormat
         )
         reducedResolutionCompositePass = try MetalReducedResolutionCompositePass(
             device: device,
@@ -854,13 +854,13 @@ public final class MetalRenderer: @MainActor Renderer {
             device: device,
             library: lib
         )
-        try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.colorPixelFormat)
+        try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.metalColorPixelFormat)
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try environmentCoordinator.configure(library: lib)
         particlePass.configure(library: lib)
-        try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.colorPixelFormat)
+        try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.metalColorPixelFormat)
         try velocityPass.configure(library: lib)
         try temporalAAPass.configure(library: lib)
         try ssgiPass.configure(library: lib)
@@ -873,10 +873,10 @@ public final class MetalRenderer: @MainActor Renderer {
 
     private func configure(view: MTKView) {
         view.device = device
-        view.colorPixelFormat = configuration.colorPixelFormat
+        view.colorPixelFormat = configuration.metalColorPixelFormat
         view.depthStencilPixelFormat = .depth32Float
         view.sampleCount = sampleCount
-        view.clearColor = configuration.clearColor
+        view.clearColor = configuration.metalClearColor
     }
 
     /// Applies a runtime change to the realtime-raster MSAA sample count: clamps `requested` to the
@@ -1395,8 +1395,8 @@ public final class MetalRenderer: @MainActor Renderer {
             width: max(1, Int(drawableSize.width.rounded())),
             height: max(1, Int(drawableSize.height.rounded())),
             sampleCount: sampleCount,
-            colorPixelFormatRawValue: configuration.colorPixelFormat.rawValue,
-            depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
+            colorFormat: configuration.colorFormat,
+            depthStencilFormat: .depth32Float
         )
     }
 
@@ -2802,7 +2802,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let width = max(1, Int(size.width.rounded()))
         let height = max(1, Int(size.height.rounded()))
         let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: configuration.colorPixelFormat,
+            pixelFormat: configuration.metalColorPixelFormat,
             width: width,
             height: height,
             mipmapped: false
@@ -2835,7 +2835,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // Read the final frame back through a shared copy. The queue is FIFO, so the blit fences all
         // accumulation frames.
         let readbackDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: configuration.colorPixelFormat,
+            pixelFormat: configuration.metalColorPixelFormat,
             width: width,
             height: height,
             mipmapped: false
@@ -2863,7 +2863,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 mipmapLevel: 0
             )
         }
-        if configuration.colorPixelFormat == .bgra8Unorm || configuration.colorPixelFormat == .bgra8Unorm_srgb {
+        if configuration.metalColorPixelFormat == .bgra8Unorm || configuration.metalColorPixelFormat == .bgra8Unorm_srgb {
             var index = 0
             while index + 2 < pixels.count {
                 pixels.swapAt(index, index + 2)
@@ -2881,7 +2881,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         guard let surface = offscreenImageRenderer.makeRenderViewSurface(
             size: size,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             presentationPipeline: downsamplePipeline
         ) else { return nil }
         surface.releaseDynamicTextureResourceScope = { [weak resourceCache] surfaceID in
@@ -2926,7 +2926,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
 
         applySceneBackgroundEnvironment(scene.environment.background)
-        let colorFormat = configuration.colorPixelFormat
+        let colorFormat = configuration.metalColorPixelFormat
         let dynamicTextureScope: DynamicTexturePreparationScope
         if let renderViewSurface {
             dynamicTextureScope = .serialSurface(renderViewSurface.dynamicTextureResourceScopeID)
@@ -2974,8 +2974,8 @@ public final class MetalRenderer: @MainActor Renderer {
                     width: target.renderWidth,
                     height: target.renderHeight,
                     sampleCount: 1,
-                    colorPixelFormatRawValue: colorFormat.rawValue,
-                    depthStencilPixelFormatRawValue: MTLPixelFormat.depth32Float.rawValue
+                    colorFormat: configuration.colorFormat,
+                    depthStencilFormat: .depth32Float
                 ),
                 time: options.shaderTimeOverride ?? Float(time),
                 capturesRayTracedSceneSnapshot: (screenSpaceReflection.isEnabled
@@ -3506,7 +3506,7 @@ public final class MetalRenderer: @MainActor Renderer {
         return offscreenImageRenderer.renderImage(
             size: size,
             options: RenderImageOptions(supersampleFactor: 1),
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             downsamplePipeline: downsamplePipeline
         ) { [self] commandBuffer, target in
             let savedAspect = camera.aspect
@@ -3643,7 +3643,7 @@ public final class MetalRenderer: @MainActor Renderer {
     private func clearColor(for background: SceneBackground) -> MTLClearColor {
         switch background {
         case .rendererDefault:
-            return configuration.clearColor
+            return configuration.metalClearColor
         case .color(let color, let colorEncoding):
             let linearColor = colorEncoding.decodeToLinear(color)
             return MTLClearColor(

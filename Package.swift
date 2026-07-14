@@ -2,6 +2,7 @@
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
+import CompilerPluginSupport
 
 let package = Package(
     name: "Atomic",
@@ -22,9 +23,16 @@ let package = Package(
             targets: ["AtomicValidate"]
         )
     ],
+    dependencies: [
+        .package(
+            url: "https://github.com/swiftlang/swift-syntax.git",
+            exact: "604.0.0-prerelease-2026-06-05"
+        )
+    ],
     targets: [
         .target(
             name: "AtomicBase",
+            dependencies: ["AtomicMacros"],
             path: "Modules/AtomicBase/Sources",
             resources: [
                 .process("Metal/Shaders.metal"),
@@ -51,6 +59,17 @@ let package = Package(
                 .copy("Metal/Resources/ltc_matrix.f32"),
                 .copy("Metal/Resources/ltc_magnitude.f32")
             ]
+        ),
+        .macro(
+            name: "AtomicMacros",
+            dependencies: [
+                .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+                .product(name: "SwiftDiagnostics", package: "swift-syntax"),
+                .product(name: "SwiftSyntax", package: "swift-syntax"),
+                .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
+                .product(name: "SwiftSyntaxMacros", package: "swift-syntax")
+            ],
+            path: "Modules/AtomicMacros/Sources"
         ),
         .executableTarget(
             name: "AtomicValidate",

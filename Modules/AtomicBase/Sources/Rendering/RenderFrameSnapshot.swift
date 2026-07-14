@@ -666,24 +666,24 @@ public struct RenderFrameTargetSnapshot: Sendable, Equatable {
     public var height: Int
     /// MSAA sample count, clamped to at least one.
     public var sampleCount: Int
-    /// Raw ``MTLPixelFormat`` value for the colour target.
-    public var colorPixelFormatRawValue: UInt
-    /// Raw ``MTLPixelFormat`` value for the depth/stencil target, when present.
-    public var depthStencilPixelFormatRawValue: UInt?
+    /// Semantic colour format for the target.
+    public var colorFormat: RendererColorFormat
+    /// Backend-neutral depth/stencil format for the target, when present.
+    public var depthStencilFormat: RendererDepthStencilFormat?
 
     /// Creates a render target snapshot from value-only target metadata.
     public init(
         width: Int = 1,
         height: Int = 1,
         sampleCount: Int = 1,
-        colorPixelFormatRawValue: UInt = 0,
-        depthStencilPixelFormatRawValue: UInt? = nil
+        colorFormat: RendererColorFormat = .automatic,
+        depthStencilFormat: RendererDepthStencilFormat? = nil
     ) {
         self.width = max(1, width)
         self.height = max(1, height)
         self.sampleCount = max(1, sampleCount)
-        self.colorPixelFormatRawValue = colorPixelFormatRawValue
-        self.depthStencilPixelFormatRawValue = depthStencilPixelFormatRawValue
+        self.colorFormat = colorFormat
+        self.depthStencilFormat = depthStencilFormat
     }
 }
 

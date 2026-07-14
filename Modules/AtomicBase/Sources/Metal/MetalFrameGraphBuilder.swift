@@ -205,7 +205,7 @@ struct MetalFrameGraphBuilder {
         // formats must match) is the scene-referred HDR transient; the display-referred path keeps
         // the drawable format byte-identical.
         let hdrOrderingActive = inputs.hdrOrderingActive
-        let sceneColorFormat = hdrOrderingActive ? MetalRenderer.hdrSceneColorFormat : configuration.colorPixelFormat
+        let sceneColorFormat = hdrOrderingActive ? MetalRenderer.hdrSceneColorFormat : configuration.metalColorPixelFormat
         let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
             ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(sceneColorFormat, [.renderTarget, .shaderRead]))
             : nil
@@ -213,7 +213,7 @@ struct MetalFrameGraphBuilder {
         // straight to the drawable), which a final upscale pass magnifies to the full-resolution drawable.
         // Declared at the reduced graph size; `nil` at full scale (post writes the drawable directly).
         let scaledPostOutputResource: RenderGraph.ResourceHandle? = usesRasterRenderScale
-            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.colorPixelFormat, [.renderTarget, .shaderRead]))
+            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.metalColorPixelFormat, [.renderTarget, .shaderRead]))
             : nil
         let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
             ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(sceneColorFormat, [.shaderRead]))

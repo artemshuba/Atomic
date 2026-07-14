@@ -275,18 +275,18 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         defaultLibrary = library
-        colorPixelFormat = configuration.colorPixelFormat
+        colorPixelFormat = configuration.metalColorPixelFormat
         depthPixelFormat = .depth32Float
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float,
             isBlendingEnabled: true
         )
@@ -298,13 +298,13 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         // Core (headless) config is already single-sample, so the single-sample variant is the same

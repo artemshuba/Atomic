@@ -14,7 +14,7 @@ import Metal
 @MainActor
 final class RasterTargetSet {
     private let device: MTLDevice
-    /// Drawable color format (was `configuration.colorPixelFormat`); the MSAA/reduced color attachments
+    /// Drawable color format resolved from `configuration.colorFormat`; the MSAA/reduced color attachments
     /// match it so their resolve target (the drawable) is format-compatible.
     private let colorPixelFormat: MTLPixelFormat
     /// Active realtime-raster MSAA sample count. Runtime-mutable: the renderer assigns it from
