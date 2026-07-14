@@ -37,6 +37,9 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         return Harness(queue: queue, pyramidPass: pyramidPass, visibilityPass: visibilityPass, device: device)
     }
 
+    // GPU visibility read-back (debugResults/debugCounts) is a DEBUG-only source seam; these
+    // read-back-driven tests compile only in DEBUG (they run in the normal `swift test` debug path).
+    #if DEBUG
     /// Builds a pyramid from a known r32Float depth field, classifies `candidates`, and returns the
     /// per-candidate results + aggregate counts.
     private func classify(_ harness: Harness, width: Int, height: Int, depths: [Float],
@@ -118,6 +121,7 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertEqual(results[0].state, GPUVisibilityResult.stateVisible,
                        "the far opening must keep the candidate visible (over-coverage)")
     }
+    #endif
 
     // MARK: - CPU candidate fill
 
@@ -160,6 +164,7 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertNotEqual(candidates[opaqueIndex].objectIDLow | candidates[opaqueIndex].objectIDHigh, 0)
     }
 
+    #if DEBUG // uses the classify() read-back helper + debugCounts (DEBUG-only)
     func testEmptyClassificationClearsLastCounts() throws {
         let harness = try makeHarness()
         let depths = [Float](repeating: 0.2, count: 16 * 16)
@@ -182,6 +187,7 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
         XCTAssertEqual(harness.visibilityPass.lastCounts.occluded, 0)
         XCTAssertEqual(harness.visibilityPass.lastCounts.unknown, 0)
     }
+    #endif
 
     // MARK: - Previous-frame culling gate
 

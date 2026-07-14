@@ -87,6 +87,9 @@ final class MetalHiZPerfTests: XCTestCase {
 
     // MARK: - Robustness
 
+    // debugResults() is a DEBUG-only read-back seam on MetalHiZVisibilityPass; these two
+    // classification-readback tests compile only in DEBUG (the normal `swift test` path).
+    #if DEBUG
     func testFullScreenRectClampsToTopMipAndIsConservative() throws {
         let rig = try makeRig()
         let width = 1024, height = 1024
@@ -130,6 +133,7 @@ final class MetalHiZPerfTests: XCTestCase {
         let result = rig.visibility.debugResults(frameSlot: 0, count: 1)[0]
         XCTAssertEqual(result.state, GPUVisibilityResult.stateOccluded)   // behind the near wall, clamped read
     }
+    #endif
 
     // MARK: - Debug capture
 
