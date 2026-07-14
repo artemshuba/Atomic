@@ -1,3 +1,5 @@
+// atomic-feature: renderer.draw_submission
+
 import Metal
 import simd
 

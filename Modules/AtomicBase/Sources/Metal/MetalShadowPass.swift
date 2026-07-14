@@ -1,3 +1,5 @@
+// atomic-feature: lighting.shadows
+
 import Metal
 import simd
 

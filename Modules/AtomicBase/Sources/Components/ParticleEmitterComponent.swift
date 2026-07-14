@@ -1,3 +1,5 @@
+// atomic-feature: geometry.particles
+
 import Foundation
 import simd
 

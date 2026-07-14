@@ -1,3 +1,7 @@
+// atomic-feature: environment.screen_space_reflections sweep
+// atomic-feature: environment.ssr_temporal sweep
+// atomic-feature: environment.ssr_ray_tracing sweep
+
 import Foundation
 import Metal
 import simd

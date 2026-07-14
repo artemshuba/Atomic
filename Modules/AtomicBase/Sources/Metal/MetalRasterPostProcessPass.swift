@@ -1,3 +1,6 @@
+// atomic-feature: materials.transparency
+// atomic-feature: environment.post_processing sweep
+
 import MetalKit
 
 /// Raster post-processing and intermediate target manager.

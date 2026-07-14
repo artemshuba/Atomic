@@ -1,3 +1,5 @@
+// atomic-feature: renderer.scene_collection
+
 //
 //  Scene.swift
 //  AtomicBase

@@ -1,3 +1,5 @@
+// atomic-feature: renderer.culling_visibility
+
 import Foundation
 import simd
 

@@ -1,3 +1,5 @@
+// atomic-feature: renderer.render_graph
+
 import Foundation
 
 /// Backend-neutral render-graph planning.

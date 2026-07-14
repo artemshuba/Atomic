@@ -1,3 +1,5 @@
+// atomic-feature: geometry.raster_instancing
+
 import Foundation
 
 /// Whether a raster mesh is encoded with or without an index buffer.

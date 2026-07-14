@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.integrator
+
 #pragma once
 #include "PathTracerIntersect.h"
 #include "PathTracerShading.h"

@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.progressive_stills
+
 import Foundation
 import Metal
 import QuartzCore

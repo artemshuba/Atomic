@@ -1,3 +1,5 @@
+// atomic-feature: editor.gizmos_overlays
+
 /// Whether a 3D overlay primitive respects scene depth or always draws on top.
 public enum RendererOverlayDepthMode: Int, Sendable, Equatable {
     case depthTested

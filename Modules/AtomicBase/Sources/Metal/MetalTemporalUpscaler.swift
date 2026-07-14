@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.temporal_reconstruction
+
 import Metal
 
 #if canImport(MetalFX)

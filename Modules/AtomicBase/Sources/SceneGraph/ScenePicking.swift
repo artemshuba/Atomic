@@ -1,3 +1,5 @@
+// atomic-feature: editor.picking
+
 import Foundation
 import simd
 

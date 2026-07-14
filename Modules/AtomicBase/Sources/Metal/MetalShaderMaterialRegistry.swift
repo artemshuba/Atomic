@@ -1,3 +1,5 @@
+// atomic-feature: materials.shader_materials
+
 import Foundation
 import Metal
 

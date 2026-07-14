@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.realtime_preview
+
 import Metal
 
 /// Produces the live path-traced preview image: it drives ``MetalPathTracerCoordinator`` (hardware

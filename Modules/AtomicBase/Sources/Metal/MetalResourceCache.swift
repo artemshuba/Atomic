@@ -1,3 +1,5 @@
+// atomic-feature: geometry.streaming_meshes
+
 import Foundation
 import Metal
 

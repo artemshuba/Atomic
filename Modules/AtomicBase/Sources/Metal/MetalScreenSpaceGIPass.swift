@@ -1,3 +1,6 @@
+// atomic-feature: lighting.raster_gi
+// atomic-feature: environment.screen_space_gi sweep
+
 import Metal
 import simd
 

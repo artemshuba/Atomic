@@ -119,6 +119,9 @@ final class ScaleBaselineTests: XCTestCase {
         let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered, "\(kind.rawValue) did not render (status \(stats.frameStatus))")
         XCTAssertTrue(stats.didRenderFrame, "\(kind.rawValue) produced no frame")
+        XCTAssertEqual(stats.indexEntriesUpdatedCount, 0, "a warm static fixture must publish no index updates")
+        XCTAssertEqual(stats.indexRebuildCount, 0, "a warm static fixture must publish no index rebuild")
+        XCTAssertEqual(stats.indexRefitCount, 0, "a warm static fixture must publish no index refit")
         XCTAssertEqual(
             stats.rasterSampleCount,
             renderer.device.supportsTextureSampleCount(4) ? 4 : renderer.rasterSampleCount,
@@ -132,7 +135,7 @@ final class ScaleBaselineTests: XCTestCase {
         guard perfReportEnabled else { return }
 
         if isGrid10k {
-            runGrid10kInterleavedAB(
+            try runGrid10kInterleavedAB(
                 renderer: renderer,
                 scene: scene,
                 view: view,
@@ -146,14 +149,20 @@ final class ScaleBaselineTests: XCTestCase {
         // Settled-frame measurement.
         let measuredFrames = 30
         var cpuTimes: [Double] = []
+        var cpuActiveTimes: [Double] = []
+        var gpuTimes: [Double] = []
         cpuTimes.reserveCapacity(measuredFrames)
         var lastPassTimings: [RendererPassTiming] = []
+        var lastStats = stats
         for _ in 0..<measuredFrames {
             let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
             cpuTimes.append(frameStats.cpuFrameTimeSeconds)
+            cpuActiveTimes.append(frameStats.cpuActiveFrameTimeSeconds)
+            if frameStats.gpuFrameTimeSeconds > 0 { gpuTimes.append(frameStats.gpuFrameTimeSeconds) }
             if !frameStats.passTimingsMilliseconds.isEmpty {
                 lastPassTimings = frameStats.passTimingsMilliseconds
             }
+            lastStats = frameStats
         }
         let avgMs = cpuTimes.reduce(0, +) / Double(cpuTimes.count) * 1000
         let maxMs = (cpuTimes.max() ?? 0) * 1000
@@ -172,6 +181,14 @@ final class ScaleBaselineTests: XCTestCase {
                 .joined(separator: ", ")
             print("PERF fixture \(kind.rawValue) GPU per-pass: \(passes)")
         }
+
+        try PerfGateMetrics.writeIfEnabled(PerfGateMetrics.capture(
+            fixture: kind.rawValue,
+            stats: lastStats,
+            cpuActiveMs: cpuActiveTimes.map { $0 * 1000 },
+            cpuFrameMs: cpuTimes.map { $0 * 1000 },
+            gpuMs: gpuTimes.map { $0 * 1000 },
+            deviceAllocatedBytes: renderer.device.currentAllocatedSize))
     }
 
     private struct GridPerfSample {
@@ -203,10 +220,11 @@ final class ScaleBaselineTests: XCTestCase {
         driver: DrawDriver,
         info: StressSceneFactory.FixtureInfo,
         viewSize: CGFloat
-    ) {
+    ) throws {
         let measuredFramesPerSide = 30
         var instanced: [GridPerfSample] = []
         var scalar: [GridPerfSample] = []
+        var lastInstancedStats: RendererStats?
         var instancedGPUSeconds: [Double] = []
         var scalarGPUSeconds: [Double] = []
         var gpuAttributor = OneFrameLateGPUAttributor()
@@ -239,6 +257,7 @@ final class ScaleBaselineTests: XCTestCase {
             }
             if usesInstancing {
                 instanced.append(sample)
+                lastInstancedStats = frameStats
             } else {
                 scalar.append(sample)
             }
@@ -318,6 +337,18 @@ final class ScaleBaselineTests: XCTestCase {
             + "logical instances \(info.meshInstances), triangles \(info.triangles), "
             + "largest batch \(Int(ceil(Double(info.meshInstances) / Double(info.meshMaterialCombinations)))), "
             + "ring bytes \(info.meshInstances * 128); scalar forward draws \(info.meshInstances)")
+
+        // Gate emission uses the instanced (production-default) samples: the perf/memory baseline is
+        // for the path the engine actually ships, not the scalar control.
+        if let lastInstancedStats {
+            try PerfGateMetrics.writeIfEnabled(PerfGateMetrics.capture(
+                fixture: "grid10k",
+                stats: lastInstancedStats,
+                cpuActiveMs: values(instanced, \.activeCPU),
+                cpuFrameMs: values(instanced, \.totalCPU),
+                gpuMs: instancedGPUSeconds.map { $0 * 1000 },
+                deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+        }
     }
 
     func testOneFrameLateGPUAttributionTracksPreviousModeExactly() {
@@ -458,15 +489,25 @@ final class ScaleBaselineTests: XCTestCase {
         // update strategy under identical system load.
         let measuredFrames = 40
         var incrementalTimes: [Double] = []
+        var incrementalActiveTimes: [Double] = []
+        var incrementalGPUTimes: [Double] = []
         var rebuildTimes: [Double] = []
+        var lastIncrementalStats: RendererStats?
         for i in 0..<measuredFrames {
             advanceMovers()
             renderer.incrementalIndexUpdatesEnabled = (i % 2 == 0)
             let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
             if i % 2 == 0 {
                 incrementalTimes.append(frameStats.cpuFrameTimeSeconds)
+                incrementalActiveTimes.append(frameStats.cpuActiveFrameTimeSeconds)
+                lastIncrementalStats = frameStats
             } else {
                 rebuildTimes.append(frameStats.cpuFrameTimeSeconds)
+                // GPU frame timing describes the previously completed frame, which is the
+                // incremental side on every odd iteration of this alternating A/B.
+                if frameStats.gpuFrameTimeSeconds > 0 {
+                    incrementalGPUTimes.append(frameStats.gpuFrameTimeSeconds)
+                }
             }
         }
         renderer.incrementalIndexUpdatesEnabled = true
@@ -476,6 +517,16 @@ final class ScaleBaselineTests: XCTestCase {
             + "A/B interleaved CPU frame time — incremental \(String(format: "%.3f", avg(incrementalTimes))) ms "
             + "vs full-rebuild \(String(format: "%.3f", avg(rebuildTimes))) ms "
             + "(incremental index: updated \(stats.indexEntriesUpdatedCount)/frame, rebuilds \(stats.indexRebuildCount))")
+
+        if let lastIncrementalStats {
+            try PerfGateMetrics.writeIfEnabled(PerfGateMetrics.capture(
+                fixture: "grid10kMovers",
+                stats: lastIncrementalStats,
+                cpuActiveMs: incrementalActiveTimes.map { $0 * 1000 },
+                cpuFrameMs: incrementalTimes.map { $0 * 1000 },
+                gpuMs: incrementalGPUTimes.map { $0 * 1000 },
+                deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+        }
     }
 
     // MARK: - Fixtures (T1, T2, T3, T4, T6)

@@ -1,3 +1,5 @@
+// atomic-feature: renderer.off_main_rendering
+
 import Foundation
 
 /// Queue-backed handoff point for moving Metal frame encoding off the main actor.

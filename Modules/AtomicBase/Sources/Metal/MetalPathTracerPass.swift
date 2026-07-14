@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.acceleration_structures
+
 import Foundation
 import Metal
 import simd

@@ -1,3 +1,5 @@
+// atomic-feature: editor.wireframe sweep
+
 import MetalKit
 import simd
 

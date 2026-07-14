@@ -1,3 +1,8 @@
+// atomic-feature: materials.pbr_surface
+// atomic-feature: materials.texture_maps
+// atomic-feature: materials.architecture
+// atomic-feature: materials.lightmaps
+
 //
 //  Material.swift
 //  AtomicBase

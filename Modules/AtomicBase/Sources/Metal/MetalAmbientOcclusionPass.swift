@@ -1,3 +1,5 @@
+// atomic-feature: environment.ambient_occlusion sweep
+
 import Metal
 import os
 

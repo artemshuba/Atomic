@@ -1,3 +1,8 @@
+// atomic-feature: renderer.frame_diagnostics
+// atomic-feature: environment.fog sweep
+// atomic-feature: environment.raster_resolution_scale sweep
+// atomic-feature: editor.debug_views sweep
+
 //
 //  Renderer.swift
 //  AtomicBase

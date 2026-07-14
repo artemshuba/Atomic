@@ -1523,9 +1523,18 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
-        frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
-        frameStats.indexRebuildCount = submission.indexRebuildCount
-        frameStats.indexRefitCount = submission.indexRefitCount
+        if sceneRenderCollector.lastCollectWasCacheHit {
+            // The cached submission retains the diagnostics from the frame that produced it. A cache
+            // hit performs no index work this frame, so publishing those retained counters would make
+            // a static frame look like it rebuilt/refit the index and would poison the perf gate.
+            frameStats.indexEntriesUpdatedCount = 0
+            frameStats.indexRebuildCount = 0
+            frameStats.indexRefitCount = 0
+        } else {
+            frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
+            frameStats.indexRebuildCount = submission.indexRebuildCount
+            frameStats.indexRefitCount = submission.indexRefitCount
+        }
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count

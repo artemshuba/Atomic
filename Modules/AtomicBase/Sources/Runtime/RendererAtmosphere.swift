@@ -1,3 +1,5 @@
+// atomic-feature: environment.atmosphere
+
 //
 //  RendererAtmosphere.swift
 //  AtomicBase

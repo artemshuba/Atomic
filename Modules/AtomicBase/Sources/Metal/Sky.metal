@@ -1,3 +1,5 @@
+// atomic-feature: environment.sky_environment
+
 #include "ShaderCommon.h"
 
 // Procedural gradient sky + optional equirectangular HDR background, extracted from

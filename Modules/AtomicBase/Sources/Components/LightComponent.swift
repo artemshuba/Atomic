@@ -1,3 +1,5 @@
+// atomic-feature: lighting.analytic_lights
+
 //
 //  LightComponent.swift
 //  AtomicBase

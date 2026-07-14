@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.light_sampling
+
 #pragma once
 #include "PathTracerTypes.h"
 

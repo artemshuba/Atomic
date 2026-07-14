@@ -45,6 +45,35 @@ final class RenderSettingsSchemaTests: XCTestCase {
         XCTAssertEqual(settings.toneMappingMode, .acesApproximation)
     }
 
+    func testEngineFeatureMetadataCoversEverySceneRenderSettingWithoutStalePrefixes() {
+        let leafPaths = Set(
+            flatten(
+                SceneRenderSettings.renderSettingsSchema.nodes,
+                prefix: "scene.render"
+            ).map(\.path)
+        )
+        let coveragePrefixes = EngineFeatureID.settingCoveragePrefixes
+
+        for leafPath in leafPaths.sorted() {
+            let matchingPrefixes = coveragePrefixes.keys.filter {
+                covers(leafPath: leafPath, prefix: $0)
+            }
+            XCTAssertEqual(
+                matchingPrefixes.count,
+                1,
+                "Expected exactly one EngineFeatureID setting coverage prefix for \(leafPath); "
+                    + "found \(matchingPrefixes.sorted())"
+            )
+        }
+
+        for (prefix, featureID) in coveragePrefixes.sorted(by: { $0.key < $1.key }) {
+            XCTAssertTrue(
+                leafPaths.contains { covers(leafPath: $0, prefix: prefix) },
+                "Stale setting coverage prefix \(prefix) declared by \(featureID) covers no scene.render leaf"
+            )
+        }
+    }
+
     private func flatten(
         _ nodes: [RenderSettingsNode<SceneRenderSettings>],
         prefix: String = ""
@@ -61,5 +90,9 @@ final class RenderSettingsSchemaTests: XCTestCase {
 
     private func joined(_ prefix: String, _ component: String) -> String {
         prefix.isEmpty ? component : "\(prefix).\(component)"
+    }
+
+    private func covers(leafPath: String, prefix: String) -> Bool {
+        leafPath == prefix || leafPath.hasPrefix("\(prefix).")
     }
 }
