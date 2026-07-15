@@ -9,6 +9,8 @@
 //   AtomicGravity      — rigid-body solver (PhysicsWorld/PhysicsSystem/RigidBody/Collider).
 //   AtomicDestruction  — Voronoi fracture; depends on AtomicGravity for rigid-body shards.
 //   AtomicCloth        — XPBD cloth; depends only on AtomicBase.
+//   AtomicCollision    — stateless filtering plus discrete and swept geometry queries.
+//   AtomicCollisionEvidence — strict schema-v1 replay of authored humanoid capsule evidence.
 
 import PackageDescription
 
@@ -29,6 +31,26 @@ let package = Package(
         .library(
             name: "AtomicCloth",
             targets: ["AtomicCloth"]
+        ),
+        .library(
+            name: "AtomicCollision",
+            targets: ["AtomicCollision"]
+        ),
+        .library(
+            name: "AtomicCollisionEvidence",
+            targets: ["AtomicCollisionEvidence"]
+        ),
+        .executable(
+            name: "atomic-collision-evidence-check",
+            targets: ["AtomicCollisionEvidenceCLI"]
+        ),
+        .executable(
+            name: "atomic-collision-geometry-evidence-check",
+            targets: ["AtomicCollisionGeometryEvidenceCLI"]
+        ),
+        .executable(
+            name: "atomic-collision-mesh-evidence-check",
+            targets: ["AtomicCollisionMeshEvidenceCLI"]
         )
     ],
     dependencies: [
@@ -58,6 +80,36 @@ let package = Package(
             ],
             path: "Sources/AtomicCloth"
         ),
+        .target(
+            name: "AtomicCollision",
+            dependencies: [
+                .product(name: "AtomicBase", package: "Atomic")
+            ],
+            path: "Sources/AtomicCollision"
+        ),
+        .target(
+            name: "AtomicCollisionEvidence",
+            dependencies: [
+                .product(name: "AtomicBase", package: "Atomic"),
+                "AtomicCollision"
+            ],
+            path: "Sources/AtomicCollisionEvidence"
+        ),
+        .executableTarget(
+            name: "AtomicCollisionEvidenceCLI",
+            dependencies: ["AtomicCollisionEvidence"],
+            path: "Sources/AtomicCollisionEvidenceCLI"
+        ),
+        .executableTarget(
+            name: "AtomicCollisionGeometryEvidenceCLI",
+            dependencies: ["AtomicCollisionEvidence"],
+            path: "Sources/AtomicCollisionGeometryEvidenceCLI"
+        ),
+        .executableTarget(
+            name: "AtomicCollisionMeshEvidenceCLI",
+            dependencies: ["AtomicCollisionEvidence"],
+            path: "Sources/AtomicCollisionMeshEvidenceCLI"
+        ),
         .testTarget(
             name: "AtomicGravityTests",
             dependencies: ["AtomicGravity"],
@@ -72,6 +124,16 @@ let package = Package(
             name: "AtomicClothTests",
             dependencies: ["AtomicCloth"],
             path: "Tests/AtomicClothTests"
+        ),
+        .testTarget(
+            name: "AtomicCollisionTests",
+            dependencies: ["AtomicCollision"],
+            path: "Tests/AtomicCollisionTests"
+        ),
+        .testTarget(
+            name: "AtomicCollisionEvidenceTests",
+            dependencies: ["AtomicCollision", "AtomicCollisionEvidence"],
+            path: "Tests/AtomicCollisionEvidenceTests"
         )
     ]
 )
