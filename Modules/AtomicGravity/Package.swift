@@ -51,6 +51,10 @@ let package = Package(
         .executable(
             name: "atomic-collision-mesh-evidence-check",
             targets: ["AtomicCollisionMeshEvidenceCLI"]
+        ),
+        .executable(
+            name: "atomic-collision-global-mesh-evidence-check",
+            targets: ["AtomicCollisionGlobalMeshEvidenceCLI"]
         )
     ],
     dependencies: [
@@ -109,6 +113,11 @@ let package = Package(
             name: "AtomicCollisionMeshEvidenceCLI",
             dependencies: ["AtomicCollisionEvidence"],
             path: "Sources/AtomicCollisionMeshEvidenceCLI"
+        ),
+        .executableTarget(
+            name: "AtomicCollisionGlobalMeshEvidenceCLI",
+            dependencies: ["AtomicCollisionEvidence"],
+            path: "Sources/AtomicCollisionGlobalMeshEvidenceCLI"
         ),
         .testTarget(
             name: "AtomicGravityTests",

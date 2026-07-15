@@ -75,6 +75,26 @@ struct TriangleAABBHierarchy: Sendable, Equatable {
         return Self.removingAdjacentDuplicates(candidates)
     }
 
+    /// Returns every unique unordered self-pair whose outward Float AABBs overlap.
+    ///
+    /// The traversal visits each BVH subtree against itself and each disjoint child pair once. It
+    /// is output-sensitive: only AABB overlaps are materialized, with an unavoidable quadratic
+    /// worst case when every AABB overlaps. Diagonal `(n, n)` pairs are retained so callers can
+    /// report them separately from geometric candidates.
+    func rawSelfCandidates() throws -> [TriangleOrdinalPair] {
+        guard let root else { return [] }
+        var candidates: [TriangleOrdinalPair] = []
+        collectSelfCandidates(root, into: &candidates)
+        candidates.sort()
+        for index in candidates.indices.dropFirst()
+        where candidates[index - 1] == candidates[index] {
+            throw TriangleRegionAABBQueryError.duplicateGlobalAABBCandidate(
+                candidates[index]
+            )
+        }
+        return candidates
+    }
+
     private static func makeNode(
         ordinals: [Int],
         triangles: [IndexedSurfaceTriangle],
@@ -230,6 +250,33 @@ struct TriangleAABBHierarchy: Sendable, Equatable {
             collectCandidates(firstLeft, secondRight, into: &candidates)
             collectCandidates(firstRight, secondLeft, into: &candidates)
             collectCandidates(firstRight, secondRight, into: &candidates)
+        }
+    }
+
+    private func collectSelfCandidates(
+        _ node: Node,
+        into candidates: inout [TriangleOrdinalPair]
+    ) {
+        switch node {
+        case .leaf(_, let ordinals):
+            for firstIndex in ordinals.indices {
+                let firstOrdinal = ordinals[firstIndex]
+                guard triangles.indices.contains(firstOrdinal) else { continue }
+                for secondIndex in firstIndex..<ordinals.count {
+                    let secondOrdinal = ordinals[secondIndex]
+                    guard triangles.indices.contains(secondOrdinal),
+                          triangles[firstOrdinal].aabb.overlaps(
+                              triangles[secondOrdinal].aabb
+                          ) else {
+                        continue
+                    }
+                    candidates.append(TriangleOrdinalPair(firstOrdinal, secondOrdinal))
+                }
+            }
+        case .branch(_, _, let left, let right):
+            collectSelfCandidates(left, into: &candidates)
+            collectCandidates(left, right, into: &candidates)
+            collectSelfCandidates(right, into: &candidates)
         }
     }
 

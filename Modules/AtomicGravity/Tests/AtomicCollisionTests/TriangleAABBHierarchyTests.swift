@@ -50,6 +50,20 @@ final class TriangleAABBHierarchyTests: XCTestCase {
         }
     }
 
+    func testGlobalSelfTraversalMatchesQuadraticOracleWithoutDuplicateOrientations() throws {
+        let surface = try fixedSurface()
+        let report = try TriangleAABBQueryIndex(surface: surface).globalReport()
+        let ordinals = Array(surface.triangles.indices)
+        let expected = exhaustiveCandidates(
+            surface,
+            firstRegion: ordinals,
+            secondRegion: ordinals
+        )
+        XCTAssertEqual(report.rawAABBCandidates, expected)
+        XCTAssertEqual(report.rawAABBCandidates, uniqueSorted(report.rawAABBCandidates))
+        XCTAssertEqual(report.triangleCount, surface.triangleCount)
+    }
+
     func testZeroAreaStructurallyDistinctTrianglesRemainQueryable() throws {
         let surface = try makeSurface([
             [

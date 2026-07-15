@@ -47,6 +47,20 @@ public struct TriangleRegionAABBReport: Sendable, Equatable {
     public let eligibleAABBCandidates: [TriangleOrdinalPair]
 }
 
+/// Deterministic bounds-level report for the complete unordered surface pair universe.
+///
+/// `pairPartition` includes the diagonal same-triangle bucket. Only
+/// `eligibleAABBCandidates` are geometric candidates: they have different ordinals and share no
+/// source vertex. The unfiltered quadratic universe is counted analytically. Bounds candidates and
+/// the source-adjacency partition are materialized; the bounds traversal is output-sensitive with
+/// a quadratic all-overlap worst case.
+public struct TriangleGlobalAABBReport: Sendable, Equatable {
+    public let triangleCount: Int
+    public let pairPartition: TriangleRegionPairPartition
+    public let rawAABBCandidates: [TriangleOrdinalPair]
+    public let eligibleAABBCandidates: [TriangleOrdinalPair]
+}
+
 /// Immutable reusable index for source-aware regional AABB reports.
 public struct TriangleAABBQueryIndex: Sendable, Equatable {
     public let surface: IndexedTriangleSurface
@@ -138,6 +152,43 @@ public struct TriangleAABBQueryIndex: Sendable, Equatable {
                 sharedSourceEdgePairCount: sharedEdgeCount,
                 sharedSourceVertexPairCount: sharedVertexCount,
                 eligibleRegionalPairCount: eligibleCount
+            ),
+            rawAABBCandidates: rawCandidates,
+            eligibleAABBCandidates: eligibleCandidates
+        )
+    }
+
+    /// Returns an exact source-aware partition and BVH-enumerated AABB candidates for the complete
+    /// surface. It counts the unfiltered O(n²) universe analytically and materializes only AABB
+    /// overlaps, with an unavoidable O(n²) worst case when every bounds pair overlaps.
+    public func globalReport() throws -> TriangleGlobalAABBReport {
+        let triangleCount = surface.triangleCount
+        let total = try Self.totalSelfPairCount(triangleCount)
+        let same = triangleCount
+        let sharedEdge = sharedSourceEdgePairs.count
+        let sharedVertex = sharedSourceVertexPairs.count
+        guard same <= total,
+              sharedEdge <= total - same,
+              sharedVertex <= total - same - sharedEdge else {
+            throw TriangleRegionAABBQueryError.partitionCountInconsistency
+        }
+        let eligible = total - same - sharedEdge - sharedVertex
+        let rawCandidates = try hierarchy.rawSelfCandidates()
+        let eligibleCandidates = rawCandidates.filter { pair in
+            pair.low != pair.high
+                && Self.sharedSourceIDCount(
+                    surface.triangles[pair.low].sourceVertexIDs,
+                    surface.triangles[pair.high].sourceVertexIDs
+                ) == 0
+        }
+        return TriangleGlobalAABBReport(
+            triangleCount: triangleCount,
+            pairPartition: TriangleRegionPairPartition(
+                totalUniquePairCount: total,
+                sameTrianglePairCount: same,
+                sharedSourceEdgePairCount: sharedEdge,
+                sharedSourceVertexPairCount: sharedVertex,
+                eligibleRegionalPairCount: eligible
             ),
             rawAABBCandidates: rawCandidates,
             eligibleAABBCandidates: eligibleCandidates
@@ -296,6 +347,26 @@ public struct TriangleAABBQueryIndex: Sendable, Equatable {
         return product.partialValue - duplicateOrientations.partialValue
     }
 
+    private static func totalSelfPairCount(_ count: Int) throws -> Int {
+        guard count >= 0 else {
+            throw TriangleRegionAABBQueryError.partitionCountInconsistency
+        }
+        let first: Int
+        let second: Int
+        if count.isMultiple(of: 2) {
+            first = count / 2
+            second = count + 1
+        } else {
+            first = count
+            second = count / 2 + 1
+        }
+        let product = first.multipliedReportingOverflow(by: second)
+        guard !product.overflow else {
+            throw TriangleRegionAABBQueryError.pairCountOverflow
+        }
+        return product.partialValue
+    }
+
     private static func regionalCount(
         _ pairs: [TriangleOrdinalPair],
         firstSelection: [Bool],
@@ -333,6 +404,13 @@ extension CollisionQueries {
             secondRegion: secondRegion
         )
     }
+
+    /// Convenience entry point for a complete source-aware surface AABB report.
+    public static func triangleGlobalAABBReport(
+        _ surface: IndexedTriangleSurface
+    ) throws -> TriangleGlobalAABBReport {
+        try TriangleAABBQueryIndex(surface: surface).globalReport()
+    }
 }
 
 /// Typed failures for a source-aware regional AABB request.
@@ -345,6 +423,7 @@ public enum TriangleRegionAABBQueryError: LocalizedError, Sendable, Equatable {
     )
     case pairCountOverflow
     case partitionCountInconsistency
+    case duplicateGlobalAABBCandidate(TriangleOrdinalPair)
 
     public var errorDescription: String? {
         switch self {
@@ -356,6 +435,8 @@ public enum TriangleRegionAABBQueryError: LocalizedError, Sendable, Equatable {
             return "The regional pair count exceeds Int capacity"
         case .partitionCountInconsistency:
             return "The regional pair partition counts are inconsistent"
+        case .duplicateGlobalAABBCandidate(let pair):
+            return "The global AABB traversal repeated pair (\(pair.low), \(pair.high))"
         }
     }
 

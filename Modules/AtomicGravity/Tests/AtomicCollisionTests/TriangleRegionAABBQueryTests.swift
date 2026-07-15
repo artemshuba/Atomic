@@ -74,6 +74,12 @@ final class TriangleRegionAABBQueryTests: XCTestCase {
         assertConservation(identical.pairPartition)
         XCTAssertEqual(identical.rawAABBCandidates.count, 10)
         XCTAssertEqual(identical.eligibleAABBCandidates.count, 4)
+
+        let global = try index.globalReport()
+        XCTAssertEqual(global.triangleCount, 4)
+        XCTAssertEqual(global.pairPartition, identical.pairPartition)
+        XCTAssertEqual(global.rawAABBCandidates, identical.rawAABBCandidates)
+        XCTAssertEqual(global.eligibleAABBCandidates, identical.eligibleAABBCandidates)
     }
 
     func testDistinctTrianglesSharingAllSourceIDsUseSharedEdgeBucket() throws {
