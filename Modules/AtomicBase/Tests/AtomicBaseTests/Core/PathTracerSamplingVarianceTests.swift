@@ -111,6 +111,138 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         XCTAssertEqual(a.rgba8Pixels, b.rgba8Pixels, "balance MIS must be deterministic under a fixed seed")
     }
 
+    /// A/B convergence harness (measurement, not a gate): sweeps sample budget for the binary lobe-split
+    /// vs the balance heuristic on the glossy-emissive fixture, all against one high-spp balance reference.
+    /// Reports, per the "measure per-pixel, not the mean" principle:
+    ///   * a convergence curve (mean MSE at each spp) — the equal-spp MSE ratio IS the convergence speedup,
+    ///     since for an unbiased estimator MSE ∝ 1/spp, so binary needs `ratio×` the samples for equal MSE;
+    ///   * the per-pixel error *distribution* at a fixed spp (p50/p90/p95/p99/max), not just its mean —
+    ///     the win is concentrated in glossy-reflection pixels and the mean hides that;
+    ///   * a per-pixel speedup histogram: for how many pixels balance is ≥2×/≥4×/≥8× closer to reference.
+    /// Prints only (no assertion) so it never gates; the `testBalanceMIS*` tests above are the guards.
+    func testBalanceMISConvergenceSweepPerPixel() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        // Two fixtures: the single-sphere case (win is localized → mean barely moves) and a Veach-style
+        // frame filled with glossy strips reflecting area lights (win is global → mean moves a lot). The
+        // contrast is the point: MIS pays off exactly where BSDF- and light-sampling disagree over the frame.
+        let single = makeGlossyEmissiveScene()
+        try await convergenceSweep(scene: single.0, camera: single.1,
+                                   label: "single glossy sphere + one area emitter")
+        // All-metallic Veach: no diffuse lobe ⇒ the engine's diffuse-only MIS is inert (expect ~1.00×).
+        // This is the textbook glossy-reflection-of-area-light case the engine does NOT MIS-combine.
+        let veach = makeVeachGlossyScene()
+        try await convergenceSweep(scene: veach.0, camera: veach.1,
+                                   label: "Veach (all-metallic) — glossy↔light MIS is NOT implemented")
+        // The regime the engine's MIS *does* target: a diffuse surface under a large, close area emitter,
+        // where NEE's light-sample has high variance and the diffuse BSDF-hit partner is competitive.
+        let diffuse = makeLargeAreaLitScene()
+        try await convergenceSweep(scene: diffuse.0, camera: diffuse.1,
+                                   label: "diffuse floor under a large close area emitter (diffuse↔light MIS)")
+    }
+
+    private func convergenceSweep(scene: Scene, camera: Node, label: String) async throws {
+        let size = CGSize(width: 128, height: 96)
+
+        // Ground truth: balance is unbiased, so a high-spp balance render is the reference for both.
+        let reference = try await render(scene: scene, camera: camera, size: size,
+                                         samples: 1024, mis: .balance, lightSampling: .nee)
+
+        let sweep = [4, 8, 16, 32, 64]
+        var rows: [String] = []
+        var binaryAt16: [Double] = []
+        var balanceAt16: [Double] = []
+        for spp in sweep {
+            let binary = try await render(scene: scene, camera: camera, size: size,
+                                          samples: spp, mis: .binaryLobeSplit, lightSampling: .nee)
+            let balance = try await render(scene: scene, camera: camera, size: size,
+                                           samples: spp, mis: .balance, lightSampling: .nee)
+            let mseBinary = meanSquaredError(binary, reference)
+            let mseBalance = meanSquaredError(balance, reference)
+            // MSE ∝ 1/spp ⇒ equal-quality speedup = MSE_binary / MSE_balance at equal spp.
+            let speedup = mseBalance > 0 ? mseBinary / mseBalance : 1
+            rows.append(String(format: "  %4d spp | %10.4f | %10.4f | %5.2fx | binary needs ~%5.0f spp for balance@%d",
+                               spp, mseBinary, mseBalance, speedup,
+                               Double(spp) * speedup, spp))
+            if spp == 16 {
+                binaryAt16 = perPixelSquaredError(binary, reference)
+                balanceAt16 = perPixelSquaredError(balance, reference)
+            }
+        }
+
+        // Per-pixel error distribution at 16 spp (RMSE per pixel, 0-255 scale) — the shape, not the mean.
+        let binaryRMSE = binaryAt16.map { $0.squareRoot() }.sorted()
+        let balanceRMSE = balanceAt16.map { $0.squareRoot() }.sorted()
+
+        // Per-pixel speedup: how much closer to reference balance is, pixel by pixel. Squared-error ratio
+        // (binary/balance) ≈ the local convergence speedup. Count where the win is large (glossy pixels).
+        var ge2 = 0, ge4 = 0, ge8 = 0, worse = 0
+        var ratios: [Double] = []
+        ratios.reserveCapacity(binaryAt16.count)
+        for i in 0..<min(binaryAt16.count, balanceAt16.count) {
+            let b = binaryAt16[i], g = balanceAt16[i]
+            let r = g > 1e-6 ? b / g : (b > 1e-6 ? 64 : 1)   // both ~0 ⇒ tie (1×)
+            ratios.append(r)
+            if r >= 8 { ge8 += 1 }; if r >= 4 { ge4 += 1 }; if r >= 2 { ge2 += 1 }
+            if r < 0.95 { worse += 1 }
+        }
+        let n = max(ratios.count, 1)
+        let pct = { (c: Int) in Double(c) * 100.0 / Double(n) }
+
+        print("""
+
+        ┌── [PT A/B] balance-heuristic MIS vs binary lobe-split ─ \(label), 128×96, .compute
+        │ Convergence curve (MSE 0-255², vs 1024-spp balance reference):
+        │   sample budget |    binary  |   balance  | speedup | equal-quality
+        \(rows.map { "│" + $0 }.joined(separator: "\n"))
+        │
+        │ Per-pixel RMSE distribution @16 spp (0-255, sorted percentiles):
+        │              p50   |   p90   |   p95   |   p99   |   max
+        │   binary : \(fmtPercentiles(binaryRMSE))
+        │   balance: \(fmtPercentiles(balanceRMSE))
+        │
+        │ Per-pixel error-ratio @16 spp (binary²/balance² — local convergence speedup):
+        │   pixels ≥2× better : \(String(format: "%5.1f%%", pct(ge2)))   ≥4× : \(String(format: "%.1f%%", pct(ge4)))   ≥8× : \(String(format: "%.1f%%", pct(ge8)))
+        │   pixels where balance is worse (>5%): \(String(format: "%.2f%%", pct(worse)))
+        │   median per-pixel speedup: \(String(format: "%.2fx", percentile(ratios.sorted(), 0.50)))
+        └──
+        """)
+    }
+
+    /// Per-pixel mean-channel squared error (RGB), one Double per pixel, in the 0-255² scale.
+    private func perPixelSquaredError(_ a: RenderedImage, _ b: RenderedImage) -> [Double] {
+        precondition(a.width == b.width && a.height == b.height)
+        let pa = a.rgba8Pixels, pb = b.rgba8Pixels
+        var out: [Double] = []
+        out.reserveCapacity(min(pa.count, pb.count) / 4)
+        var i = 0
+        while i + 3 < min(pa.count, pb.count) {
+            var s = 0.0
+            for c in 0..<3 {
+                let d = Double(Int(pa[i + c]) - Int(pb[i + c]))
+                s += d * d
+            }
+            out.append(s / 3.0)
+            i += 4
+        }
+        return out
+    }
+
+    /// Linear-interpolated percentile of a pre-sorted ascending array.
+    private func percentile(_ sorted: [Double], _ q: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        if sorted.count == 1 { return sorted[0] }
+        let pos = q * Double(sorted.count - 1)
+        let lo = Int(pos.rounded(.down)), hi = min(lo + 1, sorted.count - 1)
+        return sorted[lo] + (pos - Double(lo)) * (sorted[hi] - sorted[lo])
+    }
+
+    private func fmtPercentiles(_ sorted: [Double]) -> String {
+        String(format: "%7.2f | %7.2f | %7.2f | %7.2f | %7.2f",
+               percentile(sorted, 0.50), percentile(sorted, 0.90),
+               percentile(sorted, 0.95), percentile(sorted, 0.99),
+               sorted.last ?? 0)
+    }
+
     // MARK: - Emissive power importance sampling + light alias table
 
     /// Many small emitters of widely varying power: power-proportional selection (the alias table) should
@@ -374,6 +506,69 @@ final class PathTracerSamplingVarianceTests: XCTestCase {
         scene.addMesh(name: "Floor", mesh: Primitives.cube(size: 1),
                       material: BasicMaterial(color: Vector3(0.4, 0.4, 0.42)),
                       position: Vector3(0, -0.05, 0), scale: Vector3(10, 0.1, 10), castsShadows: false)
+        return (scene, camera)
+    }
+
+    /// Veach-style MIS stress fixture: the frame is filled with glossy strips of increasing smoothness
+    /// (rough → near-mirror) all reflecting a row of area emitters spanning small-bright → large-dim. This
+    /// is the regime the balance heuristic is built for — for a given (roughness, light-size) pair one of
+    /// {BSDF sampling, light sampling} has low variance and the other high, and which one wins *flips*
+    /// across the frame, so any single fixed strategy is bad *somewhere* on screen while MIS is good
+    /// everywhere. Unlike the single-sphere fixture the win here is global, so the whole-frame mean moves.
+    private func makeVeachGlossyScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.01, 0.01, 0.012), colorEncoding: .linear),
+            ambientLight: .none))
+        // Grazing view so the glossy floor fills the frame (like Veach's tilted plates).
+        let camera = scene.addCamera(position: Vector3(0, 1.6, 8.5), lookAt: Vector3(0, 0.2, -6), fov: 42)
+
+        // Four glossy strips receding from the camera, roughness rough → near-mirror.
+        let roughnesses: [Float] = [0.35, 0.18, 0.08, 0.03]
+        for (i, r) in roughnesses.enumerated() {
+            let plate = BasicMaterial(color: Vector3(0.9, 0.9, 0.92), colorEncoding: .linear)
+            plate.roughness = r
+            plate.metallic = 1.0
+            let zCenter = Float(2) - Float(i) * 3.0   // strips march away from the camera
+            scene.addMesh(name: "Plate\(i)", mesh: Primitives.cube(size: 1),
+                          material: plate, position: Vector3(0, 0, zCenter),
+                          scale: Vector3(16, 0.05, 3.0), castsShadows: false)
+        }
+
+        // Four area emitters spanning small-bright → large-dim at ~equal radiant power, hung above so each
+        // reflects in every strip; spread along x so the reflections streak across the frame.
+        let sizes: [Float] = [0.15, 0.5, 1.2, 2.6]
+        let xs: [Float]    = [-4.5, -1.5, 1.5, 4.5]
+        for i in 0..<4 {
+            let s = sizes[i]
+            let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+            emitter.surface.emissionColor = Vector3(1.0, 0.9, 0.75)
+            emitter.surface.emissionStrength = 26.0 / (s * s)   // ~equal power across sizes
+            scene.addMesh(name: "Emit\(i)", mesh: Primitives.cube(size: 1),
+                          material: emitter, position: Vector3(xs[i], 3.2, -3.5),
+                          scale: Vector3(s, 0.05, s), castsShadows: false)
+        }
+        return (scene, camera)
+    }
+
+    /// The regime the engine's balance-MIS actually accelerates: a large diffuse floor directly under a
+    /// large, close area emitter. The emitter's solid angle is big, so NEE's single light-sample has high
+    /// variance (it lands anywhere on the panel), while the diffuse cosine-lobe continuation that hits the
+    /// panel is a competitive second estimator — exactly the pair balance combines. The win is frame-wide.
+    private func makeLargeAreaLitScene() -> (Scene, Node) {
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 1.3, 3.0), lookAt: Vector3(0, 0.2, 0), fov: 60)
+        // Bright white diffuse floor filling the frame.
+        scene.addMesh(name: "Floor", mesh: Primitives.cube(size: 1),
+                      material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear),
+                      position: Vector3(0, -0.05, 0), scale: Vector3(8, 0.1, 8), castsShadows: false)
+        // Large area emitter hung low and close ⇒ large solid angle over most of the floor.
+        let emitter = BasicMaterial(color: Vector3(0, 0, 0), colorEncoding: .linear)
+        emitter.surface.emissionColor = Vector3(1.0, 0.95, 0.85)
+        emitter.surface.emissionStrength = 3.0
+        scene.addMesh(name: "Emitter", mesh: Primitives.cube(size: 1),
+                      material: emitter, position: Vector3(0, 1.6, 0),
+                      scale: Vector3(3.0, 0.05, 3.0), castsShadows: false)
         return (scene, camera)
     }
 
