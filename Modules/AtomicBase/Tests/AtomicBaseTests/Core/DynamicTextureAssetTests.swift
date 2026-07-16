@@ -233,6 +233,59 @@ final class DynamicTextureAssetTests: XCTestCase {
         XCTAssertEqual(snapshot.bytes.filter { $0 == 9 }.count, row.count)
     }
 
+    func testRegionHistoryCompactsPaddedAndTrailingInput() throws {
+        let asset = DynamicTextureAsset(
+            width: 4,
+            height: 2,
+            mipmapped: false,
+            initialBytes: [UInt8](repeating: 0, count: 4 * 2 * 4)
+        )
+        let firstRow = [UInt8](repeating: 11, count: 8)
+        let secondRow = [UInt8](repeating: 22, count: 8)
+        let padded = firstRow + [90, 91, 92, 93] + secondRow + [94, 95, 96, 97] + [255, 255]
+
+        XCTAssertTrue(asset.replace(
+            region: TextureAssetRegion(x: 1, y: 0, width: 2, height: 2),
+            bytes: padded,
+            bytesPerRow: 12
+        ))
+
+        XCTAssertEqual(asset.retainedChangeCount, 1)
+        XCTAssertEqual(asset.retainedChangeByteCount, 16)
+        let batch = asset.uploadBatch(after: 0)
+        let upload = try XCTUnwrap(batch.updates.first)
+        XCTAssertEqual(upload.bytesPerRow, 8)
+        XCTAssertEqual(upload.bytes, firstRow + secondRow)
+        XCTAssertEqual(upload.bytes.count, 16)
+    }
+
+    func testChangeHistoryPayloadNeverExceedsFullShadowByteCount() {
+        let bytesPerSlice = 4 * 4 * 4
+        let asset = DynamicTextureAsset(
+            width: 4,
+            height: 4,
+            arrayLength: 4,
+            mipmapped: false,
+            initialBytes: [UInt8](repeating: 0, count: bytesPerSlice * 4)
+        )
+
+        for revision in 1...10 {
+            XCTAssertTrue(asset.replaceSlice(
+                [UInt8](repeating: UInt8(revision), count: bytesPerSlice),
+                slice: revision % 4
+            ))
+            XCTAssertLessThanOrEqual(asset.retainedChangeByteCount, asset.byteCount)
+        }
+
+        XCTAssertEqual(asset.retainedChangeCount, 4)
+        XCTAssertEqual(asset.retainedChangeByteCount, asset.byteCount)
+        XCTAssertEqual(asset.uploadBatch(after: 6).updates.count, 4)
+
+        let lagging = asset.uploadBatch(after: 0)
+        XCTAssertEqual(lagging.fullBytes?.count, asset.byteCount)
+        XCTAssertTrue(lagging.updates.isEmpty)
+    }
+
     func testLaggingRendererFallsBackToFullSnapshot() {
         let asset = DynamicTextureAsset(width: 1, height: 1, initialBytes: [0, 0, 0, 0])
         for value in 1...70 {

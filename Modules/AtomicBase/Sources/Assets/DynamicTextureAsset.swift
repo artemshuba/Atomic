@@ -41,6 +41,7 @@ public final class DynamicTextureAsset: @unchecked Sendable {
         var revision: UInt64 = 0
         var bytes: [UInt8]
         var changes: [Change] = []
+        var retainedChangeByteCount: Int = 0
     }
 
     private let lock = NSLock()
@@ -109,29 +110,61 @@ public final class DynamicTextureAsset: @unchecked Sendable {
             return false
         }
 
+        // Never retain caller padding or unrelated trailing storage in the change history. Besides
+        // making upload rows deterministic, this prevents a small region update backed by a large
+        // staging allocation from pinning that whole allocation until history eviction.
+        let retainedBytes: [UInt8]
+        if sourceBytesPerRow == tightRow, bytes.count == tightRow * region.height {
+            retainedBytes = bytes
+        } else {
+            var compact = [UInt8]()
+            compact.reserveCapacity(tightRow * region.height)
+            for row in 0..<region.height {
+                let sourceStart = row * sourceBytesPerRow
+                compact.append(contentsOf: bytes[sourceStart..<(sourceStart + tightRow)])
+            }
+            retainedBytes = compact
+        }
+
         lock.withLock {
             let sliceStart = slice * bytesPerSlice
             for row in 0..<region.height {
-                let sourceStart = row * sourceBytesPerRow
+                let sourceStart = row * tightRow
                 let destinationStart = sliceStart
                     + (region.y + row) * bytesPerRow
                     + region.x * pixelBytes
                 state.bytes.replaceSubrange(destinationStart..<(destinationStart + tightRow),
-                                             with: bytes[sourceStart..<(sourceStart + tightRow)])
+                                             with: retainedBytes[sourceStart..<(sourceStart + tightRow)])
             }
             state.revision &+= 1
             state.changes.append(Change(
                 revision: state.revision,
                 region: region,
                 slice: slice,
-                bytes: bytes,
-                bytesPerRow: sourceBytesPerRow
+                bytes: retainedBytes,
+                bytesPerRow: tightRow
             ))
-            if state.changes.count > Self.maximumRetainedChanges {
-                state.changes.removeFirst(state.changes.count - Self.maximumRetainedChanges)
+            state.retainedChangeByteCount += retainedBytes.count
+
+            // Retaining more update payload than the complete CPU shadow is never a memory win: a
+            // renderer behind the retained interval can already recover exactly from `fullSnapshot`.
+            // Keep the count cap for streams of tiny updates, and a byte cap for full-slice producers.
+            while state.changes.count > 1,
+                  state.changes.count > Self.maximumRetainedChanges
+                    || state.retainedChangeByteCount > byteCount {
+                let evicted = state.changes.removeFirst()
+                state.retainedChangeByteCount -= evicted.bytes.count
             }
         }
         return true
+    }
+
+    var retainedChangeCount: Int {
+        lock.withLock { state.changes.count }
+    }
+
+    var retainedChangeByteCount: Int {
+        lock.withLock { state.retainedChangeByteCount }
     }
 
     /// Immutable first-slice snapshot for renderer paths that only understand ordinary 2D textures.
