@@ -79,15 +79,45 @@ public struct RenderGraphInspectionSnapshot: Sendable, Equatable {
         public var lastExecutionIndex: Int?
         /// Physical alias slot for a transient sharing memory with others, if assigned.
         public var aliasSlot: Int?
+        /// Logical bytes (`width * height * bytesPerPixel`, mip 1 / sample 1) once a capturer that
+        /// knows the format fills it in; `nil` until then.
+        public var logicalBytes: Int?
 
         /// Creates a resource view.
-        public init(name: String, ownership: String, descriptor: Descriptor?, firstExecutionIndex: Int?, lastExecutionIndex: Int?, aliasSlot: Int?) {
+        public init(
+            name: String,
+            ownership: String,
+            descriptor: Descriptor?,
+            firstExecutionIndex: Int?,
+            lastExecutionIndex: Int?,
+            aliasSlot: Int?,
+            logicalBytes: Int? = nil
+        ) {
             self.name = name
             self.ownership = ownership
             self.descriptor = descriptor
             self.firstExecutionIndex = firstExecutionIndex
             self.lastExecutionIndex = lastExecutionIndex
             self.aliasSlot = aliasSlot
+            self.logicalBytes = logicalBytes
+        }
+    }
+
+    /// Transient-memory accounting for the frame: what the intermediates would cost without aliasing
+    /// (`logicalTransientBytes`), what they actually cost after alias-slot reuse
+    /// (`physicalTransientBytes`), and the difference. `availability` is `"available"` when every used
+    /// transient's format was known, else `"partial"`. Assumes mip 1 / sample 1.
+    public struct MemoryAccounting: Sendable, Equatable {
+        public var availability: String
+        public var logicalTransientBytes: Int
+        public var physicalTransientBytes: Int
+        public var aliasingSavedBytes: Int
+
+        public init(availability: String, logicalTransientBytes: Int, physicalTransientBytes: Int, aliasingSavedBytes: Int) {
+            self.availability = availability
+            self.logicalTransientBytes = logicalTransientBytes
+            self.physicalTransientBytes = physicalTransientBytes
+            self.aliasingSavedBytes = aliasingSavedBytes
         }
     }
 
@@ -127,6 +157,9 @@ public struct RenderGraphInspectionSnapshot: Sendable, Equatable {
     /// Empty when unavailable (the pure scheduling graph has no feature knowledge; a backend fills
     /// these in at capture time).
     public var featureDecisions: [RenderFeatureDecision]
+    /// Transient-memory accounting, filled by ``fillMemory(bytesPerPixel:physicalSlots:)`` at capture
+    /// time; `nil` until a capturer that knows the pixel formats provides it.
+    public var memory: MemoryAccounting?
 
     /// Creates a snapshot.
     public init(
@@ -134,13 +167,63 @@ public struct RenderGraphInspectionSnapshot: Sendable, Equatable {
         resources: [Resource],
         edges: [Edge],
         transientSlotCount: Int,
-        featureDecisions: [RenderFeatureDecision] = []
+        featureDecisions: [RenderFeatureDecision] = [],
+        memory: MemoryAccounting? = nil
     ) {
         self.passes = passes
         self.resources = resources
         self.edges = edges
         self.transientSlotCount = transientSlotCount
         self.featureDecisions = featureDecisions
+        self.memory = memory
+    }
+
+    /// Fills per-resource ``Resource/logicalBytes`` and the frame ``memory`` totals from a
+    /// format→bytes-per-pixel function the backend supplies (the scheduling graph is format-agnostic).
+    ///
+    /// - `logicalTransientBytes` sums the logical size of every *used* transient (its cost with no
+    ///   aliasing); `physicalTransientBytes` sums the allocated `physicalSlots`; `aliasingSavedBytes`
+    ///   is their non-negative difference. Assumes mip 1 / sample 1. `availability` is `"partial"` if
+    ///   any used transient's format was unknown to `bytesPerPixel`.
+    /// - Parameters:
+    ///   - bytesPerPixel: Maps a raw pixel-format token to bytes per pixel, or `nil` if unknown.
+    ///   - physicalSlots: The plan's allocated physical slot descriptors.
+    public mutating func fillMemory(
+        bytesPerPixel: (UInt) -> Int?,
+        physicalSlots: [Descriptor]
+    ) {
+        var logicalTotal = 0
+        var complete = true
+        for index in resources.indices {
+            guard let descriptor = resources[index].descriptor else { continue }
+            guard let bpp = bytesPerPixel(descriptor.format) else {
+                if resources[index].firstExecutionIndex != nil, resources[index].ownership == "transient" {
+                    complete = false
+                }
+                continue
+            }
+            let bytes = descriptor.width * descriptor.height * bpp
+            resources[index].logicalBytes = bytes
+            if resources[index].firstExecutionIndex != nil, resources[index].ownership == "transient" {
+                logicalTotal += bytes
+            }
+        }
+
+        var physicalTotal = 0
+        for slot in physicalSlots {
+            if let bpp = bytesPerPixel(slot.format) {
+                physicalTotal += slot.width * slot.height * bpp
+            } else {
+                complete = false
+            }
+        }
+
+        memory = MemoryAccounting(
+            availability: complete ? "available" : "partial",
+            logicalTransientBytes: logicalTotal,
+            physicalTransientBytes: physicalTotal,
+            aliasingSavedBytes: max(0, logicalTotal - physicalTotal)
+        )
     }
 }
 
