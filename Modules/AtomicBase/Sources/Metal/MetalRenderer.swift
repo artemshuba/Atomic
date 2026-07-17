@@ -1425,6 +1425,30 @@ public final class MetalRenderer: @MainActor Renderer {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
     }
 
+    // MARK: - Render-graph inspection capture (read-only diagnostics)
+
+    /// One-shot latch: capture the next compiled frame graph's inspection snapshot.
+    private var wantsRenderGraphInspectionCapture = false
+    /// The most recently captured inspection snapshot, cleared on read.
+    private var capturedRenderGraphInspection: RenderGraphInspectionSnapshot?
+
+    /// Arms a one-shot read-only capture of the next compiled frame graph, for `atomic graph render`
+    /// style diagnostics. Render one frame (e.g. via ``renderAccumulatedImage(scene:camera:size:frames:)``),
+    /// then read the result with ``takeRenderGraphInspection()``. The capture is built after
+    /// `RenderGraph.compile()` and before execution, is side-effect free, and adds no cost when unarmed.
+    public func armRenderGraphInspectionCapture() {
+        wantsRenderGraphInspectionCapture = true
+        capturedRenderGraphInspection = nil
+    }
+
+    /// Returns and clears the most recently captured render-graph inspection snapshot, or `nil` if no
+    /// armed capture has produced one.
+    public func takeRenderGraphInspection() -> RenderGraphInspectionSnapshot? {
+        let snapshot = capturedRenderGraphInspection
+        capturedRenderGraphInspection = nil
+        return snapshot
+    }
+
     private func renderFrame(
         scene: Scene,
         cameraOverride: Node?,
@@ -2086,6 +2110,13 @@ public final class MetalRenderer: @MainActor Renderer {
             frameStats = statsBox.stats
             cmd.commit()
             return
+        }
+
+        // Read-only diagnostics: capture the compiled graph's inspection snapshot after compile and
+        // before execution when armed. Pure and MainActor-local; no effect on the rendered frame.
+        if wantsRenderGraphInspectionCapture {
+            capturedRenderGraphInspection = compiledGraph.graph.makeInspectionSnapshot(plan: compiledGraph.plan)
+            wantsRenderGraphInspectionCapture = false
         }
 
         // Worker-side acquisition closure: runs on the render worker, acquires the drawable via
