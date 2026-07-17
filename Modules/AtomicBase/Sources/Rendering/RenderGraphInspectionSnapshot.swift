@@ -123,12 +123,53 @@ public struct RenderGraphInspectionSnapshot: Sendable, Equatable {
     public var edges: [Edge]
     /// Number of physical transient slots the plan allocates.
     public var transientSlotCount: Int
+    /// Typed feature activation/fallback decisions for this frame, if the capturer produced them.
+    /// Empty when unavailable (the pure scheduling graph has no feature knowledge; a backend fills
+    /// these in at capture time).
+    public var featureDecisions: [RenderFeatureDecision]
 
     /// Creates a snapshot.
-    public init(passes: [Pass], resources: [Resource], edges: [Edge], transientSlotCount: Int) {
+    public init(
+        passes: [Pass],
+        resources: [Resource],
+        edges: [Edge],
+        transientSlotCount: Int,
+        featureDecisions: [RenderFeatureDecision] = []
+    ) {
         self.passes = passes
         self.resources = resources
         self.edges = edges
         self.transientSlotCount = transientSlotCount
+        self.featureDecisions = featureDecisions
+    }
+}
+
+/// A typed record of whether a render feature was active this frame, and why not when disabled.
+public struct RenderFeatureDecision: Sendable, Equatable {
+    /// Reason a feature is in its state. Enabled features use ``enabled``.
+    public enum Reason: String, Sendable, Equatable {
+        case enabled
+        case disabledBySettings
+        case unsupportedCapability
+        case missingInput
+        case incompatibleMode
+        case budgetExceeded
+        case fallbackSelected
+        case renderScaleBelowThreshold
+        case internalFailure
+    }
+
+    /// Feature id (neutral engine name, e.g. `"temporalAntiAliasing"`, `"screenSpaceReflections"`).
+    public var feature: String
+    /// Whether the feature ran this frame.
+    public var enabled: Bool
+    /// Why it is in this state.
+    public var reason: Reason
+
+    /// Creates a feature decision.
+    public init(feature: String, enabled: Bool, reason: Reason) {
+        self.feature = feature
+        self.enabled = enabled
+        self.reason = reason
     }
 }

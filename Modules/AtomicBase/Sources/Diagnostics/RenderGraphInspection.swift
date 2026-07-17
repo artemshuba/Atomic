@@ -73,7 +73,11 @@ public enum RenderGraphInspector {
         payload["edges"] = snapshot.edges
             .sorted { edgeSortKey($0) < edgeSortKey($1) }
             .map(edgeJSON)
-        payload["featureDecisions"] = []
+        payload["featureDecisions"] = snapshot.featureDecisions
+            .sorted { $0.feature < $1.feature }
+            .map { ["feature": $0.feature, "state": $0.enabled ? "enabled" : "disabled", "reason": $0.reason.rawValue] }
+        // Exact transient memory stays unavailable until RenderGraphTextureDescriptor carries a
+        // normalized format + mip/sample counts.
         payload["memory"] = ["availability": "descriptorIncomplete"]
         return payload
     }
