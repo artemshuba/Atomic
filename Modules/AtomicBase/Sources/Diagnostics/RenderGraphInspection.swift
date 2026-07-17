@@ -35,7 +35,8 @@ public enum RenderGraphInspector {
         state: String = "compiled",
         backend: String? = nil,
         path: String? = nil,
-        viewport: (width: Int, height: Int)? = nil
+        viewport: (width: Int, height: Int)? = nil,
+        source: DiagnosticSource = .offline
     ) -> [String: Any] {
         let scheduled = snapshot.passes
             .filter { $0.disposition == .scheduled }
@@ -45,10 +46,10 @@ public enum RenderGraphInspector {
             .sorted { $0.declarationIndex < $1.declarationIndex }
 
         let capture = DiagnosticCaptureInfo(
-            id: "capture:offline",
-            sessionId: "session:offline",
+            id: "capture:\(source.rawValue)",
+            sessionId: "session:\(source.rawValue)",
             correlationId: sourcePath,
-            source: .offline,
+            source: source,
             state: state
         )
         var payload = DiagnosticEnvelope(schema: schema, capture: capture).header()

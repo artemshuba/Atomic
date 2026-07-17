@@ -43,6 +43,8 @@ enum AtomicCLI {
         var requiredComponents: [String] = []
         var limit: Int?
         var pretty = true
+        var connect: String?
+        var token: String?
 
         var index = 0
         while index < arguments.count {
@@ -61,6 +63,8 @@ enum AtomicCLI {
             case "--limit":
                 if let raw = value(), let parsed = Int(raw) { limit = parsed }
                 else { fail("invalid --limit (integer)", code: 2) }
+            case "--connect": connect = value() ?? "auto"
+            case "--token": token = value()
             case "--compact": pretty = false
             case "--json": break // JSON is the only output; accepted for symmetry
             default:
@@ -69,6 +73,15 @@ enum AtomicCLI {
                 else { fail("unexpected argument '\(argument)'", code: 2) }
             }
             index += 1
+        }
+
+        // Attached mode: talk to a running host's diagnostics endpoint instead of loading offline.
+        if let connect {
+            var request: [String: Any] = ["op": "inspect-world", "world": world, "detail": detail.rawValue]
+            if !nameGlobs.isEmpty { request["name"] = nameGlobs }
+            if !requiredComponents.isEmpty { request["has"] = requiredComponents }
+            if let limit { request["limit"] = limit }
+            runConnected(request: request, connect: connect, token: token, pretty: pretty)
         }
 
         guard let path else {
@@ -120,6 +133,8 @@ enum AtomicCLI {
         var width = 640
         var height = 360
         var pretty = true
+        var connect: String?
+        var token: String?
 
         var index = 1
         while index < arguments.count {
@@ -131,6 +146,8 @@ enum AtomicCLI {
             switch argument {
             case "--width": if let raw = value(), let parsed = Int(raw), parsed > 0 { width = parsed } else { fail("invalid --width", code: 2) }
             case "--height": if let raw = value(), let parsed = Int(raw), parsed > 0 { height = parsed } else { fail("invalid --height", code: 2) }
+            case "--connect": connect = value() ?? "auto"
+            case "--token": token = value()
             case "--compact": pretty = false
             case "--json": break
             default:
@@ -139,6 +156,11 @@ enum AtomicCLI {
                 else { fail("unexpected argument '\(argument)'", code: 2) }
             }
             index += 1
+        }
+
+        // Attached mode: capture the running host's live viewport frame graph.
+        if let connect {
+            runConnected(request: ["op": "graph-render"], connect: connect, token: token, pretty: pretty)
         }
 
         guard let path else {
@@ -189,6 +211,56 @@ enum AtomicCLI {
         exit(0)
     }
 
+    // MARK: - attached (--connect)
+
+    /// Resolves the socket + token, sends `request` to a running host's diagnostics endpoint, and
+    /// prints the response. `connect` is `"auto"` (read the discovery file) or an explicit socket path
+    /// (token from `--token` or `ATOMIC_DIAGNOSTICS_TOKEN`). Always exits.
+    private static func runConnected(request: [String: Any], connect: String, token: String?, pretty: Bool) -> Never {
+        let socketPath: String
+        let resolvedToken: String
+        if connect == "auto" {
+            guard let descriptor = DiagnosticsEndpointDiscovery.read() else {
+                fail("no diagnostics endpoint advertised (\(DiagnosticsEndpointDiscovery.defaultDiscoveryPath) missing); is the host's Developer Diagnostics enabled?", code: 3)
+            }
+            socketPath = descriptor.socketPath
+            resolvedToken = descriptor.token
+        } else {
+            socketPath = connect
+            guard let explicit = token ?? ProcessInfo.processInfo.environment["ATOMIC_DIAGNOSTICS_TOKEN"] else {
+                fail("--connect <path> needs a token (--token or ATOMIC_DIAGNOSTICS_TOKEN)", code: 2)
+            }
+            resolvedToken = explicit
+        }
+
+        let requestData: Data
+        do {
+            requestData = try JSONSerialization.data(withJSONObject: request, options: [])
+        } catch {
+            fail("could not encode request: \(error)", code: 1)
+        }
+
+        let responseData: Data
+        do {
+            responseData = try DiagnosticsClient.send(request: requestData, toSocketPath: socketPath, token: resolvedToken)
+        } catch {
+            fail("\(error)", code: 3)
+        }
+
+        // Re-pretty the response for humans unless --compact; the endpoint sends compact JSON.
+        var output = responseData
+        if pretty, let object = try? JSONSerialization.jsonObject(with: responseData),
+           let repretty = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) {
+            output = repretty
+        }
+        FileHandle.standardOutput.write(output)
+        FileHandle.standardOutput.write(Data("\n".utf8))
+
+        // Exit 1 if the endpoint returned an error object, else 0.
+        let isError = (try? JSONSerialization.jsonObject(with: responseData) as? [String: Any])?["error"] != nil
+        exit(isError ? 1 : 0)
+    }
+
     // MARK: - capabilities
 
     private static func runCapabilities(_ arguments: [String]) {
@@ -212,10 +284,13 @@ enum AtomicCLI {
         Commands:
           inspect-world <path> [--world authoring|render] [--detail ids|summary|standard|full]
                                [--name <glob>]... [--has <component>]... [--limit N] [--compact]
+          inspect-world --connect auto|<socket> [--world ...] [--token T] [...]
               Inspect a loaded scene's authoring hierarchy, or the render-world frame snapshot.
+              With --connect, query a running host's live scene instead of loading <path> offline.
               Emits one atomic.world-inspection@1 JSON object on stdout; logs on stderr.
 
           graph render <path> [--width N] [--height N] [--compact]
+          graph render --connect auto|<socket> [--token T]
               Compile one offscreen frame graph for the scene and inspect it (passes, culling,
               resource lifetimes/aliasing, edges). Emits one atomic.render-graph@1 JSON object.
               Requires a Metal device and an active camera; this is an offscreen capture, not the

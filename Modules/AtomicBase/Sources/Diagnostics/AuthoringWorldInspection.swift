@@ -67,7 +67,8 @@ public enum AuthoringWorldInspector {
         scene: Scene,
         sourcePath: String? = nil,
         detail: InspectionDetail = .standard,
-        filter: AuthoringWorldFilter = AuthoringWorldFilter()
+        filter: AuthoringWorldFilter = AuthoringWorldFilter(),
+        source: DiagnosticSource = .offline
     ) -> [String: Any] {
         // Stable pre-order traversal assigns entity ids and parent references.
         var flat: [(node: Node, index: Int, parent: Int?)] = []
@@ -85,10 +86,10 @@ public enum AuthoringWorldInspector {
         let entities = returned.map { entity($0.node, index: $0.index, parent: $0.parent, detail: detail) }
 
         let capture = DiagnosticCaptureInfo(
-            id: "capture:offline",
-            sessionId: "session:offline",
+            id: "capture:\(source.rawValue)",
+            sessionId: "session:\(source.rawValue)",
             correlationId: sourcePath,
-            source: .offline
+            source: source
         )
         var payload = DiagnosticEnvelope(schema: schema, capture: capture).header()
         payload["world"] = [
@@ -114,9 +115,10 @@ public enum AuthoringWorldInspector {
         sourcePath: String? = nil,
         detail: InspectionDetail = .standard,
         filter: AuthoringWorldFilter = AuthoringWorldFilter(),
+        source: DiagnosticSource = .offline,
         pretty: Bool = true
     ) throws -> Data {
-        try DiagnosticJSON.data(inspect(scene: scene, sourcePath: sourcePath, detail: detail, filter: filter), pretty: pretty)
+        try DiagnosticJSON.data(inspect(scene: scene, sourcePath: sourcePath, detail: detail, filter: filter, source: source), pretty: pretty)
     }
 
     // MARK: - Entity

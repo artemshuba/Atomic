@@ -29,7 +29,8 @@ public enum RenderSnapshotInspector {
         snapshot: RenderFrameSnapshot,
         sourcePath: String? = nil,
         detail: InspectionDetail = .standard,
-        filter: AuthoringWorldFilter = AuthoringWorldFilter()
+        filter: AuthoringWorldFilter = AuthoringWorldFilter(),
+        source: DiagnosticSource = .offline
     ) -> [String: Any] {
         let store = snapshot.visibleItems
         let total = store.hot.count
@@ -43,10 +44,10 @@ public enum RenderSnapshotInspector {
         let entities = returnedIndices.map { renderEntity(store.hot[$0], cold: store.cold[$0], index: $0, detail: detail) }
 
         let capture = DiagnosticCaptureInfo(
-            id: "capture:offline",
-            sessionId: "session:offline",
+            id: "capture:\(source.rawValue)",
+            sessionId: "session:\(source.rawValue)",
             correlationId: sourcePath,
-            source: .offline
+            source: source
         )
         var payload = DiagnosticEnvelope(schema: schema, capture: capture).header()
         payload["world"] = [
