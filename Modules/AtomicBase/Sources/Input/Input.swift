@@ -310,4 +310,29 @@ public enum KeyCode {
     public static let delete: UInt16 = 51
     /// Forward delete key (⌦ / Fn+Delete).
     public static let forwardDelete: UInt16 = 117
+
+    /// The key code for a symbolic key name (case-insensitive), or `nil` if unrecognized. Used to
+    /// resolve keys named in scenario scripts (`"w"`, `"space"`, `"shift"`) into platform key codes.
+    public static func named(_ name: String) -> UInt16? {
+        switch name.lowercased() {
+        case "w": return w
+        case "a": return a
+        case "s": return s
+        case "d": return d
+        case "f": return f
+        case "c": return c
+        case "v": return v
+        case "r": return r
+        case "m": return m
+        case "space": return space
+        case "shift": return shift
+        case "command": return command
+        case "option": return option
+        case "control": return control
+        case "escape": return escape
+        case "delete": return delete
+        case "forwarddelete": return forwardDelete
+        default: return nil
+        }
+    }
 }
