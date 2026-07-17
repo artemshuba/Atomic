@@ -35,6 +35,16 @@ public enum DiagnosticValue: Sendable, Equatable {
         .vector([Double(v.x), Double(v.y), Double(v.z)])
     }
 
+    /// The value as a scalar `Double` when it is an ``int`` or ``double``, else `nil`.
+    /// Used by scalar predicates; ``vector``/``bool``/``string``/``unavailable`` are not scalars.
+    public var scalar: Double? {
+        switch self {
+        case .int(let value): return Double(value)
+        case .double(let value): return value
+        case .bool, .string, .vector, .unavailable: return nil
+        }
+    }
+
     /// Whether every numeric component of this value is finite.
     ///
     /// `true` for non-numeric values (``bool``/``string``) and for ``unavailable`` (absence of a
