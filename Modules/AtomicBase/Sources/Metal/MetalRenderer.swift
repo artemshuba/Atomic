@@ -2131,6 +2131,15 @@ public final class MetalRenderer: @MainActor Renderer {
                 ssgiActive: ssgiActive,
                 ssrEnabled: screenSpaceReflection.isEnabled
             ))
+            // Transient memory: the backend supplies bytes-per-pixel (the scheduling graph is
+            // format-agnostic); logical/physical/aliasing-saved fall out of the descriptors + slots.
+            let physicalSlots = compiledGraph.plan.slotDescriptors.map {
+                RenderGraphInspectionSnapshot.Descriptor(width: $0.width, height: $0.height, format: $0.format, usage: $0.usage)
+            }
+            inspection.fillMemory(
+                bytesPerPixel: { MetalPixelFormatBytes.bytesPerPixel(forRawValue: $0) },
+                physicalSlots: physicalSlots
+            )
             capturedRenderGraphInspection = inspection
             wantsRenderGraphInspectionCapture = false
         }

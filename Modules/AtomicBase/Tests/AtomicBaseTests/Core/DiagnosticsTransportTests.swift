@@ -19,14 +19,18 @@ final class DiagnosticsTransportTests: XCTestCase {
         defer { endpoint.stop() }
 
         let done = expectation(description: "response")
-        var response: Data?
+        let response = ResponseBox()
         DispatchQueue.global().async {
-            response = try? DiagnosticsClient.send(request: Data("ping".utf8), toSocketPath: path, token: "secret")
+            response.value = try? DiagnosticsClient.send(request: Data("ping".utf8), toSocketPath: path, token: "secret")
             done.fulfill()
         }
         wait(for: [done], timeout: 5)
 
-        XCTAssertEqual(response, Data("pong:ping".utf8))
+        XCTAssertEqual(response.value, Data("pong:ping".utf8))
+    }
+
+    private final class ResponseBox: @unchecked Sendable {
+        var value: Data?
     }
 
     private final class Flag: @unchecked Sendable {
@@ -44,14 +48,14 @@ final class DiagnosticsTransportTests: XCTestCase {
         defer { endpoint.stop() }
 
         let done = expectation(description: "response")
-        var response: Data?
+        let response = ResponseBox()
         DispatchQueue.global().async {
-            response = try? DiagnosticsClient.send(request: Data("ping".utf8), toSocketPath: path, token: "WRONG")
+            response.value = try? DiagnosticsClient.send(request: Data("ping".utf8), toSocketPath: path, token: "WRONG")
             done.fulfill()
         }
         wait(for: [done], timeout: 5)
 
-        XCTAssertEqual(response.map { String(decoding: $0, as: UTF8.self) }, #"{"error":"unauthorized"}"#)
+        XCTAssertEqual(response.value.map { String(decoding: $0, as: UTF8.self) }, #"{"error":"unauthorized"}"#)
         XCTAssertFalse(handlerRan.value, "the handler must not run for a bad token")
     }
 
@@ -69,13 +73,13 @@ final class DiagnosticsTransportTests: XCTestCase {
         defer { endpoint.stop() }
 
         let done = expectation(description: "response")
-        var response: Data?
+        let response = ResponseBox()
         DispatchQueue.global().async {
-            response = try? DiagnosticsClient.send(request: payload, toSocketPath: path, token: "t")
+            response.value = try? DiagnosticsClient.send(request: payload, toSocketPath: path, token: "t")
             done.fulfill()
         }
         wait(for: [done], timeout: 5)
 
-        XCTAssertEqual(response, payload)
+        XCTAssertEqual(response.value, payload)
     }
 }

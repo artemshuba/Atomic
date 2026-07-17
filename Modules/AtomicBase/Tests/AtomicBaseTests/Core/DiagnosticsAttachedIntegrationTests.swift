@@ -6,6 +6,11 @@ import XCTest
 // and the CLI process. Not @MainActor: the blocking client runs on a background queue while
 // wait(for:) spins the main runloop so the endpoint's @MainActor handler can run.
 final class DiagnosticsAttachedIntegrationTests: XCTestCase {
+    /// Carries the client's response across the background queue / main-thread boundary.
+    private final class ResponseBox: @unchecked Sendable {
+        var value: Data?
+    }
+
     func testInspectWorldAuthoringOverTheSocket() throws {
         let path = "/tmp/atomic-diag-\(ProcessInfo.processInfo.globallyUniqueString.prefix(8)).sock"
         // XCTest runs on the main thread; build the live scene + source here (no self capture).
@@ -29,15 +34,15 @@ final class DiagnosticsAttachedIntegrationTests: XCTestCase {
         defer { endpoint.stop() }
 
         let done = expectation(description: "response")
-        var response: Data?
+        let response = ResponseBox()
         DispatchQueue.global().async {
             let request = Data(#"{"op":"inspect-world","world":"authoring","name":"Ogre"}"#.utf8)
-            response = try? DiagnosticsClient.send(request: request, toSocketPath: path, token: "tok")
+            response.value = try? DiagnosticsClient.send(request: request, toSocketPath: path, token: "tok")
             done.fulfill()
         }
         wait(for: [done], timeout: 5)
 
-        let object = try JSONSerialization.jsonObject(with: try XCTUnwrap(response)) as? [String: Any]
+        let object = try JSONSerialization.jsonObject(with: try XCTUnwrap(response.value)) as? [String: Any]
         XCTAssertEqual(object?["schema"] as? String, "atomic.world-inspection")
         XCTAssertEqual((object?["capture"] as? [String: Any])?["source"] as? String, "attached")
         let entities = try XCTUnwrap(object?["entities"] as? [[String: Any]])

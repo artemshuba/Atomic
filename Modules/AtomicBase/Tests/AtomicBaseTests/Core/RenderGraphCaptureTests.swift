@@ -41,6 +41,13 @@ final class RenderGraphCaptureTests: XCTestCase {
             XCTAssertNotEqual(decision.reason, .enabled, "a disabled feature carries a real reason")
         }
 
+        // Transient memory was accounted from the real pixel formats (physical <= logical, aliasing >= 0).
+        let memory = try XCTUnwrap(snapshot.memory)
+        XCTAssertTrue(memory.availability == "available" || memory.availability == "partial")
+        XCTAssertGreaterThan(memory.logicalTransientBytes, 0)
+        XCTAssertLessThanOrEqual(memory.physicalTransientBytes, memory.logicalTransientBytes)
+        XCTAssertGreaterThanOrEqual(memory.aliasingSavedBytes, 0)
+
         // The capture is one-shot: reading clears it.
         XCTAssertNil(renderer.takeRenderGraphInspection())
 

@@ -77,9 +77,17 @@ public enum RenderGraphInspector {
         payload["featureDecisions"] = snapshot.featureDecisions
             .sorted { $0.feature < $1.feature }
             .map { ["feature": $0.feature, "state": $0.enabled ? "enabled" : "disabled", "reason": $0.reason.rawValue] }
-        // Exact transient memory stays unavailable until RenderGraphTextureDescriptor carries a
-        // normalized format + mip/sample counts.
-        payload["memory"] = ["availability": "descriptorIncomplete"]
+        if let memory = snapshot.memory {
+            payload["memory"] = [
+                "availability": memory.availability,
+                "logicalTransientBytes": memory.logicalTransientBytes,
+                "physicalTransientBytes": memory.physicalTransientBytes,
+                "aliasingSavedBytes": memory.aliasingSavedBytes,
+            ]
+        } else {
+            // No capturer supplied pixel-format sizes (e.g. a bare offline graph).
+            payload["memory"] = ["availability": "descriptorIncomplete"]
+        }
         return payload
     }
 
@@ -134,6 +142,9 @@ public enum RenderGraphInspector {
         }
         if let slot = resource.aliasSlot {
             object["aliasSlot"] = "transient:\(slot)"
+        }
+        if let logicalBytes = resource.logicalBytes {
+            object["memory"] = ["availability": "available", "logicalBytes": logicalBytes]
         }
         return object
     }
