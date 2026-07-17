@@ -18,6 +18,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case materialSystem = "materials.architecture"
     case meshPipeline = "geometry.mesh_pipeline"
     case offMainRendering = "renderer.off_main_rendering"
+    case orbitCameraKinematics = "editor.orbit_camera_kinematics"
     case particles = "geometry.particles"
     case pathTracerIntegrator = "path_tracing.integrator"
     case pathTracerLightSampling = "path_tracing.light_sampling"
