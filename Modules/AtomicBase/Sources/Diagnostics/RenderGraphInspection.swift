@@ -1,0 +1,128 @@
+//
+//  RenderGraphInspection.swift
+//  AtomicBase
+//
+//  Created by Artem Shuba on 17/07/2025.
+//
+
+import Foundation
+
+/// Formats a ``RenderGraphInspectionSnapshot`` into an `atomic.render-graph@1` JSON object: the
+/// declared/scheduled/culled passes, resource ownership/lifetime/aliasing, and dependency edges of an
+/// actually compiled frame graph.
+///
+/// Deterministic (sorted keys; scheduled passes in execution order, then culled in declaration order;
+/// resources by name). Feature-activation reasons and exact transient memory are not yet available
+/// (their producers don't exist), so `featureDecisions` is empty and `memory.availability` is
+/// `descriptorIncomplete` — reported honestly, never faked as zero.
+public enum RenderGraphInspector {
+    /// The schema name for render-graph payloads.
+    public static let schema = "atomic.render-graph"
+
+    /// Inspects `snapshot`, returning the payload as a JSON object.
+    /// - Parameters:
+    ///   - snapshot: The compiled-graph snapshot.
+    ///   - sourcePath: Optional source, recorded as the capture correlation id.
+    ///   - state: Capture state (`"compiled"` — GPU work may not have run; `"completed"` if timings
+    ///     were attached).
+    public static func inspect(
+        _ snapshot: RenderGraphInspectionSnapshot,
+        sourcePath: String? = nil,
+        state: String = "compiled"
+    ) -> [String: Any] {
+        let scheduled = snapshot.passes
+            .filter { $0.disposition == .scheduled }
+            .sorted { ($0.executionIndex ?? 0) < ($1.executionIndex ?? 0) }
+        let culled = snapshot.passes
+            .filter { $0.disposition == .culled }
+            .sorted { $0.declarationIndex < $1.declarationIndex }
+
+        let capture = DiagnosticCaptureInfo(
+            id: "capture:offline",
+            sessionId: "session:offline",
+            correlationId: sourcePath,
+            source: .offline,
+            state: state
+        )
+        var payload = DiagnosticEnvelope(schema: schema, capture: capture).header()
+        payload["summary"] = [
+            "declaredPassCount": snapshot.passes.count,
+            "scheduledPassCount": scheduled.count,
+            "culledPassCount": culled.count,
+            "resourceCount": snapshot.resources.count,
+            "transientSlotCount": snapshot.transientSlotCount,
+        ]
+        payload["passes"] = (scheduled + culled).map(passJSON)
+        payload["resources"] = snapshot.resources
+            .sorted { $0.name < $1.name }
+            .map(resourceJSON)
+        payload["edges"] = snapshot.edges
+            .sorted { edgeSortKey($0) < edgeSortKey($1) }
+            .map(edgeJSON)
+        payload["featureDecisions"] = []
+        payload["memory"] = ["availability": "descriptorIncomplete"]
+        return payload
+    }
+
+    /// Serializes ``inspect(_:sourcePath:state:)`` to canonical JSON bytes.
+    public static func inspectJSON(
+        _ snapshot: RenderGraphInspectionSnapshot,
+        sourcePath: String? = nil,
+        state: String = "compiled",
+        pretty: Bool = true
+    ) throws -> Data {
+        try DiagnosticJSON.data(inspect(snapshot, sourcePath: sourcePath, state: state), pretty: pretty)
+    }
+
+    private static func passJSON(_ pass: RenderGraphInspectionSnapshot.Pass) -> [String: Any] {
+        var object: [String: Any] = [
+            "id": pass.name,
+            "declarationIndex": pass.declarationIndex,
+            "disposition": pass.disposition.rawValue,
+            "reads": pass.reads,
+            "writes": pass.writes,
+        ]
+        if let executionIndex = pass.executionIndex {
+            object["executionIndex"] = executionIndex
+        }
+        if let cullReason = pass.cullReason {
+            object["cullReason"] = cullReason
+        }
+        return object
+    }
+
+    private static func resourceJSON(_ resource: RenderGraphInspectionSnapshot.Resource) -> [String: Any] {
+        var object: [String: Any] = [
+            "id": resource.name,
+            "ownership": resource.ownership,
+        ]
+        if let descriptor = resource.descriptor {
+            object["descriptor"] = [
+                "width": descriptor.width,
+                "height": descriptor.height,
+                "format": Int(clamping: descriptor.format),
+                "usage": Int(clamping: descriptor.usage),
+            ]
+        }
+        if let first = resource.firstExecutionIndex, let last = resource.lastExecutionIndex {
+            object["lifetime"] = ["firstExecutionIndex": first, "lastExecutionIndex": last]
+        }
+        if let slot = resource.aliasSlot {
+            object["aliasSlot"] = "transient:\(slot)"
+        }
+        return object
+    }
+
+    private static func edgeJSON(_ edge: RenderGraphInspectionSnapshot.Edge) -> [String: Any] {
+        [
+            "from": edge.from,
+            "to": edge.to,
+            "resource": edge.resource,
+            "hazard": edge.hazard.rawValue,
+        ]
+    }
+
+    private static func edgeSortKey(_ edge: RenderGraphInspectionSnapshot.Edge) -> String {
+        "\(edge.from)|\(edge.to)|\(edge.resource)|\(edge.hazard.rawValue)"
+    }
+}

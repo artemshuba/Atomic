@@ -21,6 +21,13 @@ let package = Package(
         .executable(
             name: "atomic-validate",
             targets: ["AtomicValidate"]
+        ),
+        // Umbrella read-only diagnostics CLI. `atomic inspect-world <scene>` emits a versioned
+        // atomic.world-inspection@1 JSON snapshot (authoring hierarchy or render-world frame) for
+        // hosts, CI, and scripts. See Tools/AtomicCLI.
+        .executable(
+            name: "atomic",
+            targets: ["AtomicCLI"]
         )
     ],
     dependencies: [
@@ -75,6 +82,11 @@ let package = Package(
             name: "AtomicValidate",
             dependencies: ["AtomicBase"],
             path: "Tools/AtomicValidate"
+        ),
+        .executableTarget(
+            name: "AtomicCLI",
+            dependencies: ["AtomicBase"],
+            path: "Tools/AtomicCLI"
         ),
         .testTarget(
             name: "AtomicBaseTests",
