@@ -2114,8 +2114,24 @@ public final class MetalRenderer: @MainActor Renderer {
 
         // Read-only diagnostics: capture the compiled graph's inspection snapshot after compile and
         // before execution when armed. Pure and MainActor-local; no effect on the rendered frame.
+        // The feature decisions read the gate booleans already computed above, so their state is
+        // authoritative and only the reason is derived.
         if wantsRenderGraphInspectionCapture {
-            capturedRenderGraphInspection = compiledGraph.graph.makeInspectionSnapshot(plan: compiledGraph.plan)
+            var inspection = compiledGraph.graph.makeInspectionSnapshot(plan: compiledGraph.plan)
+            inspection.featureDecisions = RenderFeatureDecisionEvaluator.evaluate(RenderFeatureGateInputs(
+                taaRequested: taaRequested,
+                sceneColorActive: sceneColorActive,
+                velocityReady: velocityPass.isReady,
+                taaResolveReady: temporalAAPass.isReady,
+                shadedView: rasterFrameSnapshot.settings.debugViewMode == .shaded,
+                taaActive: taaActive,
+                hdrOrderingActive: hdrOrderingActive,
+                ssgiEnabled: globalIlluminationStorage.screenSpaceGI.isEnabled,
+                ssgiReady: ssgiPass.isReady,
+                ssgiActive: ssgiActive,
+                ssrEnabled: screenSpaceReflection.isEnabled
+            ))
+            capturedRenderGraphInspection = inspection
             wantsRenderGraphInspectionCapture = false
         }
 

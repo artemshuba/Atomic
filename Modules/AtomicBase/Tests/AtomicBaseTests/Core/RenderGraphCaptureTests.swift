@@ -34,6 +34,13 @@ final class RenderGraphCaptureTests: XCTestCase {
         XCTAssertFalse(snapshot.passes.isEmpty, "a real frame graph has passes")
         XCTAssertTrue(snapshot.passes.contains { $0.disposition == .scheduled }, "at least one pass is scheduled")
 
+        // Feature decisions were captured from the frame's real gate booleans (all four features).
+        let features = Set(snapshot.featureDecisions.map(\.feature))
+        XCTAssertTrue(features.isSuperset(of: ["temporalAntiAliasing", "hdrSceneColorOrdering", "screenSpaceGlobalIllumination", "screenSpaceReflections"]))
+        for decision in snapshot.featureDecisions where !decision.enabled {
+            XCTAssertNotEqual(decision.reason, .enabled, "a disabled feature carries a real reason")
+        }
+
         // The capture is one-shot: reading clears it.
         XCTAssertNil(renderer.takeRenderGraphInspection())
 

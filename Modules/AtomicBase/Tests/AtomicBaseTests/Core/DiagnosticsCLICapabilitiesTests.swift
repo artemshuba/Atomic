@@ -1,0 +1,47 @@
+import XCTest
+@testable import AtomicBase
+
+final class DiagnosticsCLICapabilitiesTests: XCTestCase {
+    func testManifestListsOnlyImplementedCommands() throws {
+        let manifest = DiagnosticsCLICapabilities.manifest()
+
+        XCTAssertEqual(manifest["schema"] as? String, "atomic.cli-capabilities")
+        let version = try XCTUnwrap(manifest["schemaVersion"] as? [String: Any])
+        XCTAssertEqual(version["major"] as? Int, 1)
+
+        let commands = try XCTUnwrap(manifest["commands"] as? [[String: Any]])
+        let paths = commands.map { $0["path"] as? [String] }
+        XCTAssertEqual(paths, [["inspect-world"], ["graph", "render"]], "only implemented commands, in order")
+
+        // Every command is read-only, one-shot, and advertises an output schema and a runnable example.
+        for command in commands {
+            XCTAssertEqual(command["readOnly"] as? Bool, true)
+            XCTAssertFalse(try XCTUnwrap(command["outputSchemas"] as? [String]).isEmpty)
+            let examples = try XCTUnwrap(command["examples"] as? [[String: Any]])
+            XCTAssertFalse(examples.isEmpty)
+            for example in examples {
+                XCTAssertFalse(try XCTUnwrap(example["argv"] as? [String]).isEmpty)
+                XCTAssertFalse((example["answers"] as? String ?? "").isEmpty)
+            }
+        }
+    }
+
+    func testExampleArgvBeginWithTheirCommandPath() throws {
+        // Each example must be an invocation of its own command, so it is runnable as advertised.
+        for descriptor in DiagnosticsCLICapabilities.descriptors() {
+            for example in descriptor.examples {
+                XCTAssertEqual(
+                    Array(example.argv.prefix(descriptor.path.count)),
+                    descriptor.path,
+                    "example argv \(example.argv) should start with \(descriptor.path)"
+                )
+            }
+        }
+    }
+
+    func testManifestJSONIsDeterministic() throws {
+        let a = try DiagnosticsCLICapabilities.manifestJSON()
+        let b = try DiagnosticsCLICapabilities.manifestJSON()
+        XCTAssertEqual(a, b)
+    }
+}

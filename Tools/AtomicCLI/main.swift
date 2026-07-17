@@ -22,6 +22,8 @@ enum AtomicCLI {
             await runInspectWorld(Array(arguments.dropFirst()))
         case "graph":
             await runGraph(Array(arguments.dropFirst()))
+        case "capabilities":
+            runCapabilities(Array(arguments.dropFirst()))
         case "-h", "--help", "help":
             printUsage()
             exit(0)
@@ -187,6 +189,20 @@ enum AtomicCLI {
         exit(0)
     }
 
+    // MARK: - capabilities
+
+    private static func runCapabilities(_ arguments: [String]) {
+        let pretty = !arguments.contains("--compact")
+        do {
+            let data = try DiagnosticsCLICapabilities.manifestJSON(pretty: pretty)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        } catch {
+            fail("failed to encode capabilities: \(error)", code: 1)
+        }
+        exit(0)
+    }
+
     // MARK: - Helpers
 
     private static func printUsage() {
@@ -204,6 +220,10 @@ enum AtomicCLI {
               resource lifetimes/aliasing, edges). Emits one atomic.render-graph@1 JSON object.
               Requires a Metal device and an active camera; this is an offscreen capture, not the
               live viewport graph.
+
+          capabilities [--compact]
+              List the commands actually implemented in this checkout as an atomic.cli-capabilities@1
+              JSON manifest (paths, intent tags, schemas, options, runnable argv examples).
 
         Exit codes: 0 ok · 1 encoding error · 2 usage error · 3 input/renderer/scene unavailable
         """
