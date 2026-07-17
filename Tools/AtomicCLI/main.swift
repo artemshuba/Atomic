@@ -20,6 +20,8 @@ enum AtomicCLI {
         switch command {
         case "inspect-world":
             await runInspectWorld(Array(arguments.dropFirst()))
+        case "graph":
+            await runGraph(Array(arguments.dropFirst()))
         case "-h", "--help", "help":
             printUsage()
             exit(0)
@@ -104,6 +106,87 @@ enum AtomicCLI {
         exit(0)
     }
 
+    // MARK: - graph render
+
+    @MainActor
+    private static func runGraph(_ arguments: [String]) async {
+        guard arguments.first == "render" else {
+            fail("usage: atomic graph render <path.atomicproject|path.ascene> [--width N] [--height N] [--compact]", code: 2)
+        }
+
+        var path: String?
+        var width = 640
+        var height = 360
+        var pretty = true
+
+        var index = 1
+        while index < arguments.count {
+            let argument = arguments[index]
+            func value() -> String? {
+                index += 1
+                return index < arguments.count ? arguments[index] : nil
+            }
+            switch argument {
+            case "--width": if let raw = value(), let parsed = Int(raw), parsed > 0 { width = parsed } else { fail("invalid --width", code: 2) }
+            case "--height": if let raw = value(), let parsed = Int(raw), parsed > 0 { height = parsed } else { fail("invalid --height", code: 2) }
+            case "--compact": pretty = false
+            case "--json": break
+            default:
+                if argument.hasPrefix("--") { fail("unknown option '\(argument)'", code: 2) }
+                else if path == nil { path = argument }
+                else { fail("unexpected argument '\(argument)'", code: 2) }
+            }
+            index += 1
+        }
+
+        guard let path else {
+            fail("usage: atomic graph render <path.atomicproject|path.ascene> [--width N] [--height N] [--compact]", code: 2)
+        }
+
+        let loaded: OfflineSceneLoader.Loaded
+        do {
+            loaded = try await OfflineSceneLoader.load(path: path)
+        } catch {
+            fail("\(error)", code: 3)
+        }
+
+        guard let cameraNode = loaded.scene.activeCamera else {
+            fail("graph render needs an active camera in the scene", code: 3)
+        }
+
+        // An offscreen capture is not the live viewport graph; it is one real compiled frame graph.
+        let renderer: MetalRenderer
+        do {
+            renderer = try MetalRenderer()
+        } catch {
+            fail("no Metal renderer available: \(error)", code: 3)
+        }
+        renderer.applySceneRenderSettings(loaded.scene.renderSettings)
+        renderer.armRenderGraphInspectionCapture()
+        _ = await renderer.renderAccumulatedImage(scene: loaded.scene, camera: cameraNode, size: CGSize(width: width, height: height), frames: 1)
+
+        guard let snapshot = renderer.takeRenderGraphInspection() else {
+            fail("no frame graph was compiled (offscreen render did not run)", code: 3)
+        }
+
+        do {
+            let data = try RenderGraphInspector.inspectJSON(
+                snapshot,
+                sourcePath: loaded.sceneURL.lastPathComponent,
+                state: "completed",
+                backend: "metal",
+                path: "offscreenRaster",
+                viewport: (width, height),
+                pretty: pretty
+            )
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        } catch {
+            fail("failed to encode payload: \(error)", code: 1)
+        }
+        exit(0)
+    }
+
     // MARK: - Helpers
 
     private static func printUsage() {
@@ -116,7 +199,13 @@ enum AtomicCLI {
               Inspect a loaded scene's authoring hierarchy, or the render-world frame snapshot.
               Emits one atomic.world-inspection@1 JSON object on stdout; logs on stderr.
 
-        Exit codes: 0 ok · 1 encoding error · 2 usage error · 3 input/scene unavailable
+          graph render <path> [--width N] [--height N] [--compact]
+              Compile one offscreen frame graph for the scene and inspect it (passes, culling,
+              resource lifetimes/aliasing, edges). Emits one atomic.render-graph@1 JSON object.
+              Requires a Metal device and an active camera; this is an offscreen capture, not the
+              live viewport graph.
+
+        Exit codes: 0 ok · 1 encoding error · 2 usage error · 3 input/renderer/scene unavailable
         """
         FileHandle.standardError.write(Data((text + "\n").utf8))
     }

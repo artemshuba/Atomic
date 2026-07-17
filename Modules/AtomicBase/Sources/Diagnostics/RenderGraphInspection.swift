@@ -25,10 +25,17 @@ public enum RenderGraphInspector {
     ///   - sourcePath: Optional source, recorded as the capture correlation id.
     ///   - state: Capture state (`"compiled"` — GPU work may not have run; `"completed"` if timings
     ///     were attached).
+    ///   - backend: Optional renderer backend (e.g. `"metal"`) for the `renderer` block.
+    ///   - path: Optional render path label (e.g. `"offscreenRaster"`); an offline offscreen capture
+    ///     is not the live viewport graph, so label it honestly.
+    ///   - viewport: Optional captured viewport size in pixels.
     public static func inspect(
         _ snapshot: RenderGraphInspectionSnapshot,
         sourcePath: String? = nil,
-        state: String = "compiled"
+        state: String = "compiled",
+        backend: String? = nil,
+        path: String? = nil,
+        viewport: (width: Int, height: Int)? = nil
     ) -> [String: Any] {
         let scheduled = snapshot.passes
             .filter { $0.disposition == .scheduled }
@@ -45,6 +52,13 @@ public enum RenderGraphInspector {
             state: state
         )
         var payload = DiagnosticEnvelope(schema: schema, capture: capture).header()
+        if backend != nil || path != nil || viewport != nil {
+            var rendererBlock: [String: Any] = [:]
+            if let backend { rendererBlock["backend"] = backend }
+            if let path { rendererBlock["path"] = path }
+            if let viewport { rendererBlock["viewport"] = ["width": viewport.width, "height": viewport.height] }
+            payload["renderer"] = rendererBlock
+        }
         payload["summary"] = [
             "declaredPassCount": snapshot.passes.count,
             "scheduledPassCount": scheduled.count,
@@ -64,14 +78,20 @@ public enum RenderGraphInspector {
         return payload
     }
 
-    /// Serializes ``inspect(_:sourcePath:state:)`` to canonical JSON bytes.
+    /// Serializes ``inspect(_:sourcePath:state:backend:path:viewport:)`` to canonical JSON bytes.
     public static func inspectJSON(
         _ snapshot: RenderGraphInspectionSnapshot,
         sourcePath: String? = nil,
         state: String = "compiled",
+        backend: String? = nil,
+        path: String? = nil,
+        viewport: (width: Int, height: Int)? = nil,
         pretty: Bool = true
     ) throws -> Data {
-        try DiagnosticJSON.data(inspect(snapshot, sourcePath: sourcePath, state: state), pretty: pretty)
+        try DiagnosticJSON.data(
+            inspect(snapshot, sourcePath: sourcePath, state: state, backend: backend, path: path, viewport: viewport),
+            pretty: pretty
+        )
     }
 
     private static func passJSON(_ pass: RenderGraphInspectionSnapshot.Pass) -> [String: Any] {
