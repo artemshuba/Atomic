@@ -205,6 +205,10 @@ public final class Input {
     func addPrimaryClick(position: Vector2, viewportSize: Vector2, clickCount: Int = 1) {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize, clickCount: clickCount)
     }
+
+    func addPrimaryClick(_ click: PointerClick) {
+        primaryClick = click
+    }
     
     /// Returns the accumulated mouse movement since the last call and clears it. Call once per frame.
     public func getMouseDelta() -> Vector2 {
@@ -240,6 +244,17 @@ public final class Input {
         scrollDelta = 0
         shiftScrollPan = .zero
         primaryClick = nil
+    }
+
+    /// Releases everything: held keys, both mouse buttons, and all transient per-frame values.
+    /// Returns the shared input to a clean baseline — used when a programmatic driver ends or
+    /// aborts (see ``VirtualInputSource/releaseAll()``) and to isolate input state between tests.
+    /// Does not change ``mousePosition``/``viewportSize``, which are last-known-location, not input.
+    func releaseAllInputs() {
+        keysPressed.removeAll(keepingCapacity: true)
+        isLeftMouseButtonPressed = false
+        isRightMouseButtonPressed = false
+        resetTransientState()
     }
 }
 
@@ -295,4 +310,29 @@ public enum KeyCode {
     public static let delete: UInt16 = 51
     /// Forward delete key (⌦ / Fn+Delete).
     public static let forwardDelete: UInt16 = 117
+
+    /// The key code for a symbolic key name (case-insensitive), or `nil` if unrecognized. Used to
+    /// resolve keys named in scenario scripts (`"w"`, `"space"`, `"shift"`) into platform key codes.
+    public static func named(_ name: String) -> UInt16? {
+        switch name.lowercased() {
+        case "w": return w
+        case "a": return a
+        case "s": return s
+        case "d": return d
+        case "f": return f
+        case "c": return c
+        case "v": return v
+        case "r": return r
+        case "m": return m
+        case "space": return space
+        case "shift": return shift
+        case "command": return command
+        case "option": return option
+        case "control": return control
+        case "escape": return escape
+        case "delete": return delete
+        case "forwarddelete": return forwardDelete
+        default: return nil
+        }
+    }
 }
