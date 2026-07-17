@@ -205,6 +205,10 @@ public final class Input {
     func addPrimaryClick(position: Vector2, viewportSize: Vector2, clickCount: Int = 1) {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize, clickCount: clickCount)
     }
+
+    func addPrimaryClick(_ click: PointerClick) {
+        primaryClick = click
+    }
     
     /// Returns the accumulated mouse movement since the last call and clears it. Call once per frame.
     public func getMouseDelta() -> Vector2 {
@@ -240,6 +244,17 @@ public final class Input {
         scrollDelta = 0
         shiftScrollPan = .zero
         primaryClick = nil
+    }
+
+    /// Releases everything: held keys, both mouse buttons, and all transient per-frame values.
+    /// Returns the shared input to a clean baseline — used when a programmatic driver ends or
+    /// aborts (see ``VirtualInputSource/releaseAll()``) and to isolate input state between tests.
+    /// Does not change ``mousePosition``/``viewportSize``, which are last-known-location, not input.
+    func releaseAllInputs() {
+        keysPressed.removeAll(keepingCapacity: true)
+        isLeftMouseButtonPressed = false
+        isRightMouseButtonPressed = false
+        resetTransientState()
     }
 }
 

@@ -307,6 +307,71 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testStepAdvancesSceneOneFixedStepWithoutRendering() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(component.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(renderer.renderCallCount, 0, "step must not submit a render frame")
+    }
+
+    @MainActor
+    func testStepUsesExactDeltaWithNoAccumulatorQuantization() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        // Unlike tick(), each step advances exactly the given delta — deterministic, no draining
+        // and no sub-step remainder carried across calls.
+        renderLoop.step(fixedDeltaTime: 1.0 / 120.0)
+        renderLoop.step(fixedDeltaTime: 1.0 / 120.0)
+
+        XCTAssertEqual(component.updateDeltas, [1.0 / 120.0, 1.0 / 120.0])
+    }
+
+    @MainActor
+    func testStepAdvancesRenderCameraOverrideBySameFixedDelta() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let sceneUpdate = UpdateSpyComponent()
+        scene.root.addComponent(sceneUpdate)
+        let cameraNode = Node(name: "Viewport Camera")
+        let cameraUpdate = UpdateSpyComponent()
+        cameraNode.addComponent(CameraComponent())
+        cameraNode.addComponent(cameraUpdate)
+        renderLoop.renderCameraOverride = cameraNode
+        renderLoop.setScene(scene)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        // Deterministic drive: scene and override advance by the identical step (contrast the
+        // real-frame-delta override update in the tick() path below).
+        XCTAssertEqual(sceneUpdate.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(renderer.renderCallCount, 0)
+    }
+
+    @MainActor
+    func testStepWithoutSceneIsNoOp() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(renderer.renderCallCount, 0)
+    }
+
+    @MainActor
     func testRenderCameraOverrideUpdatesEveryRenderTickInsteadOfFixedStepOnly() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)

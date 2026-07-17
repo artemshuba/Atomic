@@ -216,6 +216,26 @@ public final class RenderLoop {
         }
     }
 
+    /// Advances the scene by exactly one fixed step, without rendering, for headless and scripted
+    /// (scenario) driving where each tick must be deterministic and no drawable is present.
+    ///
+    /// Unlike ``tick(_:)`` — which accumulates wall-clock time, drains it in whole fixed steps, and
+    /// updates ``renderCameraOverride`` by the real frame delta — this advances both the scene and
+    /// the camera override by the same `fixedDeltaTime` and submits no render frame. The caller owns
+    /// the tick cadence and any ``Input`` state applied before each step.
+    ///
+    /// - Parameter fixedDeltaTime: The simulation step in seconds; pass a positive value. Callers
+    ///   wanting timing parity with live playback use ``fixedDelta``. The value is used as given and
+    ///   is not clamped or quantized, so identical step sequences produce identical simulation.
+    /// - Note: Does not render, request a redraw, or fire the frame-rendered event, and reads or
+    ///   clears no ``Input`` transient state — the caller (e.g. a scenario runner) manages input
+    ///   each tick. No-op when no scene is set.
+    public func step(fixedDeltaTime: Float) {
+        guard let scene = scene else { return }
+        scene.update(fixedDeltaTime)
+        renderCameraOverride?.update(deltaTime: fixedDeltaTime)
+    }
+
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.
     private func applyProjectionLayoutToCameras() {
         if let camera = scene?.activeCamera?.getComponent(CameraComponent.self) {
