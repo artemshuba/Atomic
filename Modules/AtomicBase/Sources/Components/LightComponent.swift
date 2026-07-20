@@ -61,6 +61,26 @@ public enum LightIntensityUnit: String, CaseIterable, Codable, Equatable, Sendab
     }
 }
 
+/// Distance-falloff curve of a finite (point/spot) light over its ``LightComponent/range``. Both
+/// curves reach exactly zero at `range`, so light culling and tiling are unaffected by the choice.
+public enum LightDistanceFalloff: Equatable, Sendable {
+    /// Smooth quadratic window `(1 − d/range)²` — the default, and the previous behavior for every
+    /// existing scene. Falls off quickly and eases into zero at range.
+    case smooth
+    /// Linear window `1 − d/range`: brightness decreases linearly to zero at range. The classic
+    /// lightmap-era falloff — a light of a given range visibly reaches most of that range, which
+    /// suits additive dynamic lights over baked lighting (see ``DynamicLightOverlay``).
+    case linear
+
+    /// GPU encoding packed into the light buffer (0 = smooth, 1 = linear).
+    var shaderValue: Float {
+        switch self {
+        case .smooth: return 0
+        case .linear: return 1
+        }
+    }
+}
+
 /// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
 public enum LightShadowTechnique: Equatable, Sendable {
     /// Rasterized shadow map (cascaded for directional, cube for point, perspective for spot). The
@@ -97,6 +117,12 @@ public class LightComponent: Component {
     }
     /// Falloff distance in meters for point/spot lights (ignored by directional/ambient).
     public var range: Float
+    /// Distance-falloff curve over ``range`` for point/spot lights (ignored by directional, ambient,
+    /// and area lights). Default ``LightDistanceFalloff/smooth`` keeps the existing look; applies to
+    /// realtime raster direct lighting, volumetric injection, and the path tracer alike.
+    ///
+    /// - Note: Runtime-only for now — not serialized in `.ascene`; hosts assign it in code.
+    public var distanceFalloff: LightDistanceFalloff
     /// Distance at which finite lights using ``LightIntensityUnit/lux`` match the authored lux value.
     public var luxAtDistance: Float {
         didSet { luxAtDistance = Self.sanitizePositive(luxAtDistance, fallback: Self.defaultLuxAtDistance) }
@@ -167,6 +193,7 @@ public class LightComponent: Component {
                 intensityUnit: LightIntensityUnit = .legacy,
                 intensityMultiplier: Float = 1.0,
                 range: Float = 10.0,
+                distanceFalloff: LightDistanceFalloff = .smooth,
                 luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
                 sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
@@ -185,6 +212,7 @@ public class LightComponent: Component {
         self.intensity = Self.sanitizeIntensity(intensity, unit: intensityUnit)
         self.intensityMultiplier = Self.sanitizeNonNegative(intensityMultiplier, fallback: 1)
         self.range = range
+        self.distanceFalloff = distanceFalloff
         self.luxAtDistance = Self.sanitizePositive(luxAtDistance, fallback: Self.defaultLuxAtDistance)
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows

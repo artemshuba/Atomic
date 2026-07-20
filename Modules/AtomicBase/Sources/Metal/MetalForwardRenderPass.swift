@@ -1177,7 +1177,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             volumetricData: SIMD4<Float>(
                 light.participatesInVolumetrics ? 1 : 0,
                 light.volumetricMultiplier,
-                0,
+                light.distanceFalloff.shaderValue,
                 0
             ),
             rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0),

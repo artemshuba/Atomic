@@ -131,6 +131,9 @@ public struct RenderLight: Sendable, Equatable {
     public var intensity: Float
     /// Influence range for finite lights.
     public var range: Float
+    /// Distance-falloff curve over ``range`` for point/spot lights. Mirrors
+    /// ``LightComponent/distanceFalloff``.
+    public var distanceFalloff: LightDistanceFalloff
     /// Source radius used by soft-shadow and RT approximations.
     public var sourceRadius: Float
     /// Whether this light requests shadow rendering.
@@ -172,6 +175,7 @@ public struct RenderLight: Sendable, Equatable {
         color: Vector3,
         intensity: Float,
         range: Float,
+        distanceFalloff: LightDistanceFalloff = .smooth,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         shadowTechnique: LightShadowTechnique = .shadowMap,
@@ -192,6 +196,7 @@ public struct RenderLight: Sendable, Equatable {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.distanceFalloff = distanceFalloff
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.shadowTechnique = shadowTechnique
@@ -836,6 +841,7 @@ public final class SceneRenderCollector {
                 color: lightComponent.color,
                 intensity: lightComponent.rendererIntensity,
                 range: lightComponent.range,
+                distanceFalloff: lightComponent.distanceFalloff,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
                 shadowTechnique: lightComponent.shadowTechnique,

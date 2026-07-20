@@ -1599,7 +1599,7 @@ final class MetalPathTracerPass {
                 volumetricData: SIMD4<Float>(
                     light.participatesInVolumetrics ? 1 : 0,
                     light.volumetricMultiplier,
-                    0,
+                    light.distanceFalloff.shaderValue,
                     0
                 ),
                 areaTangentAndHalfWidth: light.type == .area

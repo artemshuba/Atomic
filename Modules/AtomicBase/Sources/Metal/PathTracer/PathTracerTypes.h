@@ -57,7 +57,8 @@ struct PathTracerLight {
     float4 directionAndRange;
     float4 colorAndIntensity;
     float4 shadowData;
-    float4 volumetricData; // x=participates in volumetrics (0/1), y=volumetric multiplier, zw=reserved
+    float4 volumetricData; // x=participates in volumetrics (0/1), y=volumetric multiplier,
+                           // z=distance falloff mode (0=smooth window, 1=linear), w=reserved
     float4 rtShadowData; // appended to match GPULight (raster RT-shadow layer); unused by the path tracer
     float4 areaTangentAndHalfWidth; // appended to match GPULight: area rect world tangent + half-width
     float4 areaData;                // appended to match GPULight: x=half-height, y=two-sided (0/1)

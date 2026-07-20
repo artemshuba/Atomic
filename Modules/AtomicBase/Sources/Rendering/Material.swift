@@ -2,6 +2,7 @@
 // atomic-feature: materials.texture_maps
 // atomic-feature: materials.architecture
 // atomic-feature: materials.lightmaps
+// atomic-feature: lighting.dynamic_light_overlay
 
 //
 //  Material.swift
@@ -69,6 +70,57 @@ public enum EmissionLightGating: Sendable, Equatable {
     }
 }
 
+/// Additive dynamic-light overlay for surfaces that bypass the PBR lighting path (`lightingEnabled ==
+/// false`, or emissive): local punctual scene lights (point and spot) are **added on top of** the
+/// surface's unlit base color instead of being ignored. This is the classic lightmap-era lighting
+/// model — a surface whose static lighting is already composed into its base color (e.g. via the
+/// baked-lighting layers) keeps that look untouched at rest, while transient runtime lights brighten
+/// it additively where they reach.
+///
+/// Per light, the added term is `baseColor × lightColor × intensity × distanceAttenuation ×
+/// spotCone × shadow × orientation`, with `orientation = mix(1, saturate(N·L), normalInfluence)`.
+/// There is no ambient/IBL multiply — the overlay is exactly zero when no local light is in range, so
+/// enabling it never changes the at-rest look. Directional and area lights are skipped: infinite and
+/// analytic-rect sources read as part of the static scene on a baked surface. Lights that carry a
+/// shadow assignment (shadow map or ray-traced mask) are shadowed like the lit path; unshadowed
+/// lights add unconditionally.
+///
+/// - Note: Realtime raster only. The progressive path tracer computes its own transport and ignores
+///   the overlay. Ignored while the surface takes the PBR path (`lightingEnabled == true` and not
+///   emissive), which already integrates scene lights.
+///
+/// ```swift
+/// // A surface whose static lighting is baked (albedo × lightmap), with transient
+/// // runtime point lights added on top in the classic orientation-independent style:
+/// let world = TextureMaterial(diffuse: albedo, lightmapTexture: bakedLighting,
+///                             lightingEnabled: false)
+/// world.surface.dynamicLightOverlay = DynamicLightOverlay(normalInfluence: 0)
+/// // The host submits ordinary point lights; a linear falloff reaches the full radius:
+/// scene.addLight(type: .point, intensity: 4, range: 3, distanceFalloff: .linear,
+///                position: flashPosition)
+/// ```
+public struct DynamicLightOverlay: Sendable, Equatable {
+    /// Whether the overlay accumulates lights. Default `false` preserves existing unlit behavior.
+    public var isEnabled: Bool
+    /// How strongly the surface's orientation gates each light, in `0...1` (clamped on assignment).
+    /// `1` (default) weights lights by Lambert `saturate(N·L)`; `0` is orientation-independent — the
+    /// light also reaches surfaces facing away from it, matching the bleed-through look of classic
+    /// baked-era renderers. Intermediate values blend the two.
+    public var normalInfluence: Float {
+        didSet { normalInfluence = min(max(normalInfluence, 0), 1) }
+    }
+
+    /// The default: no overlay.
+    public static let disabled = DynamicLightOverlay(isEnabled: false)
+
+    /// Creates an overlay configuration. `isEnabled` defaults to `true` so
+    /// `DynamicLightOverlay(normalInfluence: 0)` reads as "enabled, orientation-independent".
+    public init(isEnabled: Bool = true, normalInfluence: Float = 1) {
+        self.isEnabled = isEnabled
+        self.normalInfluence = min(max(normalInfluence, 0), 1)
+    }
+}
+
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
 /// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
 /// legacy `shininess` view mapped to/from `roughness`.
@@ -104,6 +156,11 @@ public struct SurfaceProperties: Sendable, Equatable {
     /// only where it faces away from the key light). Defaults to ``EmissionLightGating/always`` —
     /// unconditional, the previous behavior.
     public var emissionLightGating: EmissionLightGating = .always
+    /// Additive dynamic-light overlay for the unlit path: when the owning material has lighting
+    /// disabled (or is emissive), local punctual lights are added on top of the base color instead of
+    /// being ignored — see ``DynamicLightOverlay``. Defaults to ``DynamicLightOverlay/disabled``,
+    /// the previous behavior. Realtime raster only; ignored by the PBR-lit path.
+    public var dynamicLightOverlay: DynamicLightOverlay = .disabled
     /// Clearcoat layer amount in `0...1`.
     public var clearcoat: Float {
         didSet { clearcoat = Self.saturate(clearcoat) }
@@ -1417,7 +1474,7 @@ struct MaterialUniforms {
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
-    var clearcoat: SIMD4<Float> // x=amount, y=roughness, zw=reserved
+    var clearcoat: SIMD4<Float> // x=amount, y=roughness, z=unlit dynamic-light overlay enabled (0/1), w=overlay N·L influence [0,1]
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
@@ -1467,6 +1524,7 @@ struct MaterialUniforms {
         emissionColor: Vector3 = Vector3(0, 0, 0),
         emissionStrength: Float = 0,
         emissionKeyLightSuppression: Float = 0,
+        dynamicLightOverlay: DynamicLightOverlay = .disabled,
         clearcoat: Float = 0,
         clearcoatRoughness: Float = 0.1,
         sheen: Float = 0,
@@ -1526,11 +1584,13 @@ struct MaterialUniforms {
                 linearEmissionColor.z,
                 max(0, emissionStrength)
             ),
+            // Overlay lanes are zero while disabled so a material without the overlay stays
+            // byte-identical to the pre-feature uniform encoding (ShaderAlignmentTests pins this).
             clearcoat: SIMD4<Float>(
                 max(0, min(1, clearcoat)),
                 max(SurfaceProperties.minimumRoughness, min(1, clearcoatRoughness)),
-                0,
-                0
+                dynamicLightOverlay.isEnabled ? 1.0 : 0.0,
+                dynamicLightOverlay.isEnabled ? max(0, min(1, dynamicLightOverlay.normalInfluence)) : 0.0
             ),
             sheen: SIMD4<Float>(
                 linearSheenTint.x,

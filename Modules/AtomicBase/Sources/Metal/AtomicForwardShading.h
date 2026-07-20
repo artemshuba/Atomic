@@ -41,6 +41,16 @@ float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& fr
     return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
 }
 
+// Punctual (point/spot) distance attenuation over the light's finite range. `falloffMode` is the
+// per-light curve selector (SceneLight.volumetricData.z): 0 = smooth quadratic window (1 - d/r)^2,
+// the default look; 1 = linear (1 - d/r), the classic lightmap-era falloff where a light visibly
+// reaches most of its authored range. Both curves are exactly zero at range, so range-based light
+// culling and tiling stay valid for every mode. Directional and area lights never call this.
+static inline float punctual_distance_attenuation(float distanceToLight, float range, float falloffMode) {
+    float window = 1.0 - saturate(distanceToLight / max(range, 0.0001));
+    return falloffMode > 0.5 ? window : window * window;
+}
+
 static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
     float heightFalloff = max(frame.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
@@ -91,9 +101,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
             return float3(0.0);
         }
         lightDirection = toLight / distanceToLight;
-        float range = max(light.directionAndRange.w, 0.0001);
-        float normalizedDistance = saturate(distanceToLight / range);
-        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                    light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
             float cosAngle = dot(spotAxis, -lightDirection);
@@ -603,6 +612,109 @@ static inline float2 ltc_lut_coords(float roughness, float NdotV) {
     return coords * (63.0 / 64.0) + (0.5 / 64.0);
 }
 
+// Additive dynamic-light overlay for surfaces on the unlit path (lighting disabled or emissive):
+// accumulates local punctual lights (point/spot) *on top of* the already-composed base color — the
+// classic "runtime dynamic lights added onto a baked lightmap" model, generic over any unlit/baked
+// surface. Per light: albedo * color * intensity * distance-attenuation (per-light falloff mode) *
+// spot-cone * shadow * orientation, where orientation = mix(1, saturate(N.L), normalInfluence): 0 is
+// orientation-independent (the light also reaches back-facing surfaces — the period-correct baked-era
+// bleed), 1 is Lambert-gated. Directional and area lights are skipped: on a baked surface an
+// infinite/analytic-rect source reads as part of the static (baked) scene, and skipping them keeps
+// the overlay exactly zero when no local light is in range — the at-rest look is untouched. Shadows
+// follow the light's own assignment (RT mask layer or shadow-map slice), like the lit path.
+// Returns the albedo-tinted radiance to add; writes the untinted light sum to `overlayLighting`
+// (consumed by the lighting-only debug view). Uses the same per-tile light lists as the lit path.
+static float3 additive_light_overlay(float3 albedo,
+                                     float3 N,
+                                     float3 worldPos,
+                                     float4 fragCoord,
+                                     float normalInfluence,
+                                     constant FrameUniforms& frame,
+                                     constant SceneLight* lights,
+                                     constant uint4* lightTileHeaders,
+                                     constant uint* lightTileIndices,
+                                     texturecube_array<float> pointShadowTexture,
+                                     depth2d_array<float> spotShadowTexture,
+                                     texture2d_array<float> rtShadowMask,
+                                     sampler textureSampler,
+                                     sampler shadowSampler,
+                                     thread float3& overlayLighting) {
+    uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
+
+    bool hasTileGrid = frame.forwardTileOptions.x > 0.5
+        && frame.forwardTileOptions.y > 0.5
+        && frame.forwardTileOptions.z > 0.5;
+    uint tileLightBase = 0;
+    uint tileLightCount = submittedLightCount;
+    if (hasTileGrid) {
+        uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
+        uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
+        uint tileRows = max((uint)round(frame.forwardTileOptions.z), 1u);
+        uint tileX = min((uint)(fragCoord.x / float(tileSize)), tileColumns - 1u);
+        uint tileY = min((uint)(fragCoord.y / float(tileSize)), tileRows - 1u);
+        uint4 tileHeader = lightTileHeaders[tileY * tileColumns + tileX];
+        tileLightBase = tileHeader.x;
+        tileLightCount = min(tileHeader.y, maxForwardLightsPerTile);
+    }
+
+    float3 overlay = float3(0.0);
+    overlayLighting = float3(0.0);
+    for (uint tileSlot = 0; tileSlot < tileLightCount; ++tileSlot) {
+        uint lightIndex = hasTileGrid ? lightTileIndices[tileLightBase + tileSlot] : tileSlot;
+        if (lightIndex >= submittedLightCount) {
+            continue;
+        }
+
+        SceneLight light = lights[lightIndex];
+        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
+        bool isPoint = lightType < 0.5;
+        bool isSpot = lightType > 1.5 && lightType < 2.5;
+        if (!isPoint && !isSpot) {
+            continue;
+        }
+
+        float3 toLight = light.positionAndType.xyz - worldPos;
+        float distanceToLight = length(toLight);
+        float3 lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
+        float attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                          light.volumetricData.z);
+        if (isSpot) {
+            float3 spotAxis = normalize(light.directionAndRange.xyz);
+            float cosAngle = dot(spotAxis, -lightDir);
+            attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+        }
+        attenuation *= mix(1.0, saturate(dot(N, lightDir)), saturate(normalInfluence));
+        if (attenuation <= 0.0) {
+            continue;
+        }
+
+        float shadowVisibility = 1.0;
+        int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+        if (rtLayer >= 0) {
+            shadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rtLayer)).r;
+        } else if (isSpot) {
+            if (light.shadowData.y >= 0.0) {
+                shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
+                                                      shadowSampler, frame, uint(light.shadowData.y));
+            }
+        } else if (light.shadowData.x >= 0.0) {
+            shadowVisibility = sample_point_shadow(worldPos, light.positionAndType.xyz,
+                                                   light.directionAndRange.w, uint(light.shadowData.x),
+                                                   frame.shadowParameters.y,
+                                                   pointShadowTexture, textureSampler);
+        }
+
+        float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
+            * max(light.colorAndIntensity.w, 0.0)
+            * attenuation
+            * shadowVisibility;
+        overlayLighting += radiance;
+        overlay += albedo * radiance;
+    }
+    return overlay;
+}
+
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
 // direct lights, shadows, IBL, atmosphere, fog and tone mapping. Splitting the two lets a host "surface
@@ -769,12 +881,24 @@ static float4 shade_surface(ForwardSurface surface,
         return float4(F0, baseColor.a);
     }
 
-    // If emissive or lighting disabled, return base color
+    // If emissive or lighting disabled, return base color — plus, when the material opts in
+    // (clearcoat.z, see DynamicLightOverlay), the additive dynamic-light overlay: local punctual
+    // lights accumulated on top of the unlit/baked base. Zero when no local light reaches the
+    // surface, so the opt-in never changes the at-rest look.
     if (isEmissive || !lightingEnabled) {
-        if (debugViewMode == debugViewLightingOnly) {
-            return float4(0.0, 0.0, 0.0, baseColor.a);
+        float3 overlay = float3(0.0);
+        float3 overlayLighting = float3(0.0);
+        if (material.clearcoat.z > 0.5) {
+            overlay = additive_light_overlay(baseColor.rgb, N, worldPos, fragCoord,
+                                             material.clearcoat.w, frame, lights,
+                                             lightTileHeaders, lightTileIndices,
+                                             pointShadowTexture, spotShadowTexture, rtShadowMask,
+                                             textureSampler, shadowSampler, overlayLighting);
         }
-        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission,
+        if (debugViewMode == debugViewLightingOnly) {
+            return float4(max(overlayLighting, float3(0.0)), baseColor.a);
+        }
+        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission + overlay,
                                                         worldPos,
                                                         volumetric_step_offset(fragCoord.xy, frame),
                                                         frame,
@@ -1012,9 +1136,8 @@ static float4 shade_surface(ForwardSurface surface,
             float3 toLight = light.positionAndType.xyz - worldPos;
             float distanceToLight = length(toLight);
             lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(distanceToLight / range);
-            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+            attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                        light.volumetricData.z);
             if (isSpot) {
                 // Cone falloff: full intensity inside the inner half-angle, smoothly to zero at the
                 // outer. `spotAxis` is the direction the light travels; -lightDir points light→fragment.

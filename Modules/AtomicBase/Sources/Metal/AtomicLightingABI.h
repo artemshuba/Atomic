@@ -24,7 +24,7 @@ struct MaterialUniforms {
     float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
     float4 emission; // rgb=linear emission color, w=strength
-    float4 clearcoat; // x=amount, y=roughness, zw=reserved
+    float4 clearcoat; // x=amount, y=roughness, z=unlit dynamic-light overlay enabled (0/1), w=overlay N-dot-L influence [0,1]
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 subsurface; // rgb=linear scattering color, w=amount

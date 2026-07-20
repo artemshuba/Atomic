@@ -59,6 +59,15 @@ static inline float preview_volumetric_hg_phase(float cosTheta, float anisotropy
 // carve the same light shafts out of the medium. The shadow ray is gated by the light's castsShadows
 // flag (shadowData.x), matching both the raster volumetrics (only shadow-mapped lights occlude the
 // medium) and the PT direct-lighting loop.
+// Punctual (point/spot) distance attenuation over the light's finite range, matching the raster
+// forward path (`punctual_distance_attenuation` in AtomicForwardShading.h) so both backends agree on
+// a light's reach. `falloffMode` (PathTracerLight.volumetricData.z): 0 = smooth quadratic window
+// (1 - d/r)^2 (default), 1 = linear (1 - d/r). Both are exactly zero at range.
+static inline float pt_punctual_distance_attenuation(float distanceToLight, float range, float falloffMode) {
+    float window = 1.0 - saturate(distanceToLight / max(range, 0.0001));
+    return falloffMode > 0.5 ? window : window * window;
+}
+
 template<typename Scene>
 static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
@@ -90,9 +99,8 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
         }
         lightDirection = toLight / distanceToLight;
         shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
-        float range = max(light.directionAndRange.w, 0.0001);
-        float normalizedDistance = saturate(distanceToLight / range);
-        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                       light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
             float cosAngle = dot(spotAxis, -lightDirection);
@@ -318,9 +326,8 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
             float distanceToLight = length(toLight);
             L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
             shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(distanceToLight / range);
-            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+            attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                           light.volumetricData.z);
             if (isSpot) {
                 float3 spotAxis = normalize(light.directionAndRange.xyz);
                 float cosAngle = dot(spotAxis, -L);
