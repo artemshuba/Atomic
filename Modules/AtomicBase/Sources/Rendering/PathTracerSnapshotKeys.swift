@@ -32,6 +32,9 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
     private static func textureContentKeys(
         in material: RenderMaterialSnapshot
     ) -> [TextureReferenceContentKey] {
+        if case .portalBackdrop(let backdrop) = material {
+            return backdrop.layers.compactMap { $0.texture?.contentKey }
+        }
         guard case .texture(let texture) = material else { return [] }
         var references: [TextureReference] = [
             texture.diffuseTexture,

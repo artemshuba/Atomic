@@ -245,6 +245,11 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
     case grid(RenderGridMaterialSnapshot)
     /// Snapshot of a ``TextureMaterial``.
     case texture(RenderTextureMaterialSnapshot)
+    /// Snapshot of a ``PortalBackdropMaterial``. The path tracer presents the projected, animated
+    /// backdrop layers at portal hits (its animation phase resolves at accumulation start — see
+    /// ``PortalBackdropMaterial/animationPhase``); other non-raster paths may keep the flat
+    /// ``RasterPortalBackdropMaterialSnapshot/fallbackColor``.
+    case portalBackdrop(RasterPortalBackdropMaterialSnapshot)
     /// Conservative fallback for unsupported or missing material types.
     case fallback(cullMode: MaterialCullMode)
 
@@ -256,6 +261,8 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
         case .grid(let material):
             return material.cullMode
         case .texture(let material):
+            return material.cullMode
+        case .portalBackdrop(let material):
             return material.cullMode
         case .fallback(let cullMode):
             return cullMode
@@ -284,7 +291,9 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                 material: material,
                 pinningWith: &texturePins))
         case let material as PortalBackdropMaterial:
-            self = .basic(RenderBasicMaterialSnapshot(portalBackdrop: material))
+            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as ShaderMaterial:
             self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
         case .some(let material):
@@ -315,22 +324,6 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
             isEmissive: material.isEmissive,
             lightingEnabled: material.lightingEnabled,
             usesVertexColor: material.usesVertexColor,
-            cullMode: material.cullMode
-        )
-    }
-
-    init(portalBackdrop material: PortalBackdropMaterial) {
-        self.init(
-            surface: SurfaceProperties(
-                baseColor: material.fallbackColor,
-                colorEncoding: material.colorEncoding,
-                roughness: 1,
-                metallic: 0,
-                specularStrength: 0
-            ),
-            isEmissive: true,
-            lightingEnabled: false,
-            usesVertexColor: false,
             cullMode: material.cullMode
         )
     }
@@ -494,7 +487,13 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
 extension RenderMaterialSnapshot {
     /// Equality-equivalent material payload suitable for long-lived renderer keys.
     var unpinnedTextureIdentity: RenderMaterialSnapshot {
-        guard case .texture(let texture) = self else { return self }
-        return .texture(texture.unpinnedIdentity)
+        switch self {
+        case .texture(let texture):
+            return .texture(texture.unpinnedIdentity)
+        case .portalBackdrop(let backdrop):
+            return .portalBackdrop(backdrop.unpinnedIdentity)
+        case .basic, .grid, .fallback:
+            return self
+        }
     }
 }

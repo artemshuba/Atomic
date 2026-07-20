@@ -155,7 +155,7 @@ static inline float3 pt_trace_path(float3 origin,
                         // Balance-heuristic MIS: the diffuse continuation is the light path's BSDF-sampling
                         // partner of the explicit NEE on this emitter — combine them (see the helper).
                         float3 emitterRadiance = preview_unlit_surface_radiance(
-                            hit, materialTextureAtlas, materialTextureRegions,
+                            hit, rayDir, materialTextureAtlas, materialTextureRegions,
                             materialTextureRegionCount, materialSampler);
                         emissiveMisWeight = pt_emitter_bsdf_mis_weight(
                             emitterRadiance, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
@@ -164,7 +164,7 @@ static inline float3 pt_trace_path(float3 origin,
                 }
             }
             radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
-                hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+                hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
             break;
         }
 

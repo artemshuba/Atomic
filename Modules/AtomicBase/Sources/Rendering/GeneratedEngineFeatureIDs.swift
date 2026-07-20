@@ -25,6 +25,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case pathTracerLightSampling = "path_tracing.light_sampling"
     case pbrMaterials = "materials.pbr_surface"
     case picking = "editor.picking"
+    case portalBackdrop = "materials.portal_backdrop"
     case postProcessing = "environment.post_processing"
     case progressiveStills = "path_tracing.progressive_stills"
     case rasterGI = "lighting.raster_gi"

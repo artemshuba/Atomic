@@ -69,11 +69,101 @@ static inline float3 preview_emission(PreviewHit hit,
     return emission;
 }
 
+// RGBA atlas sample for layered compositing (the RGB helper above discards alpha, which portal
+// backdrop foreground layers need). Out-of-range or unresolved slots return `fallback`.
+static inline float4 preview_sample_texture_rgba(texture2d<float> materialTextureAtlas,
+                                          constant PathTracerTextureRegion* materialTextureRegions,
+                                          uint materialTextureRegionCount,
+                                          sampler materialSampler,
+                                          float slot,
+                                          float2 uv,
+                                          float4 fallback) {
+    int textureIndex = int(round(slot));
+    if (textureIndex < 0 || textureIndex >= int(materialTextureRegionCount)) {
+        return fallback;
+    }
+
+    PathTracerTextureRegion region = materialTextureRegions[textureIndex];
+    if (region.originAndScale.z <= 0.0 || region.originAndScale.w <= 0.0) {
+        return fallback;
+    }
+
+    float2 atlasUV = region.originAndScale.xy + fract(uv) * region.originAndScale.zw;
+    return materialTextureAtlas.sample(materialSampler, atlasUV);
+}
+
+// True for a portal-backdrop triangle (packed with lightingFlag == -1; see the lane-reuse contract
+// in MetalPathTracerPass).
+static inline bool preview_is_portal_backdrop(PathTracerTriangle triangle) {
+    return triangle.normalAndLighting.w < -0.5;
+}
+
+// One portal backdrop layer over `color`: projected UV → layer uvTransform + scroll * phase →
+// atlas sample → alpha-composite (alpha scaled by layer opacity). `scrollOpacity.w` gates absent
+// textures. Mirrors the raster `sample_portal_backdrop_layer` compositing exactly.
+static inline float3 preview_portal_backdrop_layer(float3 color,
+                                            float2 baseUV,
+                                            float phase,
+                                            float4 transform,
+                                            float4 scrollOpacity,
+                                            float slot,
+                                            texture2d<float> materialTextureAtlas,
+                                            constant PathTracerTextureRegion* materialTextureRegions,
+                                            uint materialTextureRegionCount,
+                                            sampler materialSampler) {
+    if (scrollOpacity.w <= 0.5 || scrollOpacity.z <= 0.0) {
+        return color;
+    }
+    float2 uv = fract(baseUV * transform.zw + transform.xy + scrollOpacity.xy * phase);
+    float4 sample = preview_sample_texture_rgba(
+        materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+        materialSampler, slot, uv, float4(0.0));
+    return mix(color, sample.rgb, saturate(sample.a * scrollOpacity.z));
+}
+
+// Portal-backdrop radiance at a path vertex: projects the incoming ray direction with the
+// material's backdrop projection (shared ShaderCommon.h math — identical to the raster pass) and
+// composites the two animated layers over the linear fallback colour. The animation phase was
+// resolved on the CPU at packing (manual clock phase, or 0 for the renderer clock), so the result
+// is constant during an accumulation — progressive history never resets or smears from scroll.
+// Lane-reuse layout is documented at the packers in MetalPathTracerPass.
+static inline float3 preview_portal_backdrop_radiance(PathTracerTriangle triangle,
+                                               float3 rayDirection,
+                                               texture2d<float> materialTextureAtlas,
+                                               constant PathTracerTextureRegion* materialTextureRegions,
+                                               uint materialTextureRegionCount,
+                                               sampler materialSampler) {
+    float4 projection = triangle.attenuationAndSubsurface;
+    float2 baseUV = projection.x > 0.5
+        ? portal_backdrop_flattened_uv(rayDirection, projection.y, projection.z, projection.w)
+        : portal_backdrop_equirect_uv(rayDirection);
+    float phase = triangle.subsurfaceColorAndRadius.x;
+
+    float3 color = max(triangle.baseColorAndRoughness.rgb, float3(0.0));
+    color = preview_portal_backdrop_layer(color, baseUV, phase,
+                                          triangle.clearcoat, triangle.anisotropy,
+                                          triangle.textureSlots.x,
+                                          materialTextureAtlas, materialTextureRegions,
+                                          materialTextureRegionCount, materialSampler);
+    color = preview_portal_backdrop_layer(color, baseUV, phase,
+                                          triangle.sheen, triangle.transmission,
+                                          triangle.textureSlots.y,
+                                          materialTextureAtlas, materialTextureRegions,
+                                          materialTextureRegionCount, materialSampler);
+    return max(color, float3(0.0));
+}
+
 static inline float3 preview_unlit_surface_radiance(PreviewHit hit,
+                                             float3 rayDirection,
                                              texture2d<float> materialTextureAtlas,
                                              constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler) {
+    if (preview_is_portal_backdrop(hit.triangle)) {
+        return preview_portal_backdrop_radiance(hit.triangle, rayDirection,
+                                                materialTextureAtlas, materialTextureRegions,
+                                                materialTextureRegionCount, materialSampler);
+    }
     return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
         + preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 }

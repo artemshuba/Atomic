@@ -33,13 +33,13 @@ struct MaterialUniforms {
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
-    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
+    float4 procedural; // grid: x=enabled, y=spacing, z=major interval, w=reserved; portal-backdrop draws: projection params (x=up axis, y=up scale, z=uv scale)
     float4 gridMinorColorAlpha;
     float4 gridMajorColorAlpha;
     float4 gridXAxisColorAlpha;
     float4 gridZAxisColorAlpha;
     float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
-    float4 gridFade; // x=start distance, y=end distance, zw=reserved
+    float4 gridFade; // grid: x=start distance, y=end distance, zw=reserved; portal-backdrop draws: animation clock (x=time source 0 renderer/1 manual, y=manual phase seconds)
     float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
     float4 backdropLayer0Transform; // xy=offset, zw=scale
     float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture

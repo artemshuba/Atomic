@@ -1467,7 +1467,7 @@ final class MetalPathTracerPass {
             v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
             v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
-            normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingEnabled(for: item.material) ? 1 : 0),
+            normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingFlag(for: item.material)),
             baseColorAndRoughness: baseColorAndRoughness(for: item.material),
             material: materialOptions(for: item.material, diffuseTextureSlot: -1),
             emissionColorAndStrength: emissionColorAndStrength(for: item.material),
@@ -1507,21 +1507,21 @@ final class MetalPathTracerPass {
                 triangle.normal.x,
                 triangle.normal.y,
                 triangle.normal.z,
-                lightingEnabled(for: material) ? 1 : 0
+                lightingFlag(for: material)
             ),
             baseColorAndRoughness: baseColorAndRoughness(for: material),
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
             emissionColorAndStrength: emissionColorAndStrength(for: material),
             clearcoat: clearcoatOptions(for: material),
             sheen: sheenOptions(for: material),
-            anisotropy: anisotropyOptions(for: material),
+            anisotropy: anisotropyOptions(for: material, textureSlotsByReference: textureSlotsByReference),
             uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
             uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
             textureSlots2: secondarySlots,
             textureSlots3: tertiarySlots,
             textureFactors: textureFactors(for: material),
-            transmission: transmissionOptions(for: material),
+            transmission: transmissionOptions(for: material, textureSlotsByReference: textureSlotsByReference),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
             subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
             motionRow0: motionRows.0,
@@ -1653,7 +1653,52 @@ final class MetalPathTracerPass {
         )
     }
 
+    // Portal-backdrop triangles (lightingFlag == -1) reuse the PBR lanes the portal path never
+    // reads. The layout is mirrored by the kernel-side accessors in PathTracerMaterial.h — keep the
+    // two in lockstep:
+    //   clearcoat                = layer0 uvTransform (offset.xy, scale.xy)
+    //   sheen                    = layer1 uvTransform (offset.xy, scale.xy)
+    //   anisotropy               = layer0 scroll.xy, opacity, has-texture
+    //   transmission             = layer1 scroll.xy, opacity, has-texture
+    //   attenuationAndSubsurface = projection (mode, up-axis index, up scale, uv scale)
+    //   subsurfaceColorAndRadius = x = animation phase resolved at packing (manual phase, or 0 for
+    //                              the renderer clock — the path tracer freezes backdrop animation
+    //                              per accumulation), yzw = reserved
+    //   textureSlots.xy          = layer0/layer1 atlas slots
+    //   baseColorAndRoughness.rgb = linear fallback colour the layers composite over
+
+    private static func portalLayer(_ material: RasterPortalBackdropMaterialSnapshot, _ index: Int) -> PortalBackdropLayer? {
+        material.layers.indices.contains(index) ? material.layers[index] : nil
+    }
+
+    private static func portalLayerTransform(_ layer: PortalBackdropLayer?) -> SIMD4<Float> {
+        guard let layer else { return SIMD4<Float>(0, 0, 1, 1) }
+        return SIMD4<Float>(
+            layer.uvTransform.offset.x,
+            layer.uvTransform.offset.y,
+            layer.uvTransform.scale.x,
+            layer.uvTransform.scale.y
+        )
+    }
+
+    private static func portalLayerScrollOpacity(
+        _ layer: PortalBackdropLayer?,
+        in slotsByReference: [TextureReference: Float]
+    ) -> SIMD4<Float> {
+        guard let layer else { return .zero }
+        let hasTexture = textureSlot(for: layer.texture, in: slotsByReference) >= 0
+        return SIMD4<Float>(
+            layer.scrollVelocity.x,
+            layer.scrollVelocity.y,
+            max(0, min(1, layer.opacity)),
+            hasTexture ? 1 : 0
+        )
+    }
+
     private static func clearcoatOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            return portalLayerTransform(portalLayer(backdrop, 0))
+        }
         let surface = surfaceProperties(for: material)
         return SIMD4<Float>(
             max(0, min(1, surface.clearcoat)),
@@ -1664,6 +1709,9 @@ final class MetalPathTracerPass {
     }
 
     private static func sheenOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            return portalLayerTransform(portalLayer(backdrop, 1))
+        }
         let surface = surfaceProperties(for: material)
         let tint = surface.colorEncoding.decodeToLinear(surface.sheenTint)
         return SIMD4<Float>(
@@ -1674,7 +1722,13 @@ final class MetalPathTracerPass {
         )
     }
 
-    private static func anisotropyOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+    private static func anisotropyOptions(
+        for material: RenderMaterialSnapshot,
+        textureSlotsByReference: [TextureReference: Float] = [:]
+    ) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            return portalLayerScrollOpacity(portalLayer(backdrop, 0), in: textureSlotsByReference)
+        }
         let surface = surfaceProperties(for: material)
         return SIMD4<Float>(
             max(0, min(1, surface.anisotropy)),
@@ -1684,7 +1738,13 @@ final class MetalPathTracerPass {
         )
     }
 
-    private static func transmissionOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+    private static func transmissionOptions(
+        for material: RenderMaterialSnapshot,
+        textureSlotsByReference: [TextureReference: Float] = [:]
+    ) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            return portalLayerScrollOpacity(portalLayer(backdrop, 1), in: textureSlotsByReference)
+        }
         let surface = surfaceProperties(for: material)
         return SIMD4<Float>(
             max(0, min(1, surface.transmission)),
@@ -1695,12 +1755,25 @@ final class MetalPathTracerPass {
     }
 
     private static func attenuationAndSubsurfaceOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            let projection = backdrop.projection
+            let parameters = projection.shaderParameters
+            return SIMD4<Float>(projection.shaderValue, parameters.x, parameters.y, parameters.z)
+        }
         let surface = surfaceProperties(for: material)
         let color = surface.colorEncoding.decodeToLinear(surface.attenuationColor)
         return SIMD4<Float>(color.x, color.y, color.z, max(0, min(1, surface.subsurface)))
     }
 
     private static func subsurfaceColorAndRadiusOptions(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            // The path tracer resolves the animation clock at packing: a manual phase carries over
+            // (changing it is an explicit, bounded accumulation invalidation via the frame key);
+            // the renderer clock renders at phase 0 so progressive accumulation never resets or
+            // smears from wall-time scroll.
+            let phase = backdrop.timeSource == .manual ? backdrop.animationPhase : 0
+            return SIMD4<Float>(phase, 0, 0, 0)
+        }
         let surface = surfaceProperties(for: material)
         let color = surface.colorEncoding.decodeToLinear(surface.subsurfaceColor)
         return SIMD4<Float>(color.x, color.y, color.z, max(0, surface.subsurfaceRadius))
@@ -1720,8 +1793,16 @@ final class MetalPathTracerPass {
         var references: [TextureReference] = []
         var referenceSet = Set<TextureReference>()
         for triangle in triangles {
-            guard case .texture(let material) = material(for: triangle, in: snapshot) else { continue }
-            for reference in textureReferences(for: material)
+            let candidates: [TextureReference]
+            switch material(for: triangle, in: snapshot) {
+            case .texture(let material):
+                candidates = textureReferences(for: material)
+            case .portalBackdrop(let material):
+                candidates = material.layers.compactMap(\.texture)
+            case .basic, .grid, .fallback:
+                continue
+            }
+            for reference in candidates
                 where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
                 references.append(reference)
                 referenceSet.insert(reference)
@@ -1756,6 +1837,15 @@ final class MetalPathTracerPass {
         for material: RenderMaterialSnapshot,
         in slotsByReference: [TextureReference: Float]
     ) -> SIMD4<Float> {
+        if case .portalBackdrop(let backdrop) = material {
+            // Portal lane reuse: x/y are the backdrop layer atlas slots.
+            return SIMD4<Float>(
+                textureSlot(for: portalLayer(backdrop, 0)?.texture, in: slotsByReference),
+                textureSlot(for: portalLayer(backdrop, 1)?.texture, in: slotsByReference),
+                -1,
+                -1
+            )
+        }
         guard case .texture(let material) = material else { return missingTextureSlots }
         return SIMD4<Float>(
             textureSlot(for: material.diffuseTexture, in: slotsByReference),
@@ -1822,14 +1912,23 @@ final class MetalPathTracerPass {
         case .basic(let material): return material.lightingEnabled
         case .grid(let material): return material.lightingEnabled
         case .texture(let material): return material.lightingEnabled
+        case .portalBackdrop: return false
         case .fallback: return true
         }
+    }
+
+    /// `normalAndLighting.w` for the GPU triangle: 1 lit, 0 unlit, and -1 marks a portal-backdrop
+    /// surface (an unlit backdrop whose radiance the kernel evaluates from the projected, animated
+    /// layers instead of the base colour — see `preview_portal_backdrop_radiance`).
+    private static func lightingFlag(for material: RenderMaterialSnapshot) -> Float {
+        if case .portalBackdrop = material { return -1 }
+        return lightingEnabled(for: material) ? 1 : 0
     }
 
     private static func isEmissive(_ material: RenderMaterialSnapshot) -> Bool {
         switch material {
         case .basic(let material): return material.isEmissive
-        case .grid, .texture, .fallback: return false
+        case .grid, .texture, .portalBackdrop, .fallback: return false
         }
     }
 
@@ -1838,6 +1937,15 @@ final class MetalPathTracerPass {
         case .basic(let material): return material.surface
         case .grid(let material): return material.surface
         case .texture(let material): return material.surface
+        case .portalBackdrop(let material):
+            // The fallback colour doubles as the backdrop base the kernel composites layers over.
+            return SurfaceProperties(
+                baseColor: material.fallbackColor,
+                colorEncoding: material.colorEncoding,
+                roughness: 1,
+                metallic: 0,
+                specularStrength: 0
+            )
         case .fallback:
             return SurfaceProperties(
                 baseColor: Vector3(0.78, 0.80, 0.84),

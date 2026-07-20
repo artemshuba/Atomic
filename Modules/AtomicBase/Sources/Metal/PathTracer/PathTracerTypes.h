@@ -4,6 +4,11 @@
 // Packed triangle record uploaded from `SceneRenderSnapshot`. Fields are float4-aligned to keep
 // Swift/Metal layout predictable and to make future Metal RT / compute backends share one source
 // snapshot format.
+// `normalAndLighting.w`: 1 = lit, 0 = unlit, -1 = portal backdrop. A portal-backdrop triangle
+// reuses the PBR lanes it never shades with (clearcoat/sheen = layer uvTransforms, anisotropy/
+// transmission = layer scroll+opacity, attenuationAndSubsurface = projection, subsurfaceColorAnd-
+// Radius.x = resolved animation phase, textureSlots.xy = layer atlas slots) — the packing contract
+// lives at the lane packers in MetalPathTracerPass and the readers in PathTracerMaterial.h.
 struct PathTracerTriangle {
     float4 v0;
     float4 v1;

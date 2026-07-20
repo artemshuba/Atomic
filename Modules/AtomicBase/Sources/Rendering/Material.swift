@@ -2,6 +2,7 @@
 // atomic-feature: materials.texture_maps
 // atomic-feature: materials.architecture
 // atomic-feature: materials.lightmaps
+// atomic-feature: materials.portal_backdrop
 // atomic-feature: lighting.dynamic_light_overlay
 
 //
@@ -776,14 +777,147 @@ public class GridMaterial: Material {
     }
 }
 
+/// A world-space coordinate axis, for APIs that take a data-driven axis selection (e.g.
+/// ``PortalBackdropProjection/flattenedDirection(upAxis:upScale:uvScale:)``).
+public enum WorldAxis: String, Sendable, Equatable, Codable {
+    /// The world X axis.
+    case x
+    /// The world Y axis (Atomic's default up).
+    case y
+    /// The world Z axis.
+    case z
+
+    /// Component index in `(x, y, z)` order, packed as a float for the GPU.
+    var shaderValue: Float {
+        switch self {
+        case .x: return 0
+        case .y: return 1
+        case .z: return 2
+        }
+    }
+}
+
 /// How a ``PortalBackdropMaterial`` maps view rays to its backdrop texture layers.
-public enum PortalBackdropProjection: String, Sendable, Equatable, Codable {
-    /// Project from the camera/view direction instead of ordinary mesh-local UVs.
+///
+/// Both modes depend only on the camera-ray direction — never on polygon UVs, tessellation, or
+/// portal-face distance — so adjacent portal faces sharing one material never show seams.
+public enum PortalBackdropProjection: Sendable, Equatable {
+    /// Equirectangular camera-direction mapping: azimuth (`atan2`) drives U and elevation (`asin`)
+    /// drives V, both wrapped to `[0, 1]`. The default; output is unchanged for existing hosts.
     case cameraDirection
+    /// Flattened-direction plane projection: the view direction's `upAxis` component is multiplied
+    /// by `upScale` **before** normalization, then the two remaining components (in ascending axis
+    /// order — `y,z` for `upAxis == .x`, `x,z` for `.y`, `x,y` for `.z`) index a repeating 2D plane
+    /// scaled by `uvScale`. This is the classic compressed "cloud plane" sky mapping: raising
+    /// `upScale` flattens the backdrop toward the horizon and speeds up its apparent motion
+    /// overhead. Per-layer ``PortalBackdropLayer/uvTransform`` and scroll apply on top of the
+    /// projected UV, so axis orientation and sign remain a host concern. The projected UV tiles
+    /// (it is not clamped to `[0, 1]`).
+    case flattenedDirection(upAxis: WorldAxis, upScale: Float, uvScale: Float)
 
     var shaderValue: Float {
         switch self {
         case .cameraDirection: return 0
+        case .flattenedDirection: return 1
+        }
+    }
+
+    /// GPU projection parameters for portal-backdrop draws (`MaterialUniforms.procedural` reuse):
+    /// x = up-axis index, y = up-axis scale, z = UV scale, w = reserved. Zero for the
+    /// equirectangular mode.
+    var shaderParameters: SIMD4<Float> {
+        switch self {
+        case .cameraDirection:
+            return .zero
+        case .flattenedDirection(let upAxis, let upScale, let uvScale):
+            return SIMD4<Float>(upAxis.shaderValue, upScale, uvScale, 0)
+        }
+    }
+
+    /// Reference implementation of the backdrop UV mapping, shared with tests and available to
+    /// hosts for authoring math. `direction` is the world-space camera→surface ray (any nonzero
+    /// length). Matches the GPU path: equirectangular wraps to `[0, 1]`; flattened tiles.
+    public func projectedUV(direction: Vector3) -> Vector2 {
+        switch self {
+        case .cameraDirection:
+            let d = direction.normalized()
+            let u = atan2(d.z, d.x) / (2 * Float.pi) + 0.5
+            let v = asin(max(-1, min(1, d.y))) / Float.pi + 0.5
+            return Vector2(u, v)
+        case .flattenedDirection(let upAxis, let upScale, let uvScale):
+            var d = direction
+            switch upAxis {
+            case .x: d.x *= upScale
+            case .y: d.y *= upScale
+            case .z: d.z *= upScale
+            }
+            let length = d.length()
+            guard length > 1e-6 else { return .zero }
+            d = d / length
+            let planar: Vector2
+            switch upAxis {
+            case .x: planar = Vector2(d.y, d.z)
+            case .y: planar = Vector2(d.x, d.z)
+            case .z: planar = Vector2(d.x, d.y)
+            }
+            return planar * uvScale
+        }
+    }
+}
+
+extension PortalBackdropProjection: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case mode
+        case upAxis
+        case upScale
+        case uvScale
+    }
+
+    private static let cameraDirectionName = "cameraDirection"
+    private static let flattenedDirectionName = "flattenedDirection"
+
+    /// Decodes either the legacy raw-string form (`"cameraDirection"`, written while this enum was
+    /// `String`-raw-valued) or the keyed form used since the flattened mode was added.
+    public init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(), let raw = try? single.decode(String.self) {
+            guard raw == Self.cameraDirectionName else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Unknown portal backdrop projection \"\(raw)\""))
+            }
+            self = .cameraDirection
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let mode = try container.decode(String.self, forKey: .mode)
+        switch mode {
+        case Self.cameraDirectionName:
+            self = .cameraDirection
+        case Self.flattenedDirectionName:
+            self = .flattenedDirection(
+                upAxis: try container.decodeIfPresent(WorldAxis.self, forKey: .upAxis) ?? .y,
+                upScale: try container.decodeIfPresent(Float.self, forKey: .upScale) ?? 1,
+                uvScale: try container.decodeIfPresent(Float.self, forKey: .uvScale) ?? 1)
+        default:
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "Unknown portal backdrop projection \"\(mode)\""))
+        }
+    }
+
+    /// `.cameraDirection` keeps the legacy bare-string encoding so old and new archives stay
+    /// mutually readable; the flattened mode uses a keyed object.
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .cameraDirection:
+            var single = encoder.singleValueContainer()
+            try single.encode(Self.cameraDirectionName)
+        case .flattenedDirection(let upAxis, let upScale, let uvScale):
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(Self.flattenedDirectionName, forKey: .mode)
+            try container.encode(upAxis, forKey: .upAxis)
+            try container.encode(upScale, forKey: .upScale)
+            try container.encode(uvScale, forKey: .uvScale)
         }
     }
 }
@@ -799,6 +933,17 @@ public enum PortalBackdropDepthBehavior: String, Sendable, Equatable, Codable {
         case .portal: return 0
         }
     }
+}
+
+/// Where an animated material samples its animation time from.
+public enum MaterialAnimationTimeSource: String, Sendable, Equatable, Codable {
+    /// The renderer's frame clock. The default — animation advances with wall time and existing
+    /// hosts keep their current behavior.
+    case renderer
+    /// A host-supplied phase (e.g. ``PortalBackdropMaterial/animationPhase``): animation time
+    /// advances only when the host mutates the phase, enabling deterministic fixed-step advancement
+    /// and pause/resume without touching textures, materials, or render-item identity.
+    case manual
 }
 
 /// One animated texture layer in a ``PortalBackdropMaterial``.
@@ -863,6 +1008,21 @@ public class PortalBackdropMaterial: Material {
     /// Portal backdrops are two-sided by default because hosts often submit portal boundary faces whose
     /// winding is inherited from source geometry.
     public var cullMode: MaterialCullMode
+    /// Where layer scroll animation reads its time. Default ``MaterialAnimationTimeSource/renderer``
+    /// keeps the existing wall-clock behavior; ``MaterialAnimationTimeSource/manual`` makes scroll a
+    /// pure function of ``animationPhase``, so the host owns pause/step/resume.
+    public var timeSource: MaterialAnimationTimeSource
+    /// Animation phase in seconds, consumed when ``timeSource`` is `.manual` (ignored otherwise).
+    ///
+    /// Mutating the phase on a live material is a cheap per-frame uniform update: it does **not**
+    /// reassign the material, so it does not bump the owning node's content revision, rebuild the
+    /// render index, or re-upload any texture. Pausing means not mutating it; resuming continues
+    /// from the preserved value rather than wall time, and equal phases render byte-identical
+    /// backdrops.
+    ///
+    /// - Important: In the path tracer the phase is resolved at accumulation start; changing it is
+    ///   an explicit, bounded accumulation invalidation (a new frame key), not a per-frame reset.
+    public var animationPhase: Float
 
     /// Creates a portal backdrop material.
     public init(
@@ -871,7 +1031,9 @@ public class PortalBackdropMaterial: Material {
         depthBehavior: PortalBackdropDepthBehavior = .portal,
         fallbackColor: Vector3 = Vector3(0.07, 0.08, 0.11),
         colorEncoding: ColorEncoding = .sRGB,
-        cullMode: MaterialCullMode = .none
+        cullMode: MaterialCullMode = .none,
+        timeSource: MaterialAnimationTimeSource = .renderer,
+        animationPhase: Float = 0
     ) {
         self.layers = Self.sanitizeLayers(layers)
         self.projection = projection
@@ -879,6 +1041,8 @@ public class PortalBackdropMaterial: Material {
         self.fallbackColor = fallbackColor
         self.colorEncoding = colorEncoding
         self.cullMode = cullMode
+        self.timeSource = timeSource
+        self.animationPhase = animationPhase
     }
 
     private static func sanitizeLayers(_ layers: [PortalBackdropLayer]) -> [PortalBackdropLayer] {
@@ -1483,13 +1647,13 @@ struct MaterialUniforms {
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale
-    var procedural: SIMD4<Float> // x=grid enabled, y=spacing, z=major interval, w=reserved
+    var procedural: SIMD4<Float> // grid: x=enabled, y=spacing, z=major interval, w=reserved; portal-backdrop draws: projection params (x=up axis, y=up scale, z=uv scale)
     var gridMinorColorAlpha: SIMD4<Float>
     var gridMajorColorAlpha: SIMD4<Float>
     var gridXAxisColorAlpha: SIMD4<Float>
     var gridZAxisColorAlpha: SIMD4<Float>
     var gridLineOptions: SIMD4<Float> // x=minor px, y=major px, z=axis px, w=reserved
-    var gridFade: SIMD4<Float> // x=start distance, y=end distance, zw=reserved
+    var gridFade: SIMD4<Float> // grid: x=start distance, y=end distance, zw=reserved; portal-backdrop draws: animation clock (x=time source 0 renderer/1 manual, y=manual phase seconds)
     var backdropOptions: SIMD4<Float> // x=enabled, y=projection, z=depth behavior, w=layer count
     var backdropLayer0Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
@@ -1739,13 +1903,22 @@ struct MaterialUniforms {
             textureOptions: .zero,
             uvTransform: SIMD4<Float>(0, 0, 1, 1),
             textureFactors: SIMD4<Float>(1, 1, 1, 0),
-            procedural: .zero,
+            // Portal-backdrop draws reuse the (otherwise grid-only) `procedural` lane for projection
+            // parameters — safe because the portal branch returns before the grid is ever evaluated.
+            procedural: material.projection.shaderParameters,
             gridMinorColorAlpha: .zero,
             gridMajorColorAlpha: .zero,
             gridXAxisColorAlpha: .zero,
             gridZAxisColorAlpha: .zero,
             gridLineOptions: .zero,
-            gridFade: .zero,
+            // Portal-backdrop draws reuse the (otherwise grid-only) `gridFade` lane for the
+            // animation clock: x = time source (0 renderer / 1 manual), y = manual phase seconds.
+            gridFade: SIMD4<Float>(
+                material.timeSource == .manual ? 1 : 0,
+                material.animationPhase,
+                0,
+                0
+            ),
             backdropOptions: SIMD4<Float>(
                 1,
                 material.projection.shaderValue,

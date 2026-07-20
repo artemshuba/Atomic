@@ -196,11 +196,17 @@ static void apply_procedural_grid(thread float4& baseColor,
     baseColor.rgb = mix(baseColor.rgb, gridSample.rgb, alpha);
 }
 
-static float2 portal_backdrop_uv(float3 direction) {
-    float3 safeDirection = normalize(direction);
-    float u = atan2(safeDirection.z, safeDirection.x) / (2.0 * pi) + 0.5;
-    float v = asin(clamp(safeDirection.y, -1.0, 1.0)) / pi + 0.5;
-    return float2(u, v);
+// Backdrop projection dispatch: backdropOptions.y selects the mapping (0 = equirectangular camera
+// direction, 1 = flattened-direction plane with parameters in the reused `procedural` lane). The
+// projection math itself lives in ShaderCommon.h, shared verbatim with the path tracer.
+static float2 portal_backdrop_project(float3 direction, constant MaterialUniforms& material) {
+    if (material.backdropOptions.y > 0.5) {
+        return portal_backdrop_flattened_uv(direction,
+                                            material.procedural.x,
+                                            material.procedural.y,
+                                            material.procedural.z);
+    }
+    return portal_backdrop_equirect_uv(direction);
 }
 
 static float4 sample_portal_backdrop_layer(texture2d<float> layerTexture,
@@ -230,8 +236,11 @@ static float4 evaluate_portal_backdrop(float3 worldPosition,
         direction = frame.cameraForward.xyz;
     }
 
-    float2 uv = portal_backdrop_uv(direction);
-    float time = frame.cameraPositionAndTime.w;
+    float2 uv = portal_backdrop_project(direction, material);
+    // Animation clock: renderer wall-time by default, or the host-supplied manual phase (reused
+    // gridFade lane) — a pure function of the phase, so a paused host clock renders byte-identical
+    // consecutive frames.
+    float time = material.gridFade.x > 0.5 ? material.gridFade.y : frame.cameraPositionAndTime.w;
     float4 color = material.color;
 
     float4 layer0 = sample_portal_backdrop_layer(layer0Texture,
@@ -446,7 +455,7 @@ static float4 shade_forward_main(VSOut in,
             if (dot(direction, direction) < 1e-8) {
                 direction = frame.cameraForward.xyz;
             }
-            return float4(fract(portal_backdrop_uv(direction)), 0.0, backdropColor.a);
+            return float4(fract(portal_backdrop_project(direction, material)), 0.0, backdropColor.a);
         }
         return float4(apply_view_transform(backdropColor.rgb, frame), backdropColor.a);
     }

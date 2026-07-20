@@ -518,6 +518,11 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
     public let colorEncoding: ColorEncoding
     /// Cull mode used for the portal surface.
     public let cullMode: MaterialCullMode
+    /// Where layer scroll animation reads its time (mirrors ``PortalBackdropMaterial/timeSource``).
+    public let timeSource: MaterialAnimationTimeSource
+    /// Host-supplied phase in seconds used when ``timeSource`` is `.manual` (mirrors
+    /// ``PortalBackdropMaterial/animationPhase``).
+    public let animationPhase: Float
 
     /// Captures a live portal backdrop material.
     public init(material: PortalBackdropMaterial) {
@@ -535,6 +540,8 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         self.fallbackColor = material.fallbackColor
         self.colorEncoding = material.colorEncoding
         self.cullMode = material.cullMode
+        self.timeSource = material.timeSource
+        self.animationPhase = material.animationPhase
     }
 
     /// Creates a portal backdrop snapshot directly from value data.
@@ -544,7 +551,9 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         depthBehavior: PortalBackdropDepthBehavior = .portal,
         fallbackColor: Vector3 = Vector3(0.07, 0.08, 0.11),
         colorEncoding: ColorEncoding = .sRGB,
-        cullMode: MaterialCullMode = .none
+        cullMode: MaterialCullMode = .none,
+        timeSource: MaterialAnimationTimeSource = .renderer,
+        animationPhase: Float = 0
     ) {
         var texturePins = DynamicTextureFramePinRegistry()
         self.layers = Self.pinDynamicTextures(in: layers, pinningWith: &texturePins)
@@ -553,6 +562,8 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         self.fallbackColor = fallbackColor
         self.colorEncoding = colorEncoding
         self.cullMode = cullMode
+        self.timeSource = timeSource
+        self.animationPhase = animationPhase
     }
 
     private static func pinDynamicTextures(
@@ -564,6 +575,28 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
             pinned.texture = texturePins.pin(layer.texture)
             return pinned
         }
+    }
+
+    /// Cache-key projection that preserves material equality while dropping frame-owned pinned
+    /// dynamic-texture revisions (mirrors `RenderTextureMaterialSnapshot.unpinnedIdentity`).
+    /// Dynamic revisions travel separately in `TextureReferenceContentKey`.
+    var unpinnedIdentity: RasterPortalBackdropMaterialSnapshot {
+        RasterPortalBackdropMaterialSnapshot(unpinnedIdentityOf: self)
+    }
+
+    private init(unpinnedIdentityOf snapshot: RasterPortalBackdropMaterialSnapshot) {
+        self.layers = snapshot.layers.map { layer in
+            var unpinned = layer
+            unpinned.texture = layer.texture?.unpinnedIdentity
+            return unpinned
+        }
+        self.projection = snapshot.projection
+        self.depthBehavior = snapshot.depthBehavior
+        self.fallbackColor = snapshot.fallbackColor
+        self.colorEncoding = snapshot.colorEncoding
+        self.cullMode = snapshot.cullMode
+        self.timeSource = snapshot.timeSource
+        self.animationPhase = snapshot.animationPhase
     }
 }
 
