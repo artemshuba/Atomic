@@ -329,6 +329,8 @@ final class RendererStatsTests: XCTestCase {
     func testRendererUpscalerModeKeepsStableRawValues() {
         XCTAssertEqual(RendererUpscalerMode.native.rawValue, "native")
         XCTAssertEqual(RendererUpscalerMode.spatial.rawValue, "spatial")
+        XCTAssertEqual(RendererUpscalerMode.temporal.rawValue, "temporal")
+        XCTAssertEqual(RendererUpscalerMode.temporalDenoised.rawValue, "temporalDenoised")
     }
 
     func testRendererDebugViewModesKeepShaderRawValues() {

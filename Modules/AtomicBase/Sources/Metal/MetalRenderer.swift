@@ -88,7 +88,10 @@ public final class MetalRenderer: @MainActor Renderer {
     public var pathTracerSettings: RendererPathTracerSettings {
         didSet {
             pathTracerSettings = pathTracerSettings.sanitized()
-            pathTracerCoordinator.setQualitySettings(pathTracerSettings)
+            // Keep this MainActor setter data-only. Live path-tracer frames encode on the serial
+            // render worker, so touching the coordinator here would race a frame already reading its
+            // pass state. The immutable frame snapshot is applied by MetalPathTracerPreviewDriver at
+            // the top of the next encode on that same worker.
         }
     }
     /// Exposure multiplier applied during tone mapping.
@@ -603,6 +606,7 @@ public final class MetalRenderer: @MainActor Renderer {
     let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
+    private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
     private var frameTiming = MetalFrameTiming()
     // Prune gating (M3): renderer caches are pruned only when they can actually contain stale
@@ -751,10 +755,12 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
         self.temporalUpscaler = MetalTemporalUpscaler(device: device)
+        self.temporalDenoisedUpscaler = MetalTemporalDenoisedUpscaler(device: device)
         self.pathTracerPreviewDriver = MetalPathTracerPreviewDriver(
             device: device,
             coordinator: self.pathTracerCoordinator,
             temporalUpscaler: self.temporalUpscaler,
+            temporalDenoisedUpscaler: self.temporalDenoisedUpscaler,
             spatialUpscaler: self.spatialUpscaler,
             forwardPass: self.forwardPass
         )
@@ -964,6 +970,7 @@ public final class MetalRenderer: @MainActor Renderer {
         pathTracerCoordinator.reset()
         spatialUpscaler.reset()
         temporalUpscaler.reset()
+        temporalDenoisedUpscaler.reset()
         rasterPostProcessPass.reset()
         ssgiPass.reset()
         selectionWirePass.clearCache()

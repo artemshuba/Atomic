@@ -15,8 +15,12 @@ final class MetalPathTracerPreviewDriver {
     private let device: MTLDevice
     private let coordinator: MetalPathTracerCoordinator
     private let temporalUpscaler: MetalTemporalUpscaler
+    private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let spatialUpscaler: MetalSpatialUpscaler
     private let forwardPass: MetalForwardRenderPass
+    /// Worker-owned mode snapshot. A mode transition invalidates both independent MetalFX histories
+    /// before the next encode, avoiding stale reprojection when switching plain ↔ neural at one size.
+    private var lastUpscalerMode: RendererUpscalerMode?
     /// Depth target for the chrome prelude, cached across frames and reallocated on drawable resize
     /// (moved from `MetalRenderer.pathTracerDepthTexture`).
     private var chromeDepthTexture: MTLTexture?
@@ -25,12 +29,14 @@ final class MetalPathTracerPreviewDriver {
         device: MTLDevice,
         coordinator: MetalPathTracerCoordinator,
         temporalUpscaler: MetalTemporalUpscaler,
+        temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler,
         spatialUpscaler: MetalSpatialUpscaler,
         forwardPass: MetalForwardRenderPass
     ) {
         self.device = device
         self.coordinator = coordinator
         self.temporalUpscaler = temporalUpscaler
+        self.temporalDenoisedUpscaler = temporalDenoisedUpscaler
         self.spatialUpscaler = spatialUpscaler
         self.forwardPass = forwardPass
     }
@@ -80,6 +86,19 @@ final class MetalPathTracerPreviewDriver {
         commandBuffer cmd: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
+        // `pathTracerSettings` is snapshotted on MainActor with the rest of Input. Apply it only
+        // here, on the same serial render worker that reads the coordinator/pass below; applying it
+        // synchronously in MetalRenderer's public setter races an in-flight worker encode. Resolve
+        // device-level MetalFX availability before tracing so SVGF is not skipped when neither
+        // temporal implementation can run.
+        var passSettings = input.pathTracerSettings
+        passSettings.upscalerMode = Self.passUpscalerMode(
+            requested: input.pathTracerSettings.upscalerMode,
+            neuralSupported: MetalTemporalDenoisedUpscaler.supportsDevice(device),
+            plainTemporalSupported: MetalTemporalUpscaler.supportsDevice(device)
+        )
+        coordinator.setQualitySettings(passSettings)
+        resetTemporalHistoriesIfModeChanged(to: input.pathTracerSettings.upscalerMode)
         stats.pathTracerRequestedUpscaler = input.pathTracerSettings.upscalerMode
         stats.pathTracerAppliedUpscaler = .native
         stats.pathTracerPresentationWidth = input.requestedWidth
@@ -144,7 +163,39 @@ final class MetalPathTracerPreviewDriver {
         }
 
         if let texture = sourceTexture, let gpuPreviewFrame,
-           input.pathTracerSettings.upscalerMode == .temporal,
+           input.pathTracerSettings.upscalerMode == .temporalDenoised,
+           let motionAOV = gpuPreviewFrame.motionTexture,
+           let depthAOV = gpuPreviewFrame.depthTexture,
+           let diffuseAOV = gpuPreviewFrame.diffuseAlbedoTexture,
+           let specularAOV = gpuPreviewFrame.specularAlbedoTexture,
+           let roughnessAOV = gpuPreviewFrame.roughnessTexture,
+           let upscaledFrame = temporalDenoisedUpscaler.encode(
+               colorTexture: texture,
+               depthTexture: depthAOV,
+               motionTexture: motionAOV,
+               normalTexture: gpuPreviewFrame.attributesTexture,
+               diffuseAlbedoTexture: diffuseAOV,
+               specularAlbedoTexture: specularAOV,
+               roughnessTexture: roughnessAOV,
+               sourceWidth: sourceWidth,
+               sourceHeight: sourceHeight,
+               outputWidth: input.requestedWidth,
+               outputHeight: input.requestedHeight,
+               jitterOffset: Self.jitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
+               motionVectorScale: SIMD2<Float>(1, 1),
+               resetHistory: gpuPreviewFrame.resetHistory,
+               depthReversed: false,
+               worldToViewMatrix: snapshot.camera.viewMatrix.metalSIMD,
+               viewToClipMatrix: snapshot.camera.projectionMatrix.metalSIMD,
+               mode: input.pathTracerSettings.upscalerMode,
+               commandBuffer: cmd
+        ) {
+            sourceTexture = upscaledFrame.texture
+            sourceWidth = upscaledFrame.width
+            sourceHeight = upscaledFrame.height
+            stats.pathTracerAppliedUpscaler = .temporalDenoised
+        } else if let texture = sourceTexture, let gpuPreviewFrame,
+           input.pathTracerSettings.upscalerMode.usesTemporalReconstruction,
            let motionAOV = gpuPreviewFrame.motionTexture,
            let depthAOV = gpuPreviewFrame.depthTexture,
            let upscaledFrame = temporalUpscaler.encode(
@@ -159,11 +210,11 @@ final class MetalPathTracerPreviewDriver {
                motionVectorScale: SIMD2<Float>(1, 1),
                resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,
-               mode: input.pathTracerSettings.upscalerMode,
+               mode: .temporal,
                commandBuffer: cmd
         ) {
-            // MetalFX denoised temporal: reproject history via the motion AOV + denoise + upscale. Camera
-            // motion stays clean because the scaler reprojects instead of resetting to 1 spp.
+            // Plain temporal is both a direct mode and the pre-encode fallback when the neural scaler is
+            // unsupported, lacks an AOV, or cannot be created. Applied stats make that fallback visible.
             sourceTexture = upscaledFrame.texture
             sourceWidth = upscaledFrame.width
             sourceHeight = upscaledFrame.height
@@ -209,6 +260,39 @@ final class MetalPathTracerPreviewDriver {
         }
         encoder.endEncoding()
         return true
+    }
+
+    private func resetTemporalHistoriesIfModeChanged(to mode: RendererUpscalerMode) {
+        guard Self.shouldResetTemporalHistories(previous: lastUpscalerMode, next: mode) else { return }
+        temporalUpscaler.reset()
+        temporalDenoisedUpscaler.reset()
+        lastUpscalerMode = mode
+    }
+
+    static func shouldResetTemporalHistories(
+        previous: RendererUpscalerMode?,
+        next: RendererUpscalerMode
+    ) -> Bool {
+        previous != next
+    }
+
+    /// Selects the reconstruction semantics used while tracing. The UI/request remains unchanged for
+    /// stats and the encode/fallback chain, but the pass must not suppress its SVGF fallback when the
+    /// device supports neither temporal MetalFX implementation.
+    static func passUpscalerMode(
+        requested: RendererUpscalerMode,
+        neuralSupported: Bool,
+        plainTemporalSupported: Bool
+    ) -> RendererUpscalerMode {
+        switch requested {
+        case .temporalDenoised:
+            if neuralSupported { return .temporalDenoised }
+            return plainTemporalSupported ? .temporal : .native
+        case .temporal:
+            return plainTemporalSupported ? .temporal : .native
+        case .native, .spatial:
+            return requested
+        }
     }
 
     /// The PT-specific chrome depth prelude (phase 2 of the old inline preview): rasterizes a

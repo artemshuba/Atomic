@@ -1443,7 +1443,12 @@ final class MetalPathTracerPassTests: XCTestCase {
         let width = 8
         let height = 8
 
-        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        let pass = MetalPathTracerPass(
+            device: device,
+            maximumDimension: max(width, height),
+            frameSlotCount: 1,
+            qualitySettings: RendererPathTracerSettings(upscalerMode: .temporalDenoised)
+        )
         try pass.configure(library: library)
 
         // First render allocates and populates the motion-vector AOV.
@@ -1609,12 +1614,12 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testMetalFXTemporalDenoisedUpscalerEncodesOnDevice() throws {
+    func testMetalFXPlainTemporalUpscalerEncodesOnDevice() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         guard MetalTemporalUpscaler.supportsDevice(device) else {
-            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+            throw XCTSkip("MetalFX plain temporal scaler unsupported on this device")
         }
 
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -1650,7 +1655,7 @@ final class MetalPathTracerPassTests: XCTestCase {
                 depthReversed: false,
                 mode: .temporal,
                 commandBuffer: commandBuffer),
-            "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
+            "MetalFX plain temporal must encode color+depth+motion on this hardware")
         // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
         XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
         XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
@@ -1664,11 +1669,11 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testTemporalDenoiserEncodesRealRenderedFrameOnDevice() throws {
+    func testTemporalDenoisedUpscalerEncodesRealRenderedFramesOnDevice() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
-        guard MetalTemporalUpscaler.supportsDevice(device) else {
+        guard MetalTemporalDenoisedUpscaler.supportsDevice(device) else {
             throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
         }
         let library = try makeAtomicBaseLibrary(device: device)
@@ -1677,13 +1682,22 @@ final class MetalPathTracerPassTests: XCTestCase {
         let width = 720, height = 536 // match the live path-tracer render size (the app's failing case)
         // A camera that translates each frame so the motion-vector AOV is non-zero — the failing kernel is
         // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
-        func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {
-            let scene = Scene(environment: SceneEnvironment(
-                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
-            let cameraNode = scene.addCamera(position: Vector3(cameraX, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
-            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
-            scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1.4),
-                          material: BasicMaterial(color: Vector3(1, 0.3, 0.1)))
+        // Keep one scene and one mesh identity across all frames. Rebuilding them per iteration changes
+        // PathTracerFrameKey.accelerationKey and forces resetHistory=true forever, which would skip the
+        // exact temporal-history flow/reprojection path this regression test exists to exercise.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(
+            position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0.3, 0.1))
+        )
+        func movingSnapshot(cameraX: Float) -> SceneRenderSnapshot {
+            cameraNode.position = Vector3(cameraX, 0, 5)
+            cameraNode.lookAt(target: Vector3(0, 0, 0))
             return SceneRenderSnapshot.make(scene: scene, camera: camera)
         }
 
@@ -1695,29 +1709,40 @@ final class MetalPathTracerPassTests: XCTestCase {
         // Run several frames, each rendering AND denoising on ONE command buffer (exactly like the live
         // renderer). The first frame resets history; from the second on the denoiser runs its temporal
         // flow/reprojection passes — which is where the app failed. A single frame did not reproduce it.
-        let upscaler = MetalTemporalUpscaler(device: device)
+        let upscaler = MetalTemporalDenoisedUpscaler(device: device)
         var stats = RendererStats()
         for frameIndex in 0..<3 {
             let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
             commandBuffer.addCompletedHandler { _ in } // mirror the renderer's frame command buffer
-            let frameSnapshot = try movingSnapshot(cameraX: Float(frameIndex) * 0.4)
+            let frameSnapshot = movingSnapshot(cameraX: Float(frameIndex) * 0.4)
             let frame = try XCTUnwrap(pass.render(
                 snapshot: frameSnapshot, requestedWidth: width, requestedHeight: height,
                 exposure: 0, toneMappingMode: .none, frameSlot: 0,
                 commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+            if frameIndex > 0 {
+                XCTAssertFalse(
+                    frame.resetHistory,
+                    "camera-only motion must preserve neural temporal history on frame \(frameIndex)")
+            }
             let upscaled = try XCTUnwrap(upscaler.encode(
                 colorTexture: frame.texture,
                 depthTexture: try XCTUnwrap(frame.depthTexture),
                 motionTexture: try XCTUnwrap(frame.motionTexture),
+                normalTexture: frame.attributesTexture,
+                diffuseAlbedoTexture: try XCTUnwrap(frame.diffuseAlbedoTexture),
+                specularAlbedoTexture: try XCTUnwrap(frame.specularAlbedoTexture),
+                roughnessTexture: try XCTUnwrap(frame.roughnessTexture),
                 sourceWidth: frame.width,
                 sourceHeight: frame.height,
                 outputWidth: frame.width * 4,
                 outputHeight: frame.height * 4,
-                jitterOffset: MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+                jitterOffset: MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: Int(frame.jitterIndex)),
                 motionVectorScale: SIMD2<Float>(1, 1),
-                resetHistory: false,
+                resetHistory: frame.resetHistory,
                 depthReversed: false,
-                mode: .temporal,
+                worldToViewMatrix: frameSnapshot.camera.viewMatrix.metalSIMD,
+                viewToClipMatrix: frameSnapshot.camera.projectionMatrix.metalSIMD,
+                mode: .temporalDenoised,
                 commandBuffer: commandBuffer),
                 "Denoised temporal must encode real frame \(frameIndex) on this hardware")
             commandBuffer.commit()

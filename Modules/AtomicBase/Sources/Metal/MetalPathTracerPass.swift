@@ -498,20 +498,20 @@ final class MetalPathTracerPass {
         }
 
         let sampleIndex = accumulationSampleCount
-        // Temporal mode: jitter + RNG seed run off an unbounded free-running counter (independent of the
+        // Temporal reconstruction modes: jitter + RNG seed run off an unbounded free-running counter (independent of the
         // accumulation blend index, which resets to 0 on camera motion). The counter must stay unbounded —
         // it seeds the RNG, so cycling it would cap convergence at a few repeated noise realizations (a
         // still image would never clean up). Halton stays well-distributed at any index. Other modes keep
         // jitter+seed tied to the accumulation index (unchanged behavior).
         frameJitterCounter &+= 1
-        let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode == .temporal
+        let jitterSeedIndex: UInt32 = qualitySettings.upscalerMode.usesTemporalReconstruction
             ? frameJitterCounter
             : sampleIndex
-        // Samples accumulated per displayed frame. In temporal mode we trace several and average them so
-        // the MetalFX denoiser receives a far less noisy frame (a denoiser is only as good as its input);
+        // Samples accumulated per displayed frame. In temporal reconstruction modes we trace several and
+        // average them so MetalFX receives a far less noisy frame (a denoiser is only as good as its input);
         // each inner sample uses a fresh jitter+seed, making the frame a multi-jittered supersample. Other
         // modes keep the historical one-sample-per-frame behavior.
-        let samplesPerFrame = qualitySettings.upscalerMode == .temporal
+        let samplesPerFrame = qualitySettings.upscalerMode.usesTemporalReconstruction
             ? max(1, qualitySettings.temporalSamplesPerFrame)
             : 1
         stats.pathTracerWidth = size.width
@@ -538,7 +538,7 @@ final class MetalPathTracerPass {
             let readIndex = blendIndex == 0 ? 1 : Int((blendIndex - 1) % 2)
             let writeIndex = Int(blendIndex % 2)
             resolveAccumulationIndex = writeIndex
-            let seedIndex = qualitySettings.upscalerMode == .temporal
+            let seedIndex = qualitySettings.upscalerMode.usesTemporalReconstruction
                 ? (jitterSeedIndex &+ UInt32(innerSample))
                 : blendIndex
             guard let previousAccumulation = accumulation[readIndex],
@@ -605,13 +605,13 @@ final class MetalPathTracerPass {
               var uniforms = savedUniforms else { return nil }
 
         // SVGF-class fallback denoise: active only when explicitly selected and the MetalFX
-        // temporal scaler is NOT carrying reconstruction (upscalerMode != .temporal), and denoiseStrength > 0.
+        // temporal scaler is NOT carrying reconstruction, and denoiseStrength > 0.
         // Runs on the HDR accumulation, producing a denoised HDR buffer the resolve reads instead of the raw
         // accumulation (the resolve then skips its own spatial filter and does tone-map + bloom only).
         var resolveInput = resolveAccumulation
         var denoiseAlreadyApplied: UInt32 = 0
         let fallbackActive = qualitySettings.denoiser == .svgfFallback
-            && qualitySettings.upscalerMode != .temporal
+            && !qualitySettings.upscalerMode.usesTemporalReconstruction
             && qualitySettings.denoiseStrength > 0
         if fallbackActive,
            let denoised = encodeFallbackDenoise(

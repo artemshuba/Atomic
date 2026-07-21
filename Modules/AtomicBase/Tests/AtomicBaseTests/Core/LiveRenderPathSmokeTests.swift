@@ -336,13 +336,10 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Settings mutation during worker encode (decomposition Slice −1)
 
-    /// Concurrency anchor for the MetalRenderer decomposition: hammers the *immediate-mutation*
-    /// settings setters from the main actor while a burst of live frames encodes on the render worker.
-    /// `globalIllumination`'s setter calls `ssgiPass.invalidateHistory()` and `pathTracerSettings`'
-    /// `didSet` calls `pathTracerCoordinator.setQualitySettings(...)` **synchronously** — mutating pass
-    /// state the off-main worker frame may be reading/writing at the same instant. (TAA invalidation is
-    /// already deferred to frame top via `taaHistoryInvalidationPending`; SSGI/PT are not — the exact
-    /// inconsistency Slice 1 removes by making settings pure data applied by one frame-top diff.)
+    /// Concurrency anchor for the MetalRenderer decomposition: hammers settings setters from the main
+    /// actor while a burst of live frames encodes on the render worker. SSGI history invalidation is
+    /// deferred to frame top, and path-tracer quality is immutable snapshot data applied by the preview
+    /// driver on the render worker; neither public setter may synchronously mutate pass state.
     ///
     /// Today this asserts the functional invariant only — no crash, no deadlock, frames still render.
     /// Its data-race teeth need a ThreadSanitizer lane (`swift test --sanitize thread`); the next test adds
@@ -375,7 +372,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             var toggled = renderer.globalIllumination
             toggled.screenSpaceGI.isEnabled = index.isMultiple(of: 2)
             renderer.globalIllumination = toggled                // → ssgiPass.invalidateHistory() (immediate)
-            renderer.pathTracerSettings.maxBounces = 2 + index % 4  // → setQualitySettings() (immediate)
+            renderer.pathTracerSettings.maxBounces = 2 + index % 4  // applied from the next worker snapshot
         }
         wait(for: [allDone], timeout: 30)
 

@@ -1109,18 +1109,33 @@ public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatabl
 
 /// Presentation scaler requested for path-tracer output.
 ///
-/// `.native` keeps the current fullscreen presentation path. `.spatial` asks the Metal backend
-/// to spatially upscale the low-resolution progressive/RT texture when the current runtime
-/// supports Atomic's preview inputs, falling back to native presentation without changing scene
-/// semantics.
+/// `.native` keeps the current fullscreen presentation path. The remaining modes ask the Metal
+/// backend to reconstruct a low-resolution progressive/RT texture when the current runtime supports
+/// Atomic's preview inputs, falling back without changing scene semantics.
 public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equatable {
     case native
     case spatial
-    /// MetalFX neural-denoised temporal upscaler: reprojects the previous frame via the motion-vector
-    /// AOV, denoises the noisy path-traced color, and upscales low-res→native in one pass — so a moving
-    /// camera stays clean instead of resetting to 1 spp. Needs the motion/depth AOVs; falls back to
-    /// native when the device or inputs are unavailable.
+    /// Stable MetalFX temporal upscaler using color, depth, and motion inputs. It reprojects history
+    /// and upscales, but does not use the path tracer's material AOVs for neural denoising.
     case temporal
+    /// Experimental MetalFX neural-denoised temporal upscaler. It reprojects history and denoises the
+    /// noisy path-traced color with normal, diffuse/specular-albedo, and roughness AOVs before upscaling.
+    /// Unsupported devices or unavailable inputs fall back to the plain ``temporal`` mode. A GPU fault
+    /// inside MetalFX after encoding cannot be recovered, so hosts should keep this opt-in until the
+    /// platform implementation is proven stable on their deployment OS and hardware.
+    case temporalDenoised
+}
+
+extension RendererUpscalerMode {
+    /// Whether this mode requires free-running temporal jitter, per-frame samples, and history semantics.
+    var usesTemporalReconstruction: Bool {
+        switch self {
+        case .temporal, .temporalDenoised:
+            return true
+        case .native, .spatial:
+            return false
+        }
+    }
 }
 
 /// Progressive-sampling budget for the path-tracer preview — the "real-time vs production"
@@ -1214,9 +1229,8 @@ public enum RendererMISMode: String, Codable, CaseIterable, Sendable, Equatable 
 }
 
 /// Denoiser applied to the path-tracer preview color before presentation (Axis B, B2). This is the
-/// *fallback* selector for when the MetalFX temporal upscaler/denoiser is off or unavailable (e.g. the
-/// macOS-27-beta neural-scaler crash) — under `upscalerMode == .temporal` MetalFX carries reconstruction
-/// and this stage is skipped regardless of the value.
+/// *fallback* selector for when MetalFX temporal reconstruction is off or unavailable. Under either
+/// temporal upscaler mode MetalFX carries reconstruction and this stage is skipped regardless of the value.
 public enum RendererPathTracerDenoiser: String, Codable, CaseIterable, Sendable, Equatable {
     /// The historical normal/depth-aware resolve filter only (a single-pass still-preview spatial blur,
     /// blended by ``RendererPathTracerSettings/denoiseStrength``). Default — stills converge and do not need
@@ -1261,8 +1275,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// low-throughput paths sooner (faster, noisier); higher values keep longer paths (slower, cleaner).
     /// Clamped to `1...maxBounces`. Default `2` — the renderer's historical fixed start.
     public var russianRouletteStartBounce: Int
-    /// Path-traced samples accumulated per *displayed* frame in `.temporal` mode (other modes ignore it
-    /// and render one progressive sample per frame). Higher values feed the MetalFX denoiser a much less
+    /// Path-traced samples accumulated per *displayed* frame in either temporal upscaler mode (other modes
+    /// ignore it and render one progressive sample per frame). Higher values feed MetalFX a much less
     /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input —
     /// at a proportional GPU cost (N× the trace work, so framerate drops — and the path tracer renders on
     /// the main thread today, so high values also cost input responsiveness). Clamped to `1...16`.
