@@ -39,11 +39,59 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var height: Int
     }
 
+    /// A shelf-packer result: the atlas extent, where each source image sits, and the packing cursor left
+    /// over at the end. The cursor is what makes a later *incremental* append possible — new tiles
+    /// continue the same shelves instead of forcing a repack of everything already resident.
+    private struct AtlasLayout: Sendable {
+        var width: Int
+        var height: Int
+        var placements: [Placement]
+        var cursorX: Int
+        var cursorY: Int
+        var rowHeight: Int
+    }
+
     private struct PackedAtlas: Sendable {
+        var layout: AtlasLayout
+        var pixels: [Float16]
+        var regions: [GPUPathTracerTextureRegion]
+
+        var width: Int { layout.width }
+        var height: Int { layout.height }
+    }
+
+    /// The layout currently resident in ``texture``, retained so a frame that only *adds* references can
+    /// place them in the atlas's remaining free space and upload just those tiles.
+    private struct ResidentLayout: Sendable {
+        var width: Int
+        var height: Int
+        var cursorX: Int
+        var cursorY: Int
+        var rowHeight: Int
+        var regionsByContentKey: [TextureReferenceContentKey: GPUPathTracerTextureRegion]
+    }
+
+    /// One newly packed tile, already bordered, ready for a direct `replace(region:)` into the resident
+    /// texture.
+    private struct AppendedTile: Sendable {
+        var x: Int
+        var y: Int
         var width: Int
         var height: Int
         var pixels: [Float16]
+    }
+
+    /// The product of an incremental build: the tiles to upload plus the complete region table for the
+    /// requested reference order. Everything already resident is left untouched on the GPU.
+    private struct AppendUpdate: Sendable {
+        var tiles: [AppendedTile]
         var regions: [GPUPathTracerTextureRegion]
+        var layout: ResidentLayout
+    }
+
+    private enum BuildProduct: Sendable {
+        case full(PackedAtlas)
+        case append(AppendUpdate)
     }
 
     /// Metadata kept while one background build is physically running. Content keys are normalized
@@ -59,6 +107,10 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private struct AsyncBuildRequest: Sendable {
         var metadata: AsyncBuildMetadata
         var references: [TextureReference]
+        /// Non-nil when the request may be satisfied incrementally: every resident reference is still
+        /// present, so only the added ones need decoding, placing, and uploading. The build falls back to
+        /// a full repack when the additions do not fit the resident atlas.
+        var residentLayout: ResidentLayout?
     }
 
     private nonisolated static let borderPixels = 1
@@ -85,7 +137,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private var fallbackRegionCount = -1
     private var partialRegionsKey: [TextureReferenceContentKey]?
     private var partialRegionsBuffer: MTLBuffer?
+    private var residentLayout: ResidentLayout?
     private var storedRebuildCount = 0
+    private var storedIncrementalUpdateCount = 0
 
     init(
         device: MTLDevice,
@@ -129,8 +183,19 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         }
     }
 
+    /// Atlas build tasks started since the last ``reset()``. A static scene whose visible material set
+    /// does not change must leave this constant after the first build — a rising value on a settled scene
+    /// is a recurring repack, which is invisible in the output and only shows up as a slow first frame and
+    /// elevated memory.
     var rebuildCount: Int {
         withStateLock { storedRebuildCount }
+    }
+
+    /// How many of the ``rebuildCount`` builds completed as an *incremental append* — new tiles placed in
+    /// the resident atlas's free space — rather than a full repack. The difference is the number of full
+    /// repacks, so a host can tell "one material came into view" from "everything was packed again".
+    var incrementalUpdateCount: Int {
+        withStateLock { storedIncrementalUpdateCount }
     }
 
     func isReady(for references: [TextureReference]) -> Bool {
@@ -156,7 +221,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             fallbackRegionCount = -1
             partialRegionsKey = nil
             partialRegionsBuffer = nil
+            residentLayout = nil
             storedRebuildCount = 0
+            storedIncrementalUpdateCount = 0
         }
     }
 
@@ -288,8 +355,159 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         self.texture = texture
         self.regionsBuffer = regionsBuffer
         self.regions = atlas.regions
+        self.residentLayout = Self.residentLayout(of: atlas, key: key)
         partialRegionsKey = nil
         partialRegionsBuffer = nil
+    }
+
+    /// Uploads an incremental build's new tiles into the resident texture and republishes the region
+    /// table. Everything already packed stays exactly where it is, on the GPU and in the table.
+    ///
+    /// Returns `false` when the resident texture no longer matches the layout the build planned against
+    /// (a reset or a full build landed in between), so the caller falls back to publishing a full atlas.
+    private func applyAppend(_ update: AppendUpdate, request: AsyncBuildRequest) -> Bool {
+        guard let texture,
+              texture.width == update.layout.width,
+              texture.height == update.layout.height,
+              let regionsBuffer = makeRegionsBuffer(regions: update.regions) else {
+            return false
+        }
+        let componentsPerPixel = 4
+        for tile in update.tiles {
+            tile.pixels.withUnsafeBytes { raw in
+                guard let baseAddress = raw.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(tile.x, tile.y, tile.width, tile.height),
+                    mipmapLevel: 0,
+                    withBytes: baseAddress,
+                    bytesPerRow: tile.width * componentsPerPixel * MemoryLayout<Float16>.stride
+                )
+            }
+        }
+        referencesKey = request.metadata.key
+        regionCount = request.references.count
+        contentRevision &+= 1
+        self.regionsBuffer = regionsBuffer
+        self.regions = update.regions
+        self.residentLayout = update.layout
+        partialRegionsKey = nil
+        partialRegionsBuffer = nil
+        storedIncrementalUpdateCount += 1
+        return true
+    }
+
+    private nonisolated static func residentLayout(
+        of atlas: PackedAtlas,
+        key: [TextureReferenceContentKey]
+    ) -> ResidentLayout {
+        var regionsByContentKey: [TextureReferenceContentKey: GPUPathTracerTextureRegion] = [:]
+        regionsByContentKey.reserveCapacity(key.count)
+        for (index, contentKey) in key.enumerated() where atlas.regions.indices.contains(index) {
+            let region = atlas.regions[index]
+            guard isValid(region) else { continue }
+            regionsByContentKey[contentKey] = region
+        }
+        return ResidentLayout(
+            width: atlas.layout.width,
+            height: atlas.layout.height,
+            cursorX: atlas.layout.cursorX,
+            cursorY: atlas.layout.cursorY,
+            rowHeight: atlas.layout.rowHeight,
+            regionsByContentKey: regionsByContentKey
+        )
+    }
+
+    /// Runs on the build queue. Decodes only the references the resident atlas does not already hold,
+    /// continues the resident shelf packing to place them, and returns their bordered tiles plus the full
+    /// region table. Returns `nil` when a new tile cannot fit the resident extent — the caller then repacks.
+    private nonisolated static func makeAppendUpdate(
+        references: [TextureReference],
+        key: [TextureReferenceContentKey],
+        resident: ResidentLayout
+    ) -> AppendUpdate? {
+        let border = borderPixels
+        var layout = resident
+        var tiles: [AppendedTile] = []
+        var regions = Array(repeating: invalidRegion, count: max(references.count, 1))
+
+        for (index, contentKey) in key.enumerated() {
+            if let region = layout.regionsByContentKey[contentKey] {
+                regions[index] = region
+                continue
+            }
+            guard references.indices.contains(index),
+                  let image = loadImage(reference: references[index], sourceIndex: index) else {
+                continue
+            }
+            let tileWidth = image.width + border * 2
+            let tileHeight = image.height + border * 2
+            guard tileWidth <= layout.width, tileHeight <= layout.height else { return nil }
+            if layout.cursorX + tileWidth > layout.width {
+                layout.cursorY += layout.rowHeight
+                layout.cursorX = 0
+                layout.rowHeight = 0
+            }
+            guard layout.cursorY + tileHeight <= layout.height else { return nil }
+
+            let placement = Placement(
+                sourceIndex: index,
+                x: layout.cursorX + border,
+                y: layout.cursorY + border,
+                width: image.width,
+                height: image.height
+            )
+            // The tile is packed into its own bordered scratch buffer, then uploaded as one region — the
+            // resident pixels are never read back or re-packed.
+            var tilePixels = [Float16](repeating: 1, count: tileWidth * tileHeight * 4)
+            copy(
+                image: image,
+                into: &tilePixels,
+                atlasWidth: tileWidth,
+                placement: Placement(
+                    sourceIndex: index,
+                    x: border,
+                    y: border,
+                    width: image.width,
+                    height: image.height
+                )
+            )
+            tiles.append(AppendedTile(
+                x: layout.cursorX,
+                y: layout.cursorY,
+                width: tileWidth,
+                height: tileHeight,
+                pixels: tilePixels
+            ))
+            let region = makeRegion(placement: placement, atlasWidth: layout.width, atlasHeight: layout.height)
+            regions[index] = region
+            layout.regionsByContentKey[contentKey] = region
+            layout.cursorX += tileWidth
+            layout.rowHeight = max(layout.rowHeight, tileHeight)
+        }
+
+        guard !tiles.isEmpty else { return nil }
+        return AppendUpdate(tiles: tiles, regions: regions, layout: layout)
+    }
+
+    private nonisolated static func makeRegion(
+        placement: Placement,
+        atlasWidth: Int,
+        atlasHeight: Int
+    ) -> GPUPathTracerTextureRegion {
+        GPUPathTracerTextureRegion(
+            originAndScale: SIMD4<Float>(
+                Float(placement.x) / Float(atlasWidth),
+                Float(placement.y) / Float(atlasHeight),
+                Float(placement.width) / Float(atlasWidth),
+                Float(placement.height) / Float(atlasHeight)
+            ),
+            texelSizeAndFlags: SIMD4<Float>(
+                1 / Float(max(placement.width, 1)),
+                1 / Float(max(placement.height, 1)),
+                1,
+                0
+            )
+        )
     }
 
     private func scheduleBuildIfNeeded(
@@ -320,7 +538,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 id: nextAsyncBuildID,
                 epoch: buildEpoch,
                 key: key),
-            references: references)
+            references: references,
+            residentLayout: appendableResidentLayout(for: key))
         guard activeBuild != nil else {
             startAsyncBuild(request)
             return
@@ -332,6 +551,23 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         queuedBuild = request
     }
 
+    /// The resident layout, but only when this request is genuinely *additive*: every reference already
+    /// packed is still referenced. A removed or replaced reference (a dynamic texture advancing a frame,
+    /// for instance) would leave its tile stranded, so those keep the full-repack path where the atlas is
+    /// sized to what the scene actually uses.
+    private func appendableResidentLayout(
+        for key: [TextureReferenceContentKey]
+    ) -> ResidentLayout? {
+        guard let residentLayout, texture != nil, !residentLayout.regionsByContentKey.isEmpty else {
+            return nil
+        }
+        let requested = Set(key)
+        guard residentLayout.regionsByContentKey.keys.allSatisfy({ requested.contains($0) }) else {
+            return nil
+        }
+        return residentLayout
+    }
+
     private func startAsyncBuild(_ request: AsyncBuildRequest) {
         precondition(activeBuild == nil, "only one texture-atlas build may be active")
         activeBuild = request.metadata
@@ -339,17 +575,32 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         let buildQueue = buildQueue
         let completionQueue = completionQueue
         buildQueue.async { [request, weak self] in
-            let atlas = MetalPathTracerTextureAtlas.makePackedAtlas(
-                references: request.references)
+            let product = MetalPathTracerTextureAtlas.makeBuildProduct(request: request)
             let owner = self
             completionQueue.async { [owner] in
-                owner?.completeBuild(atlas, request: request)
+                owner?.completeBuild(product, request: request)
             }
         }
     }
 
+    /// Runs on the build queue. Prefers the incremental append — decode and place only the added
+    /// references — and falls back to a full repack when the request is not additive or the additions do
+    /// not fit the resident atlas.
+    private nonisolated static func makeBuildProduct(request: AsyncBuildRequest) -> BuildProduct? {
+        if let resident = request.residentLayout,
+           let update = makeAppendUpdate(
+               references: request.references,
+               key: request.metadata.key,
+               resident: resident
+           ) {
+            return .append(update)
+        }
+        guard let atlas = makePackedAtlas(references: request.references) else { return nil }
+        return .full(atlas)
+    }
+
     private func completeBuild(
-        _ atlas: PackedAtlas?,
+        _ product: BuildProduct?,
         request: AsyncBuildRequest
     ) {
         withStateLock {
@@ -362,7 +613,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 // deterministically prove that a concurrent reset cannot return and then be overwritten
                 // by this older completion.
                 testHooks.acceptedAsyncBuild?()
-                if let atlas,
+                if case .append(let update) = product, applyAppend(update, request: request) {
+                    // Applied in place; nothing else to publish.
+                } else if case .full(let atlas) = product,
                    let texture = makeAtlasTexture(atlas),
                    let regionsBuffer = makeRegionsBuffer(regions: atlas.regions) {
                     referencesKey = request.metadata.key
@@ -371,6 +624,10 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                     self.texture = texture
                     self.regionsBuffer = regionsBuffer
                     self.regions = atlas.regions
+                    self.residentLayout = Self.residentLayout(
+                        of: atlas,
+                        key: request.metadata.key
+                    )
                     partialRegionsKey = nil
                     partialRegionsBuffer = nil
                 } else {
@@ -430,6 +687,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         referencesKey = key
         regionCount = references.count
         contentRevision &+= 1
+        residentLayout = nil
         guard let fallback = fallbackFrame(referenceCount: references.count) else {
             texture = nil
             regionsBuffer = nil
@@ -499,25 +757,14 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         for placement in layout.placements {
             guard let image = imagesByIndex[placement.sourceIndex] else { continue }
             Self.copy(image: image, into: &atlasPixels, atlasWidth: width, placement: placement)
-            let originAndScale = SIMD4<Float>(
-                Float(placement.x) / Float(width),
-                Float(placement.y) / Float(height),
-                Float(placement.width) / Float(width),
-                Float(placement.height) / Float(height)
-            )
-            let texelSizeAndFlags = SIMD4<Float>(
-                1 / Float(max(placement.width, 1)),
-                1 / Float(max(placement.height, 1)),
-                1,
-                0
-            )
-            regions[placement.sourceIndex] = GPUPathTracerTextureRegion(
-                originAndScale: originAndScale,
-                texelSizeAndFlags: texelSizeAndFlags
+            regions[placement.sourceIndex] = Self.makeRegion(
+                placement: placement,
+                atlasWidth: width,
+                atlasHeight: height
             )
         }
 
-        return PackedAtlas(width: width, height: height, pixels: atlasPixels, regions: regions)
+        return PackedAtlas(layout: layout, pixels: atlasPixels, regions: regions)
     }
 
     private func makeAtlasTexture(_ atlas: PackedAtlas) -> MTLTexture? {
@@ -717,7 +964,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private nonisolated static func pack(
         images: [SourceImage],
         maxDimension: Int
-    ) -> (width: Int, height: Int, placements: [Placement])? {
+    ) -> AtlasLayout? {
         let border = borderPixels
         let sortedImages = images.sorted {
             if $0.height == $1.height { return $0.width > $1.width }
@@ -746,7 +993,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         sortedImages: [SourceImage],
         atlasWidth: Int,
         maxDimension: Int
-    ) -> (width: Int, height: Int, placements: [Placement])? {
+    ) -> AtlasLayout? {
         let border = borderPixels
         var x = 0
         var y = 0
@@ -776,28 +1023,62 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             rowHeight = max(rowHeight, tileHeight)
         }
 
-        let atlasHeight = min(maxDimension, nextPowerOfTwo(max(1, y + rowHeight)))
-        return (atlasWidth, atlasHeight, placements)
+        // Height leaves room for one more shelf so a later frame that brings a material into view can
+        // append into free space instead of repacking every texture. The power-of-two rounding usually
+        // already covers it (a 3000-row pack rounds to 4096); the `max` only matters when the tight fit
+        // lands exactly on a power of two and would otherwise leave zero free rows. Sampling is unaffected
+        // — regions are normalized against the actual extent, so the same texels are addressed either way.
+        let tightHeight = max(1, y + rowHeight)
+        let atlasHeight = min(maxDimension, max(nextPowerOfTwo(tightHeight), tightHeight + rowHeight))
+        return AtlasLayout(
+            width: atlasWidth,
+            height: atlasHeight,
+            placements: placements,
+            cursorX: x,
+            cursorY: y,
+            rowHeight: rowHeight
+        )
     }
 
+    /// Blits one decoded image into the atlas, plus the clamped border ring that keeps bilinear sampling
+    /// from bleeding across tiles.
+    ///
+    /// - Performance: the interior of every row is one bulk copy of `image.width * 4` components. The
+    ///   previous per-pixel loop over a `ClosedRange` dominated Debug profiles entirely (unspecialized
+    ///   generic iteration and metadata instantiation), and a texture atlas copy is a rectangular blit,
+    ///   not a per-texel computation.
     private nonisolated static func copy(
         image: SourceImage,
         into atlasPixels: inout [Float16],
         atlasWidth: Int,
         placement: Placement
     ) {
-        for localY in -borderPixels...(image.height) {
-            for localX in -borderPixels...(image.width) {
-                let sourceX = min(image.width - 1, max(0, localX))
-                let sourceY = min(image.height - 1, max(0, localY))
-                let sourceIndex = (sourceY * image.width + sourceX) * 4
-                let atlasX = placement.x + localX
-                let atlasY = placement.y + localY
-                let atlasIndex = (atlasY * atlasWidth + atlasX) * 4
-                atlasPixels[atlasIndex] = image.pixels[sourceIndex]
-                atlasPixels[atlasIndex + 1] = image.pixels[sourceIndex + 1]
-                atlasPixels[atlasIndex + 2] = image.pixels[sourceIndex + 2]
-                atlasPixels[atlasIndex + 3] = image.pixels[sourceIndex + 3]
+        let border = borderPixels
+        let componentsPerPixel = 4
+        let rowComponents = image.width * componentsPerPixel
+        guard rowComponents > 0, image.height > 0 else { return }
+
+        atlasPixels.withUnsafeMutableBufferPointer { atlas in
+            image.pixels.withUnsafeBufferPointer { source in
+                guard let atlasBase = atlas.baseAddress, let sourceBase = source.baseAddress else { return }
+                // Row range matches the historical loop exactly: `border` rows above, the image, one row
+                // below — each clamped to the nearest source row.
+                for localY in -border...image.height {
+                    let sourceY = min(image.height - 1, max(0, localY))
+                    let sourceRow = sourceBase + sourceY * rowComponents
+                    let atlasRowStart = ((placement.y + localY) * atlasWidth + placement.x) * componentsPerPixel
+                    atlasBase.advanced(by: atlasRowStart).update(from: sourceRow, count: rowComponents)
+                    // Left border columns replicate the row's first texel, the trailing column its last.
+                    for column in 1...border {
+                        atlasBase.advanced(by: atlasRowStart - column * componentsPerPixel)
+                            .update(from: sourceRow, count: componentsPerPixel)
+                    }
+                    atlasBase.advanced(by: atlasRowStart + rowComponents)
+                        .update(
+                            from: sourceRow + rowComponents - componentsPerPixel,
+                            count: componentsPerPixel
+                        )
+                }
             }
         }
     }

@@ -2488,6 +2488,20 @@ public struct RendererStats: Equatable, Sendable {
     /// is mutually exclusive with a same-frame ``pathTracerGeometryRebuildCount`` (a refit that trips the
     /// quality fallback is reported as the rebuild it became). Always `0` on the hardware backend.
     public var pathTracerGeometryRefitCount: Int = 0
+    /// Path-tracer material texture-atlas build tasks started since the renderer last reset its
+    /// path-tracer state. **Cumulative**, unlike the per-frame counters above: atlas builds run off the
+    /// frame thread, so a rebuild shows up as a slow first frame and elevated memory rather than as
+    /// anything attributable. Holding a static camera over a static scene must leave this constant after
+    /// the first build; a value that keeps climbing is a recurring repack.
+    public var pathTracerTextureAtlasBuildCount: Int = 0
+    /// How many of ``pathTracerTextureAtlasBuildCount`` completed as an *incremental append* — new tiles
+    /// placed in the resident atlas's free space, resident tiles untouched — rather than a full repack.
+    /// The difference is the number of full repacks, so "one material came into view" is distinguishable
+    /// from "every texture was packed again". Cumulative.
+    public var pathTracerTextureAtlasIncrementalUpdateCount: Int = 0
+    /// Bytes currently resident in the path-tracer material texture atlas (packed texture + region
+    /// tables). Diagnostics only.
+    public var pathTracerTextureAtlasByteCount: Int = 0
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
     /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
     /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect

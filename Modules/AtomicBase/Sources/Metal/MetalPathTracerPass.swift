@@ -512,6 +512,9 @@ final class MetalPathTracerPass {
             for: textureReferences,
             allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously
         ) else { return nil }
+        stats.pathTracerTextureAtlasBuildCount = materialTextureAtlas.rebuildCount
+        stats.pathTracerTextureAtlasIncrementalUpdateCount = materialTextureAtlas.incrementalUpdateCount
+        stats.pathTracerTextureAtlasByteCount = materialTextureAtlas.memoryByteCount
         if materialTextureAtlasContentRevision != textureAtlasFrame.contentRevision {
             materialTextureAtlasContentRevision = textureAtlasFrame.contentRevision
             accumulationKey = nil
