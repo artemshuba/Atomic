@@ -53,9 +53,45 @@ private struct MetalPathTracerAccumulationKey: Equatable {
     }
 }
 
-private struct MetalRTPrimitiveMapKey: Equatable {
-    var geometryKey: PathTracerGeometryKey
-    var instanceGeometryIndices: [Int]
+/// How the pass currently produces its triangle attribute array, and therefore what it must invalidate
+/// when the resolved ray-tracing backend changes mid-session.
+///
+/// - `softwareBVH`: the compute backend traverses an uploaded world-space BVH, so the pass builds
+///   ``RenderAccelerationStructure`` and packs triangles in that structure's leaf order.
+/// - `hardwarePrimitiveOrdered`: Metal RT owns the acceleration structure
+///   (``MetalRTAccelerationStructureBuilder``: cached bottom-level per mesh, transforms on top-level
+///   instances). The pass builds **no** CPU BVH; it packs triangle attributes in primitive order so the
+///   hardware hit's `instancePrimitiveOffsets[instance_id] + primitive_id` indexes them directly.
+private enum GeometryBuildMode: Equatable {
+    case softwareBVH
+    case hardwarePrimitiveOrdered
+}
+
+/// What the primitive-ordered attribute array currently holds for one snapshot item, so the next frame
+/// can tell which items must be repacked. Motion rows participate because an object that *stopped*
+/// moving needs its identity delta written back even though its acceleration key is unchanged.
+private struct PackedItemState: Equatable {
+    var key: PathTracerAccelerationKey.Item?
+    var motionRow0: SIMD4<Float>
+    var motionRow1: SIMD4<Float>
+    var motionRow2: SIMD4<Float>
+    var range: Range<Int>
+
+    /// State for an instance the snapshot could not supply this frame; it never compares equal to a real
+    /// item, so the slot repacks as soon as the item comes back.
+    static func placeholder(range: Range<Int>) -> PackedItemState {
+        PackedItemState(key: nil, motionRow0: .zero, motionRow1: .zero, motionRow2: .zero, range: range)
+    }
+}
+
+/// Per-frame acceleration-lifecycle accounting for the software (compute-backend) BVH: the counterpart
+/// of ``MetalRTAccelerationStructureBuildStats`` for the CPU structure.
+struct MetalPathTracerGeometryUpdateStats: Equatable {
+    /// The world-space BVH was built from scratch this frame (new/edited geometry, or a refit that
+    /// degraded past the quality threshold).
+    var geometryRebuilt = false
+    /// The cached BVH was refit in place from this frame's placements — bounds recomputed, tree kept.
+    var instancesRefit = false
 }
 
 final class MetalPathTracerPass {
@@ -109,11 +145,20 @@ final class MetalPathTracerPass {
     private var reservoirWriteIndex = 0
     private var reservoirAllocatedSize = (width: 0, height: 0)
     private var reservoirHistoryValid = false
-    private var geometryBufferKey: PathTracerGeometryKey?
+    private var geometryContentKey: PathTracerGeometryContentKey?
+    private var instancePlacementKey: PathTracerInstancePlacementKey?
+    private var geometryBuildMode: GeometryBuildMode?
+    private var builtRootSurfaceArea: Float = 0
     private var triangleBufferKey: PathTracerAccelerationKey?
     private var cachedAccelerationStructure: RenderAccelerationStructure?
+    /// CPU-side mirror of the uploaded triangle attribute array, kept only in
+    /// ``GeometryBuildMode/hardwarePrimitiveOrdered`` so a frame that moved a few objects can repack their
+    /// contiguous primitive ranges instead of re-deriving every triangle in the scene.
+    private var packedTriangles: [GPUPathTracerTriangle] = []
+    private var packedItemStates: [PackedItemState] = []
+    private var packedInstanceGeometryIndices: [Int] = []
     private var metalRTPrimitiveMapBuffer: MTLBuffer?
-    private var metalRTPrimitiveMapKey: MetalRTPrimitiveMapKey?
+    private var metalRTPrimitiveMapCount = 0
     private var triangleCount = 0
     private var nodeCount = 0
     private var rootNodeIndex = UInt32.max
@@ -255,19 +300,11 @@ final class MetalPathTracerPass {
         diffuseAlbedoTexture = nil
         specularAlbedoTexture = nil
         roughnessTexture = nil
-        triangleBuffer = nil
-        nodeBuffer = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
         accumulationSampleCount = 0
-        geometryBufferKey = nil
-        triangleBufferKey = nil
-        cachedAccelerationStructure = nil
-        metalRTPrimitiveMapBuffer = nil
-        metalRTPrimitiveMapKey = nil
-        triangleCount = 0
-        nodeCount = 0
-        rootNodeIndex = UInt32.max
+        invalidateGeometryCaches()
+        geometryBuildMode = nil
         lightsBuffer = nil
         lightsBufferKey = nil
         emissiveLightsBuffer = nil
@@ -461,7 +498,12 @@ final class MetalPathTracerPass {
             return nil
         }
 
-        updateTrianglesIfNeeded(snapshot: snapshot)
+        let geometryUpdate = updateGeometryIfNeeded(
+            snapshot: snapshot,
+            hardwareAccelerationFrame: metalRTAccelerationFrame
+        )
+        stats.pathTracerGeometryRebuildCount = geometryUpdate.geometryRebuilt ? 1 : 0
+        stats.pathTracerGeometryRefitCount = geometryUpdate.instancesRefit ? 1 : 0
         _ = resourceCache
         if materialSamplerState == nil {
             materialSamplerState = makeMaterialSamplerState()
@@ -484,13 +526,7 @@ final class MetalPathTracerPass {
         updateLights(snapshot.lights)
         updateEmissiveLights(snapshot)
         let primitiveMapBuffer: MTLBuffer?
-        if let metalRTAccelerationFrame {
-            guard let cachedAccelerationStructure else { return nil }
-            updateMetalRTPrimitiveMapIfNeeded(
-                snapshot: snapshot,
-                accelerationStructure: cachedAccelerationStructure,
-                instanceGeometryIndices: metalRTAccelerationFrame.instanceGeometryIndices
-            )
+        if metalRTAccelerationFrame != nil {
             guard let mapBuffer = metalRTPrimitiveMapBuffer else { return nil }
             primitiveMapBuffer = mapBuffer
         } else {
@@ -904,24 +940,110 @@ final class MetalPathTracerPass {
         return device.makeTexture(descriptor: descriptor)
     }
 
-    private func updateTrianglesIfNeeded(snapshot: SceneRenderSnapshot) {
-        let geometryKey = PathTracerGeometryKey(snapshot: snapshot)
+    /// Refit-vs-rebuild threshold for the software BVH: a refit that grew the root's surface area past
+    /// this multiple of the built area means objects drifted far out of their build-time clusters and
+    /// traversal quality no longer justifies keeping the tree. Matches the raster broad phase's
+    /// ``SceneRenderIndex/refitAreaGrowthRebuildThreshold`` — a refit is *correct* at any degradation, so
+    /// the threshold is deliberately loose and only trades a rare rebuild for traversal speed.
+    static let refitAreaGrowthRebuildThreshold: Float = 4.0
+
+    /// Brings the traced geometry up to date for this frame and reports what it cost.
+    ///
+    /// The lifecycle is split the way production RT renderers split it, and the way the hardware backend
+    /// already did: *geometry identity* (which meshes exist and their content versions) decides whether an
+    /// acceleration structure must be built, while *instance placement* (world and UV transforms) decides
+    /// whether the existing one can be refit. Movement is therefore never mistaken for a topology change.
+    ///
+    /// - Parameter usesHardwareAcceleration: `true` when Metal RT resolved and supplied an acceleration
+    ///   frame this frame. The CPU BVH is then **not built at all** — the hardware structure is the only
+    ///   one traversed — and the pass packs triangle attributes in primitive order instead of BVH order.
+    @discardableResult
+    private func updateGeometryIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        hardwareAccelerationFrame: MetalRTAccelerationStructureFrame?
+    ) -> MetalPathTracerGeometryUpdateStats {
+        let mode: GeometryBuildMode = hardwareAccelerationFrame == nil ? .softwareBVH : .hardwarePrimitiveOrdered
+        if geometryBuildMode != mode {
+            invalidateGeometryCaches()
+            geometryBuildMode = mode
+        }
+        guard let hardwareAccelerationFrame else {
+            return updateSoftwareAccelerationStructureIfNeeded(snapshot: snapshot)
+        }
+        updatePrimitiveOrderedTrianglesIfNeeded(
+            snapshot: snapshot,
+            instanceGeometryIndices: hardwareAccelerationFrame.instanceGeometryIndices
+        )
+        updateMetalRTPrimitiveMapIfNeeded(primitiveCount: triangleCount)
+        ensurePlaceholderNodeBuffer()
+        return MetalPathTracerGeometryUpdateStats()
+    }
+
+    /// The hardware kernel declares the software BVH node buffer but never reads it (its scene query is
+    /// the instance acceleration structure). One empty node keeps the binding — and the shared
+    /// buffer-presence guard in `renderUsingPipeline` — satisfied without building a tree.
+    private func ensurePlaceholderNodeBuffer() {
+        guard nodeBuffer == nil else { return }
+        nodeBuffer = makeBuffer(from: [GPUPathTracerBVHNode.empty])
+        nodeCount = 0
+        rootNodeIndex = UInt32.max
+    }
+
+    /// Drops every cached product of one build mode so the other can start clean (a backend switch, or a
+    /// `reset()`), without disturbing lights, atlas, or temporal state.
+    private func invalidateGeometryCaches() {
+        cachedAccelerationStructure = nil
+        geometryContentKey = nil
+        instancePlacementKey = nil
+        builtRootSurfaceArea = 0
+        triangleBufferKey = nil
+        triangleBuffer = nil
+        nodeBuffer = nil
+        nodeCount = 0
+        rootNodeIndex = UInt32.max
+        triangleCount = 0
+        packedTriangles = []
+        packedItemStates = []
+        packedInstanceGeometryIndices = []
+        metalRTPrimitiveMapBuffer = nil
+        metalRTPrimitiveMapCount = 0
+    }
+
+    /// Compute-backend lifecycle: build the world-space BVH on a topology change, refit it on a
+    /// placement-only change, reuse it otherwise — then repack the triangle attribute array in the
+    /// structure's leaf order when the material/placement key moved.
+    private func updateSoftwareAccelerationStructureIfNeeded(
+        snapshot: SceneRenderSnapshot
+    ) -> MetalPathTracerGeometryUpdateStats {
+        var updateStats = MetalPathTracerGeometryUpdateStats()
+        let contentKey = PathTracerGeometryContentKey(snapshot: snapshot)
+        let placementKey = PathTracerInstancePlacementKey(snapshot: snapshot)
         let triangleKey = PathTracerAccelerationKey(snapshot: snapshot)
+
         let acceleration: RenderAccelerationStructure
-        if geometryKey != geometryBufferKey || cachedAccelerationStructure == nil || nodeBuffer == nil {
-            acceleration = RenderAccelerationStructure(snapshot: snapshot)
-            cachedAccelerationStructure = acceleration
-            geometryBufferKey = geometryKey
-            nodeBuffer = makeBuffer(from: acceleration.nodes.isEmpty ? [GPUPathTracerBVHNode.empty] : acceleration.nodes.map(Self.packNode))
-            nodeCount = acceleration.nodes.count
-            rootNodeIndex = acceleration.rootNodeIndex.map { UInt32(clamping: $0) } ?? UInt32.max
+        if contentKey != geometryContentKey || cachedAccelerationStructure == nil || nodeBuffer == nil {
+            acceleration = buildSoftwareAccelerationStructure(snapshot: snapshot)
+            updateStats.geometryRebuilt = true
+        } else if placementKey != instancePlacementKey {
+            if let refitted = cachedAccelerationStructure?.refit(snapshot: snapshot),
+               Self.refitPreservesQuality(refitted, builtRootSurfaceArea: builtRootSurfaceArea) {
+                acceleration = refitted
+                cachedAccelerationStructure = refitted
+                uploadSoftwareAccelerationNodes(refitted)
+                updateStats.instancesRefit = true
+            } else {
+                acceleration = buildSoftwareAccelerationStructure(snapshot: snapshot)
+                updateStats.geometryRebuilt = true
+            }
         } else if let cachedAccelerationStructure {
             acceleration = cachedAccelerationStructure
         } else {
-            return
+            return updateStats
         }
+        geometryContentKey = contentKey
+        instancePlacementKey = placementKey
 
-        guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return }
+        guard triangleKey != triangleBufferKey || triangleBuffer == nil else { return updateStats }
 
         let motionDeltas = perObjectMotionDeltas(snapshot: snapshot)
         let gpuAcceleration = Self.packAccelerationStructure(
@@ -934,6 +1056,120 @@ final class MetalPathTracerPass {
         textureReferences = gpuAcceleration.textureReferences
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPUPathTracerTriangle.empty] : gpuAcceleration.triangles)
+        return updateStats
+    }
+
+    private func buildSoftwareAccelerationStructure(snapshot: SceneRenderSnapshot) -> RenderAccelerationStructure {
+        let acceleration = RenderAccelerationStructure(snapshot: snapshot)
+        cachedAccelerationStructure = acceleration
+        builtRootSurfaceArea = acceleration.rootBounds?.surfaceArea ?? 0
+        uploadSoftwareAccelerationNodes(acceleration)
+        return acceleration
+    }
+
+    private func uploadSoftwareAccelerationNodes(_ acceleration: RenderAccelerationStructure) {
+        nodeBuffer = makeBuffer(
+            from: acceleration.nodes.isEmpty ? [GPUPathTracerBVHNode.empty] : acceleration.nodes.map(Self.packNode)
+        )
+        nodeCount = acceleration.nodes.count
+        rootNodeIndex = acceleration.rootNodeIndex.map { UInt32(clamping: $0) } ?? UInt32.max
+    }
+
+    /// A refit tree is always *correct*; this only asks whether it is still worth traversing. Degenerate
+    /// built areas (a single flat quad) can never grow "past" zero, so they always pass.
+    static func refitPreservesQuality(
+        _ refitted: RenderAccelerationStructure,
+        builtRootSurfaceArea: Float
+    ) -> Bool {
+        guard builtRootSurfaceArea > 0 else { return true }
+        let refitArea = refitted.rootBounds?.surfaceArea ?? 0
+        return refitArea <= builtRootSurfaceArea * Self.refitAreaGrowthRebuildThreshold
+    }
+
+    /// Hardware-backend lifecycle: no CPU acceleration structure exists, so the only per-frame product is
+    /// the triangle attribute array. It is laid out in primitive order — item by item, `triangleCount`
+    /// entries each, matching the builder's `instancePrimitiveOffsets` — which makes every item's
+    /// attributes a **contiguous range**. A frame that moved a few objects therefore repacks only those
+    /// ranges; the rest of the scene is copied forward untouched.
+    /// - Parameter instanceGeometryIndices: The builder's instance order — authoritative, because its
+    ///   `instancePrimitiveOffsets` are accumulated over exactly these items. Packing in the same order
+    ///   is what makes the primitive map an identity.
+    private func updatePrimitiveOrderedTrianglesIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        instanceGeometryIndices: [Int]
+    ) {
+        let triangleKey = PathTracerAccelerationKey(snapshot: snapshot)
+        guard triangleKey != triangleBufferKey
+            || triangleBuffer == nil
+            || instanceGeometryIndices != packedInstanceGeometryIndices else { return }
+
+        let references = Self.materialTextureReferences(
+            from: snapshot,
+            materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit
+        )
+        let slotsByReference = Self.textureSlotsByReference(references)
+        let motionDeltas = perObjectMotionDeltas(snapshot: snapshot)
+
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(instanceGeometryIndices.count)
+        var primitiveStart = 0
+        for geometryIndex in instanceGeometryIndices {
+            let triangleCount = snapshot.items.indices.contains(geometryIndex)
+                ? snapshot.items[geometryIndex].triangleCount
+                : 0
+            ranges.append(primitiveStart..<(primitiveStart + triangleCount))
+            primitiveStart += triangleCount
+        }
+        let totalTriangleCount = primitiveStart
+
+        // Slot numbers are global to the frame, so any change to the reference list invalidates every
+        // packed triangle. So does any layout change (an instance added, removed, reordered, or resized).
+        let referencesChanged = references != textureReferences
+        let layoutChanged = instanceGeometryIndices != packedInstanceGeometryIndices
+            || packedItemStates.count != ranges.count
+            || packedTriangles.count != max(totalTriangleCount, 1)
+        let fullRepack = referencesChanged || layoutChanged
+        if fullRepack {
+            packedTriangles = Array(repeating: GPUPathTracerTriangle.empty, count: max(totalTriangleCount, 1))
+            packedItemStates = []
+            packedItemStates.reserveCapacity(ranges.count)
+        }
+
+        let keyItems = triangleKey.items
+        for (instanceIndex, geometryIndex) in instanceGeometryIndices.enumerated() {
+            guard snapshot.items.indices.contains(geometryIndex), keyItems.indices.contains(geometryIndex) else {
+                if fullRepack { packedItemStates.append(PackedItemState.placeholder(range: ranges[instanceIndex])) }
+                continue
+            }
+            let motionRows = Self.motionDeltaRows(motionDeltas[geometryIndex])
+            let state = PackedItemState(
+                key: keyItems[geometryIndex],
+                motionRow0: motionRows.0,
+                motionRow1: motionRows.1,
+                motionRow2: motionRows.2,
+                range: ranges[instanceIndex]
+            )
+            if fullRepack {
+                packedItemStates.append(state)
+            } else if packedItemStates[instanceIndex] == state {
+                continue
+            } else {
+                packedItemStates[instanceIndex] = state
+            }
+            Self.packPrimitiveOrderedTriangles(
+                from: snapshot.items[geometryIndex],
+                into: &packedTriangles,
+                range: ranges[instanceIndex],
+                textureSlotsByReference: slotsByReference,
+                motionRows: motionRows
+            )
+        }
+
+        triangleCount = totalTriangleCount
+        textureReferences = references
+        triangleBufferKey = triangleKey
+        packedInstanceGeometryIndices = instanceGeometryIndices
+        triangleBuffer = makeBuffer(from: packedTriangles)
     }
 
     /// Computes each item's per-object motion delta (`prevWorld * inverse(curWorld)`) from the tracked
@@ -957,39 +1193,19 @@ final class MetalPathTracerPass {
         }
     }
 
-    private func updateMetalRTPrimitiveMapIfNeeded(
-        snapshot: SceneRenderSnapshot,
-        accelerationStructure: RenderAccelerationStructure,
-        instanceGeometryIndices: [Int]
-    ) {
-        let key = MetalRTPrimitiveMapKey(
-            geometryKey: PathTracerGeometryKey(snapshot: snapshot),
-            instanceGeometryIndices: instanceGeometryIndices
-        )
-        guard key != metalRTPrimitiveMapKey || metalRTPrimitiveMapBuffer == nil else { return }
-
-        var primitiveStartsByGeometryIndex: [Int: Int] = [:]
-        var primitiveCount = 0
-        for geometryIndex in instanceGeometryIndices {
-            guard snapshot.items.indices.contains(geometryIndex) else { continue }
-            primitiveStartsByGeometryIndex[geometryIndex] = primitiveCount
-            primitiveCount += snapshot.items[geometryIndex].triangleCount
-        }
-
-        var primitiveTriangleIndices = Array(repeating: UInt32.max, count: max(primitiveCount, 1))
-        for (triangleIndex, triangle) in accelerationStructure.triangles.enumerated() {
-            guard let primitiveStart = primitiveStartsByGeometryIndex[triangle.geometryIndex] else {
-                continue
-            }
-            let primitiveIndex = primitiveStart + triangle.triangleIndex
-            guard primitiveTriangleIndices.indices.contains(primitiveIndex) else {
-                continue
-            }
-            primitiveTriangleIndices[primitiveIndex] = UInt32(clamping: triangleIndex)
-        }
-
-        metalRTPrimitiveMapKey = key
-        metalRTPrimitiveMapBuffer = makeBuffer(from: primitiveTriangleIndices)
+    /// Maps a hardware hit's `instancePrimitiveOffsets[instance_id] + primitive_id` to a slot in the
+    /// triangle attribute array.
+    ///
+    /// Since the attribute array is packed in primitive order — the same item-by-item,
+    /// `triangleCount`-entries-each layout the builder uses for its instance offsets — the map is the
+    /// identity, and depends on nothing but the primitive count. It is kept as a real buffer so the
+    /// intersect shader stays backend-agnostic, and is rebuilt only when the scene's primitive count
+    /// changes (never on movement).
+    private func updateMetalRTPrimitiveMapIfNeeded(primitiveCount: Int) {
+        let count = max(primitiveCount, 1)
+        guard count != metalRTPrimitiveMapCount || metalRTPrimitiveMapBuffer == nil else { return }
+        metalRTPrimitiveMapBuffer = makeBuffer(from: (0..<count).map { UInt32($0) })
+        metalRTPrimitiveMapCount = count
     }
 
     private func updateLights(_ lights: [RenderLight]) {
@@ -1275,8 +1491,7 @@ final class MetalPathTracerPass {
             RendererPathTracerSettings.maximumMaterialTextureBindings
         )
         let textureReferences = Self.materialTextureReferences(
-            from: accelerationStructure.triangles,
-            snapshot: snapshot,
+            from: snapshot,
             materialTextureBindingLimit: sanitizedTextureLimit
         )
         let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
@@ -1293,6 +1508,98 @@ final class MetalPathTracerPass {
             rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) },
             textureReferences: textureReferences
         )
+    }
+
+    /// Writes one snapshot item's triangle attributes into `range` of a primitive-ordered array.
+    ///
+    /// Exactly `range.count == item.triangleCount` entries are written, in the item's own primitive order,
+    /// so a hardware hit's `instancePrimitiveOffsets[instance_id] + primitive_id` addresses the matching
+    /// attributes directly. Triangles the snapshot cannot supply (out-of-range indices) keep an empty
+    /// entry rather than collapsing the range — dropping one would shift every later instance's offsets.
+    static func packPrimitiveOrderedTriangles(
+        from item: RenderGeometrySnapshot,
+        into triangles: inout [GPUPathTracerTriangle],
+        range: Range<Int>,
+        textureSlotsByReference: [TextureReference: Float],
+        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    ) {
+        guard range.lowerBound >= 0, range.upperBound <= triangles.count else { return }
+        let vertices = item.vertices
+        let indices = item.indices
+        for (offset, slot) in range.enumerated() {
+            let base = offset * 3
+            let i0: Int
+            let i1: Int
+            let i2: Int
+            if indices.isEmpty {
+                (i0, i1, i2) = (base, base + 1, base + 2)
+            } else if base + 2 < indices.count {
+                (i0, i1, i2) = (Int(indices[base]), Int(indices[base + 1]), Int(indices[base + 2]))
+            } else {
+                triangles[slot] = .empty
+                continue
+            }
+            guard vertices.indices.contains(i0), vertices.indices.contains(i1), vertices.indices.contains(i2) else {
+                triangles[slot] = .empty
+                continue
+            }
+            let p0 = transform(vertices[i0].position, by: item.worldMatrix)
+            let p1 = transform(vertices[i1].position, by: item.worldMatrix)
+            let p2 = transform(vertices[i2].position, by: item.worldMatrix)
+            let crossProduct = Vector3.cross(p1 - p0, p2 - p0)
+            let renderTriangle = RenderTriangle(
+                geometryIndex: 0,
+                triangleIndex: offset,
+                v0: p0,
+                v1: p1,
+                v2: p2,
+                uv0: transformedUV(vertices[i0].uv, material: item.material),
+                uv1: transformedUV(vertices[i1].uv, material: item.material),
+                uv2: transformedUV(vertices[i2].uv, material: item.material),
+                normal: crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0),
+                material: item.material
+            )
+            triangles[slot] = packTriangle(
+                renderTriangle,
+                material: item.material,
+                textureSlotsByReference: textureSlotsByReference,
+                motionRows: motionRows
+            )
+        }
+    }
+
+    /// The texture references the atlas must hold, collected in **snapshot-item order**.
+    ///
+    /// Item order is deterministic and independent of object movement, which is what keeps the atlas
+    /// stable: collecting in acceleration-structure order made the reference list — and therefore the
+    /// atlas content key — reshuffle whenever the BVH re-split, repacking every texture every frame.
+    static func materialTextureReferences(
+        from snapshot: SceneRenderSnapshot,
+        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
+    ) -> [TextureReference] {
+        let sanitizedTextureLimit = min(
+            max(materialTextureBindingLimit, 1),
+            RendererPathTracerSettings.maximumMaterialTextureBindings
+        )
+        var references: [TextureReference] = []
+        var referenceSet = Set<TextureReference>()
+        for item in snapshot.items {
+            let candidates: [TextureReference]
+            switch item.material {
+            case .texture(let material):
+                candidates = textureReferences(for: material)
+            case .portalBackdrop(let material):
+                candidates = material.layers.compactMap(\.texture)
+            case .basic, .grid, .fallback:
+                continue
+            }
+            for reference in candidates
+                where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
+                references.append(reference)
+                referenceSet.insert(reference)
+            }
+        }
+        return references
     }
 
     static func packTriangles(from snapshot: SceneRenderSnapshot) -> [GPUPathTracerTriangle] {
@@ -1419,27 +1726,35 @@ final class MetalPathTracerPass {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
+    /// Flattens one item into `item.triangleCount` consecutive entries — never fewer.
+    ///
+    /// The consumers of this layout (the SSR ray-traced miss fallback, and the path tracer's hardware
+    /// lane) address it as `instancePrimitiveOffsets[instance_id] + primitive_id`, and those offsets are
+    /// accumulated from `item.triangleCount`. Dropping a degenerate or out-of-range triangle would shift
+    /// every later instance's attributes by one, so such a triangle keeps an empty slot instead.
     private static func appendTriangles(from item: RenderGeometrySnapshot, to triangles: inout [GPUPathTracerTriangle]) {
         let vertices = item.vertices
-        guard vertices.count >= 3 else { return }
+        let triangleCount = item.triangleCount
+        guard triangleCount > 0 else { return }
+        guard vertices.count >= 3 else {
+            triangles.append(contentsOf: repeatElement(.empty, count: triangleCount))
+            return
+        }
 
-        if item.indices.isEmpty {
-            var vertexIndex = 0
-            while vertexIndex + 2 < vertices.count {
-                appendTriangle(vertexIndex, vertexIndex + 1, vertexIndex + 2, from: item, to: &triangles)
-                vertexIndex += 3
-            }
-        } else {
-            var index = 0
-            while index + 2 < item.indices.count {
+        for triangleIndex in 0..<triangleCount {
+            let base = triangleIndex * 3
+            if item.indices.isEmpty {
+                appendTriangle(base, base + 1, base + 2, from: item, to: &triangles)
+            } else if base + 2 < item.indices.count {
                 appendTriangle(
-                    Int(item.indices[index]),
-                    Int(item.indices[index + 1]),
-                    Int(item.indices[index + 2]),
+                    Int(item.indices[base]),
+                    Int(item.indices[base + 1]),
+                    Int(item.indices[base + 2]),
                     from: item,
                     to: &triangles
                 )
-                index += 3
+            } else {
+                triangles.append(.empty)
             }
         }
     }
@@ -1453,6 +1768,7 @@ final class MetalPathTracerPass {
     ) {
         let vertices = item.vertices
         guard vertices.indices.contains(i0), vertices.indices.contains(i1), vertices.indices.contains(i2) else {
+            triangles.append(.empty)
             return
         }
         let p0 = transform(vertices[i0].position, by: item.worldMatrix)
@@ -1462,7 +1778,10 @@ final class MetalPathTracerPass {
         let uv1 = transformedUV(vertices[i1].uv, material: item.material)
         let uv2 = transformedUV(vertices[i2].uv, material: item.material)
         let normal = Vector3.cross(p1 - p0, p2 - p0).normalized()
-        guard normal.length() > 0 else { return }
+        guard normal.length() > 0 else {
+            triangles.append(.empty)
+            return
+        }
         triangles.append(GPUPathTracerTriangle(
             v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
@@ -1495,10 +1814,23 @@ final class MetalPathTracerPass {
         textureSlotsByReference: [TextureReference: Float] = [:],
         motionDelta: Matrix4x4? = nil
     ) -> GPUPathTracerTriangle {
+        packTriangle(
+            triangle,
+            material: material,
+            textureSlotsByReference: textureSlotsByReference,
+            motionRows: motionDeltaRows(motionDelta)
+        )
+    }
+
+    private static func packTriangle(
+        _ triangle: RenderTriangle,
+        material: RenderMaterialSnapshot,
+        textureSlotsByReference: [TextureReference: Float],
+        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    ) -> GPUPathTracerTriangle {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
-        let motionRows = motionDeltaRows(motionDelta)
         return GPUPathTracerTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -1781,36 +2113,6 @@ final class MetalPathTracerPass {
 
     private static var missingTextureSlots: SIMD4<Float> { SIMD4<Float>(repeating: -1) }
 
-    private static func materialTextureReferences(
-        from triangles: [RenderTriangle],
-        snapshot: SceneRenderSnapshot,
-        materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings
-    ) -> [TextureReference] {
-        let sanitizedTextureLimit = min(
-            max(materialTextureBindingLimit, 1),
-            RendererPathTracerSettings.maximumMaterialTextureBindings
-        )
-        var references: [TextureReference] = []
-        var referenceSet = Set<TextureReference>()
-        for triangle in triangles {
-            let candidates: [TextureReference]
-            switch material(for: triangle, in: snapshot) {
-            case .texture(let material):
-                candidates = textureReferences(for: material)
-            case .portalBackdrop(let material):
-                candidates = material.layers.compactMap(\.texture)
-            case .basic, .grid, .fallback:
-                continue
-            }
-            for reference in candidates
-                where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
-                references.append(reference)
-                referenceSet.insert(reference)
-            }
-        }
-        return references
-    }
-
     private static func material(for triangle: RenderTriangle, in snapshot: SceneRenderSnapshot) -> RenderMaterialSnapshot {
         guard snapshot.items.indices.contains(triangle.geometryIndex) else {
             return triangle.material
@@ -1992,7 +2294,9 @@ private extension GPUPathTracerBVHNode {
     )
 }
 
-private extension GPUPathTracerTriangle {
+extension GPUPathTracerTriangle {
+    /// A slot that carries no geometry. Used to keep primitive-ordered attribute arrays aligned with the
+    /// acceleration builder's instance offsets when a triangle cannot be built.
     static let empty = GPUPathTracerTriangle(
         v0: .zero,
         v1: .zero,

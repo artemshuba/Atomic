@@ -2472,6 +2472,22 @@ public struct RendererStats: Equatable, Sendable {
     /// every bottom-level structure — the "something moved rigidly, nothing deformed" fast path
     /// (`bottomLevelBuildCount == 0` and the frame was not fully reused). Diagnostics only.
     public var pathTracerTopLevelOnlyRebuild: Bool = false
+    /// Full software (compute-backend) BVH builds this frame (`0` or `1`). The CPU structure is built on a
+    /// *geometry* change — a mesh added, removed, or edited — or when a refit degraded past the quality
+    /// threshold. A scene whose objects only move stays at `0` after the first frame; a non-zero value on
+    /// a scene with no geometry edits means mesh identity or content versions are churning.
+    ///
+    /// Always `0` on the hardware (Metal RT) backend, where **no** CPU BVH is built at all: that backend's
+    /// partition is reported by ``pathTracerBottomLevelBuildCount`` / ``pathTracerBottomLevelReuseCount``
+    /// instead. A non-zero value while ``pathTracerResolvedBackend`` is `.hardware` would mean the pass
+    /// paid for a software structure the hardware path never traverses.
+    public var pathTracerGeometryRebuildCount: Int = 0
+    /// Software (compute-backend) BVH refits this frame (`0` or `1`): a placement-only delta — object or
+    /// material-UV transforms — rebaked the world-space triangles and refit the node bounds while keeping
+    /// the tree. This is the software counterpart of the hardware backend's "top level only" rebuild, and
+    /// is mutually exclusive with a same-frame ``pathTracerGeometryRebuildCount`` (a refit that trips the
+    /// quality fallback is reported as the rebuild it became). Always `0` on the hardware backend.
+    public var pathTracerGeometryRefitCount: Int = 0
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
     /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
     /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect

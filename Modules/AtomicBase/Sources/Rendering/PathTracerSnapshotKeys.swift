@@ -75,6 +75,68 @@ struct PathTracerGeometryKey: Equatable, Sendable {
     }
 }
 
+/// Topology identity of the traced scene: which meshes are present, in snapshot order, and the content
+/// version each one carries.
+///
+/// This is the *geometry* half of the acceleration lifecycle. It decides whether triangle data and the
+/// acceleration structure must be built from scratch. Object placement is deliberately absent: a rigid
+/// mover changes ``PathTracerInstancePlacementKey``, never this key, so movement cannot be mistaken for
+/// a topology change (the mistake that made every moving object cost a full-scene rebuild).
+struct PathTracerGeometryContentKey: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        var meshID: UUID
+        var meshContentVersion: UInt64
+    }
+
+    var items: [Item]
+
+    init(snapshot: SceneRenderSnapshot) {
+        self.items = snapshot.items.map { item in
+            Item(meshID: item.meshID, meshContentVersion: item.meshContentVersion)
+        }
+    }
+}
+
+/// Per-instance placement of the traced scene: everything the software acceleration structure *bakes*
+/// into its world-space triangles but that leaves topology intact — the world transform (positions,
+/// normals, bounds) and the material UV transform (per-corner UVs).
+///
+/// A frame in which only this key changed can refit the cached structure — recompute the baked triangle
+/// attributes and the node bounds while keeping the tree — instead of rebuilding it. The hardware
+/// backend expresses the same split natively: the transform lives on the top-level instance descriptor.
+struct PathTracerInstancePlacementKey: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        var worldMatrix: [Float]
+        var uvScale: SIMD2<Float>
+        var uvOffset: SIMD2<Float>
+    }
+
+    var items: [Item]
+
+    init(snapshot: SceneRenderSnapshot) {
+        self.items = snapshot.items.map { item in
+            let uvTransform = Self.uvTransform(of: item.material)
+            return Item(
+                worldMatrix: item.worldMatrix.m,
+                uvScale: uvTransform.scale,
+                uvOffset: uvTransform.offset
+            )
+        }
+    }
+
+    /// The UV scale/offset the acceleration structure bakes into triangle corners, or the identity for
+    /// materials that carry no UV transform.
+    static func uvTransform(of material: RenderMaterialSnapshot) -> (scale: SIMD2<Float>, offset: SIMD2<Float>) {
+        guard case .texture(let texture) = material else {
+            return (SIMD2<Float>(1, 1), SIMD2<Float>(0, 0))
+        }
+        return (
+            SIMD2<Float>(texture.uvTransform.scale.x, texture.uvTransform.scale.y),
+            SIMD2<Float>(texture.uvTransform.offset.x, texture.uvTransform.offset.y)
+        )
+    }
+}
+
 struct PathTracerFrameKey: Equatable, Sendable {
     struct Camera: Equatable, Sendable {
         var position: Vector3
