@@ -98,7 +98,8 @@ static inline float3 pt_trace_path(float3 origin,
         bool isEmissive = hit.triangle.material.z > 0.5;
         bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
         PreviewMaterialSample material = preview_material_sample(
-            hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+            hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
+            int(uniforms.cameraLens.w));
 
         if (bounce == 0u) {
             outPrimaryDistance = hit.distance;
@@ -156,7 +157,7 @@ static inline float3 pt_trace_path(float3 origin,
                         // partner of the explicit NEE on this emitter — combine them (see the helper).
                         float3 emitterRadiance = preview_unlit_surface_radiance(
                             hit, rayDir, materialTextureAtlas, materialTextureRegions,
-                            materialTextureRegionCount, materialSampler);
+                            materialTextureRegionCount, materialSampler, int(uniforms.cameraLens.w));
                         emissiveMisWeight = pt_emitter_bsdf_mis_weight(
                             emitterRadiance, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
                             hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y);
@@ -164,7 +165,8 @@ static inline float3 pt_trace_path(float3 origin,
                 }
             }
             radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
-                hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+                hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+                materialSampler, int(uniforms.cameraLens.w));
             break;
         }
 

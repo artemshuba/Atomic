@@ -1466,7 +1466,9 @@ final class MetalPathTracerPass {
                 camera.aperture,
                 camera.focusDistance,
                 keepsResolveDenoiseAfterEarlySamples ? 1 : 0,
-                0
+                // w: baked-lighting treatment (PathTracerBakedLightingMode) — a renderer-level policy, so
+                // it rides the uniforms instead of costing 4 bytes on every packed triangle.
+                Float(qualitySettings.bakedLightingMode.rawValue)
             )
         )
     }
@@ -1563,6 +1565,9 @@ final class MetalPathTracerPass {
                 uv0: transformedUV(vertices[i0].uv, material: item.material),
                 uv1: transformedUV(vertices[i1].uv, material: item.material),
                 uv2: transformedUV(vertices[i2].uv, material: item.material),
+                lightmapUV0: vertices[i0].uv1,
+                lightmapUV1: vertices[i1].uv1,
+                lightmapUV2: vertices[i2].uv1,
                 normal: crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0),
                 material: item.material
             )
@@ -1811,7 +1816,15 @@ final class MetalPathTracerPass {
             subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: item.material),
             motionRow0: SIMD4<Float>(1, 0, 0, 0),
             motionRow1: SIMD4<Float>(0, 1, 0, 0),
-            motionRow2: SIMD4<Float>(0, 0, 1, 0)
+            motionRow2: SIMD4<Float>(0, 0, 1, 0),
+            // No atlas is bound on this lane (the SSR ray-traced miss fallback), so baked-lighting layers
+            // have no slots to reference; the shader's layer loop sees a zero count and skips.
+            lightmapUV01: SIMD4<Float>(
+                vertices[i0].uv1.x, vertices[i0].uv1.y, vertices[i1].uv1.x, vertices[i1].uv1.y
+            ),
+            lightmapUV2AndCount: SIMD4<Float>(vertices[i2].uv1.x, vertices[i2].uv1.y, 0, 0),
+            lightmapSlots: SIMD4<Float>(repeating: -1),
+            lightLayerWeights: SIMD4<Float>(repeating: 1)
         ))
     }
 
@@ -1838,6 +1851,7 @@ final class MetalPathTracerPass {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
         let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
+        let baked = bakedLightingSlots(for: material, in: textureSlotsByReference)
         return GPUPathTracerTriangle(
             v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
             v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
@@ -1865,7 +1879,16 @@ final class MetalPathTracerPass {
             subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
             motionRow0: motionRows.0,
             motionRow1: motionRows.1,
-            motionRow2: motionRows.2
+            motionRow2: motionRows.2,
+            lightmapUV01: SIMD4<Float>(
+                triangle.lightmapUV0.x, triangle.lightmapUV0.y,
+                triangle.lightmapUV1.x, triangle.lightmapUV1.y
+            ),
+            lightmapUV2AndCount: SIMD4<Float>(
+                triangle.lightmapUV2.x, triangle.lightmapUV2.y, baked.count, 0
+            ),
+            lightmapSlots: baked.slots,
+            lightLayerWeights: bakedLightingWeights(for: material)
         )
     }
 
@@ -2129,7 +2152,7 @@ final class MetalPathTracerPass {
     }
 
     private static func textureReferences(for material: RenderTextureMaterialSnapshot) -> [TextureReference] {
-        [
+        var references: [TextureReference] = [
             material.diffuseTexture,
             material.roughnessTexture,
             material.metallicTexture,
@@ -2140,6 +2163,41 @@ final class MetalPathTracerPass {
             material.emissionTexture,
             material.displacementTexture
         ].compactMap { $0 }
+        references.append(contentsOf: bakedLightingLayerReferences(for: material))
+        return references
+    }
+
+    /// The baked-lighting layers the path tracer samples, in layer order. Layer 0 is `lightmapTexture`; a
+    /// `nil` layer 0 disables the whole stack, which is exactly the raster contract.
+    private static func bakedLightingLayerReferences(
+        for material: RenderTextureMaterialSnapshot
+    ) -> [TextureReference] {
+        guard let layer0 = material.lightmapTexture, material.lightmapLayerCount > 0 else { return [] }
+        var layers: [TextureReference] = [layer0]
+        layers.append(contentsOf: material.lightmapLayerTextures)
+        return Array(layers.prefix(material.lightmapLayerCount))
+    }
+
+    /// Atlas slots for baked-lighting layers 0…3 (`-1` when absent), and the active layer count.
+    private static func bakedLightingSlots(
+        for material: RenderMaterialSnapshot,
+        in slotsByReference: [TextureReference: Float]
+    ) -> (slots: SIMD4<Float>, count: Float) {
+        guard case .texture(let texture) = material else {
+            return (SIMD4<Float>(repeating: -1), 0)
+        }
+        let layers = bakedLightingLayerReferences(for: texture)
+        guard !layers.isEmpty else { return (SIMD4<Float>(repeating: -1), 0) }
+        var slots = SIMD4<Float>(repeating: -1)
+        for (index, reference) in layers.enumerated() where index < 4 {
+            slots[index] = slotsByReference[reference] ?? -1
+        }
+        return (slots, Float(min(layers.count, 4)))
+    }
+
+    private static func bakedLightingWeights(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        guard case .texture(let texture) = material else { return SIMD4<Float>(repeating: 1) }
+        return texture.lightLayerWeights
     }
 
     private static func textureSlots(
@@ -2326,7 +2384,11 @@ extension GPUPathTracerTriangle {
         subsurfaceColorAndRadius: SIMD4<Float>(1, 1, 1, 0),
         motionRow0: SIMD4<Float>(1, 0, 0, 0),
         motionRow1: SIMD4<Float>(0, 1, 0, 0),
-        motionRow2: SIMD4<Float>(0, 0, 1, 0)
+        motionRow2: SIMD4<Float>(0, 0, 1, 0),
+        lightmapUV01: .zero,
+        lightmapUV2AndCount: .zero,
+        lightmapSlots: SIMD4<Float>(repeating: -1),
+        lightLayerWeights: SIMD4<Float>(repeating: 1)
     )
 }
 

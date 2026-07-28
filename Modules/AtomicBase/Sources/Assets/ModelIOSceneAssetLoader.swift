@@ -231,7 +231,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributePosition,
+            acceptedNames: [MDLVertexAttributePosition],
             required: true
         ) else {
             throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
@@ -241,14 +241,30 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributeNormal,
+            acceptedNames: [MDLVertexAttributeNormal],
             required: false
         )
         let uvReader = try ModelIOVertexAttributeReader(
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributeTextureCoordinate,
+            acceptedNames: [MDLVertexAttributeTextureCoordinate],
+            required: false
+        )
+        // Second UV set (baked-lighting layers). Importers express it either as a repeated
+        // `MDLVertexAttributeTextureCoordinate` or under a source-format name, so both are accepted.
+        let secondaryUVReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: [MDLVertexAttributeTextureCoordinate],
+            occurrenceIndex: 1,
+            required: false
+        ) ?? ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: ModelIOVertexAttributeReader.secondaryUVAttributeNames,
             required: false
         )
 
@@ -259,7 +275,10 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             let position = try positionReader.vector3(at: vertexIndex)
             let normal = try normalReader?.vector3(at: vertexIndex).normalized() ?? Vector3(0, 1, 0)
             let uv = try uvReader?.vector2(at: vertexIndex) ?? .zero
-            vertices.append(Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv))
+            let uv1 = try secondaryUVReader?.vector2(at: vertexIndex) ?? .zero
+            vertices.append(
+                Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv, uv1: uv1)
+            )
         }
 
         return vertices
@@ -608,22 +627,34 @@ private struct ModelIOVertexAttributeReader {
     private let meshName: String
     private let path: String
 
+    /// Binds one vertex attribute for reading.
+    ///
+    /// - Parameters:
+    ///   - acceptedNames: Attribute names that identify this channel. A second UV set has no single
+    ///     canonical ModelIO name — importers emit either a repeated `MDLVertexAttributeTextureCoordinate`
+    ///     or a source-format name such as `TEXCOORD_1` — so the caller passes the whole accepted set.
+    ///   - occurrenceIndex: Which match to bind, in vertex-descriptor order. `1` picks the *second*
+    ///     texture-coordinate attribute, which is how repeated-name descriptors express UV1.
     init?(
         mesh: MDLMesh,
         meshName: String,
         path: String,
-        attributeName: String,
+        acceptedNames: Set<String>,
+        occurrenceIndex: Int = 0,
         required: Bool
     ) throws {
+        let attributeName = acceptedNames.sorted().joined(separator: "|")
         let descriptor = mesh.vertexDescriptor
-        guard let attribute = descriptor.attributes
-            .compactMap({ $0 as? MDLVertexAttribute })
-            .first(where: { $0.name == attributeName && $0.format != .invalid }) else {
+        let matches = descriptor.attributes
+            .compactMap { $0 as? MDLVertexAttribute }
+            .filter { acceptedNames.contains($0.name) && $0.format != .invalid }
+        guard occurrenceIndex < matches.count else {
             if required {
                 throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
             }
             return nil
         }
+        let attribute = matches[occurrenceIndex]
 
         guard attribute.bufferIndex < mesh.vertexBuffers.count,
               let layout = descriptor.layouts[attribute.bufferIndex] as? MDLVertexBufferLayout else {
@@ -690,6 +721,16 @@ private struct ModelIOVertexAttributeReader {
             .assumingMemoryBound(to: Float.self)
         return (0..<minimumCount).map { pointer[$0] }
     }
+
+    /// Names importers use for a second UV set when the vertex descriptor does not simply repeat
+    /// `MDLVertexAttributeTextureCoordinate`. Checked only after the repeated-name lookup fails.
+    static let secondaryUVAttributeNames: Set<String> = [
+        "textureCoordinate1",
+        "TEXCOORD_1",
+        "st1",
+        "uv1",
+        "map1"
+    ]
 
     private static let supportedFormats: Set<MDLVertexFormat> = [
         .float,

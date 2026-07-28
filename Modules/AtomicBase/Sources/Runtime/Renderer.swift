@@ -1244,6 +1244,26 @@ public enum RendererPathTracerDenoiser: String, Codable, CaseIterable, Sendable,
     case svgfFallback
 }
 
+/// How the path tracer treats a material's weighted baked-lighting layers.
+///
+/// Baked lighting and traced lighting can double-count: a bake that already contains a bounce, re-lit by
+/// a tracer that computes the same bounce, is wrong in a way that looks like an exposure bug. The host
+/// states its intent rather than the renderer guessing.
+public enum PathTracerBakedLightingMode: Int, Sendable, Equatable, CaseIterable {
+    /// The tracer owns all lighting and the baked layers are not sampled. Correct when the bake is stale
+    /// or was only ever a raster stand-in for what the tracer now computes properly.
+    case ignored = 0
+    /// `albedo × Σ (weight_i × layer_i.sample(uv1))` — the raster forward composition. Correct when the
+    /// bake is being *reproduced*, e.g. checking a baked result against a traced reference, or presenting
+    /// baked content in path-traced mode. The default.
+    case albedoModulation = 1
+    /// The bake is irradiance the tracer must not recompute: the surface *emits*
+    /// `albedo × Σ (weight_i × layer_i.sample(uv1))` and still receives the tracer's own lighting on top.
+    /// Correct when the baked layers represent light sources (glowing panels, sky contribution) rather
+    /// than a full lighting solution.
+    case emissive = 2
+}
+
 /// Quality knobs for the path-tracer preview path. Values are clamped on init.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
@@ -1331,6 +1351,12 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     ///   no tone mapping). Hosts that relied on raw HDR output must set this to
     ///   ``RendererToneMappingMode/none`` explicitly. The raster path is unaffected.
     public var pathTracerDisplayTransform: RendererToneMappingMode?
+    /// How the path tracer treats a material's weighted baked-lighting layers
+    /// (``TextureMaterial/lightmapTexture`` + ``TextureMaterial/lightmapLayerTextures``, sampled by the
+    /// secondary UV set). Default ``PathTracerBakedLightingMode/albedoModulation`` — the raster
+    /// composition — so a scene whose lighting is a bake renders recognisably in both modes instead of
+    /// going black in one of them. See ``PathTracerBakedLightingMode`` for when each treatment is correct.
+    public var bakedLightingMode: PathTracerBakedLightingMode
     /// Diagnostic (not public API surface — no init parameter): force uniform emitter selection instead of
     /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
     /// win against a uniform baseline; leave `false` in production.
@@ -1357,8 +1383,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         restirSpatialReuse: Bool = true,
         misMode: RendererMISMode = .balance,
         environmentImportanceSampling: Bool = true,
-        pathTracerDisplayTransform: RendererToneMappingMode? = nil
+        pathTracerDisplayTransform: RendererToneMappingMode? = nil,
+        bakedLightingMode: PathTracerBakedLightingMode = .albedoModulation
     ) {
+        self.bakedLightingMode = bakedLightingMode
         self.maxBounces = min(max(maxBounces, 1), RendererPathTracerSettings.maximumBounces)
         self.denoiseStrength = min(max(denoiseStrength, 0), 1)
         self.denoiser = denoiser
@@ -1413,7 +1441,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             restirSpatialReuse: restirSpatialReuse,
             misMode: misMode,
             environmentImportanceSampling: environmentImportanceSampling,
-            pathTracerDisplayTransform: pathTracerDisplayTransform
+            pathTracerDisplayTransform: pathTracerDisplayTransform,
+            bakedLightingMode: bakedLightingMode
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         return sanitizedCopy

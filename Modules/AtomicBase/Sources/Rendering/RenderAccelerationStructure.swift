@@ -19,6 +19,13 @@ public struct RenderTriangle: Sendable, Equatable {
     public let uv1: Vector2
     /// UV coordinate at ``v2`` after material UV transform.
     public let uv2: Vector2
+    /// Secondary (baked-lighting) UV at ``v0``. `Vertex.uv1` verbatim — the material UV transform is not
+    /// applied, matching the raster lightmap path. `.zero` for meshes with no second UV set.
+    public let lightmapUV0: Vector2
+    /// Secondary (baked-lighting) UV at ``v1``. See ``lightmapUV0``.
+    public let lightmapUV1: Vector2
+    /// Secondary (baked-lighting) UV at ``v2``. See ``lightmapUV0``.
+    public let lightmapUV2: Vector2
     /// Geometric triangle normal in world space.
     public let normal: Vector3
     /// Material snapshot assigned to this triangle.
@@ -38,6 +45,9 @@ public struct RenderTriangle: Sendable, Equatable {
         uv0: Vector2 = .zero,
         uv1: Vector2 = .zero,
         uv2: Vector2 = .zero,
+        lightmapUV0: Vector2 = .zero,
+        lightmapUV1: Vector2 = .zero,
+        lightmapUV2: Vector2 = .zero,
         normal: Vector3,
         material: RenderMaterialSnapshot
     ) {
@@ -49,6 +59,9 @@ public struct RenderTriangle: Sendable, Equatable {
         self.uv0 = uv0
         self.uv1 = uv1
         self.uv2 = uv2
+        self.lightmapUV0 = lightmapUV0
+        self.lightmapUV1 = lightmapUV1
+        self.lightmapUV2 = lightmapUV2
         self.normal = normal.normalized()
         self.material = material
         self.bounds = AxisAlignedBoundingBox.enclosing(points: [v0, v1, v2]) ?? AxisAlignedBoundingBox(min: v0, max: v0)
@@ -390,6 +403,9 @@ private struct RenderAccelerationStructureBuilder {
                 uv0: uv0,
                 uv1: uv1,
                 uv2: uv2,
+                lightmapUV0: vertices[i0].uv1,
+                lightmapUV1: vertices[i1].uv1,
+                lightmapUV2: vertices[i2].uv1,
                 normal: normal,
                 material: item.material
             )
@@ -505,6 +521,9 @@ private extension RenderTriangle {
             uv0: transformedUV(vertices[i0].uv, material: item.material),
             uv1: transformedUV(vertices[i1].uv, material: item.material),
             uv2: transformedUV(vertices[i2].uv, material: item.material),
+            lightmapUV0: vertices[i0].uv1,
+            lightmapUV1: vertices[i1].uv1,
+            lightmapUV2: vertices[i2].uv1,
             normal: refittedNormal,
             material: item.material
         )

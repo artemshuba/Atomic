@@ -101,6 +101,9 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
     float2 uv1 = triangle.uv0uv1.zw;
     float2 uv2 = triangle.uv2AndTexture.xy;
     hit.uv = uv0 * w + uv1 * barycentricUV.x + uv2 * barycentricUV.y;
+    hit.lightmapUV = triangle.lightmapUV01.xy * w
+        + triangle.lightmapUV01.zw * barycentricUV.x
+        + triangle.lightmapUV2AndCount.xy * barycentricUV.y;
     hit.triangle = triangle;
     hit.didHit = true;
 }
@@ -115,6 +118,7 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
+    hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
     hit.didHit = false;
 
@@ -147,6 +151,7 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
+    hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
     hit.didHit = false;
 
@@ -206,6 +211,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
+    hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
     hit.didHit = false;
 

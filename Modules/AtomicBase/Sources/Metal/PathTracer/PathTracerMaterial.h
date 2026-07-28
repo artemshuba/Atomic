@@ -45,6 +45,48 @@ static inline float3 preview_base_color(PreviewHit hit,
     return baseColor;
 }
 
+// Baked-lighting treatment selected by the host through `RendererPathTracerSettings.bakedLightingMode`,
+// carried in `uniforms.cameraLens.w`. The names mirror the Swift enum's raw values.
+#define PT_BAKED_LIGHTING_IGNORED 0
+#define PT_BAKED_LIGHTING_ALBEDO_MODULATION 1
+#define PT_BAKED_LIGHTING_EMISSIVE 2
+
+// The weighted baked-lighting layer sum the raster forward shader composes:
+// `Σ (weight_i × layer_i.sample(uv1))`, sampled by the secondary UV set. Returns `float3(1)` when the
+// material carries no baked lighting, so a caller can multiply unconditionally.
+//
+// Layer 0 is `TextureMaterial.lightmapTexture`; a `nil` layer 0 disables the whole stack (count == 0),
+// matching the raster contract exactly. Absent layers keep the white placeholder the bounded loop never
+// samples, so weights beyond the active count cannot brighten a surface.
+static inline float3 pt_baked_lighting_sum(PreviewHit hit,
+                                    texture2d<float> materialTextureAtlas,
+                                    constant PathTracerTextureRegion* materialTextureRegions,
+                                    uint materialTextureRegionCount,
+                                    sampler materialSampler) {
+    int layerCount = int(hit.triangle.lightmapUV2AndCount.z);
+    if (layerCount <= 0) {
+        return float3(1.0);
+    }
+    float3 sum = float3(0.0);
+    for (int layer = 0; layer < layerCount && layer < 4; ++layer) {
+        float slot = hit.triangle.lightmapSlots[layer];
+        if (!preview_valid_texture_slot(slot, materialTextureRegionCount)) {
+            continue;
+        }
+        float weight = max(hit.triangle.lightLayerWeights[layer], 0.0);
+        sum += weight * max(preview_sample_texture(
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            slot,
+            hit.lightmapUV,
+            float3(1.0)
+        ), float3(0.0));
+    }
+    return sum;
+}
+
 static inline float3 preview_explicit_emission(PathTracerTriangle triangle) {
     return max(triangle.emissionColorAndStrength.rgb, float3(0.0)) * max(triangle.emissionColorAndStrength.w, 0.0);
 }
@@ -153,18 +195,30 @@ static inline float3 preview_portal_backdrop_radiance(PathTracerTriangle triangl
     return max(color, float3(0.0));
 }
 
+// An unlit (or emissive) surface carries its colour straight to the film — it never enters the BSDF
+// path — so baked lighting must be composed here as well as in `preview_material_sample`. This is the
+// path baked content actually takes: the bake *is* the lighting, so the surface is authored unlit.
+// `.albedoModulation` and `.emissive` coincide here (an unlit surface's outgoing radiance is
+// `albedo × Σ(weights × layers)` either way); they diverge only for surfaces the tracer also lights.
 static inline float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              float3 rayDirection,
                                              texture2d<float> materialTextureAtlas,
                                              constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
-                                             sampler materialSampler) {
+                                             sampler materialSampler,
+                                             int bakedLightingMode) {
     if (preview_is_portal_backdrop(hit.triangle)) {
         return preview_portal_backdrop_radiance(hit.triangle, rayDirection,
                                                 materialTextureAtlas, materialTextureRegions,
                                                 materialTextureRegionCount, materialSampler);
     }
-    return preview_base_color(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler)
+    float3 baseColor = preview_base_color(
+        hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+    if (bakedLightingMode != PT_BAKED_LIGHTING_IGNORED && hit.triangle.lightmapUV2AndCount.z > 0.0) {
+        baseColor *= pt_baked_lighting_sum(
+            hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
+    }
+    return baseColor
         + preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler);
 }
 
@@ -326,11 +380,14 @@ static inline float3 preview_shading_normal(PreviewHit hit,
     return preview_mapped_tangent_normal(tangentNormal, surfaceNormal, frame);
 }
 
+// `bakedLightingMode` is one of the `PT_BAKED_LIGHTING_*` constants; the host chooses it explicitly so a
+// bake that already contains a bounce is not silently re-lit (which reads as an exposure bug).
 static inline PreviewMaterialSample preview_material_sample(PreviewHit hit,
                                                      texture2d<float> materialTextureAtlas,
                                                      constant PathTracerTextureRegion* materialTextureRegions,
                                                      uint materialTextureRegionCount,
-                                                     sampler materialSampler) {
+                                                     sampler materialSampler,
+                                                     int bakedLightingMode) {
     PreviewMaterialSample material;
     material.baseColor = preview_base_color(
         hit,
@@ -430,6 +487,25 @@ static inline PreviewMaterialSample preview_material_sample(PreviewHit hit,
             float3(1.0)
         ).r, 0.0);
         material.specularStrength *= specular;
+    }
+
+    // Baked lighting, resolved last so it composes over the fully textured base color exactly the way the
+    // raster forward shader does. `.ignored` leaves the tracer owning all lighting (the historical
+    // behavior); `.albedoModulation` reproduces the raster look; `.emissive` treats the bake as irradiance
+    // the tracer must not recompute and emits `albedo × Σ(weights × layers)` instead of modulating.
+    if (bakedLightingMode != PT_BAKED_LIGHTING_IGNORED && hit.triangle.lightmapUV2AndCount.z > 0.0) {
+        float3 baked = pt_baked_lighting_sum(
+            hit,
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler
+        );
+        if (bakedLightingMode == PT_BAKED_LIGHTING_EMISSIVE) {
+            material.emission += material.baseColor * baked;
+        } else {
+            material.baseColor *= baked;
+        }
     }
     return material;
 }

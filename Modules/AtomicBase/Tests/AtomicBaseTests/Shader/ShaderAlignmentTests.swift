@@ -808,9 +808,10 @@ final class ShaderAlignmentTests: XCTestCase {
 
 
     func testPathTracerShaderLayouts() {
-        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352.
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 352)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 352)
+        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352;
+        // +4 float4 baked-lighting layers (secondary UV set, layer slots, weights — appended) = 416.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 416)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 416)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -835,6 +836,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow0), 304)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow1), 320)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow2), 336)
+        // Baked-lighting layers: secondary UV set per corner, layer atlas slots, per-layer weights
+        // (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapUV01), 352)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapUV2AndCount), 368)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapSlots), 384)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightLayerWeights), 400)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)

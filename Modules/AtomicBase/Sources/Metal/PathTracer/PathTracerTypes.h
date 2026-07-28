@@ -40,6 +40,15 @@ struct PathTracerTriangle {
     float4 motionRow0;
     float4 motionRow1;
     float4 motionRow2;
+    // Secondary (baked-lighting) UV set, mirroring the raster path's `Vertex.uv1`:
+    // xy = vertex 0 uv1, zw = vertex 1 uv1.
+    float4 lightmapUV01;
+    // xy = vertex 2 uv1, z = active baked-lighting layer count (0 = no baked lighting), w = reserved.
+    float4 lightmapUV2AndCount;
+    // Atlas slots for baked-lighting layers 0..3, -1 when absent.
+    float4 lightmapSlots;
+    // Per-layer scalar weights matching `lightmapSlots`.
+    float4 lightLayerWeights;
 };
 
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
@@ -164,6 +173,8 @@ struct PreviewHit {
     float3 position;
     float3 normal;
     float2 uv;
+    // Interpolated secondary (baked-lighting) UV. Zero for meshes with no second UV set.
+    float2 lightmapUV;
     PathTracerTriangle triangle;
     bool didHit;
 };

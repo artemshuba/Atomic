@@ -445,6 +445,17 @@ struct GPUPathTracerTriangle {
     var motionRow0: SIMD4<Float>
     var motionRow1: SIMD4<Float>
     var motionRow2: SIMD4<Float>
+    /// Secondary (baked-lighting) UV set: xy = vertex 0 uv1, zw = vertex 1 uv1. The raster path samples
+    /// baked-lighting layers by `Vertex.uv1`; the path tracer needs the same per-corner set to interpolate
+    /// it at a hit. Zero for meshes with no second UV set. Appended — layout is append-only.
+    var lightmapUV01: SIMD4<Float>
+    /// xy = vertex 2 uv1, z = active baked-lighting layer count (0 disables the whole stack), w = reserved.
+    var lightmapUV2AndCount: SIMD4<Float>
+    /// Atlas slots for baked-lighting layers 0…3 (-1 if absent). Layer 0 is `TextureMaterial.lightmapTexture`.
+    var lightmapSlots: SIMD4<Float>
+    /// Per-layer scalar weights matching ``lightmapSlots``; `TextureMaterial.lightLayerWeights` with
+    /// missing entries defaulted to 1. A weight is per-frame animation state, not material identity.
+    var lightLayerWeights: SIMD4<Float>
 }
 
 struct GPUPathTracerBVHNode {
