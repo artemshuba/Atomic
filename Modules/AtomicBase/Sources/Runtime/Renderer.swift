@@ -1638,6 +1638,20 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// `maxRayTracedShadowLights + 1`. Local RT lights beyond the budget fall back to their shadow map.
     public static let maxRayTracedShadowLights = 4
 
+    /// Analytic (point/spot/directional/area) lights the renderer evaluates in a single frame, shared by
+    /// the raster forward path and the path tracer — a scene therefore does not go dark when it switches
+    /// backends, and a host never needs its own ranking to fit a tighter path-tracer cap.
+    ///
+    /// When a scene submits more, the renderer selects by camera-relative importance (directional first,
+    /// then power over distance) and reports the surplus in ``RendererStats/droppedLightCount`` rather
+    /// than dropping silently.
+    ///
+    /// - Important: Emissive *geometry* is not bounded by this budget. A scene lit by its own surfaces —
+    ///   ceiling panels, signage, screens — feeds the path tracer's emissive triangle list and ReSTIR DI
+    ///   sampler, which have no per-frame light cap; see ``RendererStats/pathTracerEmissiveTriangleCount``.
+    ///   Authoring both an emissive surface *and* a coincident analytic light double-counts that energy.
+    public static let maxAnalyticLights = 64
+
     /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
     /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
     /// one slice of the shared shadow cube array (allocated at the configured budget when the
@@ -2402,6 +2416,13 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
+    /// Scene lights the renderer dropped this frame because the per-frame analytic-light budget
+    /// (``MetalRenderer.maxRasterForwardLights``, shared by the raster and path-tracer backends) was
+    /// exceeded. `0` when every light was submitted. The selection is renderer-owned and documented
+    /// (importance by power and camera distance, directional first) so hosts do not reimplement a
+    /// ranking; this counter is what keeps the drop from being silent. Emissive *geometry* is not
+    /// bounded by this budget and never appears here.
+    public var droppedLightCount: Int = 0
     /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
     /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the
@@ -2502,6 +2523,15 @@ public struct RendererStats: Equatable, Sendable {
     /// Bytes currently resident in the path-tracer material texture atlas (packed texture + region
     /// tables). Diagnostics only.
     public var pathTracerTextureAtlasByteCount: Int = 0
+    /// Emissive-triangle light-list rebuilds this frame (`0` or `1`). The list plus its Walker alias table
+    /// is O(emissive triangles) to build and upload, so it is cached on a content hash over which items
+    /// emit, their transforms, mesh versions, and emission. A frame in which no geometry or material
+    /// revision changed must stay at `0` — a scene lit by a hundred emissive fixtures is then free to hold.
+    public var pathTracerEmissiveRebuildCount: Int = 0
+    /// Emissive triangles currently in the path tracer's light list. Every one of them is a next-event /
+    /// ReSTIR DI sampling candidate — unlike analytic lights, emissive geometry has no per-frame cap, so
+    /// this can be far larger than ``lightCount`` without anything being dropped.
+    public var pathTracerEmissiveTriangleCount: Int = 0
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
     /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
     /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect

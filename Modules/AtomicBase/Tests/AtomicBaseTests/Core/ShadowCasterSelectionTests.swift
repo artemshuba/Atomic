@@ -32,9 +32,12 @@ final class ShadowCasterSelectionTests: XCTestCase {
         assignments.first(where: { $0.lightIndex == lightIndex })?.slice
     }
 
-    func testRasterForwardAndPathTracerKeepSeparateLightBudgets() {
-        XCTAssertEqual(MetalRenderer.maxShaderLights, 8)
+    /// The path tracer used to evaluate only 8 analytic lights while raster collected 64, so a scene went
+    /// dark on switching backends and the host had to invent a ranking to fit. Both budgets are now the
+    /// collector's, which is the only place a documented, renderer-owned selection happens.
+    func testRasterForwardAndPathTracerShareTheAnalyticLightBudget() {
         XCTAssertEqual(MetalRenderer.maxRasterForwardLights, 64)
+        XCTAssertEqual(MetalRenderer.maxPathTracerAnalyticLights, MetalRenderer.maxRasterForwardLights)
     }
 
     // MARK: Directional

@@ -311,7 +311,7 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         let packed = MetalPathTracerPass.packLights(lights)
 
-        XCTAssertEqual(packed.count, MetalRenderer.maxShaderLights)
+        XCTAssertEqual(packed.count, MetalRenderer.maxPathTracerAnalyticLights)
         XCTAssertEqual(packed[0].positionAndType.w, 1)
         XCTAssertEqual(packed[0].shadowData.x, 1)
         XCTAssertEqual(packed[1].positionAndType, SIMD4<Float>(1, 2, 3, 0))

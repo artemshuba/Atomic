@@ -187,9 +187,11 @@ enum AtomicValidateCLI {
             validation.warnings.append(
                 "\(castingSpots) shadow-casting spot/area lights exceed the budget of \(RendererShadowSettings.maxSpotShadowLights)")
         }
-        if totalLights > 8 {
+        if totalLights > RendererShadowSettings.maxAnalyticLights {
             validation.warnings.append(
-                "\(totalLights) lights — the path tracer evaluates at most 8 analytic lights directly")
+                "\(totalLights) lights exceed the renderer's analytic-light budget of "
+                    + "\(RendererShadowSettings.maxAnalyticLights) — the surplus is dropped by importance "
+                    + "(see RendererStats.droppedLightCount). Emissive geometry is not capped.")
         }
     }
 

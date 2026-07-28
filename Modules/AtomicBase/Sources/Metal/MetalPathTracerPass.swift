@@ -527,7 +527,9 @@ final class MetalPathTracerPass {
             denoiseHistoryValid = false   // and stale denoise history (temporal accumulation resets)
         }
         updateLights(snapshot.lights)
-        updateEmissiveLights(snapshot)
+        let emissiveListRebuilt = updateEmissiveLights(snapshot)
+        stats.pathTracerEmissiveRebuildCount = emissiveListRebuilt ? 1 : 0
+        stats.pathTracerEmissiveTriangleCount = emissiveLightsCount
         let primitiveMapBuffer: MTLBuffer?
         if metalRTAccelerationFrame != nil {
             guard let mapBuffer = metalRTPrimitiveMapBuffer else { return nil }
@@ -1224,10 +1226,11 @@ final class MetalPathTracerPass {
     /// the O(n) list + table every frame; live emission/geometry edits still take effect immediately (the
     /// hash changes). Keeps a 1-element dummy buffer bound when there are no emitters so buffer(8) is never
     /// unbound; the shader skips NEE when the count is zero.
-    private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) {
+    @discardableResult
+    private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) -> Bool {
         let revision = Self.emissiveContentHash(from: snapshot)
         if emissiveLightsRevision == revision, emissiveLightsBuffer != nil {
-            return
+            return false
         }
         let lights = Self.packEmissiveLights(from: snapshot)
         emissiveLightsCount = lights.count
@@ -1238,6 +1241,7 @@ final class MetalPathTracerPass {
             : lights
         emissiveLightsBuffer = makeBuffer(from: payload)
         emissiveLightsRevision = revision
+        return true
     }
 
     /// Hashes the emissive-relevant fields of the snapshot: for each item that carries emission, its object
@@ -1415,7 +1419,7 @@ final class MetalPathTracerPass {
                 camera.principalPointOffset.x,
                 camera.principalPointOffset.y,
                 Float(triangleCount),
-                Float(min(snapshot.lights.count, MetalRenderer.maxShaderLights))
+                Float(min(snapshot.lights.count, MetalRenderer.maxPathTracerAnalyticLights))
             ),
             ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z,
                                   reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
@@ -1904,8 +1908,8 @@ final class MetalPathTracerPass {
     }
 
     static func packLights(_ lights: [RenderLight]) -> [GPULight] {
-        var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxShaderLights)
-        for (index, light) in lights.prefix(MetalRenderer.maxShaderLights).enumerated() {
+        var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxPathTracerAnalyticLights)
+        for (index, light) in lights.prefix(MetalRenderer.maxPathTracerAnalyticLights).enumerated() {
             result[index] = GPULight(
                 positionAndType: SIMD4<Float>(
                     light.position.x,

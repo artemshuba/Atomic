@@ -232,6 +232,12 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Scene lights the collector dropped this frame because ``lights`` hit the renderer's budget.
+    /// `0` when every light was submitted. The selection is renderer-owned and documented (importance by
+    /// power and camera distance, directional first), so a host never has to rank lights itself — but the
+    /// drop must never be silent, or "the scene is dark" is indistinguishable from "the renderer discarded
+    /// my lights".
+    public var droppedLightCount: Int = 0
     /// Camera-facing particle/billboard batches captured from ``ParticleSource`` components.
     public var particleBatches: [ParticleBatchSnapshot]
     /// Environment captured from the scene.
@@ -865,6 +871,7 @@ public final class SceneRenderCollector {
     }
 
     private func selectCollectedLights(into submission: inout SceneRenderSubmission) {
+        submission.droppedLightCount = max(0, collectedLightCandidates.count - maxLights)
         guard maxLights > 0 else { return }
         if collectedLightCandidates.count <= maxLights {
             for candidate in collectedLightCandidates {
