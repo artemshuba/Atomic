@@ -78,6 +78,27 @@ public struct Mesh {
         self.bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
     }
 
+    /// Creates a mesh that presents an explicit vertex *generation* instead of counting mutations from
+    /// zero — the shape a sampled animation frame needs.
+    ///
+    /// A resource such as ``KeyframedMesh`` produces a fresh `Mesh` value per frame while keeping one
+    /// `id`. Built through the ordinary initializer every frame would report ``contentVersion`` `0`, so
+    /// consumers keyed on `(id, contentVersion)` — the GPU mesh-buffer cache, the ray-tracing
+    /// bottom-level-structure cache — would see "unchanged" and keep showing frame 0. Passing the frame
+    /// index as `vertexGeneration` makes each frame distinct while ``topologyContentVersion`` stays `0`,
+    /// which is the signal that per-vertex correspondence survives the advance.
+    ///
+    /// - Important: Generations only need to *differ* between different contents; they are compared for
+    ///   equality, not ordering. Re-sampling the same frame legitimately reproduces the same generation.
+    public init(id: UUID, vertices: [Vertex], indices: [UInt32] = [], vertexGeneration: UInt64) {
+        self.id = id
+        self.storedVertices = vertices
+        self.storedIndices = indices
+        self.bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
+        self.vertexContentVersion = vertexGeneration
+        self.contentVersion = vertexGeneration
+    }
+
     /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
     private mutating func refreshAfterGeometryChange() {
         bounds = AxisAlignedBoundingBox.enclosing(vertices: storedVertices)

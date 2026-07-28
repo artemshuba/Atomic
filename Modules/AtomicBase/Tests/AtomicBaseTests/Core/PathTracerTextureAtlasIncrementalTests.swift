@@ -139,6 +139,50 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
         )
     }
 
+    /// An animated surface advances the *content* of an allocation-stable reference. Its tile is the same
+    /// size and in the same place, so it is refreshed in place — no repack, no reshuffled regions, and
+    /// every other material's tile untouched. This is what keeps a cycling texture from churning the atlas.
+    func testAnimatedSurfaceRefreshesItsTileInPlace() throws {
+        let device = try makeDevice()
+        let atlas = MetalPathTracerTextureAtlas(device: device)
+        let still = makeReference(seed: 1, size: 4)
+        let asset = DynamicTextureAsset(
+            width: 4, height: 4, mipmapped: false,
+            initialBytes: Array(repeating: UInt8(20), count: 4 * 4 * 4)
+        )
+        func animatedFrame() -> TextureReference {
+            TextureReference.dynamic(asset, colorEncoding: .linear).pinDynamicTextureForRenderFrame()
+        }
+
+        let firstFrame = try XCTUnwrap(
+            atlas.frame(for: [still, animatedFrame()], allowsSynchronousBuild: true)
+        )
+        let residentTexture = firstFrame.texture
+        let residentRegions = regions(of: firstFrame)
+
+        XCTAssertTrue(asset.replaceSlice(Array(repeating: UInt8(240), count: 4 * 4 * 4)))
+        let advanced = animatedFrame()
+        _ = atlas.frame(for: [still, advanced])
+        try waitForReady(atlas, references: [still, advanced])
+        let secondFrame = try XCTUnwrap(atlas.frame(for: [still, advanced]))
+
+        XCTAssertEqual(
+            atlas.incrementalUpdateCount, 1,
+            "advancing an animated texture must refresh one tile, not repack the atlas"
+        )
+        XCTAssertTrue(secondFrame.texture === residentTexture)
+        XCTAssertEqual(regions(of: secondFrame).map(\.originAndScale), residentRegions.map(\.originAndScale),
+                       "every tile keeps its placement, including the animated one")
+
+        // The refreshed pixels really landed.
+        let pixels = try readBack(texture: secondFrame.texture, device: device)
+        let region = regions(of: secondFrame)[1]
+        let originX = Int((region.originAndScale.x * Float(secondFrame.texture.width)).rounded())
+        let originY = Int((region.originAndScale.y * Float(secondFrame.texture.height)).rounded())
+        let base = (originY * secondFrame.texture.width + originX) * 4
+        XCTAssertEqual(pixels[base], 240.0 / 255.0, accuracy: 0.02)
+    }
+
     func testReplacedReferenceFallsBackToAFullRepack() throws {
         let device = try makeDevice()
         let atlas = MetalPathTracerTextureAtlas(device: device)

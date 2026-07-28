@@ -748,9 +748,15 @@ final class MetalPathTracerPass {
         if previous.width != next.width || previous.height != next.height || previous.backend != next.backend {
             return true
         }
-        var previousContent = previous.frameKey
+        // Compare the *continuity* view: camera motion, rigid object motion, keyframed/deforming mesh
+        // advances, and dynamic-texture content advances are all reprojectable, so the histories that
+        // reproject (ReSTIR reservoirs, the SVGF-class denoiser, MetalFX) survive them. Only a real cut —
+        // a different mesh set or identity, a topology change, a material identity change, a light or
+        // environment change — has no correspondence and must reset. Progressive accumulation is
+        // unaffected: it restarts on any change to the full key, which is what keeps the image correct.
+        var previousContent = previous.frameKey.temporalContinuityKey
         previousContent.camera = next.frameKey.camera
-        return previousContent != next.frameKey
+        return previousContent != next.frameKey.temporalContinuityKey
     }
 
     private func accumulationTexturePair(width: Int, height: Int) -> [MTLTexture?]? {

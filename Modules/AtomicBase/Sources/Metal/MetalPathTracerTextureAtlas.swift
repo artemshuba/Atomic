@@ -60,15 +60,30 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var height: Int { layout.height }
     }
 
-    /// The layout currently resident in ``texture``, retained so a frame that only *adds* references can
-    /// place them in the atlas's remaining free space and upload just those tiles.
+    /// One tile resident in the atlas: where it sits, and which content of its (allocation-stable)
+    /// reference is currently uploaded there.
+    ///
+    /// Keying by *reference* rather than by content key is what makes an animated surface cheap: a
+    /// `DynamicTextureAsset` advancing a frame keeps its reference identity and its size, so the tile can
+    /// be refreshed in place instead of repacking the atlas.
+    private struct ResidentTile: Sendable {
+        var region: GPUPathTracerTextureRegion
+        var contentKey: TextureReferenceContentKey
+        var x: Int
+        var y: Int
+        var width: Int
+        var height: Int
+    }
+
+    /// The layout currently resident in ``texture``, retained so a frame that only *adds* references, or
+    /// advances the content of resident ones, can update just those tiles.
     private struct ResidentLayout: Sendable {
         var width: Int
         var height: Int
         var cursorX: Int
         var cursorY: Int
         var rowHeight: Int
-        var regionsByContentKey: [TextureReferenceContentKey: GPUPathTracerTextureRegion]
+        var tilesByReference: [TextureReference: ResidentTile]
     }
 
     /// One newly packed tile, already bordered, ready for a direct `replace(region:)` into the resident
@@ -400,12 +415,23 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         of atlas: PackedAtlas,
         key: [TextureReferenceContentKey]
     ) -> ResidentLayout {
-        var regionsByContentKey: [TextureReferenceContentKey: GPUPathTracerTextureRegion] = [:]
-        regionsByContentKey.reserveCapacity(key.count)
+        var placementsByIndex: [Int: Placement] = [:]
+        for placement in atlas.layout.placements {
+            placementsByIndex[placement.sourceIndex] = placement
+        }
+        var tilesByReference: [TextureReference: ResidentTile] = [:]
+        tilesByReference.reserveCapacity(key.count)
         for (index, contentKey) in key.enumerated() where atlas.regions.indices.contains(index) {
             let region = atlas.regions[index]
-            guard isValid(region) else { continue }
-            regionsByContentKey[contentKey] = region
+            guard isValid(region), let placement = placementsByIndex[index] else { continue }
+            tilesByReference[contentKey.reference] = ResidentTile(
+                region: region,
+                contentKey: contentKey,
+                x: placement.x,
+                y: placement.y,
+                width: placement.width,
+                height: placement.height
+            )
         }
         return ResidentLayout(
             width: atlas.layout.width,
@@ -413,7 +439,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             cursorX: atlas.layout.cursorX,
             cursorY: atlas.layout.cursorY,
             rowHeight: atlas.layout.rowHeight,
-            regionsByContentKey: regionsByContentKey
+            tilesByReference: tilesByReference
         )
     }
 
@@ -431,8 +457,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var regions = Array(repeating: invalidRegion, count: max(references.count, 1))
 
         for (index, contentKey) in key.enumerated() {
-            if let region = layout.regionsByContentKey[contentKey] {
-                regions[index] = region
+            let resident = layout.tilesByReference[contentKey.reference]
+            if let resident, resident.contentKey == contentKey {
+                regions[index] = resident.region
                 continue
             }
             guard references.indices.contains(index),
@@ -441,6 +468,28 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             }
             let tileWidth = image.width + border * 2
             let tileHeight = image.height + border * 2
+
+            // A resident reference whose *content* advanced (an animated surface) keeps its tile: the
+            // pixels are re-uploaded in place, nothing is repacked, and every other region is untouched.
+            if let resident, resident.width == image.width, resident.height == image.height {
+                tiles.append(makeTile(
+                    image: image,
+                    originX: resident.x - border,
+                    originY: resident.y - border,
+                    border: border
+                ))
+                regions[index] = resident.region
+                layout.tilesByReference[contentKey.reference] = ResidentTile(
+                    region: resident.region,
+                    contentKey: contentKey,
+                    x: resident.x,
+                    y: resident.y,
+                    width: resident.width,
+                    height: resident.height
+                )
+                continue
+            }
+
             guard tileWidth <= layout.width, tileHeight <= layout.height else { return nil }
             if layout.cursorX + tileWidth > layout.width {
                 layout.cursorY += layout.rowHeight
@@ -456,37 +505,60 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 width: image.width,
                 height: image.height
             )
-            // The tile is packed into its own bordered scratch buffer, then uploaded as one region — the
-            // resident pixels are never read back or re-packed.
-            var tilePixels = [Float16](repeating: 1, count: tileWidth * tileHeight * 4)
-            copy(
+            tiles.append(makeTile(
                 image: image,
-                into: &tilePixels,
-                atlasWidth: tileWidth,
-                placement: Placement(
-                    sourceIndex: index,
-                    x: border,
-                    y: border,
-                    width: image.width,
-                    height: image.height
-                )
-            )
-            tiles.append(AppendedTile(
-                x: layout.cursorX,
-                y: layout.cursorY,
-                width: tileWidth,
-                height: tileHeight,
-                pixels: tilePixels
+                originX: layout.cursorX,
+                originY: layout.cursorY,
+                border: border
             ))
             let region = makeRegion(placement: placement, atlasWidth: layout.width, atlasHeight: layout.height)
             regions[index] = region
-            layout.regionsByContentKey[contentKey] = region
+            layout.tilesByReference[contentKey.reference] = ResidentTile(
+                region: region,
+                contentKey: contentKey,
+                x: placement.x,
+                y: placement.y,
+                width: image.width,
+                height: image.height
+            )
             layout.cursorX += tileWidth
             layout.rowHeight = max(layout.rowHeight, tileHeight)
         }
 
         guard !tiles.isEmpty else { return nil }
         return AppendUpdate(tiles: tiles, regions: regions, layout: layout)
+    }
+
+    /// Packs one decoded image into its own bordered scratch buffer, ready to be uploaded as a single
+    /// region. Resident atlas pixels are never read back.
+    private nonisolated static func makeTile(
+        image: SourceImage,
+        originX: Int,
+        originY: Int,
+        border: Int
+    ) -> AppendedTile {
+        let tileWidth = image.width + border * 2
+        let tileHeight = image.height + border * 2
+        var tilePixels = [Float16](repeating: 1, count: tileWidth * tileHeight * 4)
+        copy(
+            image: image,
+            into: &tilePixels,
+            atlasWidth: tileWidth,
+            placement: Placement(
+                sourceIndex: image.sourceIndex,
+                x: border,
+                y: border,
+                width: image.width,
+                height: image.height
+            )
+        )
+        return AppendedTile(
+            x: originX,
+            y: originY,
+            width: tileWidth,
+            height: tileHeight,
+            pixels: tilePixels
+        )
     }
 
     private nonisolated static func makeRegion(
@@ -558,11 +630,11 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private func appendableResidentLayout(
         for key: [TextureReferenceContentKey]
     ) -> ResidentLayout? {
-        guard let residentLayout, texture != nil, !residentLayout.regionsByContentKey.isEmpty else {
+        guard let residentLayout, texture != nil, !residentLayout.tilesByReference.isEmpty else {
             return nil
         }
-        let requested = Set(key)
-        guard residentLayout.regionsByContentKey.keys.allSatisfy({ requested.contains($0) }) else {
+        let requested = Set(key.map(\.reference))
+        guard residentLayout.tilesByReference.keys.allSatisfy({ requested.contains($0) }) else {
             return nil
         }
         return residentLayout

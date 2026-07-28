@@ -7,6 +7,12 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
         var meshID: UUID
         var meshContentVersion: UInt64
+        /// Bumps only on an index-buffer edit — never on a vertex-position edit — so a deforming or
+        /// keyframed mesh holds it steady while it animates. See ``RenderGeometrySnapshot/meshTopologyVersion``.
+        var meshTopologyVersion: UInt64
+        /// Vertex count, so a resized vertex array (which topology versioning does not catch) still reads
+        /// as a correspondence break.
+        var vertexCount: Int
         var worldMatrix: [Float]
         var material: RenderMaterialSnapshot
         /// Allocation-stable TextureReference equality intentionally ignores dynamic revisions. The path
@@ -22,11 +28,36 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
             Item(
                 meshID: item.meshID,
                 meshContentVersion: item.meshContentVersion,
+                meshTopologyVersion: item.meshTopologyVersion,
+                vertexCount: item.vertices.count,
                 worldMatrix: item.worldMatrix.m,
                 material: item.material.unpinnedTextureIdentity,
                 materialTextureContentKeys: Self.textureContentKeys(in: item.material)
             )
         }
+    }
+
+    /// This key with everything a temporal history can be **reprojected across** normalized away, leaving
+    /// only genuine discontinuities.
+    ///
+    /// Reprojectable (normalized out):
+    /// - `meshContentVersion` — a keyframed or deforming mesh advancing a frame. Topology and vertex count
+    ///   are kept, so per-vertex correspondence is still required.
+    /// - `worldMatrix` — a rigid mover. Per-object motion vectors exist precisely to reproject these;
+    /// resetting history on them threw that work away.
+    /// - `materialTextureContentKeys` — a captured dynamic texture advancing its content (an animated
+    ///   surface). Material *identity* is kept, so swapping in a different texture is still a cut.
+    ///
+    /// Everything else — the mesh set, mesh identity, topology, material identity, lights, environment,
+    /// exposure — has no correspondence to reproject and resets the history.
+    var temporalContinuityKey: PathTracerAccelerationKey {
+        var normalized = self
+        for index in normalized.items.indices {
+            normalized.items[index].meshContentVersion = 0
+            normalized.items[index].worldMatrix = []
+            normalized.items[index].materialTextureContentKeys = []
+        }
+        return normalized
     }
 
     private static func textureContentKeys(
@@ -161,6 +192,16 @@ struct PathTracerFrameKey: Equatable, Sendable {
     var ambientLight: Vector3
     var exposure: Float
     var toneMappingMode: RendererToneMappingMode
+
+    /// This key reduced to what a temporal history cannot survive — see
+    /// ``PathTracerAccelerationKey/temporalContinuityKey``. Progressive *accumulation* still restarts on
+    /// any change to the full key; only the reprojecting histories (ReSTIR reservoirs, the SVGF-class
+    /// denoiser, the MetalFX temporal scaler) consult this one.
+    var temporalContinuityKey: PathTracerFrameKey {
+        var normalized = self
+        normalized.accelerationKey = accelerationKey.temporalContinuityKey
+        return normalized
+    }
 
     init(snapshot: SceneRenderSnapshot, exposure: Float = 0, toneMappingMode: RendererToneMappingMode = .none) {
         self.accelerationKey = PathTracerAccelerationKey(snapshot: snapshot)
