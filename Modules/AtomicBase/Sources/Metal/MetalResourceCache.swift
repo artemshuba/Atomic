@@ -169,6 +169,13 @@ final class MetalResourceCache: @unchecked Sendable {
 
     func resolveTexture(_ reference: TextureReference?, stats: inout RendererStats) -> MTLTexture? {
         guard let reference else { return nil }
+        if case .animated = reference.source {
+            // The selection is read here, below the render snapshot, so a host advancing the frame does
+            // not have to touch the material (which would change its identity) or bump a scene revision
+            // (which the collect cache keys on, and which a material write does not do anyway). Each
+            // frame is cached under its own reference, so cycling never re-uploads.
+            return resolveTexture(reference.resolvedFrame, stats: &stats)
+        }
         if case .dynamic(let asset) = reference.source {
             return resolveDynamicTexture(reference, asset: asset, stats: &stats)
         }
@@ -475,6 +482,8 @@ final class MetalResourceCache: @unchecked Sendable {
             return "generated texture"
         case .dynamic(let asset):
             return "dynamic texture \(asset.id.uuidString)"
+        case .animated(let asset):
+            return "animated texture \(asset.id.uuidString) frame \(asset.frameIndex)"
         }
     }
 

@@ -1611,7 +1611,9 @@ final class MetalPathTracerPass {
             case .basic, .grid, .fallback:
                 continue
             }
-            for reference in candidates
+            // An animated reference contributes its whole frame set, so selecting a frame later is a
+            // slot change rather than an atlas repack or a texture upload.
+            for reference in candidates.flatMap(\.residentFrames)
                 where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
                 references.append(reference)
                 referenceSet.insert(reference)
@@ -2260,9 +2262,12 @@ final class MetalPathTracerPass {
         })
     }
 
+    /// The atlas slot a material binding should sample. An animated reference resolves to its currently
+    /// selected frame — every frame is packed, so advancing the animation moves this slot instead of
+    /// re-uploading a tile.
     private static func textureSlot(for reference: TextureReference?, in slotsByReference: [TextureReference: Float]) -> Float {
         guard let reference,
-              let slot = slotsByReference[reference] else {
+              let slot = slotsByReference[reference.resolvedFrame] else {
             return -1
         }
         return slot

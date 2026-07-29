@@ -1185,12 +1185,16 @@ public struct TextureReference: Hashable, Sendable {
         case generated(TextureAsset)
         /// Persistent in-memory texture with region/slice updates and a stable reference identity.
         case dynamic(DynamicTextureAsset)
+        /// A fixed frame set with a mutable selection, resolved at texture-resolution time so cycling
+        /// frames is a binding change rather than a material reassignment. See ``AnimatedTextureAsset``.
+        case animated(AnimatedTextureAsset)
     }
 
     /// Current source used to resolve texture data.
     public var source: Source {
         didSet {
             dynamicFrameSnapshot = nil
+            animatedFrameIndexPin = nil
             updateIdentity()
         }
     }
@@ -1211,6 +1215,10 @@ public struct TextureReference: Hashable, Sendable {
     /// Swift Array copy-on-write makes capture O(1); producer mutation pays at most one copy per published
     /// asset generation rather than one deep copy per rendered frame.
     var dynamicFrameSnapshot: DynamicTextureAsset.FullSnapshot? = nil
+    /// Frame selection captured with a render-frame material snapshot, so every consumer of one frame
+    /// agrees on which animation frame it is even if the host advances the asset mid-frame. Like
+    /// ``dynamicFrameSnapshot`` it deliberately does not participate in texture identity.
+    var animatedFrameIndexPin: Int? = nil
 
     /// Compatibility accessor for file-backed references. Assigning replaces the source with `.file`.
     public var url: URL {
@@ -1222,6 +1230,8 @@ public struct TextureReference: Hashable, Sendable {
                 return Self.generatedURL(for: asset)
             case .dynamic(let asset):
                 return Self.dynamicURL(for: asset)
+            case .animated(let asset):
+                return asset.currentFrame.url
             }
         }
         set {
@@ -1245,6 +1255,30 @@ public struct TextureReference: Hashable, Sendable {
     public var dynamicTextureAsset: DynamicTextureAsset? {
         guard case .dynamic(let asset) = source else { return nil }
         return asset
+    }
+
+    /// Animated texture asset when this reference cycles a frame set.
+    public var animatedTextureAsset: AnimatedTextureAsset? {
+        guard case .animated(let asset) = source else { return nil }
+        return asset
+    }
+
+    /// The reference a sampler should actually read: an animated reference resolves to its currently
+    /// selected frame, everything else to itself.
+    ///
+    /// - Important: This is the *content* view, not the identity view. Renderer caches and material
+    ///   identity keep using the animated reference itself, which is stable across frame changes; only
+    ///   texture resolution and atlas slot lookup follow the selection.
+    public var resolvedFrame: TextureReference {
+        guard case .animated(let asset) = source else { return self }
+        return asset.frames[animatedFrameIndexPin ?? asset.frameIndex]
+    }
+
+    /// Every reference this one can resolve to — the whole frame set for an animated reference, or just
+    /// itself. Renderer caches use this to keep every frame resident, so selecting one is never an upload.
+    public var residentFrames: [TextureReference] {
+        guard case .animated(let asset) = source else { return [self] }
+        return asset.frames
     }
 
     /// Creates a file-backed texture reference.
@@ -1276,6 +1310,16 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(source: .generated(asset), colorEncoding: colorEncoding)
     }
 
+    /// Creates a stable reference to an animated frame set whose selection is resolved when the texture
+    /// is resolved. See ``AnimatedTextureAsset`` for why the selection lives on the asset rather than on
+    /// the material.
+    public static func animated(
+        _ asset: AnimatedTextureAsset,
+        colorEncoding: ColorEncoding = .sRGB
+    ) -> TextureReference {
+        TextureReference(source: .animated(asset), colorEncoding: colorEncoding)
+    }
+
     /// Creates a stable reference to persistent, region-updatable texture storage.
     public static func dynamic(
         _ asset: DynamicTextureAsset,
@@ -1287,10 +1331,20 @@ public struct TextureReference: Hashable, Sendable {
     /// Pins a dynamic reference to the revision visible while its owning render snapshot is captured.
     /// An already pinned reference stays pinned so composing snapshots cannot silently advance it.
     func pinDynamicTextureForRenderFrame() -> TextureReference {
-        guard dynamicFrameSnapshot == nil, case .dynamic(let asset) = source else { return self }
-        var pinned = self
-        pinned.dynamicFrameSnapshot = asset.fullSnapshot()
-        return pinned
+        switch source {
+        case .dynamic(let asset):
+            guard dynamicFrameSnapshot == nil else { return self }
+            var pinned = self
+            pinned.dynamicFrameSnapshot = asset.fullSnapshot()
+            return pinned
+        case .animated(let asset):
+            guard animatedFrameIndexPin == nil else { return self }
+            var pinned = self
+            pinned.animatedFrameIndexPin = asset.frameIndex
+            return pinned
+        case .file, .generated:
+            return self
+        }
     }
 
     /// Allocation/cache identity without frame-owned historical pixels.
@@ -1299,9 +1353,10 @@ public struct TextureReference: Hashable, Sendable {
     /// must therefore store this normalized form; otherwise a dictionary key can retain a whole old
     /// cloud generation even though every lookup compares equal without it.
     var unpinnedIdentity: TextureReference {
-        guard dynamicFrameSnapshot != nil else { return self }
+        guard dynamicFrameSnapshot != nil || animatedFrameIndexPin != nil else { return self }
         var identity = self
         identity.dynamicFrameSnapshot = nil
+        identity.animatedFrameIndexPin = nil
         return identity
     }
 
@@ -1328,6 +1383,10 @@ public struct TextureReference: Hashable, Sendable {
             comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow)"
         case .dynamic(let asset):
             comparisonKey = "d:\(asset.id.uuidString):\(asset.width)x\(asset.height)x\(asset.arrayLength):\(asset.pixelFormat):\(asset.mipmapped)"
+        case .animated(let asset):
+            // Deliberately excludes the selected frame: identity must stay stable while the animation
+            // runs, or advancing a frame would read as a material replacement.
+            comparisonKey = "a:\(asset.id.uuidString):\(asset.frameCount)"
         }
         var hasher = Hasher()
         hasher.combine(comparisonKey)
@@ -1351,13 +1410,23 @@ public struct TextureReference: Hashable, Sendable {
 struct TextureReferenceContentKey: Hashable, Sendable {
     let reference: TextureReference
     let dynamicRevision: UInt64?
+    /// Selected animation frame for an ``AnimatedTextureAsset`` reference. Carried here rather than in
+    /// the reference's identity for the same reason as `dynamicRevision`: the allocation stays stable
+    /// while the content it presents advances.
+    let animationFrameIndex: Int?
 
     init(_ reference: TextureReference) {
         self.reference = reference.unpinnedIdentity
-        if case .dynamic(let asset) = reference.source {
+        switch reference.source {
+        case .dynamic(let asset):
             self.dynamicRevision = reference.dynamicFrameSnapshot?.revision ?? asset.revision
-        } else {
+            self.animationFrameIndex = nil
+        case .animated(let asset):
             self.dynamicRevision = nil
+            self.animationFrameIndex = reference.animatedFrameIndexPin ?? asset.frameIndex
+        case .file, .generated:
+            self.dynamicRevision = nil
+            self.animationFrameIndex = nil
         }
     }
 }

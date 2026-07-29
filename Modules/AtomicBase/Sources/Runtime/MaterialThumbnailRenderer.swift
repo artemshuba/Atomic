@@ -252,6 +252,10 @@ public final class MaterialThumbnailRenderer {
                 "\(asset.width)x\(asset.height)x\(asset.arrayLength)",
                 "\(asset.pixelFormat)", "\(reference.colorEncoding)"
             ].joined(separator: ":")
+        case .animated(let asset):
+            // The selected frame participates: a thumbnail of frame 3 is a different image than frame 0.
+            return ["animated", asset.id.uuidString, "\(asset.frameIndex)", tex(reference.resolvedFrame)]
+                .joined(separator: ":")
         }
     }
 

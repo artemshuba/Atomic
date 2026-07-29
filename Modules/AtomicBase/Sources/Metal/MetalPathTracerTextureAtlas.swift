@@ -888,6 +888,14 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             let retained = reference.dynamicFrameSnapshot ?? asset.fullSnapshot()
             guard let snapshot = asset.makeTextureAssetSnapshot(from: retained) else { return nil }
             return loadImage(asset: snapshot, colorEncoding: reference.colorEncoding, sourceIndex: sourceIndex)
+        case .animated:
+            // Animated references are expanded into their frames before they reach the atlas, so every
+            // frame is packed once and selecting one is a slot change. Loading the *selected* frame here
+            // would give the animation a single tile that has to be re-decoded on every advance.
+            return loadImage(
+                reference: reference.resolvedFrame,
+                sourceIndex: sourceIndex
+            )
         }
     }
 

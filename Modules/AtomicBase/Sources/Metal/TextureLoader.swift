@@ -175,6 +175,10 @@ public class TextureLoader {
                 throw TextureLoaderError.textureCreationFailed
             }
             return resource.texture
+        case .animated:
+            // Loads the selected frame; the cache stores it under that frame's own reference, so the
+            // whole frame set becomes resident as it is first shown and never reloads.
+            return try loadTexture(reference.resolvedFrame)
         }
     }
     

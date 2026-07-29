@@ -573,6 +573,10 @@ public final class SceneRenderCollector {
         for material in collectedMaterials {
             collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
         }
+        // An animated reference keeps its *whole* frame set alive. Retaining only the reference itself
+        // would let the cache prune every frame the animation is not currently showing, so cycling would
+        // re-upload each frame as it came back around — the churn the animated asset exists to avoid.
+        expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
 
         sortRenderItems(&reusableSubmission.renderItems)
         reusableSubmission.ambientLight = Vector3(
@@ -767,6 +771,16 @@ public final class SceneRenderCollector {
             }
         default:
             return
+        }
+    }
+
+    /// Adds every frame of any animated reference already in `references`, so the texture cache retains
+    /// the whole frame set while the animation runs.
+    private func expandAnimatedFrames(in references: inout Set<TextureReference>) {
+        let animated = references.filter { $0.animatedTextureAsset != nil }
+        guard !animated.isEmpty else { return }
+        for reference in animated {
+            references.formUnion(reference.residentFrames)
         }
     }
 
