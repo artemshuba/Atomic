@@ -1297,10 +1297,19 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public var russianRouletteStartBounce: Int
     /// Path-traced samples accumulated per *displayed* frame in either temporal upscaler mode (other modes
     /// ignore it and render one progressive sample per frame). Higher values feed MetalFX a much less
-    /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input —
-    /// at a proportional GPU cost (N× the trace work, so framerate drops — and the path tracer renders on
-    /// the main thread today, so high values also cost input responsiveness). Clamped to `1...16`.
-    /// Default `1` (responsive); raise it for a cleaner temporal image once the cost can be afforded.
+    /// noisy frame — the biggest real-time quality lever, since a denoiser is only as good as its input.
+    ///
+    /// - Performance: cost is **GPU trace work, linear in N** — all inner samples share one compute
+    ///   encoder, so CPU encode stays flat (measured: ~0.2 ms encode at N=1…8 while the GPU span scales
+    ///   2.3 → 15.6 ms on an M4 Pro at 640×305). When the GPU frame outruns the
+    ///   display interval the frames-in-flight pacer throttles, and that wait is reported in
+    ///   ``RendererStats/cpuFrameTimeSeconds`` — read ``RendererStats/gpuFrameTimeSeconds`` (which
+    ///   includes the trace buffer) to see where the time actually goes. Clamped to `1...16`.
+    ///   Default `1` (one progressive sample; the temporal image only settles under a static camera).
+    ///   `2`–`4` is the intended real-time operating point on Apple-silicon-class GPUs: enough input for
+    ///   MetalFX to stabilize a moving image, with the frame budget still display-bound at typical
+    ///   internal resolutions. `8`+ is a quality mode for captures where the frame rate is allowed to be
+    ///   GPU-bound.
     public var temporalSamplesPerFrame: Int
     /// Direct-light sampling strategy (see ``RendererLightSampling``). Default `.nee` (unchanged behavior).
     public var lightSampling: RendererLightSampling
@@ -2557,6 +2566,14 @@ public struct RendererStats: Equatable, Sendable {
     /// emit, their transforms, mesh versions, and emission. A frame in which no geometry or material
     /// revision changed must stay at `0` — a scene lit by a hundred emissive fixtures is then free to hold.
     public var pathTracerEmissiveRebuildCount: Int = 0
+    /// Compute encoders the path tracer created for this frame's *trace* dispatches (`0` when no traced
+    /// frame ran). All inner samples of a multi-sample temporal frame share **one** encoder — binding the
+    /// scene (including the bottom-level-structure residency sweep) once and issuing one dispatch per
+    /// sample — so this stays `1` at any `temporalSamplesPerFrame`. A value equal to the sample count
+    /// means the per-sample re-bind regression is back (N encoders made the CPU
+    /// encode, not the GPU trace, the cost of extra samples). The resolve/denoise encoders are not
+    /// counted.
+    public var pathTracerTraceEncoderCount: Int = 0
     /// Emissive triangles currently in the path tracer's light list. Every one of them is a next-event /
     /// ReSTIR DI sampling candidate — unlike analytic lights, emissive geometry has no per-frame cap, so
     /// this can be far larger than ``lightCount`` without anything being dropped.

@@ -574,6 +574,51 @@ final class MetalPathTracerPass {
 
         var savedUniforms: GPUPathTracerUniforms?
         var resolveAccumulationIndex = Int(sampleIndex % 2)
+        // ONE compute encoder carries every inner sample. Per-sample encoders
+        // re-bound the whole scene — including the O(instances) bottom-level residency sweep below — N
+        // times per frame, so raising `temporalSamplesPerFrame` scaled CPU encode instead of only GPU
+        // trace. Scene bindings are set once; each sample contributes its own uniforms (`setBytes`), the
+        // swapped accumulation ping-pong textures, and one dispatch. Metal's default hazard tracking
+        // orders the dispatches on the shared accumulation/reservoir resources, which preserves the exact
+        // sequential blend semantics the per-encoder path had.
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        stats.pathTracerTraceEncoderCount = 1
+        encoder.setComputePipelineState(firstHitPipeline)
+        encoder.setTexture(attributes, index: 2)
+        encoder.setTexture(motion, index: 4)
+        encoder.setTexture(depthAOV, index: 5)
+        encoder.setTexture(diffuseAOV, index: 6)
+        encoder.setTexture(specularAOV, index: 7)
+        encoder.setTexture(roughnessAOV, index: 8)
+        encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
+        encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
+        encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+        if let metalRTAccelerationFrame, let primitiveMapBuffer {
+            encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
+            encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
+            encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
+            // The instance (top-level) structure references the primitive (bottom-level) structures,
+            // but Metal does NOT make those resident from the `setAccelerationStructure` binding alone.
+            // They must be marked used explicitly, or the driver may evict them under memory pressure
+            // (large accumulation/AOV textures at high resolution) — after which the intersector reads
+            // freed memory, primary rays miss all geometry, and the accumulated image collapses to the
+            // background over successive samples. Mark every BLAS resident once for this encoder — the
+            // residency spans all inner-sample dispatches.
+            for blas in metalRTAccelerationFrame.bottomLevelAccelerationStructures {
+                encoder.useResource(blas, usage: .read)
+            }
+        }
+        encoder.setTexture(textureAtlasFrame.texture, index: 3)
+        encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
+        encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
+        encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
+        encoder.setBuffer(currentReservoir, offset: 0, index: 10) // ReSTIR DI: current reservoir (write)
+        if let materialSamplerState {
+            encoder.setSamplerState(materialSamplerState, index: 0)
+        }
+        let threadsWide = firstHitPipeline.threadExecutionWidth
+        let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+
         for innerSample in 0..<samplesPerFrame {
             let blendIndex = sampleIndex &+ UInt32(innerSample)
             let readIndex = blendIndex == 0 ? 1 : Int((blendIndex - 1) % 2)
@@ -583,7 +628,10 @@ final class MetalPathTracerPass {
                 ? (jitterSeedIndex &+ UInt32(innerSample))
                 : blendIndex
             guard let previousAccumulation = accumulation[readIndex],
-                  let nextAccumulation = accumulation[writeIndex] else { return nil }
+                  let nextAccumulation = accumulation[writeIndex] else {
+                encoder.endEncoding()
+                return nil
+            }
             var uniforms = makeUniforms(
                 snapshot: snapshot,
                 width: size.width,
@@ -595,53 +643,16 @@ final class MetalPathTracerPass {
                 materialTextureRegionCount: textureAtlasFrame.regionCount,
                 reservoirState: reservoirState
             )
-
-            guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
-            encoder.setComputePipelineState(firstHitPipeline)
             encoder.setTexture(previousAccumulation, index: 0)
             encoder.setTexture(nextAccumulation, index: 1)
-            encoder.setTexture(attributes, index: 2)
-            encoder.setTexture(motion, index: 4)
-            encoder.setTexture(depthAOV, index: 5)
-            encoder.setTexture(diffuseAOV, index: 6)
-            encoder.setTexture(specularAOV, index: 7)
-            encoder.setTexture(roughnessAOV, index: 8)
-            encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
-            encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
             encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
-            encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
-            if let metalRTAccelerationFrame, let primitiveMapBuffer {
-                encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
-                encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
-                encoder.setAccelerationStructure(metalRTAccelerationFrame.topLevelAccelerationStructure, bufferIndex: 6)
-                // The instance (top-level) structure references the primitive (bottom-level) structures,
-                // but Metal does NOT make those resident from the `setAccelerationStructure` binding alone.
-                // They must be marked used explicitly, or the driver may evict them under memory pressure
-                // (large accumulation/AOV textures at high resolution) — after which the intersector reads
-                // freed memory, primary rays miss all geometry, and the accumulated image collapses to the
-                // background over successive samples. Mark every BLAS resident for this command buffer.
-                for blas in metalRTAccelerationFrame.bottomLevelAccelerationStructures {
-                    encoder.useResource(blas, usage: .read)
-                }
-            }
-            encoder.setTexture(textureAtlasFrame.texture, index: 3)
-            encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
-            encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
-            encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
-            encoder.setBuffer(currentReservoir, offset: 0, index: 10) // ReSTIR DI: current reservoir (write)
-            if let materialSamplerState {
-                encoder.setSamplerState(materialSamplerState, index: 0)
-            }
-
-            let threadsWide = firstHitPipeline.threadExecutionWidth
-            let threadsHigh = max(1, firstHitPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
             encoder.dispatchThreads(
                 MTLSize(width: size.width, height: size.height, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1)
             )
-            encoder.endEncoding()
             savedUniforms = uniforms
         }
+        encoder.endEncoding()
         guard let resolveAccumulation = accumulation[resolveAccumulationIndex],
               var uniforms = savedUniforms else { return nil }
 

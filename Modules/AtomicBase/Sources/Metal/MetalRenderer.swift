@@ -2593,6 +2593,14 @@ public final class MetalRenderer: @MainActor Renderer {
             on: cmd,
             frameSlot: frameSlot,
             gpuFrameTime: gpuFrameTime)
+        // The trace buffer's GPU span joins the frame total as a partial: without it, the published GPU
+        // time covered only the chrome composite (~sub-millisecond) while the actual trace — which scales
+        // linearly with `temporalSamplesPerFrame` — went unreported, so hosts read "GPU nearly free" next
+        // to a CPU number that was really the pacer waiting out the unreported GPU work.
+        let ptGPUFrameTime = gpuFrameTime
+        ptCommandBuffer.addCompletedHandler { completedBuffer in
+            ptGPUFrameTime.recordPartial(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
+        }
 
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
