@@ -176,7 +176,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
     /// attached must not assert in `drawLightVisualIfNeeded`. `configureView` rebuilds
     /// `lightVisualPipeline` at the view's MSAA sample count; the single-sample still path previously
     /// reused that pipeline and asserted on a sample-count mismatch at `setRenderPipelineState`
-    /// (a host app still-export crash). Must succeed at every supersample factor.
+    /// (a crash on still export). Must succeed at every supersample factor.
     func testOffscreenStillWithLightVisualAndAttachedMSAAViewDoesNotCrash() async throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()

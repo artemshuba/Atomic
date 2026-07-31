@@ -931,7 +931,7 @@ final class GoldenImageRegressionTests: XCTestCase {
 
     /// An enclosed, brightly-lit interior: near-white diffuse walls/floor/ceiling forming a box open on
     /// the camera side, lit by a strong directional light angled in through the opening. The direct sun on
-    /// the white surfaces drives interior radiance well past 1.0 — the exact regime the a host app FR reported,
+    /// the white surfaces drives interior radiance well past 1.0 — the regime
     /// where `.none` clamps a large region of wall to pure white and the walls "vanish" into the bright
     /// background. Procedural + `time = 0`, so deterministic.
     private func makeBrightInteriorScene() -> (Scene, Node) {
