@@ -2,7 +2,7 @@ import Metal
 import XCTest
 @testable import AtomicBase
 
-/// planet-scale offscreen coverage. The default still path preserves historical full-resolution
+/// Offscreen coverage of reduced-resolution shells. The default still path preserves historical full-resolution
 /// behavior; beauty exports can opt into the flagged-shell split and reduced-target composite used live.
 @MainActor
 final class ReducedResolutionRenderTests: XCTestCase {

@@ -4,7 +4,7 @@ import simd
 /// Renders a single camera-facing sprite at the owning node's world position.
 ///
 /// A billboard always turns to face the camera, so it stays readable from any angle — ideal for
-/// sprite-based enemies/items (e.g. a Wolfenstein-style demo), markers, and one-off effects. With a
+/// sprite-based enemies/items (e.g. a classic sprite-shooter demo), markers, and one-off effects. With a
 /// ``ParticleSpriteSheet`` and ``framesPerSecond`` greater than zero it plays a flipbook animation by
 /// advancing ``spriteFrame`` over time; otherwise it shows ``spriteFrame`` statically.
 ///

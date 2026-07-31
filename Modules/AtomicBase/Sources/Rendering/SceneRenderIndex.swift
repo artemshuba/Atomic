@@ -11,7 +11,7 @@ import simd
 /// reuses it every frame with no work at all; a scene with N moving or deforming renderables in M
 /// total costs per-frame index work proportional to N, not M.
 ///
-/// Design (see host engine request `005-raster-dynamic-bvh-refit`): FR shape 3
+/// Design (host engine request `005-raster-dynamic-bvh-refit`): FR shape 3
 /// (per-entry transform versioning) selects the moved entries, and FR shape 1 (BVH refit) updates the
 /// broad-phase bounds while keeping the tree topology. The refitted tree stays *correct* (every node
 /// still encloses its subtree) but its *quality* can drift as objects move far from their original

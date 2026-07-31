@@ -1,7 +1,7 @@
 import XCTest
 @testable import AtomicBase
 
-/// a `MeshComponent` with `levelsOfDetail` resolves a coarser
+/// Basic distance LOD: a `MeshComponent` with `levelsOfDetail` resolves a coarser
 /// mesh by camera distance, and the render collector picks that level per frame from the rendering camera.
 final class MeshLODTests: XCTestCase {
     @MainActor

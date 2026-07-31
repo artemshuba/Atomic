@@ -1,7 +1,7 @@
 import XCTest
 @testable import AtomicBase
 
-/// Explicit ambient policy (engine-FR from planet-scale): `SceneEnvironment.ambientLight` is now a
+/// Explicit ambient policy: `SceneEnvironment.ambientLight` is now a
 /// `SceneAmbientLight` enum so "no ambient" (physical) is distinct from "let the renderer pick a fill".
 final class SceneAmbientLightTests: XCTestCase {
     func testDefaultIsRendererDefault() {

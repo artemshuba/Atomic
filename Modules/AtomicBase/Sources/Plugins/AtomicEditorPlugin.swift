@@ -65,7 +65,7 @@ public final class AtomicEditorPluginRegistrationContext {
         assetLoaders.append(loader)
     }
 
-    /// Registers a package importer (e.g. a `.pak` content importer) contributed by the plug-in.
+    /// Registers a package importer contributed by the plug-in.
     public func registerPackageImporter(_ importer: any AtomicAssetPackageImporter) {
         packageImporters.append(importer)
     }

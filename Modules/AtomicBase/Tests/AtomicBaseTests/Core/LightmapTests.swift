@@ -22,7 +22,7 @@ final class LightmapTests: XCTestCase {
     }
 
     /// A lightmap multiplies the surface albedo: an unlit white surface with a solid red lightmap
-    /// renders red. This is the baked-lit path (e.g. Quake BSP) using the secondary UV.
+    /// renders red. This is the classic baked-lit level path using the secondary UV.
     func testLightmapMultipliesAlbedoIntoOutput() async throws {
         let renderer = try MetalRenderer()
         let scene = Scene(environment: SceneEnvironment(

@@ -2581,7 +2581,7 @@ public struct RendererStats: Equatable, Sendable {
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
     /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
     /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect
-    /// path populates it. See host engine request `005-*`.
+    /// path populates it.
     public var indexEntriesUpdatedCount: Int = 0
     /// Full ``SceneRenderIndex`` rebuilds this frame (`0` or `1`). A warm index rebuilds only on a
     /// *content* change (add/remove/visibility/component) or a rare refit-quality fallback; a
