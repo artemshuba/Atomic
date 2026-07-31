@@ -362,6 +362,8 @@ private struct SceneRenderSettingsFile: Decodable {
             return .reinhard
         case "aces", "acesApproximation", "aces_approximation":
             return .acesApproximation
+        case "acesApproximationNormalized", "aces_approximation_normalized", "aces_normalized":
+            return .acesApproximationNormalized
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
         }

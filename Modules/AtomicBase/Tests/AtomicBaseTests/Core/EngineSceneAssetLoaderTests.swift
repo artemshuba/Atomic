@@ -743,6 +743,44 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         )
     }
 
+    /// Every tone-mapping mode name the editor serializer writes must load back. This is the seam the
+    /// normalized-ACES addition missed: the enum case existed, the editor serialized it, and this loader
+    /// threw `unsupportedRenderSetting` on the scene it had just saved.
+    func testLoadsEveryToneMappingModeName() async throws {
+        let namesByMode: [(String, RendererToneMappingMode)] = [
+            ("none", .none),
+            ("reinhard", .reinhard),
+            ("acesApproximation", .acesApproximation),
+            ("acesApproximationNormalized", .acesApproximationNormalized),
+            ("aces_normalized", .acesApproximationNormalized)
+        ]
+        for (name, expected) in namesByMode {
+            let json = """
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"toneMapping": "\(name)"}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, expected, "name: \(name)")
+        }
+        // The write side must emit only names the read side accepts — allCases keeps this exhaustive
+        // when the enum grows again.
+        for mode in RendererToneMappingMode.allCases {
+            let name: String
+            switch mode {
+            case .none: name = "none"
+            case .reinhard: name = "reinhard"
+            case .acesApproximation: name = "acesApproximation"
+            case .acesApproximationNormalized: name = "acesApproximationNormalized"
+            }
+            let json = """
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"toneMapping": "\(name)"}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, mode)
+        }
+    }
+
     func testLoadsSceneRenderSettings() async throws {
         let sceneAsset = try await loadSceneAsset(Self.renderSettingsSceneJSON)
 
