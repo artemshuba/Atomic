@@ -3333,8 +3333,14 @@ public final class MetalRenderer: @MainActor Renderer {
             if stillHDROrdering {
                 // Same contract as the live builder's shadows node: every world-content writer sharing
                 // these frame uniforms emits scene-referred linear HDR, and the post composite applies
-                // exposure + tone mapping once at the end.
-                frameU.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
+                // exposure + tone mapping once at the end. `yz` publish which transform that will be, so
+                // a display-referred authored fragment can invert it (`atomic_invert_view_transform`).
+                frameU.viewTransformOptions = SIMD4<Float>(
+                    1,
+                    rasterFrameSnapshot.settings.exposure,
+                    Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
+                    0
+                )
             }
             if rtShadowPlan.isActive, let rtResult = encodeRayTracedShadowMask(
                 plan: rtShadowPlan,

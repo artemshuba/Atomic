@@ -387,7 +387,19 @@ struct MetalFrameGraphBuilder {
                 // HDR ordering: every world-content writer that shares these frame uniforms
                 // (forward, sky, particles, section-cut caps, transparents) emits scene-referred
                 // linear HDR; the post composite applies exposure + tone mapping at the end.
-                context.frameUniforms.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
+                //
+                // `yz` publish *which* transform the composite will apply (exposure stops, tone-map
+                // mode), so a host fragment that authors an exposure-invariant display-referred look
+                // can invert it and survive the deferral unchanged — see
+                // `atomic_invert_view_transform` in AtomicShaderMaterial.h. The stock writers never
+                // read these lanes: `apply_view_transform` returns as soon as it sees `x >= 0.5`, and
+                // the inline path reads exposure/mode from `rendererOptions`.
+                context.frameUniforms.viewTransformOptions = SIMD4<Float>(
+                    1,
+                    rasterFrameSnapshot.settings.exposure,
+                    Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
+                    0
+                )
             }
             // Animated volumetric dither: slide the march's gradient-noise pattern per frame so the
             // TAA history averages it out (a static pattern converges to the same noise — the
