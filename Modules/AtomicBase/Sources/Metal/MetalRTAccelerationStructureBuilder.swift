@@ -54,6 +54,9 @@ final class MetalRTAccelerationStructureBuilder {
         var indexBuffer: MTLBuffer?
         var triangleCount: Int
         var memoryByteCount: Int
+        /// Build generation this entry was last submitted in, so entries for geometry the host is not
+        /// currently submitting can be retired oldest-first instead of immediately.
+        var lastUsedGeneration: UInt64 = 0
     }
 
     private struct RetainedFrameResources {
@@ -67,7 +70,21 @@ final class MetalRTAccelerationStructureBuilder {
     private var cachedFrame: MetalRTAccelerationStructureFrame?
     private var retainedResources: RetainedFrameResources?
     /// Static-BLAS cache keyed by mesh id; persists across frames so a static world is built once.
+    ///
+    /// Entries are retained **across submitted-set changes**, not just across frames. A host that culls
+    /// its world (PVS, portals, streaming, visibility toggles) submits a different item set every frame
+    /// as the camera moves; rebuilding this map from only the current frame's items meant a mesh that
+    /// left the set for one frame lost its structure and was rebuilt from scratch on return — a
+    /// continuous, scene-sized rebuild on a world where nothing but the camera moved.
     private var blasCache: [UUID: CachedBLAS] = [:]
+    /// Increments once per build so retained-but-unsubmitted entries can be aged out.
+    private var buildGeneration: UInt64 = 0
+
+    /// Bytes of bottom-level structures (plus their retained vertex/index buffers) kept for geometry the
+    /// current frame did **not** submit. Sized to hold a typical culled world's off-screen half; past it
+    /// the least-recently-submitted entries are released, so a streaming host cannot grow this without
+    /// bound. Submitted geometry is never evicted regardless of this budget.
+    static let retainedUnsubmittedByteBudget = 256 * 1024 * 1024
 
     init(device: MTLDevice) {
         self.device = device
@@ -134,6 +151,7 @@ final class MetalRTAccelerationStructureBuilder {
         var instanceWorldMatrices: [Matrix4x4] = []
         var instancePrimitiveOffsets: [UInt32] = []
         var instanceGeometryIndices: [Int] = []
+        buildGeneration &+= 1
         var newBLASCache: [UUID: CachedBLAS] = [:]
         var buildStats = MetalRTAccelerationStructureBuildStats()
         var primitiveCount = 0
@@ -154,7 +172,9 @@ final class MetalRTAccelerationStructureBuilder {
                 blas = cached.structure
                 blasMemory = cached.structure.allocatedSize + cached.memoryByteCount
                 triangleCount = cached.triangleCount
-                newBLASCache[item.meshID] = cached
+                var refreshed = cached
+                refreshed.lastUsedGeneration = buildGeneration
+                newBLASCache[item.meshID] = refreshed
                 buildStats.bottomLevelReused += 1
             } else {
                 guard let buffers = makeGeometryBuffers(from: item) else { continue }
@@ -176,7 +196,8 @@ final class MetalRTAccelerationStructureBuilder {
                     vertexBuffer: buffers.vertexBuffer,
                     indexBuffer: buffers.indexBuffer,
                     triangleCount: buffers.triangleCount,
-                    memoryByteCount: buffers.memoryByteCount
+                    memoryByteCount: buffers.memoryByteCount,
+                    lastUsedGeneration: buildGeneration
                 )
                 buildStats.bottomLevelBuilt += 1
             }
@@ -228,7 +249,11 @@ final class MetalRTAccelerationStructureBuilder {
             instanceCount: bottomLevelAccelerationStructures.count,
             memoryByteCount: memoryByteCount
         )
-        blasCache = newBLASCache
+        blasCache = Self.retainingUnsubmitted(
+            submitted: newBLASCache,
+            previous: blasCache,
+            byteBudget: Self.retainedUnsubmittedByteBudget
+        )
         cachedGeometryKey = geometryKey
         cachedFrame = frame
         retainedResources = RetainedFrameResources(
@@ -237,6 +262,30 @@ final class MetalRTAccelerationStructureBuilder {
             scratchBuffers: scratchBuffers
         )
         return result(frame: frame, buildStats: buildStats)
+    }
+
+    /// Merges this build's submitted entries with the still-useful ones from the previous cache.
+    ///
+    /// Submitted entries always survive. Unsubmitted ones are kept most-recently-submitted first until
+    /// `byteBudget` is exhausted, so culled geometry keeps its structure across the frames it is out of
+    /// view while a host that streams new geometry indefinitely still releases the old.
+    private static func retainingUnsubmitted(
+        submitted: [UUID: CachedBLAS],
+        previous: [UUID: CachedBLAS],
+        byteBudget: Int
+    ) -> [UUID: CachedBLAS] {
+        let unsubmitted = previous.filter { submitted[$0.key] == nil }
+        guard !unsubmitted.isEmpty else { return submitted }
+
+        var merged = submitted
+        var retainedBytes = 0
+        for (meshID, entry) in unsubmitted.sorted(by: { $0.value.lastUsedGeneration > $1.value.lastUsedGeneration }) {
+            let bytes = entry.structure.allocatedSize + entry.memoryByteCount
+            guard retainedBytes + bytes <= byteBudget else { break }
+            retainedBytes += bytes
+            merged[meshID] = entry
+        }
+        return merged
     }
 
     private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {

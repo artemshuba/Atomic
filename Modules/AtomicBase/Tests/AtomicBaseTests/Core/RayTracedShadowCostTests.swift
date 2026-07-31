@@ -42,6 +42,19 @@ final class RayTracedShadowCostTests: XCTestCase {
         try await super.tearDown()
     }
 
+    /// How the fixture's mover changes between frames.
+    enum MeshChurn {
+        /// Transform only — the shape a "rotating pickup" actually has.
+        case none
+        /// Vertex content edited in place: same mesh id, bumped content version (deformation).
+        case contentVersion
+        /// A brand-new `Mesh` value each frame: a new id, so no cache can hold it.
+        case meshIdentity
+        /// Half the static world hidden and shown again on alternate frames — what camera-driven
+        /// visibility culling does to the submitted item set.
+        case visibility
+    }
+
     private struct Measurement {
         var gpuMs: Double
         var rtShadowMs: Double
@@ -112,6 +125,65 @@ final class RayTracedShadowCostTests: XCTestCase {
         }
     }
 
+    /// The host's updated profile shows `makeGeometryBuffers` + `encodeBottomLevelAccelerationStructure`
+    /// on a scene whose only motion is "rotating pickups", which a rigid transform cannot cause. This
+    /// isolates what *can*: a mover whose mesh **content version** bumps per frame (a deforming or
+    /// keyframe-swapped model), and a mover whose mesh **identity** changes per frame (a rebuilt mesh).
+    /// Identity churn is the pathological one — it also strands the previous BLAS in the cache.
+    func testMeshChurnDrivesBottomLevelRebuilds() throws {
+        let device = try requireRaytracingDevice()
+
+        let rigid = try measure(
+            device: device, rtLights: 4, samples: 2, denoise: true, moving: true, frames: 6)
+        let deforming = try measure(
+            device: device, rtLights: 4, samples: 2, denoise: true, moving: true, frames: 6,
+            churn: .contentVersion)
+        let reidentified = try measure(
+            device: device, rtLights: 4, samples: 2, denoise: true, moving: true, frames: 6,
+            churn: .meshIdentity)
+
+        print(String(
+            format: "[RT SHADOW COST] churn rigid/deform/reidentify — builds %d/%d/%d  gpu %.2f/%.2f/%.2f ms",
+            rigid.accelerationBuilds, deforming.accelerationBuilds, reidentified.accelerationBuilds,
+            rigid.gpuMs, deforming.gpuMs, reidentified.gpuMs))
+
+        XCTAssertEqual(rigid.accelerationBuilds, 0, "a rigid mover rebuilds nothing")
+        // Both churn modes miss the cache for the *same one* mesh, so both cost exactly one rebuild per
+        // frame: a content bump invalidates the entry, a new identity never matches one. Neither touches
+        // the rest of the world — which is why single-object animation cannot explain a scene-sized cost.
+        XCTAssertEqual(
+            deforming.accelerationBuilds, 6,
+            "a per-frame content bump rebuilds exactly that one mesh's structure, once per frame")
+        XCTAssertEqual(
+            reidentified.accelerationBuilds, 6,
+            "a fresh mesh identity per frame likewise rebuilds only that mesh")
+        XCTAssertGreaterThan(
+            deforming.accelerationReuses, 0,
+            "every other mesh keeps its cached structure through the churn")
+    }
+
+    /// **The reported failure.** A host that culls its world (PVS, portals, streaming) submits a
+    /// *different item set* every frame as the camera moves. The bottom-level cache was rebuilt from
+    /// only the current frame's items, so a mesh that left the set for one frame lost its cached
+    /// structure and was rebuilt from scratch when it came back — on scene-sized geometry, continuously,
+    /// while the only *moving* thing was a rotating pickup. That is the `makeGeometryBuffers` +
+    /// `encodeBottomLevelAccelerationStructure` the host's profile shows.
+    func testCulledAndRestoredGeometryKeepsItsCachedStructure() throws {
+        let device = try requireRaytracingDevice()
+        let measured = try measure(
+            device: device, rtLights: 4, samples: 2, denoise: true, moving: true, frames: 8,
+            churn: .visibility)
+
+        print(String(
+            format: "[RT SHADOW COST] visibility churn — builds %d, reuses %d, gpu %.2f ms",
+            measured.accelerationBuilds, measured.accelerationReuses, measured.gpuMs))
+
+        XCTAssertEqual(
+            measured.accelerationBuilds, 0,
+            "geometry that leaves and re-enters the submitted set must keep its cached bottom-level "
+                + "structure — rebuilding it is the reported per-frame cost")
+    }
+
     /// The lifecycle claim, as a deterministic assertion rather than a timing: a moving instance over an
     /// unchanged mesh set must reuse every bottom-level structure and rebuild only the top level — the
     /// same partition the path tracer has. A per-frame BLAS rebuild is the failure this pins.
@@ -161,7 +233,8 @@ final class RayTracedShadowCostTests: XCTestCase {
         denoise: Bool,
         moving: Bool,
         frames: Int = 12,
-        capturingBreakdown: Bool = false
+        capturingBreakdown: Bool = false,
+        churn: MeshChurn = .none
     ) throws -> Measurement {
         let width = 1600
         let height = 1000
@@ -196,6 +269,8 @@ final class RayTracedShadowCostTests: XCTestCase {
         var lastRayCount = 0
         for frame in 0..<frames {
             if moving { fixture.mover.rotation = Vector3(0, 0.2 + Float(frame) * 0.05, 0) }
+            applyChurn(churn, to: fixture.mover, frame: frame)
+            applyVisibilityChurn(churn, scene: fixture.scene, frame: frame)
             let stats = renderOneFrame(renderer: renderer, scene: fixture.scene, view: view, driver: driver)
             gpuTotal += stats.gpuFrameTimeSeconds * 1000
             rtShadowTotal += stats.passTimingsMilliseconds
@@ -216,6 +291,33 @@ final class RayTracedShadowCostTests: XCTestCase {
             rayCount: lastRayCount,
             passTimings: capturingBreakdown ? lastTimings : []
         )
+    }
+
+    /// Mutates the mover the way a host's model animation would, so the BLAS cache sees what it sees.
+    private func applyChurn(_ churn: MeshChurn, to mover: Node, frame: Int) {
+        guard churn != .none, let component = mover.getComponent(MeshComponent.self) else { return }
+        switch churn {
+        case .none:
+            break
+        case .contentVersion:
+            // Same mesh id, edited vertices — bumps `contentVersion`, keeps topology.
+            component.mesh.vertices[0].position.y += 0.001
+        case .meshIdentity:
+            // A fresh mesh value: new id, so `blasCache[meshID]` can never hit.
+            component.mesh = Primitives.sphere(radius: 1 + Float(frame) * 0.0001)
+        case .visibility:
+            break
+        }
+    }
+
+    /// Hides/shows half the static pillars on alternate frames, standing in for a host's visibility or
+    /// PVS culling changing which geometry is submitted.
+    private func applyVisibilityChurn(_ churn: MeshChurn, scene: Scene, frame: Int) {
+        guard churn == .visibility else { return }
+        let hidden = frame % 2 == 0
+        for index in 0..<3 {
+            scene.firstNode(named: "Pillar\(index)")?.isVisible = !hidden
+        }
     }
 
     @discardableResult
