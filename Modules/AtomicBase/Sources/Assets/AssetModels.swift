@@ -748,6 +748,14 @@ public struct SceneLightAsset: Sendable {
     public var isTwoSided: Bool
     /// Per-light volumetric injection multiplier.
     public var volumetricMultiplier: Float
+    /// Distance-attenuation curve. Absent in archives written before it was serialized, which decode
+    /// as `.smooth` — the behavior those archives already had.
+    public var distanceFalloff: LightDistanceFalloff
+    /// Requested shadow technique. Advisory: the renderer falls back to a shadow map when ray-traced
+    /// shadows are unavailable.
+    public var shadowTechnique: LightShadowTechnique
+    /// Angular radius in radians driving ray-traced penumbra width for directional lights.
+    public var angularRadius: Float
 
     /// Creates a top-level light asset.
     public init(
@@ -768,7 +776,10 @@ public struct SceneLightAsset: Sendable {
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
         isTwoSided: Bool = false,
-        volumetricMultiplier: Float = 1
+        volumetricMultiplier: Float = 1,
+        distanceFalloff: LightDistanceFalloff = .smooth,
+        shadowTechnique: LightShadowTechnique = .shadowMap,
+        angularRadius: Float = 0
     ) {
         self.name = name
         self.type = type
@@ -788,6 +799,9 @@ public struct SceneLightAsset: Sendable {
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
         self.volumetricMultiplier = max(0, volumetricMultiplier)
+        self.distanceFalloff = distanceFalloff
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
     }
 }
 
@@ -856,6 +870,14 @@ public struct SceneNodeLightAsset: Sendable {
     public var isTwoSided: Bool
     /// Per-light volumetric injection multiplier.
     public var volumetricMultiplier: Float
+    /// Distance-attenuation curve. Absent in archives written before it was serialized, which decode
+    /// as `.smooth` — the behavior those archives already had.
+    public var distanceFalloff: LightDistanceFalloff
+    /// Requested shadow technique. Advisory: the renderer falls back to a shadow map when ray-traced
+    /// shadows are unavailable.
+    public var shadowTechnique: LightShadowTechnique
+    /// Angular radius in radians driving ray-traced penumbra width for directional lights.
+    public var angularRadius: Float
 
     /// Creates light data for a hierarchy node.
     public init(
@@ -873,7 +895,10 @@ public struct SceneNodeLightAsset: Sendable {
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
         isTwoSided: Bool = false,
-        volumetricMultiplier: Float = 1
+        volumetricMultiplier: Float = 1,
+        distanceFalloff: LightDistanceFalloff = .smooth,
+        shadowTechnique: LightShadowTechnique = .shadowMap,
+        angularRadius: Float = 0
     ) {
         self.type = type
         self.color = color
@@ -890,6 +915,9 @@ public struct SceneNodeLightAsset: Sendable {
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
         self.volumetricMultiplier = max(0, volumetricMultiplier)
+        self.distanceFalloff = distanceFalloff
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
     }
 }
 

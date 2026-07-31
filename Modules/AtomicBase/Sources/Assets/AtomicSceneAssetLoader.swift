@@ -7,6 +7,8 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
     case unsupportedLightIntensityUnit(path: String, unit: String, name: String?)
+    case unsupportedLightDistanceFalloff(path: String, falloff: String, name: String?)
+    case unsupportedLightShadowTechnique(path: String, technique: String, name: String?)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedSkyNoiseBlendMode(path: String, mode: String)
@@ -940,6 +942,11 @@ private struct SceneLightFile: Decodable {
     var areaHeight: Float?
     var isTwoSided: Bool?
     var volumetricMultiplier: Float?
+    /// Optional additions. Absent decodes to the defaults these archives already behaved as
+    /// (`"smooth"` / `"shadowMap"` / `0`), so archives written before the fields existed are unchanged.
+    var distanceFalloff: String?
+    var shadowTechnique: String?
+    var angularRadius: Float?
 
     func makeLight(path: String) throws -> SceneLightAsset {
         try SceneLightAsset(
@@ -960,7 +967,12 @@ private struct SceneLightFile: Decodable {
             areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
             areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
             isTwoSided: isTwoSided ?? false,
-            volumetricMultiplier: max(0, volumetricMultiplier ?? 1)
+            volumetricMultiplier: max(0, volumetricMultiplier ?? 1),
+            distanceFalloff: try makeLightDistanceFalloff(
+                distanceFalloff, path: "\(path).distanceFalloff", name: name),
+            shadowTechnique: try makeLightShadowTechnique(
+                shadowTechnique, path: "\(path).shadowTechnique", name: name),
+            angularRadius: max(0, angularRadius ?? 0)
         )
     }
 }
@@ -1542,6 +1554,11 @@ private struct SceneNodeLightFile: Decodable {
     var areaHeight: Float?
     var isTwoSided: Bool?
     var volumetricMultiplier: Float?
+    /// Optional additions. Absent decodes to the defaults these archives already behaved as
+    /// (`"smooth"` / `"shadowMap"` / `0`), so archives written before the fields existed are unchanged.
+    var distanceFalloff: String?
+    var shadowTechnique: String?
+    var angularRadius: Float?
 
     func makeLight(path: String, name: String?) throws -> SceneNodeLightAsset {
         try SceneNodeLightAsset(
@@ -1559,9 +1576,42 @@ private struct SceneNodeLightFile: Decodable {
             areaWidth: max(0, areaWidth ?? LightComponent.defaultAreaExtent),
             areaHeight: max(0, areaHeight ?? LightComponent.defaultAreaExtent),
             isTwoSided: isTwoSided ?? false,
-            volumetricMultiplier: max(0, volumetricMultiplier ?? 1)
+            volumetricMultiplier: max(0, volumetricMultiplier ?? 1),
+            distanceFalloff: try makeLightDistanceFalloff(
+                distanceFalloff, path: "\(path).distanceFalloff", name: name),
+            shadowTechnique: try makeLightShadowTechnique(
+                shadowTechnique, path: "\(path).shadowTechnique", name: name),
+            angularRadius: max(0, angularRadius ?? 0)
         )
     }
+}
+
+/// Decodes the optional per-light falloff curve. Absent → `.smooth`, the behavior every archive
+/// written before this field had. An unrecognized spelling is an error rather than a silent default:
+/// a scene that asks for a curve the engine does not know must not quietly render as a different one.
+private func makeLightDistanceFalloff(
+    _ value: String?, path: String, name: String?
+) throws -> LightDistanceFalloff {
+    guard let value else { return .smooth }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let falloff = LightDistanceFalloff(sceneName: normalized) else {
+        throw AtomicSceneAssetLoaderError.unsupportedLightDistanceFalloff(
+            path: path, falloff: value, name: name)
+    }
+    return falloff
+}
+
+/// Decodes the optional per-light shadow technique. Absent → `.shadowMap`.
+private func makeLightShadowTechnique(
+    _ value: String?, path: String, name: String?
+) throws -> LightShadowTechnique {
+    guard let value else { return .shadowMap }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let technique = LightShadowTechnique(sceneName: normalized) else {
+        throw AtomicSceneAssetLoaderError.unsupportedLightShadowTechnique(
+            path: path, technique: value, name: name)
+    }
+    return technique
 }
 
 private func makeLightIntensityUnit(_ unit: String?, path: String, name: String?) throws -> LightIntensityUnit {
