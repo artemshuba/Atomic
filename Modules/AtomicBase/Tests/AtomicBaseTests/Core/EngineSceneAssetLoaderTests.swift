@@ -253,6 +253,63 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
     }
 
+    /// A scene mixing falloff curves must survive the format. Absent fields
+    /// keep the behavior every archive written before them had, so old scenes decode unchanged.
+    func testLoadsPerLightFalloffShadowTechniqueAndAngularRadius() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.lightFalloffSceneJSON)
+
+        XCTAssertEqual(sceneAsset.lights.count, 3)
+        let linear = sceneAsset.lights[0]
+        XCTAssertEqual(linear.distanceFalloff, .linear)
+        XCTAssertEqual(linear.shadowTechnique, .rayTraced)
+        XCTAssertEqual(linear.angularRadius, 0.02, accuracy: 0.0001)
+
+        let smooth = sceneAsset.lights[1]
+        XCTAssertEqual(smooth.distanceFalloff, .smooth)
+        XCTAssertEqual(smooth.shadowTechnique, .shadowMap)
+
+        // Third light omits all three fields entirely: the pre-serialization defaults.
+        let legacy = sceneAsset.lights[2]
+        XCTAssertEqual(legacy.distanceFalloff, .smooth)
+        XCTAssertEqual(legacy.shadowTechnique, .shadowMap)
+        XCTAssertEqual(legacy.angularRadius, 0, accuracy: 0.0001)
+
+        // The values must reach the component the renderer actually reads, not stop at the asset.
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let components = scene.root.children.compactMap { $0.getComponent(LightComponent.self) }
+        XCTAssertEqual(components.map(\.distanceFalloff), [.linear, .smooth, .smooth])
+        XCTAssertEqual(components.map(\.shadowTechnique), [.rayTraced, .shadowMap, .shadowMap])
+        XCTAssertEqual(components[0].angularRadius, 0.02, accuracy: 0.0001)
+    }
+
+    /// Node-attached lights take a different decode path than top-level ones; both must carry it.
+    func testLoadsNodeLightFalloff() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.nodeLightFalloffSceneJSON)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let light = try XCTUnwrap(
+            scene.root.children.compactMap { $0.getComponent(LightComponent.self) }.first)
+        XCTAssertEqual(light.distanceFalloff, .linear)
+        XCTAssertEqual(light.shadowTechnique, .rayTraced)
+        XCTAssertEqual(light.angularRadius, 0.03, accuracy: 0.0001)
+    }
+
+    /// An unknown curve is reported, not silently substituted: rendering a scene with a different
+    /// falloff than it asked for is exactly the mismatch this serialization exists to remove.
+    func testRejectsUnknownDistanceFalloff() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unknownFalloffSceneJSON)
+            XCTFail("Expected an unsupported-falloff error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            guard case .unsupportedLightDistanceFalloff(_, let falloff, _) = error else {
+                return XCTFail("Unexpected loader error: \(error)")
+            }
+            XCTAssertEqual(falloff, "inverseSquare")
+        }
+    }
+
     func testLoadsHDRPLikeLightAuthoringFields() async throws {
         let sceneAsset = try await loadSceneAsset(Self.hdrpLikeLightSceneJSON)
 
@@ -1046,6 +1103,60 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "position": [0, 4, 0],
           "rotation": [-1.5708, 0, 0]
         }
+      ]
+    }
+    """
+
+    private static let lightFalloffSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Torch",
+          "type": "point",
+          "range": 8,
+          "distanceFalloff": "linear",
+          "shadowTechnique": "rayTraced",
+          "angularRadius": 0.02,
+          "castsShadows": true
+        },
+        {
+          "name": "Lamp",
+          "type": "point",
+          "range": 6,
+          "distanceFalloff": "smooth",
+          "shadowTechnique": "shadowMap"
+        },
+        {
+          "name": "Legacy",
+          "type": "point",
+          "range": 4
+        }
+      ]
+    }
+    """
+
+    private static let nodeLightFalloffSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "TorchNode",
+          "light": {
+            "type": "point",
+            "range": 8,
+            "distanceFalloff": "linear",
+            "shadowTechnique": "rayTraced",
+            "angularRadius": 0.03,
+            "castsShadows": true
+          }
+        }
+      ]
+    }
+    """
+
+    private static let unknownFalloffSceneJSON = """
+    {
+      "lights": [
+        { "name": "Odd", "type": "point", "distanceFalloff": "inverseSquare" }
       ]
     }
     """

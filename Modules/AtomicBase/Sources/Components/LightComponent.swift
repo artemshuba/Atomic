@@ -79,6 +79,25 @@ public enum LightDistanceFalloff: Equatable, Sendable {
         case .linear: return 1
         }
     }
+
+    /// Stable spelling used by the scene format. Kept separate from the case names so a future
+    /// rename of the Swift case cannot silently invalidate archives.
+    public var sceneName: String {
+        switch self {
+        case .smooth: return "smooth"
+        case .linear: return "linear"
+        }
+    }
+
+    /// Fails on an unrecognized spelling so a loader can report it rather than substitute a curve
+    /// the scene did not ask for.
+    public init?(sceneName: String) {
+        switch sceneName.lowercased() {
+        case "smooth": self = .smooth
+        case "linear": self = .linear
+        default: return nil
+        }
+    }
 }
 
 /// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
@@ -92,6 +111,24 @@ public enum LightShadowTechnique: Equatable, Sendable {
     /// silently falls back to a shadow map. Penumbra width comes from ``LightComponent/angularRadius``
     /// (directional) or ``LightComponent/sourceRadius`` (point/spot).
     case rayTraced
+
+    /// Stable spelling used by the scene format.
+    public var sceneName: String {
+        switch self {
+        case .shadowMap: return "shadowMap"
+        case .rayTraced: return "rayTraced"
+        }
+    }
+
+    /// Fails on an unrecognized spelling so a loader can report it rather than substitute a
+    /// technique the scene did not ask for.
+    public init?(sceneName: String) {
+        switch sceneName.lowercased() {
+        case "shadowmap", "shadow_map": self = .shadowMap
+        case "raytraced", "ray_traced": self = .rayTraced
+        default: return nil
+        }
+    }
 }
 
 /// Makes a node emit light. Position and direction come from the owning node's transform; the
