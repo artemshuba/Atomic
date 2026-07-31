@@ -17,7 +17,9 @@ final class MetalSkyRenderer: @unchecked Sendable {
     /// Draws the procedural gradient sky as a fullscreen triangle at the start of the forward
     /// pass. Depth writes are off, so scene geometry drawn after it overwrites sky pixels.
     /// `targetColorFormat` binds the format-matched skybox variant when the pass targets the HDR
-    /// scene color (HDR ordering); `nil` keeps the instance pipeline unchanged.
+    /// scene color (HDR ordering); `nil` keeps the instance pipeline unchanged. `sampleCount`
+    /// matches that variant to a multisampled attachment (HDR ordering under MSAA); it is ignored
+    /// without a `targetColorFormat`, where the instance pipeline already carries the pass's count.
     func drawSkyIfNeeded(
         sceneEnvironment: SceneEnvironment,
         environment: MetalForwardRenderPass.EnvironmentBindings,
@@ -28,7 +30,8 @@ final class MetalSkyRenderer: @unchecked Sendable {
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder,
-        targetColorFormat: MTLPixelFormat? = nil
+        targetColorFormat: MTLPixelFormat? = nil,
+        sampleCount: Int = 1
     ) {
         // The skybox pass renders the procedural sky *or*, when the environment holds a cubemap, samples
         // that cube directly (`environmentIsCube == 1`, params ignored). A `.cubemap` scene background thus
@@ -42,8 +45,9 @@ final class MetalSkyRenderer: @unchecked Sendable {
         case .rendererDefault, .color, .cubemap:
             return
         }
-        let resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedSkyboxPipeline(colorFormat: $0) }
-            ?? pipelines.skyboxPipeline
+        let resolvedPipeline = targetColorFormat.map {
+            pipelines.formatMatchedSkyboxPipeline(colorFormat: $0, sampleCount: sampleCount)
+        } ?? pipelines.skyboxPipeline
         guard let skyboxPipeline = resolvedPipeline,
               let depthAlwaysReadOnlyState = pipelines.depthAlwaysReadOnlyState else {
             return

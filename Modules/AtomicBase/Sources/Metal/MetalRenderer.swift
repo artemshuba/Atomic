@@ -98,6 +98,24 @@ public final class MetalRenderer: @MainActor Renderer {
     public var exposure: Float
     /// Tone mapping operator applied to rendered color.
     public var toneMappingMode: RendererToneMappingMode
+    /// When the raster path runs its scene-colour pipeline in scene-referred HDR and defers exposure +
+    /// tone mapping to the post composite (see ``RendererHDROrderingMode``).
+    ///
+    /// `.temporalOnly` (default) keeps the historical gate — HDR ordering only while TAA is active —
+    /// so every non-TAA frame is byte-identical. `.always` extends it to every shaded frame that runs
+    /// the scene-colour/post pipeline, including MSAA frames (whose forward colour attachment becomes
+    /// a multisampled `rgba16Float` resolving into the HDR transient) and the offscreen still path.
+    /// Takes effect on the next frame; the format-matched pipeline variants build lazily, and a frame
+    /// that cannot build them silently keeps the display-referred pipeline.
+    public var hdrOrdering: RendererHDROrderingMode = .temporalOnly
+    /// Dither the last write into an 8-bit render target by ±half a quantisation step, using a static
+    /// interleaved-gradient-noise pattern (see ``Renderer/outputDithering``).
+    ///
+    /// Applied exactly once per path: at the end of the raster post composite for the live/accumulated
+    /// path, and in the supersample downsample for the HDR offscreen still path (whose post composite
+    /// writes an `rgba16Float` intermediate and must not dither). Deterministic — no frame index — so
+    /// repeated renders of one frame stay bit-identical. `false` (default) is byte-identical.
+    public var outputDithering: Bool = false
     /// Raster look/effect settings grouped out of the god-object. Pure value
     /// data; the sanitizing forwarders below preserve the exact historical assign-time clamp and the
     /// public API. Internal reads (`self.fog`, `bloom`, …) resolve through those forwarders unchanged.
@@ -202,6 +220,23 @@ public final class MetalRenderer: @MainActor Renderer {
     /// (TAA/SSGI) — scene-referred linear HDR, precise enough for temporal accumulation. The
     /// display-referred path keeps the native format resolved from `configuration.colorFormat` unchanged.
     nonisolated static let hdrSceneColorFormat: MTLPixelFormat = .rgba16Float
+
+    /// The output-dither amplitude (one quantisation step) for a final render target, or `0` when the
+    /// target must not be dithered.
+    ///
+    /// Only **sRGB-encoded 8-bit** targets are dithered. Those are the ones that quantise a smooth
+    /// gradient coarsely enough to band, *and* the ones whose quantisation grid the shader-side offset
+    /// is calibrated for: the hardware encodes linear → sRGB on store, so the shader applies its
+    /// ±½-step offset in encoded space (see the dither block in `f_raster_bloom_composite`). A plain
+    /// (non-sRGB) 8-bit target stores the shader value directly, so the same encoded-space offset would
+    /// be wrong there, and float targets have no visible quantisation to break up — both return `0`,
+    /// keeping their output byte-identical whatever ``outputDithering`` says.
+    nonisolated static func outputDitherAmplitude(for format: MTLPixelFormat) -> Float {
+        switch format {
+        case .bgra8Unorm_srgb, .rgba8Unorm_srgb: 1.0 / 255.0
+        default: 0
+        }
+    }
     /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
     /// check (compared before jitter so jitter itself never re-arms the window).
     private var taaPreviousViewProjection: Matrix4x4?
@@ -1769,6 +1804,64 @@ public final class MetalRenderer: @MainActor Renderer {
         let usesWeightedOIT = framePlan.wantsWeightedOIT
         let sceneColorActive = framePlan.sceneColorActive
 
+        // MARK: HDR ordering + TAA frame decision
+        //
+        // Decided *here*, before the forward attachments and the render-pass descriptor are prepared:
+        // with `hdrOrdering == .always` the forward colour attachment itself becomes
+        // `hdrSceneColorFormat` (a multisampled one under MSAA, resolving into the HDR scene-colour
+        // transient), so the allocation below must already know the format. Everything read here is
+        // main-actor state settled while no worker frame is in flight (the coalescing guard above), so
+        // the passes are never mutated mid-encode.
+        //
+        // TAA is active when requested and the frame runs the HDR scene-color pipeline in the shaded
+        // view; the velocity + TAA resolve nodes are added by the graph assembly.
+        let taaActive = taaRequested
+            && sceneColorActive
+            && velocityPass.isReady
+            && temporalAAPass.isReady
+            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+        // HDR ordering: the scene-color pipeline runs scene-referred HDR — the transient becomes
+        // `Self.hdrSceneColorFormat`, the forward/sky/particle writers defer exposure + tone mapping
+        // (frame-uniform flag), OIT composes into the HDR scene color before the resolve, TAA
+        // accumulates/clamps HDR, and the post composite tone-maps at the end. Required whenever TAA
+        // runs (it accumulates in scene-referred HDR); `.always` additionally opts every other shaded
+        // scene-color frame in, MSAA included. Requires the format-matched stock pipeline variants for
+        // this frame's sample count; if any build fails (allocation) the frame falls back to the
+        // display-referred space, which is always correct — just lower precision.
+        let hdrOrderingRequested = taaActive
+            || (hdrOrdering == .always
+                && sceneColorActive
+                && rasterFrameSnapshot.settings.debugViewMode == .shaded)
+        let hdrForwardSampleCount = useMSAA ? sampleCount : 1
+        var hdrOrderingActive = hdrOrderingRequested
+        var hdrForwardPipeline: MTLRenderPipelineState?
+        if hdrOrderingActive {
+            hdrForwardPipeline = forwardPass.formatMatchedOpaquePipeline(
+                colorFormat: Self.hdrSceneColorFormat, sampleCount: hdrForwardSampleCount)
+            if hdrForwardPipeline == nil { hdrOrderingActive = false }
+        }
+        if hdrOrderingActive, useMSAA {
+            // Under MSAA the HDR attachment is multisampled, so *every* writer sharing the forward
+            // encoder needs a variant matched to (rgba16Float, sampleCount) — not just the opaque
+            // pipeline. Pre-flight them together: a partial set would abort the frame mid-encode,
+            // whereas falling back here still produces a correct display-referred frame.
+            let variantsReady = forwardPass.formatMatchedSkyboxPipeline(
+                    colorFormat: Self.hdrSceneColorFormat, sampleCount: hdrForwardSampleCount) != nil
+                && forwardPass.formatMatchedLightVisualPipeline(
+                    colorFormat: Self.hdrSceneColorFormat, sampleCount: hdrForwardSampleCount) != nil
+                && forwardPass.formatMatchedGridPlanePipeline(
+                    colorFormat: Self.hdrSceneColorFormat, sampleCount: hdrForwardSampleCount) != nil
+                && forwardPass.reducedTargetTransparentPipeline(
+                    colorFormat: Self.hdrSceneColorFormat, sampleCount: hdrForwardSampleCount) != nil
+            if !variantsReady {
+                hdrOrderingActive = false
+                hdrForwardPipeline = nil
+            }
+        }
+        // The forward colour attachment's format: the HDR scene-colour format while HDR ordering is
+        // active (the MSAA attachment then resolves into the HDR transient), else the drawable format.
+        let forwardColorFormat: MTLPixelFormat? = hdrOrderingActive ? Self.hdrSceneColorFormat : nil
+
         // Realtime render scale (`rasterResolutionScale`): when `< 1`, the whole raster scene+post
         // pipeline (forward + transparent/refraction/OIT + SSR + volumetrics + post) renders at
         // `scale × native` into renderer-owned reduced targets, then a final upscale writes the
@@ -1787,7 +1880,11 @@ public final class MetalRenderer: @MainActor Renderer {
             && sceneColorActive
             && reducedResolutionCompositePass != nil
             && (scaledRenderWidth < drawableWidth || scaledRenderHeight < drawableHeight)
-        ) ? rasterTargets.scaledForwardTargets(width: scaledRenderWidth, height: scaledRenderHeight, sampleCount: useMSAA ? sampleCount : 1)
+        ) ? rasterTargets.scaledForwardTargets(
+                width: scaledRenderWidth,
+                height: scaledRenderHeight,
+                sampleCount: useMSAA ? sampleCount : 1,
+                colorFormat: forwardColorFormat)
           : nil
         let usesRasterRenderScale = scaledTargets != nil
         if !usesRasterRenderScale {
@@ -1843,7 +1940,8 @@ public final class MetalRenderer: @MainActor Renderer {
             guard let targets = rasterTargets.nativeForwardTargets(
                 width: drawableWidth,
                 height: drawableHeight,
-                sampleCount: useMSAA ? sampleCount : 1
+                sampleCount: useMSAA ? sampleCount : 1,
+                colorFormat: forwardColorFormat
             ) else {
                 frameStats.frameStatus = .skippedRendererNotReady
                 cmd.commit()
@@ -1964,27 +2062,9 @@ public final class MetalRenderer: @MainActor Renderer {
         let statsBox = MetalFrameStatsBox(frameStats)
 
         // MARK: TAA frame state
-        // Active when requested and the frame runs the HDR scene-color pipeline in the shaded
-        // view; the velocity + TAA resolve nodes are added by the graph assembly. Everything here
-        // is main-actor state, applied while no worker frame is in flight (the coalescing guard
-        // above), so the passes are never mutated mid-encode.
-        let taaActive = taaRequested
-            && sceneColorActive
-            && velocityPass.isReady
-            && temporalAAPass.isReady
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
-        // HDR ordering: while TAA is active the scene-color pipeline runs scene-referred HDR —
-        // the transient becomes `Self.hdrSceneColorFormat`, the forward/sky/particle writers defer
-        // exposure + tone mapping (frame-uniform flag), OIT composes into the HDR scene color
-        // before the resolve, TAA accumulates/clamps HDR, and the post composite tone-maps at the
-        // end. Requires the format-matched opaque pipeline variant; if that build fails
-        // (allocation), TAA still runs in the display-referred space for this frame.
-        var hdrOrderingActive = taaActive
-        var hdrForwardPipeline: MTLRenderPipelineState?
-        if hdrOrderingActive {
-            hdrForwardPipeline = forwardPass.formatMatchedOpaquePipeline(colorFormat: Self.hdrSceneColorFormat)
-            if hdrForwardPipeline == nil { hdrOrderingActive = false }
-        }
+        // `taaActive` / `hdrOrderingActive` / `hdrForwardPipeline` were decided at the top of the
+        // frame (the forward attachment allocation depends on the HDR colour format); the temporal
+        // bookkeeping below consumes them.
         // SSGI: requires the full TAA chain — the velocity depth/motion targets and
         // the HDR-resolved scene color are its inputs (see RendererScreenSpaceGISettings). An
         // SSGI-off (or MSAA) frame adds no passes and no bindings — byte-identical.
@@ -2120,6 +2200,7 @@ public final class MetalRenderer: @MainActor Renderer {
             temporalDitherFrame: temporalDitherFrame,
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
             hdrOrderingActive: hdrOrderingActive,
+            outputDithering: outputDithering,
             ssgiActive: ssgiActive
         )
         let graphBuilder = MetalFrameGraphBuilder(renderer: self, inputs: graphInputs)
@@ -3033,12 +3114,53 @@ public final class MetalRenderer: @MainActor Renderer {
             dynamicTextureScope = .isolated
         }
 
+        // HDR ordering on the offscreen still path (``RendererHDROrderingMode/always``): the
+        // supersampled content texture and the post-composite target become scene-referred
+        // `rgba16Float`, the forward writers defer exposure + tone mapping (as they do live), the post
+        // composite applies the view transform, and the supersample downsample performs the single
+        // 8-bit quantisation into the readback target. This is the path every app visual gate and photo
+        // export renders through, so it is where the double-quantisation banding actually shows.
+        //
+        // Requires post processing (without it there is no composite to apply the view transform, so
+        // the content texture would stay scene-referred all the way to readback), the shaded view, and
+        // the format-matched stock pipeline variants. Anything missing keeps the display-referred path
+        // byte-identical.
+        let stillContentFormat: MTLPixelFormat
+        let stillOpaquePipeline: MTLRenderPipelineState
+        let stillTransparentPipeline: MTLRenderPipelineState?
+        if hdrOrdering == .always,
+           options.includesPostProcessing,
+           debugViewMode == .shaded,
+           let hdrOpaque = forwardPass.formatMatchedOpaquePipeline(colorFormat: Self.hdrSceneColorFormat),
+           let hdrTransparent = forwardPass.reducedTargetTransparentPipeline(
+               colorFormat: Self.hdrSceneColorFormat) {
+            stillContentFormat = Self.hdrSceneColorFormat
+            stillOpaquePipeline = hdrOpaque
+            stillTransparentPipeline = hdrTransparent
+        } else {
+            stillContentFormat = colorFormat
+            stillOpaquePipeline = pipeline
+            stillTransparentPipeline = forwardPass.transparentPipelineForRenderPass(useMSAA: false)
+        }
+        let stillHDROrdering = stillContentFormat != colorFormat
+        // Which stage performs the last 8-bit quantisation — and therefore owns the output dither.
+        // HDR ordering: the composite writes float, so the downsample dithers. Classic: the composite
+        // already writes the 8-bit intermediate, so it dithers and the downsample must not (double
+        // dithering would just add noise). Amplitude 0 keeps both byte-identical when off.
+        let stillTargetDitherAmplitude = outputDithering
+            ? Self.outputDitherAmplitude(for: colorFormat)
+            : 0
+        let stillDownsampleDither = stillHDROrdering ? stillTargetDitherAmplitude : 0
+        let stillCompositeDither = stillHDROrdering ? 0 : stillTargetDitherAmplitude
+
         return offscreenImageRenderer.renderImage(
             size: size,
             options: options,
             colorPixelFormat: colorFormat,
             downsamplePipeline: downsamplePipeline,
-            renderViewSurface: renderViewSurface
+            renderViewSurface: renderViewSurface,
+            contentPixelFormat: stillHDROrdering ? stillContentFormat : nil,
+            downsampleDitherAmplitude: stillDownsampleDither
         ) { [self] commandBuffer, target in
             // Match the projection aspect to the output image, then restore so the
             // live viewport camera is unaffected.
@@ -3208,6 +3330,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions
             )
+            if stillHDROrdering {
+                // Same contract as the live builder's shadows node: every world-content writer sharing
+                // these frame uniforms emits scene-referred linear HDR, and the post composite applies
+                // exposure + tone mapping once at the end.
+                frameU.viewTransformOptions = SIMD4<Float>(1, 0, 0, 0)
+            }
             if rtShadowPlan.isActive, let rtResult = encodeRayTracedShadowMask(
                 plan: rtShadowPlan,
                 snapshot: rasterFrameSnapshot,
@@ -3248,13 +3376,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 lights: rasterFrameSnapshot.lights,
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
-                encoder: forwardEncoder
+                encoder: forwardEncoder,
+                targetColorFormat: stillHDROrdering ? stillContentFormat : nil
             )
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: &frameU,
-                pipeline: pipeline,
-                transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+                pipeline: stillOpaquePipeline,
+                transparentPipeline: stillTransparentPipeline,
                 viewportSize: CGSize(width: target.renderWidth, height: target.renderHeight),
                 drawsViewportGrid: false,
                 separateReducedResolution: usesReducedResolution,
@@ -3264,7 +3393,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: forwardEncoder,
                 stats: &stats,
                 frameSlot: Self.offscreenFrameSlot,
-                sampleCount: 1
+                sampleCount: 1,
+                targetColorFormat: stillHDROrdering ? stillContentFormat : nil
             )
             // Light-source visual (offscreen path): same insertion point as the live path so
             // acceptance is testable offscreen. The still target is always single-sample and may use a
@@ -3276,7 +3406,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix,
                 cameraForward: rasterFrameSnapshot.camera.forward,
                 encoder: forwardEncoder,
-                targetColorFormat: colorFormat,
+                targetColorFormat: stillContentFormat,
                 sampleCount: 1
             )
             particlePass.encode(
@@ -3284,7 +3414,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: frameU,
                 cameraRight: cameraNode.right,
                 cameraUp: cameraNode.up,
-                colorFormat: colorFormat,
+                colorFormat: stillContentFormat,
                 depthFormat: .depth32Float,
                 sampleCount: 1,
                 resourceCache: resourceCache,
@@ -3397,22 +3527,28 @@ public final class MetalRenderer: @MainActor Renderer {
                 drawableSize: foregroundDrawableSize,
                 depthTexture: foregroundDepthTexture,
                 forwardPass: forwardPass,
-                pipeline: forwardPass.singleSamplePipeline,
-                transparentPipeline: forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+                pipeline: stillOpaquePipeline,
+                transparentPipeline: stillTransparentPipeline,
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
                 options: forwardOptions,
                 precomputedTileBindings: nil,
                 frameSlot: Self.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
-                stats: &stats
+                stats: &stats,
+                targetColorFormat: stillHDROrdering ? stillContentFormat : nil
             ) else {
                 return false
             }
             lastOffscreenRasterStats = stats
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
-            let postSettings = forwardRenderSettingsSnapshot()
+            var postSettings = forwardRenderSettingsSnapshot()
+            // The still's tone-map override must reach the composite too: with HDR ordering the view
+            // transform runs *here*, so reading the renderer-wide mode would silently ignore it.
+            if let toneMappingMode = options.toneMappingMode {
+                postSettings.toneMappingMode = toneMappingMode
+            }
             // The still's aspect override has been restored by the scene-encode closure by now, but
             // the world-radius AO terms only read aspect-independent projection entries (P11 and
             // the depth column), so the live-aspect projection matrix is safe here.
@@ -3428,6 +3564,16 @@ public final class MetalRenderer: @MainActor Renderer {
                 aoDepthParams: postSettings.ambientOcclusion.gpuDepthParams(
                     projectionMatrix: postProjectionMatrix),
                 aoTechniqueParams: postSettings.ambientOcclusion.gpuTechniqueParams,
+                // HDR ordering (offscreen still): the content texture is scene-referred HDR, so the
+                // composite applies exposure + tone mapping at the end — exactly as the live builder
+                // does. `w` carries the output-dither amplitude, which is non-zero only on the classic
+                // path where *this* store is the 8-bit one. `.zero` = the historical composite.
+                viewTransformParams: stillHDROrdering
+                    ? SIMD4<Float>(1,
+                                   postSettings.exposure,
+                                   Float(postSettings.toneMappingMode.rawValue),
+                                   stillCompositeDither)
+                    : SIMD4<Float>(0, 0, 0, stillCompositeDither),
                 // Vignette: neutral (intensity 0) by default → byte-identical.
                 vignette: postSettings.colorGrading.gpuVignette
             )
@@ -3670,7 +3816,8 @@ public final class MetalRenderer: @MainActor Renderer {
         precomputedTileBindings: MetalForwardRenderPass.ForwardLightTileBindings?,
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        targetColorFormat: MTLPixelFormat? = nil
     ) -> Bool {
         guard hasForegroundLayerItems(in: snapshot),
               let pipeline,
@@ -3702,7 +3849,12 @@ public final class MetalRenderer: @MainActor Renderer {
             frameSlot: frameSlot,
             layerMode: .foregroundOnly,
             precomputedTileBindings: precomputedTileBindings,
-            sampleCount: 1
+            sampleCount: 1,
+            // HDR ordering on the offscreen still path: the foreground layer draws into the
+            // scene-referred `rgba16Float` content texture (before post), so its registered-material
+            // pipelines need that format. `nil` — the live path, where the foreground draws into the
+            // display-referred drawable after post — keeps the configured format.
+            targetColorFormat: targetColorFormat
         )
         encoder.endEncoding()
         return true

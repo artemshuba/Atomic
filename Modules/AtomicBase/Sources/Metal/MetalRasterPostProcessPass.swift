@@ -23,6 +23,15 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     /// first HDR frame, cached per target format; the display-referred path never builds it.
     private var oitComposePipeline: MTLRenderPipelineState?
     private var oitComposePipelineColorFormat: MTLPixelFormat = .invalid
+    /// Composite pipeline matched to a target format other than the configured one. The HDR offscreen
+    /// still path (``RendererHDROrderingMode/always``) composites into an `rgba16Float` intermediate
+    /// that the supersample downsample then quantises, so the configured drawable-format pipeline would
+    /// fail Metal's framebuffer-format validation there. Lazily built and cached; the configured format
+    /// keeps using `bloomCompositePipeline` unchanged.
+    private var formatMatchedCompositePipeline: MTLRenderPipelineState?
+    private var formatMatchedCompositePipelineColorFormat: MTLPixelFormat = .invalid
+    /// The format the configured `bloomCompositePipeline` was built for.
+    private var configuredColorPixelFormat: MTLPixelFormat = .invalid
     private var library: MTLLibrary?
     private var sceneColorTexture: MTLTexture?
     private var refractionSourceTexture: MTLTexture?
@@ -41,9 +50,33 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
 
     var isReady: Bool { bloomCompositePipeline != nil }
 
+    /// The final-composite pipeline for a target of `colorFormat`: the configured one when the format
+    /// matches (the historical path), otherwise a lazily built, cached variant.
+    private func compositePipeline(for colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        if colorFormat == configuredColorPixelFormat { return bloomCompositePipeline }
+        if let formatMatchedCompositePipeline,
+           formatMatchedCompositePipelineColorFormat == colorFormat {
+            return formatMatchedCompositePipeline
+        }
+        guard let library,
+              let variant = try? MetalPipelineFactory.makeRasterBloomCompositePipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat
+              ) else {
+            // No variant: fail the encode rather than binding the configured pipeline into a
+            // differently-formatted framebuffer, which Metal rejects outright.
+            return nil
+        }
+        formatMatchedCompositePipeline = variant
+        formatMatchedCompositePipelineColorFormat = colorFormat
+        return variant
+    }
+
     @MainActor
     func configure(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         self.library = library
+        configuredColorPixelFormat = colorPixelFormat
         bloomCompositePipeline = try MetalPipelineFactory.makeRasterBloomCompositePipelineState(
             device: device,
             library: library,
@@ -374,7 +407,9 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
-        guard let bloomCompositePipeline else { return false }
+        guard let compositePipeline = compositePipeline(for: drawableTexture.pixelFormat) else {
+            return false
+        }
 
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = drawableTexture
@@ -391,7 +426,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
             return false
         }
 
-        encoder.setRenderPipelineState(bloomCompositePipeline)
+        encoder.setRenderPipelineState(compositePipeline)
         encoder.setFragmentTexture(sceneColorTexture, index: 0)
         encoder.setFragmentTexture(accumulationTexture, index: 1)
         encoder.setFragmentTexture(revealageTexture, index: 2)

@@ -345,10 +345,18 @@ struct GPUSkyUniforms {
     var atmosphereOzone: SIMD4<Float>
 }
 
+/// Mirrors `DownsampleUniforms` in `EditorOverlays.metal`.
 struct GPUDownsampleUniforms {
     var sourceTexelSize: SIMD2<Float>
     var factor: UInt32
     var pad: UInt32 = 0
+    /// Output-dither amplitude in sRGB-encoded units (one 8-bit step = `1/255`); `0` disables the
+    /// dither. Set only when this pass performs the still path's *last* quantisation — the HDR
+    /// offscreen path, whose post composite writes a float intermediate. Appended slot — never
+    /// reorder (shared GPU-layout rule); the `0` default keeps every pre-existing caller
+    /// byte-identical.
+    var ditherAmplitude: Float = 0
+    var pad2: UInt32 = 0
 }
 
 /// One camera-facing particle billboard instance uploaded to `v_particle`.

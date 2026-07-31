@@ -17,7 +17,7 @@ struct RasterPostUniforms {
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
-    float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES), w = reserved (HDR ordering)
+    float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES / 3 ACES normalized-white), w = output dither amplitude in sRGB-encoded units (0 = off)
     float4 vignette;          // x = intensity (0 = off), y = radius (corner-normalized), z = softness, w = reserved
 };
 
@@ -43,7 +43,73 @@ static float3 raster_post_apply_view_transform(float3 linearColor, constant Rast
         const float e = 0.14;
         return saturate((exposedColor * (a * exposedColor + b)) / (exposedColor * (c * exposedColor + d) + e));
     }
+    if (toneMappingMode == 3) { // ACES approximation, normalized to white at the ACES white point
+        // Same rational as mode 2, divided by its own value at 11.2 so display white is reached there
+        // instead of at ≈7.2. Mode 2's plateau starts inside the useful highlight range, which puts a
+        // hard edge across smooth speculars/bloom cores; at 11.2 the curve is nearly flat, so the
+        // approach to white is gradual. Mirrors `aces_fitted_approximation_normalized` in
+        // Shaders.metal / AtomicSurfaceShader.h — keep the three in sync.
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        const float whitePoint = 11.2;
+        const float whiteScale = (whitePoint * (a * whitePoint + b))
+                               / (whitePoint * (c * whitePoint + d) + e);
+        float3 mapped = (exposedColor * (a * exposedColor + b))
+                      / (exposedColor * (c * exposedColor + d) + e);
+        return saturate(mapped / whiteScale);
+    }
     return min(exposedColor, float3(1.0));
+}
+
+// --- Output dithering at the final 8-bit quantisation ---
+//
+// sRGB transfer pair (IEC 61966-2-1), used only by the output dither below so it can work in the same
+// space the hardware quantises in. Local copies: this translation unit is standalone (no ShaderCommon).
+static float3 linear_to_srgb_encoded(float3 linearColor) {
+    float3 low = linearColor * 12.92;
+    float3 high = 1.055 * pow(max(linearColor, float3(1e-8)), float3(1.0 / 2.4)) - 0.055;
+    return select(high, low, linearColor <= float3(0.0031308));
+}
+
+static float3 srgb_encoded_to_linear(float3 encoded) {
+    float3 low = encoded / 12.92;
+    float3 high = pow((encoded + 0.055) / 1.055, float3(2.4));
+    return select(high, low, encoded <= float3(0.04045));
+}
+
+// Interleaved gradient noise (Jorge Jimenez, "Next Generation Post Processing in Call of Duty:
+// Advanced Warfare"): a cheap, well-distributed, *static* screen-space pattern. Static is the point —
+// stills and no-TAA frames must be deterministic (a frame rendered twice has to be bit-identical), so
+// no frame index is folded in here, unlike the GTAO dither above.
+static float raster_post_ign(float2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// Applies a ±½-step ordered offset before the store, so an 8-bit quantised gradient breaks into a fine
+// interleaved pattern instead of flat plateaus separated by hard 1-LSB edges (the concentric rings in
+// a sun glint, the bands across a sky ramp).
+//
+// IMPORTANT — the offset is applied in **sRGB-encoded space**, not in the linear value this shader
+// returns. The render target is `bgra8Unorm_srgb`: the hardware encodes linear → sRGB *after* this
+// function and quantises the encoded result, so the quantisation grid is uniform in encoded space and
+// wildly non-uniform in linear space (the sRGB slope is 12.92 near black and ~0.08 near white). A
+// linear-space offset of one 8-bit step would therefore over-dither shadows by ~12x and under-dither
+// highlights — visible noise in the dark, no effect where the banding actually is. So: encode, offset
+// by the amplitude the renderer passed (already in encoded units), decode back.
+//
+// `amplitude <= 0` returns the input untouched — the default, byte-identical path.
+static float3 raster_post_apply_output_dither(float3 color, float2 fragCoord,
+                                              constant RasterPostUniforms& post) {
+    float amplitude = post.viewTransformParams.w;
+    if (amplitude <= 0.0) {
+        return color;
+    }
+    float offset = (raster_post_ign(floor(fragCoord)) - 0.5) * amplitude;
+    float3 encoded = linear_to_srgb_encoded(saturate(color)) + float3(offset);
+    return srgb_encoded_to_linear(saturate(encoded));
 }
 
 vertex RasterPostOut v_raster_post_fullscreen(uint vertexID [[vertex_id]]) {
@@ -633,6 +699,10 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     // Vignette runs last, after grade, so it darkens the final edges independently of
     // whether grading is enabled. Neutral (intensity 0) is a hard no-op — byte-identical to today.
     composited = raster_apply_vignette(composited, in.uv, post);
+    // Output dither is the very last operation: it must sit immediately before the store, because it
+    // is calibrated against *that* store's quantisation step and any later operation (grade, vignette)
+    // would rescale the offset away from half a step. Amplitude 0 (the default) is a hard no-op.
+    composited = raster_post_apply_output_dither(composited, in.position.xy, post);
     return float4(composited, 1.0);
 }
 

@@ -38,12 +38,53 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable, Ren
     case reinhard = 1
     /// Approximate ACES filmic curve.
     case acesApproximation = 2
+    /// The same Narkowicz ACES rational, renormalized so the curve reaches display white at the ACES
+    /// white point (scene luminance 11.2) instead of clipping at ≈7.2.
+    ///
+    /// ``acesApproximation`` clamps its rational to `[0, 1]`, and the unnormalized curve already
+    /// crosses 1 around input 7.2 — every brighter pixel collapses onto one flat plateau, so a smooth
+    /// highlight gradient (a specular lobe, a bloom core) grows a hard edge where the plateau starts.
+    /// Dividing by the curve's value at 11.2 (≈1.0116) moves that crossing out to 11.2, where the
+    /// curve is nearly flat, so the transition into white is gradual and the ring disappears. Below
+    /// the knee the two modes differ by ≈1.2% — a slightly brighter, otherwise identical filmic look.
+    case acesApproximationNormalized = 3
 
     public var renderSettingTitle: String {
         switch self {
         case .none: "None"
         case .reinhard: "Reinhard"
         case .acesApproximation: "ACES Approximation"
+        case .acesApproximationNormalized: "ACES (Normalized White)"
+        }
+    }
+}
+
+/// When the realtime raster path runs its scene-colour pipeline in scene-referred HDR (linear
+/// `rgba16Float` scene colour, exposure + tone mapping deferred to the post composite) instead of
+/// writing display-referred colour from every forward shader.
+///
+/// Deferring the view transform is strictly higher quality: the forward pass, transparents, SSR, the
+/// bloom mip chain and the reduced-resolution composites then all work on scene-referred radiance, so
+/// there is exactly one quantisation — the final 8-bit write — instead of one before post and one
+/// after, and a scene-referred bloom threshold above 1.0 becomes meaningful (on the display-referred
+/// path the composite reads colour already clamped to `1.0`, so any threshold ≥ 1 extracts nothing).
+///
+/// - Note: This is a *cost* trade: an `rgba16Float` scene colour (and, under MSAA, an `rgba16Float`
+///   multisampled colour attachment) doubles that attachment's bandwidth versus an 8-bit target.
+public enum RendererHDROrderingMode: Int, CaseIterable, Sendable, Equatable, RenderSettingChoice {
+    /// HDR ordering only where the temporal pipeline requires it — temporal AA (and screen-space GI,
+    /// which builds on it). The default, and the historical behaviour: MSAA and single-sample frames
+    /// without TAA keep the display-referred pipeline byte-identical.
+    case temporalOnly = 0
+    /// HDR ordering whenever the scene-colour/post pipeline is active in the shaded view, including
+    /// under MSAA and on the offscreen still path. Falls back to the display-referred pipeline for
+    /// any frame whose required format-matched pipeline variants cannot be built.
+    case always = 1
+
+    public var renderSettingTitle: String {
+        switch self {
+        case .temporalOnly: "Temporal Only"
+        case .always: "Always"
         }
     }
 }
@@ -2905,6 +2946,23 @@ public protocol Renderer: AnyObject {
     var exposure: Float { get set }
     /// Tone-mapping operator.
     var toneMappingMode: RendererToneMappingMode { get set }
+    /// When the realtime raster path defers exposure + tone mapping to the post composite and runs the
+    /// scene-colour pipeline in scene-referred HDR (see ``RendererHDROrderingMode``). Default
+    /// ``RendererHDROrderingMode/temporalOnly`` keeps the historical display-referred pipeline for
+    /// every non-TAA frame. A default (fixed `.temporalOnly`, no-op) is provided, so only backends
+    /// with an HDR scene-colour path need to override.
+    var hdrOrdering: RendererHDROrderingMode { get set }
+    /// Dither the final write into an 8-bit render target with a static (non-temporal) ordered noise
+    /// pattern of ±half a quantisation step.
+    ///
+    /// A smooth gradient (a specular lobe, a bloom halo, a sky ramp) quantised straight to 8 bit turns
+    /// into visible flat plateaus separated by hard 1-LSB edges — concentric rings around a highlight,
+    /// horizontal bands across a sky. Offsetting each pixel by a sub-step amount before the store
+    /// breaks the plateaus into a fine interleaved pattern that reads as the underlying gradient.
+    /// The pattern is deterministic (no frame index), so stills and repeated renders of the same frame
+    /// are bit-identical. Default `false` is byte-identical to the undithered store. A default (fixed
+    /// `false`, no-op) is provided, so only backends with a post/downsample stage need to override.
+    var outputDithering: Bool { get set }
     /// Shadow-map settings.
     var shadowSettings: RendererShadowSettings { get set }
     /// Realtime raster specular anti-aliasing. Backends that do not shade raster specular can ignore it.
@@ -3337,6 +3395,20 @@ public extension Renderer {
     /// Default tone mapper for simple/stub renderers.
     var toneMappingMode: RendererToneMappingMode {
         get { .none }
+        set {}
+    }
+
+    /// Default: HDR ordering only where the temporal pipeline requires it (the historical gate).
+    /// Backends with an HDR scene-colour path override this with a stored property.
+    var hdrOrdering: RendererHDROrderingMode {
+        get { .temporalOnly }
+        set {}
+    }
+
+    /// Default: no output dithering. Backends with a post/downsample stage override this with a
+    /// stored property.
+    var outputDithering: Bool {
+        get { false }
         set {}
     }
 

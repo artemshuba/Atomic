@@ -27,6 +27,7 @@ constant uint debugViewSpecular = 8;
 constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
+constant uint toneMappingACESApproximationNormalized = 3;
 constant uint maxForwardLights = 64;
 constant uint maxForwardLightsPerTile = 64;
 
@@ -66,6 +67,24 @@ static float3 aces_fitted_approximation(float3 color) {
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
+// White-normalized variant of the same Narkowicz rational: divided by its own value at the ACES white
+// point (11.2) so the curve reaches display white there instead of crossing 1.0 near input 7.2, where
+// the plateau would put a hard visible edge across a smooth highlight ramp. Mirrored verbatim in
+// Shaders.metal and PostProcess.metal; keep the three in sync.
+static float3 aces_fitted_approximation_normalized(float3 color) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    const float whitePoint = 11.2;
+    // Compile-time constant: curve(11.2) ≈ 1.011630.
+    const float whiteScale = (whitePoint * (a * whitePoint + b))
+                           / (whitePoint * (c * whitePoint + d) + e);
+    float3 mapped = (color * (a * color + b)) / (color * (c * color + d) + e);
+    return saturate(mapped / whiteScale);
+}
+
 static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     // HDR render-space ordering: when the view transform is deferred to the post
     // composite, world-content writers emit scene-referred linear HDR unchanged (exposure + tone
@@ -83,6 +102,10 @@ static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& f
 
     if (toneMappingMode == toneMappingACESApproximation) {
         return aces_fitted_approximation(exposedColor);
+    }
+
+    if (toneMappingMode == toneMappingACESApproximationNormalized) {
+        return aces_fitted_approximation_normalized(exposedColor);
     }
 
     return exposedColor;

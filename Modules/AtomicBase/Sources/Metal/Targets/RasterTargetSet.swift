@@ -136,17 +136,30 @@ final class RasterTargetSet {
 
     /// Allocates (and caches) the reduced-size forward-pass attachments for the render-scale path at the
     /// given `width`/`height` and `sampleCount`, matching the drawable colour format. Reuses the cached
-    /// textures when the size/sample count is unchanged; returns `nil` if allocation fails.
-    func scaledForwardTargets(width: Int, height: Int, sampleCount: Int) -> ScaledForwardTargets? {
+    /// textures when the size/sample count/colour format is unchanged; returns `nil` if allocation fails.
+    ///
+    /// `colorFormat` overrides the drawable format for the HDR-ordering path
+    /// (``RendererHDROrderingMode/always``), where the forward colour attachment is a multisampled
+    /// `rgba16Float` that resolves into the HDR scene-colour transient. `nil` (every pre-existing
+    /// caller) keeps the configured drawable format. The format is part of the reuse check, so toggling
+    /// HDR ordering reallocates instead of handing back a mismatched attachment.
+    func scaledForwardTargets(
+        width: Int,
+        height: Int,
+        sampleCount: Int,
+        colorFormat: MTLPixelFormat? = nil
+    ) -> ScaledForwardTargets? {
         guard width > 0, height > 0 else { return nil }
         let isMSAA = sampleCount > 1
         let textureType: MTLTextureType = isMSAA ? .type2DMultisample : .type2D
+        let resolvedColorFormat = colorFormat ?? colorPixelFormat
 
         if scaledForwardColorTexture?.width != width
             || scaledForwardColorTexture?.height != height
-            || scaledForwardColorTexture?.sampleCount != sampleCount {
+            || scaledForwardColorTexture?.sampleCount != sampleCount
+            || scaledForwardColorTexture?.pixelFormat != resolvedColorFormat {
             let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: colorPixelFormat, width: width, height: height, mipmapped: false)
+                pixelFormat: resolvedColorFormat, width: width, height: height, mipmapped: false)
             colorDescriptor.textureType = textureType
             colorDescriptor.sampleCount = sampleCount
             colorDescriptor.storageMode = .private
@@ -187,18 +200,32 @@ final class RasterTargetSet {
     /// (full-scale) live raster path at the given full-drawable `width`/`height` and `sampleCount`. The
     /// colour attachment is allocated only under MSAA (its resolve target is the drawable, bound late); at
     /// single-sample the drawable is the colour attachment directly, so `color` is `nil`. Depth is always
-    /// renderer-owned. Reuses the cached textures when size/sample count are unchanged; `nil` on failure.
-    func nativeForwardTargets(width: Int, height: Int, sampleCount forwardSampleCount: Int) -> NativeForwardTargets? {
+    /// renderer-owned. Reuses the cached textures when size/sample count/colour format are unchanged;
+    /// `nil` on failure.
+    ///
+    /// `colorFormat` overrides the drawable format for the HDR-ordering path
+    /// (``RendererHDROrderingMode/always``): the multisampled colour attachment then carries
+    /// scene-referred `rgba16Float` and resolves into the HDR scene-colour transient rather than into
+    /// the drawable. `nil` (every pre-existing caller) keeps the configured drawable format, whose
+    /// resolve target is the drawable itself.
+    func nativeForwardTargets(
+        width: Int,
+        height: Int,
+        sampleCount forwardSampleCount: Int,
+        colorFormat: MTLPixelFormat? = nil
+    ) -> NativeForwardTargets? {
         guard width > 0, height > 0 else { return nil }
         let isMSAA = forwardSampleCount > 1
+        let resolvedColorFormat = colorFormat ?? colorPixelFormat
 
         // MSAA colour attachment (nil at single-sample: the drawable is the attachment directly).
         if isMSAA {
             if forwardColorTexture?.width != width
                 || forwardColorTexture?.height != height
-                || forwardColorTexture?.sampleCount != forwardSampleCount {
+                || forwardColorTexture?.sampleCount != forwardSampleCount
+                || forwardColorTexture?.pixelFormat != resolvedColorFormat {
                 let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: colorPixelFormat, width: width, height: height, mipmapped: false)
+                    pixelFormat: resolvedColorFormat, width: width, height: height, mipmapped: false)
                 colorDescriptor.textureType = .type2DMultisample
                 colorDescriptor.sampleCount = forwardSampleCount
                 colorDescriptor.storageMode = .private

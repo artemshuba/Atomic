@@ -20,12 +20,28 @@ final class MetalOffscreenImageRenderer {
         self.queue = queue
     }
 
+    /// Renders a still: content pass into a supersampled colour texture, optional raster post into a
+    /// second texture of the same size, then a box downsample into the readback target.
+    ///
+    /// - Parameters:
+    ///   - colorPixelFormat: the **readback target's** format. Also the intermediates' format unless
+    ///     `contentPixelFormat` overrides it. Readback assumes 4 bytes/pixel here.
+    ///   - contentPixelFormat: overrides the format of the two supersampled intermediates (content +
+    ///     post-processed). The HDR offscreen path (``RendererHDROrderingMode/always``) passes
+    ///     `rgba16Float` so the whole chain up to the downsample stays scene-referred/high-precision
+    ///     and the 8-bit readback target is quantised exactly once. `nil` (every pre-existing caller)
+    ///     keeps `colorPixelFormat` throughout — byte-identical.
+    ///   - downsampleDitherAmplitude: forwarded to the downsample pass as
+    ///     `GPUDownsampleUniforms.ditherAmplitude`. Non-zero only when the downsample performs the
+    ///     path's last quantisation (i.e. with an HDR `contentPixelFormat`); `0` is byte-identical.
     func renderImage(
         size: CGSize,
         options: RenderImageOptions,
         colorPixelFormat: MTLPixelFormat,
         downsamplePipeline: MTLRenderPipelineState,
         renderViewSurface: RenderViewSurface? = nil,
+        contentPixelFormat: MTLPixelFormat? = nil,
+        downsampleDitherAmplitude: Float = 0,
         encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
         encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
     ) -> RenderedImage? {
@@ -65,10 +81,13 @@ final class MetalOffscreenImageRenderer {
             return nil
         }
 
+        // The intermediates may run at a higher-precision format than the readback target (HDR
+        // ordering); the target itself always stays `colorPixelFormat` (4 bytes/pixel readback).
+        let intermediateFormat = contentPixelFormat ?? colorPixelFormat
         guard let supersampledColor = makeColorTexture(
             width: renderWidth,
             height: renderHeight,
-            format: colorPixelFormat,
+            format: intermediateFormat,
             storageMode: .private
         ),
               let depthTexture = makeDepthTexture(width: renderWidth, height: renderHeight),
@@ -76,7 +95,7 @@ final class MetalOffscreenImageRenderer {
                 ? makeColorTexture(
                     width: renderWidth,
                     height: renderHeight,
-                    format: colorPixelFormat,
+                    format: intermediateFormat,
                     storageMode: .private
                 )
                 : supersampledColor,
@@ -121,6 +140,7 @@ final class MetalOffscreenImageRenderer {
                 renderWidth: renderWidth,
                 renderHeight: renderHeight,
                 supersampleFactor: factor,
+                ditherAmplitude: downsampleDitherAmplitude,
                 pipeline: downsamplePipeline,
                 commandBuffer: commandBuffer
               ) else {
@@ -210,6 +230,7 @@ final class MetalOffscreenImageRenderer {
         renderWidth: Int,
         renderHeight: Int,
         supersampleFactor: Int,
+        ditherAmplitude: Float = 0,
         pipeline: MTLRenderPipelineState,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
@@ -226,7 +247,8 @@ final class MetalOffscreenImageRenderer {
         encoder.setFragmentTexture(sourceTexture, index: 0)
         var uniforms = GPUDownsampleUniforms(
             sourceTexelSize: SIMD2<Float>(1 / Float(renderWidth), 1 / Float(renderHeight)),
-            factor: UInt32(supersampleFactor)
+            factor: UInt32(supersampleFactor),
+            ditherAmplitude: ditherAmplitude
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

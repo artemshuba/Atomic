@@ -90,6 +90,12 @@ struct MetalFrameGraphBuilder {
         /// format-matched HDR variant. Implies `taaActive` today (SSGI joins later); `false` keeps
         /// the display-referred pipeline byte-identical.
         let hdrOrderingActive: Bool
+        /// Whether the post composite dithers its final store by ±half a quantisation step
+        /// (``MetalRenderer/outputDithering``). Only meaningful when the composite's target is an
+        /// sRGB 8-bit texture — the node resolves the amplitude from the actual target format, so a
+        /// float target (the HDR offscreen path) stays undithered even with this set. `false` (the
+        /// default) is byte-identical.
+        let outputDithering: Bool
         /// Whether this frame runs the screen-space GI chain: the `ssgi` graph node
         /// gathers from the TAA-resolved HDR scene color after the `taa` node, and the forward
         /// pass injects *last* frame's accumulated output (texture 24 + `ssgiOptions`). Implies
@@ -206,6 +212,10 @@ struct MetalFrameGraphBuilder {
         // the drawable format byte-identical.
         let hdrOrderingActive = inputs.hdrOrderingActive
         let sceneColorFormat = hdrOrderingActive ? MetalRenderer.hdrSceneColorFormat : configuration.metalColorPixelFormat
+        /// The forward encoder's raster sample count — the one every pipeline bound into the forward
+        /// pass must match. `> 1` only under MSAA; with ``RendererHDROrderingMode/always`` that is now
+        /// combinable with HDR ordering, so the format-matched variants are keyed on it too.
+        let forwardSampleCount = useMSAA ? sampleCount : 1
         let sceneColorResource: RenderGraph.ResourceHandle? = sceneColorActive
             ? graph.declareTransient("sceneColor", descriptor: transientDescriptor(sceneColorFormat, [.renderTarget, .shaderRead]))
             : nil
@@ -469,7 +479,8 @@ struct MetalFrameGraphBuilder {
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: enc,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
+                sampleCount: forwardSampleCount
             )
             // context.frameUniforms is an IUO assigned by the shadows node; take a local for the
             // inout call, then write it back so the transparent node sees this pass's mutations.
@@ -480,10 +491,12 @@ struct MetalFrameGraphBuilder {
             if usesDeferredVolumetrics {
                 forwardFrameU.volumetricParams.x = 0
             }
-            // HDR ordering: every pipeline binding into the HDR scene color needs the
-            // format-matched variant (the passed-in `forwardPipeline` already is one).
+            // HDR ordering: every pipeline binding into the HDR scene color needs a variant matched
+            // to both its format and this pass's sample count (the passed-in `forwardPipeline` already
+            // is one). Under MSAA the HDR attachment is multisampled, so `forwardSampleCount > 1`.
             let inlineTransparentPipeline = hdrOrderingActive
-                ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
+                ? forwardPass.reducedTargetTransparentPipeline(
+                    colorFormat: sceneColorFormat, sampleCount: forwardSampleCount)
                 : forwardPass.transparentPipelineForRenderPass(useMSAA: useMSAA)
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,
@@ -501,7 +514,7 @@ struct MetalFrameGraphBuilder {
                 layerMode: usesRefractionSplit ? .opaqueOnly : .all,
                 precomputedTileBindings: context.lightTiles,
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
-                sampleCount: useMSAA ? sampleCount : 1,
+                sampleCount: forwardSampleCount,
                 targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
             )
             forwardFrameU.volumetricParams = context.frameUniforms.volumetricParams
@@ -515,7 +528,7 @@ struct MetalFrameGraphBuilder {
                 cameraForward: rasterFrameSnapshot.camera.forward,
                 encoder: enc,
                 targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
-                sampleCount: useMSAA ? sampleCount : 1
+                sampleCount: forwardSampleCount
             )
             particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
@@ -524,7 +537,7 @@ struct MetalFrameGraphBuilder {
                 cameraUp: rasterFrameSnapshot.camera.up,
                 colorFormat: sceneColorFormat,
                 depthFormat: .depth32Float,
-                sampleCount: useMSAA ? sampleCount : 1,
+                sampleCount: forwardSampleCount,
                 resourceCache: resourceCache,
                 stats: &statsBox.stats,
                 encoder: enc
@@ -1129,6 +1142,13 @@ struct MetalFrameGraphBuilder {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
+                // Output dithering: the composite's store into `postTarget` is this path's last
+                // quantisation, so it is where the ±½-LSB offset belongs. The amplitude comes from the
+                // *actual* target format, which returns 0 for anything but an sRGB 8-bit texture — so
+                // an `.extendedLinear` float drawable stays undithered even with the setting on.
+                let outputDitherAmplitude = inputs.outputDithering
+                    ? MetalRenderer.outputDitherAmplitude(for: postTarget.pixelFormat)
+                    : 0
                 let postUniforms = GPURasterPostUniforms(
                     tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
@@ -1147,14 +1167,15 @@ struct MetalFrameGraphBuilder {
                     aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
                         temporalFrame: temporalDitherFrame),
                     // HDR ordering: the scene color is scene-referred HDR — the composite applies
-                    // exposure + tone mapping at the end (after AO/bloom, before grade). `.zero`
-                    // keeps the classic display-referred composite byte-identical.
+                    // exposure + tone mapping at the end (after AO/bloom, before grade). `w` carries
+                    // the output-dither amplitude, which is independent of the deferral: `.zero`
+                    // (no deferral, no dither) keeps the classic composite byte-identical.
                     viewTransformParams: hdrOrderingActive
                         ? SIMD4<Float>(1,
                                        rasterFrameSnapshot.settings.exposure,
                                        Float(rasterFrameSnapshot.settings.toneMappingMode.rawValue),
-                                       0)
-                        : .zero,
+                                       outputDitherAmplitude)
+                        : SIMD4<Float>(0, 0, 0, outputDitherAmplitude),
                     // Vignette: neutral (intensity 0) by default → byte-identical.
                     vignette: rasterFrameSnapshot.settings.colorGrading.gpuVignette
                 )

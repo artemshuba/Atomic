@@ -670,7 +670,88 @@ static float3 additive_light_overlay(float3 albedo,
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
         bool isPoint = lightType < 0.5;
         bool isSpot = lightType > 1.5 && lightType < 2.5;
-        if (!isPoint && !isSpot) {
+        bool isArea = lightType > 2.5;
+        // Directional stays excluded by design: an infinite source reads as part of the static (baked)
+        // scene. Local rect area lights DO participate — a host recovering fixtures from
+        // emissive surfaces represents them as rects, and an unlit-base surface has no other path for
+        // them to light the world.
+        if (!isPoint && !isSpot && !isArea) {
+            continue;
+        }
+
+        if (isArea) {
+            // Diffuse-only LTC rect evaluation. The identity-Minv integral samples no fit LUT, so the
+            // overlay needs no bindings beyond what it already has (the lit path's LUT gate applies to
+            // its specular term only). Geometry/radiance/shadow setup mirrors the lit path's area block
+            // — keep the two in sync.
+            float3 rectCenter = light.positionAndType.xyz;
+            float3 rectNormal = normalize(light.directionAndRange.xyz);
+            float3 rectTangent = light.areaTangentAndHalfWidth.xyz;
+            float halfWidth = max(light.areaTangentAndHalfWidth.w, 1e-4);
+            float halfHeight = max(light.areaData.x, 1e-4);
+            bool rectTwoSided = light.areaData.y > 0.5;
+
+            // Same finite-range window as the lit path (the LTC integral carries the physical
+            // falloff; the window only enforces the tile-culling range contract).
+            float range = max(light.directionAndRange.w, 0.0001);
+            float rectDistance = length(rectCenter - worldPos);
+            float normalizedDistance = saturate(rectDistance / range);
+            float distanceWindow = 1.0 - normalizedDistance * normalizedDistance;
+            distanceWindow *= distanceWindow;
+
+            float3 rectRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * distanceWindow;
+            if (max(rectRadiance.r, max(rectRadiance.g, rectRadiance.b)) <= 0.0) {
+                continue;
+            }
+
+            float rectShadowVisibility = 1.0;
+            int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+            float3 toRectCenter = normalize(rectCenter - worldPos);
+            if (rectRTLayer >= 0) {
+                rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
+            } else if (light.shadowData.y >= 0.0) {
+                uint spotSlice = uint(light.shadowData.y);
+                rectShadowVisibility = sample_spot_shadow_pcss(
+                    worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
+                    frame.spotShadowAreaRadii[spotSlice]);
+            }
+            if (rectShadowVisibility <= 0.0) {
+                continue;
+            }
+            rectRadiance *= rectShadowVisibility;
+
+            float3 du = rectTangent * halfWidth;
+            float3 dv = cross(rectTangent, rectNormal) * halfHeight;
+            float3 rectCorners[4];
+            rectCorners[0] = rectCenter - du - dv;
+            rectCorners[1] = rectCenter + du - dv;
+            rectCorners[2] = rectCenter + du + dv;
+            rectCorners[3] = rectCenter - du + dv;
+
+            float3 viewDir = normalize(frame.cameraPositionAndTime.xyz - worldPos);
+            float3x3 identity = float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
+            // `normalInfluence` keeps its punctual semantics: 1 = Lambert-integrated against the real
+            // normal; 0 = orientation-independent, evaluated as if the surface faced the rect (the
+            // horizon clip then never removes the light). Both ends are the identity-Minv integral.
+            float influence = saturate(normalInfluence);
+            float ltcDiffuse;
+            if (influence >= 0.999) {
+                ltcDiffuse = ltc_evaluate(N, viewDir, worldPos, identity, rectCorners, rectTwoSided);
+            } else {
+                float facing = ltc_evaluate(toRectCenter, viewDir, worldPos, identity, rectCorners,
+                                            rectTwoSided);
+                float lambert = influence > 0.001
+                    ? ltc_evaluate(N, viewDir, worldPos, identity, rectCorners, rectTwoSided)
+                    : 0.0;
+                ltcDiffuse = mix(facing, lambert, influence);
+            }
+            if (ltcDiffuse <= 0.0) {
+                continue;
+            }
+
+            float3 areaRadiance = rectRadiance * ltcDiffuse;
+            overlayLighting += areaRadiance;
+            overlay += albedo * areaRadiance;
             continue;
         }
 
@@ -722,6 +803,13 @@ static float3 additive_light_overlay(float3 albedo,
 // the derived values the lighting body reads — not the raw MaterialUniforms.
 struct ForwardSurface {
     float4 baseColor;
+    // Albedo the additive light overlay modulates: the diffuse tint (color × vertex color × texture)
+    // WITHOUT the baked-lighting layers. `baseColor` already contains the layers, so modulating the
+    // overlay by it multiplied the runtime light by the bake it was meant to add to —
+    // `texture × bake × (1 + Σ lights)` instead of the classic `texture × (bake + Σ lights)` — and a
+    // dark-baked texel could never be lit. Equals `baseColor.rgb` on materials without
+    // baked layers, which keeps every non-baked path byte-identical.
+    float3 overlayAlbedo;
     float3 N;
     float3 viewDir;
     float NdotV;

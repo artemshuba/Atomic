@@ -151,15 +151,49 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     /// The stock alpha-blend transparent pipeline for the reduced-resolution side target
-    /// (see `MetalForwardPipelineStore.reducedTargetTransparentPipeline(colorFormat:)`).
-    func reducedTargetTransparentPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        pipelines.reducedTargetTransparentPipeline(colorFormat: colorFormat)
+    /// (see `MetalForwardPipelineStore.reducedTargetTransparentPipeline(colorFormat:sampleCount:)`).
+    func reducedTargetTransparentPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        pipelines.reducedTargetTransparentPipeline(colorFormat: colorFormat, sampleCount: sampleCount)
     }
 
-    /// HDR ordering: the stock opaque forward pipeline matched to `colorFormat`
-    /// (see `MetalForwardPipelineStore.formatMatchedOpaquePipeline(colorFormat:)`).
-    func formatMatchedOpaquePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        pipelines.formatMatchedOpaquePipeline(colorFormat: colorFormat)
+    /// HDR ordering: the stock opaque forward pipeline matched to `colorFormat`/`sampleCount`
+    /// (see `MetalForwardPipelineStore.formatMatchedOpaquePipeline(colorFormat:sampleCount:)`).
+    func formatMatchedOpaquePipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedOpaquePipeline(colorFormat: colorFormat, sampleCount: sampleCount)
+    }
+
+    /// HDR ordering: the skybox pipeline matched to `colorFormat`/`sampleCount`. Exposed so the
+    /// renderer can pre-flight every writer's variant before committing a frame to HDR ordering
+    /// (see `MetalForwardPipelineStore.formatMatchedSkyboxPipeline(colorFormat:sampleCount:)`).
+    func formatMatchedSkyboxPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedSkyboxPipeline(colorFormat: colorFormat, sampleCount: sampleCount)
+    }
+
+    /// HDR ordering: the light-visual pipeline matched to `colorFormat`/`sampleCount`
+    /// (see `MetalForwardPipelineStore.formatMatchedLightVisualPipeline(colorFormat:sampleCount:)`).
+    func formatMatchedLightVisualPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedLightVisualPipeline(colorFormat: colorFormat, sampleCount: sampleCount)
+    }
+
+    /// HDR ordering: the viewport-grid-plane pipeline matched to `colorFormat`/`sampleCount`
+    /// (see `MetalForwardPipelineStore.formatMatchedGridPlanePipeline(colorFormat:sampleCount:)`).
+    func formatMatchedGridPlanePipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        pipelines.formatMatchedGridPlanePipeline(colorFormat: colorFormat, sampleCount: sampleCount)
     }
 
     /// Test seam: the registered-material alpha-blend pipeline the reduced pass would bind for
@@ -404,7 +438,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         atmosphere: RendererAtmosphereSettings,
         atmosphereTransmittanceLUT: MTLTexture?,
         encoder: MTLRenderCommandEncoder,
-        targetColorFormat: MTLPixelFormat? = nil
+        targetColorFormat: MTLPixelFormat? = nil,
+        sampleCount: Int = 1
     ) {
         skyRenderer.drawSkyIfNeeded(
             sceneEnvironment: sceneEnvironment,
@@ -416,7 +451,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             atmosphere: atmosphere,
             atmosphereTransmittanceLUT: atmosphereTransmittanceLUT,
             encoder: encoder,
-            targetColorFormat: targetColorFormat
+            targetColorFormat: targetColorFormat,
+            sampleCount: sampleCount
         )
     }
 
@@ -443,8 +479,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // `nil` (every display-referred caller) keeps the configured format.
         let resolvedPipeline: MTLRenderPipelineState?
         if sampleCount > 1 {
-            resolvedPipeline = targetColorFormat.map { pipelines.formatMatchedLightVisualPipeline(colorFormat: $0) }
-                ?? pipelines.lightVisualPipeline
+            resolvedPipeline = targetColorFormat.map {
+                pipelines.formatMatchedLightVisualPipeline(colorFormat: $0, sampleCount: sampleCount)
+            } ?? pipelines.lightVisualPipeline
         } else {
             resolvedPipeline = pipelines.singleSampleLightVisualPipeline(colorFormat: targetColorFormat)
         }
@@ -578,7 +615,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let reducedColorFormat = targetColorFormat ?? pipelines.colorPixelFormat
         let effectiveTransparentPipeline: MTLRenderPipelineState?
         if layerMode == .reducedResolutionOnly, let targetColorFormat {
-            effectiveTransparentPipeline = pipelines.reducedTargetTransparentPipeline(colorFormat: targetColorFormat)
+            effectiveTransparentPipeline = pipelines.reducedTargetTransparentPipeline(
+                colorFormat: targetColorFormat, sampleCount: sampleCount)
         } else {
             effectiveTransparentPipeline = transparentPipeline
         }
@@ -771,7 +809,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             // requested TAA renders single-sample into the drawable format, where the native grid
             // pipeline may carry the view's MSAA count (sample-count mismatch assertion — caught
             // by the feature-sweep self-check on its first run).
-            let gridPipeline = targetColorFormat.map { pipelines.formatMatchedGridPlanePipeline(colorFormat: $0) }
+            let gridPipeline = targetColorFormat.map {
+                pipelines.formatMatchedGridPlanePipeline(colorFormat: $0, sampleCount: sampleCount)
+            }
                 ?? (sampleCount == 1
                     ? (pipelines.singleSampleViewportGridPlanePipeline ?? pipelines.viewportGridPlanePipeline)
                     : pipelines.viewportGridPlanePipeline)
