@@ -7,7 +7,7 @@ import CompilerPluginSupport
 let package = Package(
     name: "Atomic",
     platforms: [
-        .macOS(.v27)
+        .macOS(.v26)
     ],
     products: [
         .library(
