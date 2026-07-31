@@ -977,7 +977,10 @@ static float4 shade_surface(ForwardSurface surface,
         float3 overlay = float3(0.0);
         float3 overlayLighting = float3(0.0);
         if (material.clearcoat.z > 0.5) {
-            overlay = additive_light_overlay(baseColor.rgb, N, worldPos, fragCoord,
+            // The overlay modulates by the pre-bake albedo: composed with the unlit base
+            // (albedo × bake) this yields exactly `albedo × (bake + Σ lights)` — the light adds to
+            // the bake instead of being multiplied by it.
+            overlay = additive_light_overlay(surface.overlayAlbedo, N, worldPos, fragCoord,
                                              material.clearcoat.w, frame, lights,
                                              lightTileHeaders, lightTileIndices,
                                              pointShadowTexture, spotShadowTexture, rtShadowMask,

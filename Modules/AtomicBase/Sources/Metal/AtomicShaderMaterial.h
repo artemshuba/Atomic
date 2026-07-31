@@ -54,7 +54,14 @@ struct ShaderMaterialFrame {
     float4 clipPlane;                 // section-cut plane (nx,ny,nz,-distance); .zero = no cut (appended, inert for hosts)
     float4 clipCapColorAndEnabled;    // rgb=linear cap color, w=cut enabled (appended, inert for hosts)
     float4 rtShadowOptions;           // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved (appended, inert for hosts)
-    float4 viewTransformOptions;      // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear color; x=0: emit final display-referred color. yzw=reserved (appended)
+    // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear
+    // color; x=0: emit final display-referred color. When x=1 the engine also publishes the transform
+    // it will apply, so a fragment that authors a *display-referred* look can invert it and survive the
+    // deferral unchanged (see `atomic_invert_view_transform`): y = exposure in stops (raw; the composite
+    // clamps to [-10,10] and exp2's it), z = tone-mapping mode (0 none / 1 Reinhard / 2 ACES
+    // approximation / 3 ACES normalized white). w=reserved. Display-referred frames leave the whole
+    // vector zero. Naming previously-reserved lanes — no layout change.
+    float4 viewTransformOptions;
     float4 ssgiOptions;               // engine screen-space GI injection state (appended, inert for hosts)
     float4 spotShadowAreaRadii;       // engine area-light shadow-map PCSS state (appended, inert for hosts)
     float4 atmosphereOzone;           // rgb=ozone-like absorption, w=shell thickness (appended)
@@ -177,6 +184,70 @@ static inline float atomic_coverage_mask(float density, float coverage, float so
     float threshold = 1.0 - clamp(coverage, 0.0, 1.0);
     float edge = max(softness, 1e-3);
     return smoothstep(threshold, threshold + edge, density);
+}
+
+// --- Deferred view transform: inverse, for display-referred authored content ---
+
+/// Converts a **display-referred** color into the scene-referred value that the engine's deferred view
+/// transform will map back to it, so `composite(exposure * result) == displayColor`. Returns
+/// `displayColor` untouched when the transform is not deferred (`viewTransformOptions.x < 0.5`), which is
+/// every frame on the display-referred path — so wrapping a fragment's final color in this call is a
+/// no-op there.
+///
+/// Why this exists: most content is *scene-referred* — it emits radiance and wants exposure and the tone
+/// curve applied to it. But some content is authored as a finished image at a reference exposure and is
+/// deliberately **exposure-invariant**: baked deep-sky backdrops (a Milky Way panorama), star fields, and
+/// schematic map glyphs. Those fragments historically wrote their final color straight to a
+/// display-referred target, bypassing the view transform entirely. Under HDR ordering the composite would
+/// apply exposure + tone mapping to that already-finished value, and any scene whose exposure differs from
+/// the authoring reference (say a body far from the star, carrying a large solar-distance compensation)
+/// washes the backdrop out toward white. Inverting here keeps the authored look bit-for-bit while still
+/// letting everything else in the frame enjoy scene-referred compositing.
+///
+/// Precision: each branch clamps its input away from the operator's asymptote, because the inverse grows
+/// without bound as display white is approached — Reinhard at `y → 1`, the ACES rational at `y → a/c`.
+/// A display value *at* white therefore maps to a large-but-finite scene value (for the ACES modes,
+/// ≈ the 11.2 white point), not to infinity. That is the intended behavior: authored white stays white
+/// through the round trip, and content that reaches it lands just above a scene-referred bloom threshold,
+/// which is why authored star cores acquire a small physically-sensible glow rather than staying inert.
+static inline float3 atomic_invert_view_transform(float3 displayColor,
+                                                  constant ShaderMaterialFrame& frame) {
+    if (frame.viewTransformOptions.x < 0.5) {
+        return displayColor;
+    }
+    float exposureMultiplier = exp2(clamp(frame.viewTransformOptions.y, -10.0, 10.0));
+    float3 y = max(displayColor, float3(0.0));
+    uint toneMappingMode = (uint)round(frame.viewTransformOptions.z);
+
+    if (toneMappingMode == 1) { // Reinhard: y = x / (x + 1)  ->  x = y / (1 - y)
+        y = min(y, float3(0.9995));
+        return (y / max(float3(1.0) - y, float3(1e-6))) / exposureMultiplier;
+    }
+    if (toneMappingMode == 2 || toneMappingMode == 3) {
+        // Narkowicz ACES rational: y = (x(ax + b)) / (x(cx + d) + e). Solving for x gives the quadratic
+        // (a - y*c)x^2 + (b - y*d)x - y*e = 0, whose positive root is the inverse. Mode 3 normalises the
+        // forward curve by its value at the ACES white point, so undo that scale first.
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        if (toneMappingMode == 3) {
+            const float whitePoint = 11.2;
+            const float whiteScale = (whitePoint * (a * whitePoint + b))
+                                   / (whitePoint * (c * whitePoint + d) + e);
+            y *= whiteScale;
+        }
+        // Below the asymptote a/c, where the quadratic's leading coefficient stays positive.
+        y = min(y, float3(a / c - 1e-4));
+        float3 leading = a - y * c;
+        float3 linear = b - y * d;
+        float3 discriminant = max(linear * linear + 4.0 * leading * (y * e), float3(0.0));
+        float3 x = (-linear + sqrt(discriminant)) / max(2.0 * leading, float3(1e-6));
+        return max(x, float3(0.0)) / exposureMultiplier;
+    }
+    // Mode 0 (no tone map): the composite only clamps, so the inverse is the exposure division alone.
+    return y / exposureMultiplier;
 }
 
 // --- Volumetric building blocks (generic; nebulae, fog volumes, dust, smoke) ---

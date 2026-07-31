@@ -450,6 +450,12 @@ static float4 shade_forward_main(VSOut in,
     // reduces to `albedo x layer0`, matching the pre-layers behaviour byte-for-byte. The weights are a
     // cheap per-frame uniform (see MaterialUniforms.lightLayerWeights); changing them touches no
     // texture and no scene identity.
+    // Pre-bake diffuse tint for the additive light overlay: the overlay must add the
+    // runtime light UNDER the bake (`albedo × (bake + Σ lights)`), so it is modulated by the tint
+    // without the layers. Tracked from here — the value before the bake folds in — and multiplied by
+    // the same diffuse texture below. When no layers are active it is replaced by the final baseColor
+    // (bit-exact old value, including the procedural grid), so only baked materials change.
+    float3 overlayAlbedo = baseColor.rgb;
     int lightLayerCount = (int)round(material.emissionTextureOptions.y);
     if (lightLayerCount > 0) {
         float3 bakedLighting = material.lightLayerWeights.x * lightmapTexture.sample(textureSampler, in.uv1).rgb;
@@ -489,9 +495,13 @@ static float4 shade_forward_main(VSOut in,
     if (hasDiffuse) {
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
+        overlayAlbedo *= textureColor.rgb;
     }
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
+    if (lightLayerCount <= 0) {
+        overlayAlbedo = baseColor.rgb;
+    }
 
     float ambientOcclusion = 1.0;
     if (hasOcclusionRoughnessMetallic) {
@@ -571,6 +581,7 @@ static float4 shade_forward_main(VSOut in,
 
     ForwardSurface surface;
     surface.baseColor = baseColor;
+    surface.overlayAlbedo = overlayAlbedo;
     surface.N = N;
     surface.viewDir = viewDir;
     surface.NdotV = NdotV;

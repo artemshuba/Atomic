@@ -368,6 +368,63 @@ final class GoldenImageRegressionTests: XCTestCase {
         return (scene, camera)
     }
 
+    /// The overlay's baked-base model: a dark-baked wall receiving a runtime point light.
+    /// Pins `albedo × (bake + Σ lights)` — under the old `albedo × bake × (1 + Σ)` composition this
+    /// frame is nearly black (the bake scaled the light away), so any regression toward multiplication
+    /// is unmistakable here.
+    func testGoldenOverlayDarkBakePointLight() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeOverlayScene(withAreaLight: false)
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "overlay_dark_bake_point")
+    }
+
+    /// A rect area light illuminating an overlay (unlit baked) wall — the fixture case hosts previously
+    /// had to collapse to point lights because the overlay skipped area lights entirely.
+    func testGoldenOverlayAreaLight() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeOverlayScene(withAreaLight: true)
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "overlay_area_light")
+    }
+
+    /// A near-black-baked unlit wall (bake 0.03 — an ambient-dimmed lightmap) with the additive
+    /// dynamic-light overlay enabled, lit by one runtime light: a point light offset to the upper right,
+    /// or a 1×1 rect area light centered in front (node forward -Z already faces the wall).
+    private func makeOverlayScene(withAreaLight: Bool) -> (Scene, Node) {
+        func layer(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> TextureReference {
+            TextureReference.generated(
+                TextureAsset.rgba8Unorm(id: UUID(), revision: 0, width: 1, height: 1, bytes: [r, g, b, 255]),
+                colorEncoding: .linear)
+        }
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.03), colorEncoding: .linear),
+            ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 55)
+        let material = TextureMaterial(
+            color: Vector3(0.6, 0.6, 0.6),
+            colorEncoding: .linear,
+            lightmapTexture: layer(8, 8, 8),
+            lightLayerWeights: [1.0],
+            lightingEnabled: false)
+        material.surface.dynamicLightOverlay = DynamicLightOverlay(isEnabled: true)
+        scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
+        if withAreaLight {
+            scene.addLight(
+                type: .area, color: Vector3(1.0, 0.9, 0.75), intensity: 3, range: 8,
+                areaWidth: 1, areaHeight: 1, position: Vector3(0, 0, 1.9))
+        } else {
+            scene.addLight(
+                type: .point, color: Vector3(1.0, 0.9, 0.75), intensity: 3, range: 8,
+                position: Vector3(0.9, 0.9, 1.6))
+        }
+        return (scene, camera)
+    }
+
     // MARK: - Ray-traced shadows
 
     /// A directional light opted into `.rayTraced` with a sun-disk angular radius casts a soft

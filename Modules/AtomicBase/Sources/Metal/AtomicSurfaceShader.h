@@ -537,6 +537,9 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           , constant uint* lightTileIndices) {
     ForwardSurface s;
     s.baseColor = float4(max(surface.baseColor, float3(0.0)), saturate(surface.opacity));
+    // Host surface shaders carry no baked-lighting layers, so the overlay's albedo is the base color
+    // itself — behavior is unchanged for every custom-material path.
+    s.overlayAlbedo = s.baseColor.rgb;
     s.N = normalize(surface.normal);
     s.viewDir = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
     s.NdotV = max(dot(s.N, s.viewDir), 0.0001);
