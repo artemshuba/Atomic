@@ -81,10 +81,26 @@ final class MetalPathTracerCoordinator {
     ///   single shared builder is correct: whichever path is active this frame owns the cache.
     func prepareRasterRTAccelerationIfNeeded(
         snapshot: SceneRenderSnapshot,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
         guard metalRTBuilder.isSupported else { return nil }
-        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+        // The lifecycle counters are published here too, not only on the path-tracer path: the raster
+        // RT consumers (ray-traced shadows, the SSR miss fallback) share this builder, and without
+        // these a host cannot tell "the structure rebuilds every frame" from "the trace is simply
+        // expensive" — an ambiguity hosts have hit in practice.
+        let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
+        stats.pathTracerAccelerationBuildTimeSeconds = result.buildTimeSeconds
+        stats.pathTracerAccelerationDidReuse = result.didReuseCachedFrame
+        stats.pathTracerBottomLevelBuildCount = result.buildStats.bottomLevelBuilt
+        stats.pathTracerBottomLevelReuseCount = result.buildStats.bottomLevelReused
+        stats.pathTracerTopLevelOnlyRebuild =
+            result.buildStats.topLevelRebuilt && result.buildStats.bottomLevelBuilt == 0
+        if let frame = result.frame {
+            stats.pathTracerAccelerationPrimitiveCount = frame.primitiveCount
+            stats.pathTracerAccelerationInstanceCount = frame.instanceCount
+        }
+        return result.frame
     }
 
     /// Everything the SSR ray-traced miss fallback binds per frame: the shared acceleration frame

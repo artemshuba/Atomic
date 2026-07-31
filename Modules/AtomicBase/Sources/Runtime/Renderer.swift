@@ -2615,6 +2615,15 @@ public struct RendererStats: Equatable, Sendable {
     /// emit, their transforms, mesh versions, and emission. A frame in which no geometry or material
     /// revision changed must stay at `0` — a scene lit by a hundred emissive fixtures is then free to hold.
     public var pathTracerEmissiveRebuildCount: Int = 0
+    /// Shadow rays the ray-traced shadow pass issued this frame — `pixels x lights x samplesPerLight`,
+    /// `0` when no light traces. The pass's own GPU cost is not separately attributable: per-pass
+    /// timing stamps *encoder stage boundaries*, and a compute dispatch that runs asynchronously
+    /// retires its work inside whichever bucket is open when the GPU finishes, so `rtShadows` reads
+    /// near-zero while its cost lands on a neighbouring pass. Divide the frame-over-frame
+    /// ``gpuFrameTimeSeconds`` delta by this count to get cost per ray, which is the number that
+    /// distinguishes trace cost from acceleration-structure churn (the latter shows up in
+    /// ``pathTracerBottomLevelBuildCount`` instead).
+    public var rayTracedShadowRayCount: Int = 0
     /// Compute encoders the path tracer created for this frame's *trace* dispatches (`0` when no traced
     /// frame ran). All inner samples of a multi-sample temporal frame share **one** encoder — binding the
     /// scene (including the bottom-level-structure residency sweep) once and issuing one dispatch per

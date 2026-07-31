@@ -128,7 +128,7 @@ extension MetalRenderer {
 
         // Shared acceleration structure (same builder as the path tracer). No RT lights → never called.
         guard let accelerationFrame = pathTracerCoordinator.prepareRasterRTAccelerationIfNeeded(
-            snapshot: sceneSnapshot, commandBuffer: commandBuffer
+            snapshot: sceneSnapshot, commandBuffer: commandBuffer, stats: &stats
         ) else {
             return nil
         }
@@ -180,9 +180,13 @@ extension MetalRenderer {
             samplesPerLight: snapshot.settings.shadowSettings.rayTracedShadowSamplesPerLight,
             denoise: snapshot.settings.shadowSettings.rayTracedShadowDenoise,
             accelerationStructure: accelerationFrame.topLevelAccelerationStructure,
+            bottomLevelAccelerationStructures: accelerationFrame.bottomLevelAccelerationStructures,
             commandBuffer: commandBuffer
         )
         guard produced, let mask = rtShadowPass.maskTexture else { return nil }
+        stats.rayTracedShadowRayCount =
+            width * height * plan.lights.count
+            * max(1, snapshot.settings.shadowSettings.rayTracedShadowSamplesPerLight)
         return (mask, plan.lights.count)
     }
 

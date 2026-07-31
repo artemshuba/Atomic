@@ -69,6 +69,7 @@ final class MetalRTShadowPass {
         samplesPerLight: Int,
         denoise: Bool,
         accelerationStructure: any MTLAccelerationStructure,
+        bottomLevelAccelerationStructures: [any MTLAccelerationStructure],
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
         guard isSupported, !lights.isEmpty, width > 0, height > 0 else {
@@ -104,6 +105,13 @@ final class MetalRTShadowPass {
         traceEncoder.setBytes(&lightData, length: MemoryLayout<GPURTShadowLight>.stride * layerCount, index: 0)
         traceEncoder.setBytes(&uniforms, length: MemoryLayout<GPURTShadowUniforms>.stride, index: 1)
         traceEncoder.setAccelerationStructure(accelerationStructure, bufferIndex: 2)
+        // The instance (top-level) structure references the primitive (bottom-level) structures, but
+        // Metal does not make those resident from the `setAccelerationStructure` binding alone. Without
+        // this the driver may evict them under memory pressure, after which every shadow ray misses and
+        // the mask reads fully lit — the same failure the path tracer's residency regression documents.
+        for blas in bottomLevelAccelerationStructures {
+            traceEncoder.useResource(blas, usage: .read)
+        }
         dispatch2D(traceEncoder, pipeline: tracePipeline, width: width, height: height)
         traceEncoder.endEncoding()
 
@@ -166,6 +174,18 @@ final class MetalRTShadowPass {
         return true
     }
 
+    private func dispatch3D(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int, depth: Int) {
+        let w = pipeline.threadExecutionWidth
+        let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(w, 1))
+        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
+        let groups = MTLSize(
+            width: (width + w - 1) / w,
+            height: (height + h - 1) / h,
+            depth: depth
+        )
+        encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+    }
+
     private func dispatch2D(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int) {
         let w = pipeline.threadExecutionWidth
         let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(w, 1))
@@ -178,15 +198,4 @@ final class MetalRTShadowPass {
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
     }
 
-    private func dispatch3D(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, width: Int, height: Int, depth: Int) {
-        let w = pipeline.threadExecutionWidth
-        let h = max(1, pipeline.maxTotalThreadsPerThreadgroup / max(w, 1))
-        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
-        let groups = MTLSize(
-            width: (width + w - 1) / w,
-            height: (height + h - 1) / h,
-            depth: depth
-        )
-        encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
-    }
 }
