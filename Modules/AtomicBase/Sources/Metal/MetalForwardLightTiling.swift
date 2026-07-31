@@ -315,7 +315,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         forwardLightTileWriteCounts[tileIndex] = writtenCount + 1
     }
 
-    private func tileBounds(
+    /// Internal (not private) so the near-light footprint contract can be tested directly: the
+    /// conservative-bounds argument in `projectedPixelBounds` is a geometric claim, and a render-level
+    /// test cannot distinguish "binned into too few tiles" from ordinary shading falloff.
+    func tileBounds(
         for light: RenderLight,
         viewProjection: simd_float4x4,
         width: Int,
@@ -333,14 +336,25 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         if light.type == .area {
             radius += 0.5 * Vector3(light.areaWidth, light.areaHeight, 0).length()
         }
-        guard let pixelBounds = projectedPixelBounds(
+        let pixelBounds: (minX: Float, maxX: Float, minY: Float, maxY: Float)
+        switch projectedPixelBounds(
             center: light.position,
             radius: radius,
             viewProjection: viewProjection,
             width: width,
             height: height
-        ) else {
+        ) {
+        case .bounds(let box):
+            pixelBounds = box
+        case .straddlesEyePlane:
+            // Part of the volume is behind the eye: no screen-space box is valid, and the visible part
+            // can cover anything. Bin conservatively.
             return allTiles
+        case .fullyBehindEyePlane:
+            // The whole volume is behind the eye plane, so it cannot light any visible fragment.
+            // Distinguishing this from the straddling case keeps a light the camera turned away from
+            // out of every tile list instead of into all of them.
+            return nil
         }
 
         guard pixelBounds.maxX >= 0,
@@ -358,27 +372,52 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         return (minTileX, maxTileX, minTileY, maxTileY)
     }
 
+    /// Conservative screen-space bounds of a light's influence sphere.
+    ///
+    /// The samples are the **eight corners of the sphere's world AABB**, not points on the sphere.
+    /// That distinction is the whole correctness argument: a perspective projection maps a convex body
+    /// in front of the eye to a convex region, and the projection of a polytope's hull is the hull of
+    /// its projected vertices — so the 2D bounding box of the projected corners provably *contains* the
+    /// projected sphere. Sampling points *on* the sphere (`center ± radius` along each axis) does not:
+    /// a sphere's silhouette from a nearby eye is the tangent cone, whose angular radius `asin(r/d)`
+    /// exceeds what the axis points reach. At `r = 0.7d` that under-estimates the footprint by ~40%,
+    /// so a light the camera stands near — the "turn in place next to a torch" case — was binned into
+    /// too few tiles and stopped lighting surfaces that were still in view.
+    ///
+    /// Corners at or behind the eye plane split the result three ways — see ``ProjectedPixelBounds``.
+    private enum ProjectedPixelBounds {
+        /// Every corner projected: a valid, conservative screen-space box.
+        case bounds((minX: Float, maxX: Float, minY: Float, maxY: Float))
+        /// Some corners in front, some behind: no screen-space box is valid for the volume.
+        case straddlesEyePlane
+        /// No corner in front. The eye half-space is convex and the AABB is the hull of its corners, so
+        /// the whole volume — and the sphere inside it — lies behind the eye and lights nothing.
+        case fullyBehindEyePlane
+    }
+
     private func projectedPixelBounds(
         center: Vector3,
         radius: Float,
         viewProjection: simd_float4x4,
         width: Int,
         height: Int
-    ) -> (minX: Float, maxX: Float, minY: Float, maxY: Float)? {
+    ) -> ProjectedPixelBounds {
         let samples = [
-            center,
-            center + Vector3(radius, 0, 0),
-            center - Vector3(radius, 0, 0),
-            center + Vector3(0, radius, 0),
-            center - Vector3(0, radius, 0),
-            center + Vector3(0, 0, radius),
-            center - Vector3(0, 0, radius)
+            center + Vector3(-radius, -radius, -radius),
+            center + Vector3(radius, -radius, -radius),
+            center + Vector3(-radius, radius, -radius),
+            center + Vector3(radius, radius, -radius),
+            center + Vector3(-radius, -radius, radius),
+            center + Vector3(radius, -radius, radius),
+            center + Vector3(-radius, radius, radius),
+            center + Vector3(radius, radius, radius)
         ]
 
         var minX = Float.greatestFiniteMagnitude
         var maxX = -Float.greatestFiniteMagnitude
         var minY = Float.greatestFiniteMagnitude
         var maxY = -Float.greatestFiniteMagnitude
+        var projectedCount = 0
 
         for sample in samples {
             guard let pixel = projectToPixel(
@@ -387,15 +426,19 @@ final class MetalForwardLightTiling: @unchecked Sendable {
                 width: width,
                 height: height
             ) else {
-                return nil
+                continue
             }
+            projectedCount += 1
             minX = min(minX, pixel.x)
             maxX = max(maxX, pixel.x)
             minY = min(minY, pixel.y)
             maxY = max(maxY, pixel.y)
         }
 
-        return (minX, maxX, minY, maxY)
+        if projectedCount == samples.count {
+            return .bounds((minX, maxX, minY, maxY))
+        }
+        return projectedCount == 0 ? .fullyBehindEyePlane : .straddlesEyePlane
     }
 
     private func projectToPixel(

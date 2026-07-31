@@ -2495,6 +2495,14 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerAccelerationInstanceCount: Int
     /// Number of lights submitted to the renderer this frame.
     public var lightCount: Int
+    /// Analytic-light budget slots that changed hands this frame (see
+    /// ``SceneRenderSubmission/lightSelectionChangeCount``). `0` on a scene under budget, and `0` for a
+    /// camera dolly through an over-budget scene whose lights did not change: selection applies an
+    /// incumbency boost so motion alone never re-ranks the kept set, and a light that appeared this
+    /// frame must outrank an established one by 2x to take its slot. A persistently non-zero value
+    /// while nothing enters or leaves the scene means the kept set is churning — visible as pools of
+    /// light popping in and out.
+    public var lightSelectionChangeCount: Int = 0
     /// Scene lights the renderer dropped this frame because the per-frame analytic-light budget
     /// (``MetalRenderer.maxRasterForwardLights``, shared by the raster and path-tracer backends) was
     /// exceeded. `0` when every light was submitted. The selection is renderer-owned and documented

@@ -1614,6 +1614,11 @@ public final class MetalRenderer: @MainActor Renderer {
         // Unlike the index counters above, a retained (cache-hit) submission's drop count is still true
         // of the frame being presented — the same lights were selected from the same scene.
         frameStats.droppedLightCount = submission.droppedLightCount
+        // A cache-hit frame re-ran no selection, so no slot changed hands — publishing the retained
+        // count would report churn that did not happen this frame.
+        frameStats.lightSelectionChangeCount = sceneRenderCollector.lastCollectWasCacheHit
+            ? 0
+            : submission.lightSelectionChangeCount
 
         if renderMode == .pathTracer {
             let scheduledAsynchronously = renderPathTracerPreview(

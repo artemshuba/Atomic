@@ -232,6 +232,13 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Budget slots that changed hands this selection: the symmetric difference between this frame's
+    /// kept light set and the previous one. `0` on a scene under budget, and `0` for a camera dolly
+    /// through an over-budget scene whose lights did not change — selection hysteresis exists so that
+    /// motion alone never re-ranks the kept set (see
+    /// ``SceneRenderCollector/lightSelectionTakeoverRatio``). A persistently non-zero value while
+    /// nothing enters or leaves the scene means the set is churning, which reads on screen as flicker.
+    public var lightSelectionChangeCount: Int = 0
     /// Scene lights the collector dropped this frame because ``lights`` hit the renderer's budget.
     /// `0` when every light was submitted. The selection is renderer-owned and documented (importance by
     /// power and camera distance, directional first), so a host never has to rank lights itself — but the
@@ -395,8 +402,29 @@ public final class SceneRenderCollector {
         var light: RenderLight
         var priority: Float
         var traversalIndex: Int
+        /// Priority the ranking actually sorts on: ``priority``, boosted while the light already holds
+        /// a budget slot. See ``SceneRenderCollector/lightSelectionTakeoverRatio``.
+        var rankingPriority: Float
     }
     private var collectedLightCandidates: [LightCandidate] = []
+    /// Lights that held a budget slot on the previous selecting frame, by stable node identity.
+    /// Selection hysteresis reads this; it is replaced wholesale every selection, so a light that left
+    /// the scene leaves the set the same frame (the policy can never keep a light alive by itself).
+    private var previouslyKeptLightIDs: Set<ObjectIdentifier> = []
+
+    /// How decisively a newcomer must outrank an established light to take its budget slot.
+    ///
+    /// Selection is otherwise a per-frame argmax over `power · range² / distance²`, so sub-pixel camera
+    /// motion re-ranks near-equal lights every frame and pools of light pop in and out; and a burst of
+    /// transient lights (muzzle flashes, explosions) evicts established room lighting for its duration.
+    /// Boosting an incumbent's ranking priority by this ratio gives both properties at once: small
+    /// oscillations cannot flip the kept set, and a light that appeared this frame must be twice as
+    /// important as an incumbent to displace it — so bursts compete with each other for the remaining
+    /// budget before they compete with the established set.
+    ///
+    /// `2` matches ``MetalShadowSlotAssigner/takeoverRatio``, which applies the same policy to shadow
+    /// slices; the two stability mechanisms deliberately share a constant.
+    public static let lightSelectionTakeoverRatio: Float = 2
 
     /// Everything `collect` reads that can change its output. When the key is unchanged frame to
     /// frame, the graph walk + frustum cull + per-item build + render-state sort are pure waste (the
@@ -876,21 +904,27 @@ public final class SceneRenderCollector {
                 isTwoSided: lightComponent.isTwoSided,
                 nodeID: ObjectIdentifier(node)
             )
+            let priority = lightPriority(light, cameraPosition: cameraPosition)
             collectedLightCandidates.append(LightCandidate(
                 light: light,
-                priority: lightPriority(light, cameraPosition: cameraPosition),
-                traversalIndex: collectedLightCandidates.count
+                priority: priority,
+                traversalIndex: collectedLightCandidates.count,
+                rankingPriority: priority
             ))
         }
     }
 
     private func selectCollectedLights(into submission: inout SceneRenderSubmission) {
         submission.droppedLightCount = max(0, collectedLightCandidates.count - maxLights)
-        guard maxLights > 0 else { return }
+        guard maxLights > 0 else {
+            previouslyKeptLightIDs.removeAll(keepingCapacity: true)
+            return
+        }
         if collectedLightCandidates.count <= maxLights {
             for candidate in collectedLightCandidates {
                 submission.lights.append(candidate.light)
             }
+            recordKeptLights(submission.lights, changeCount: &submission.lightSelectionChangeCount)
             return
         }
 
@@ -898,17 +932,40 @@ public final class SceneRenderCollector {
         // isolation, and `Array.sort(by:)` (nonisolated, generic) would then run a Swift-concurrency
         // executor check on *every* comparison — which dominated the sort over many lights. A reference
         // to a nonisolated static function carries no isolation, so there is no per-comparison check.
+        // Incumbency boost, applied only when the scene is actually over budget — under budget every
+        // light is kept and the ranking is unobservable.
+        for index in collectedLightCandidates.indices {
+            guard let nodeID = collectedLightCandidates[index].light.nodeID,
+                  previouslyKeptLightIDs.contains(nodeID) else { continue }
+            collectedLightCandidates[index].rankingPriority *= Self.lightSelectionTakeoverRatio
+        }
         collectedLightCandidates.sort(by: Self.lightCandidateHasHigherPriority)
         for candidate in collectedLightCandidates.prefix(maxLights) {
             submission.lights.append(candidate.light)
         }
+        recordKeptLights(submission.lights, changeCount: &submission.lightSelectionChangeCount)
     }
 
-    /// Ordering for light selection: higher priority first, then earlier traversal index. `nonisolated`
-    /// so the sort comparator triggers no per-comparison actor-isolation check (see `selectCollectedLights`).
+    /// Replaces the incumbent set with this frame's kept lights and reports how many slots changed
+    /// hands. Rebuilding the set from scratch is what keeps hysteresis from leaking: a light that is no
+    /// longer submitted is simply absent here, so it can never retain incumbency.
+    private func recordKeptLights(_ lights: [RenderLight], changeCount: inout Int) {
+        var keptIDs = Set<ObjectIdentifier>()
+        keptIDs.reserveCapacity(lights.count)
+        for light in lights {
+            guard let nodeID = light.nodeID else { continue }
+            keptIDs.insert(nodeID)
+        }
+        changeCount = keptIDs.symmetricDifference(previouslyKeptLightIDs).count
+        previouslyKeptLightIDs = keptIDs
+    }
+
+    /// Ordering for light selection: higher ranking priority first, then earlier traversal index.
+    /// `nonisolated` so the sort comparator triggers no per-comparison actor-isolation check (see
+    /// `selectCollectedLights`).
     private nonisolated static func lightCandidateHasHigherPriority(_ lhs: LightCandidate, _ rhs: LightCandidate) -> Bool {
-        if lhs.priority != rhs.priority {
-            return lhs.priority > rhs.priority
+        if lhs.rankingPriority != rhs.rankingPriority {
+            return lhs.rankingPriority > rhs.rankingPriority
         }
         return lhs.traversalIndex < rhs.traversalIndex
     }
