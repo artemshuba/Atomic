@@ -1521,13 +1521,33 @@ final class MetalPathTracerPass {
             materialTextureBindingLimit: sanitizedTextureLimit
         )
         let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
+        // BVH leaf order interleaves items, so the lanes are resolved once per *item* into a
+        // geometry-indexed table and looked up per triangle rather than recomputed from the material.
+        let lanesByGeometryIndex = snapshot.items.map {
+            materialTriangleLanes(for: $0.material, textureSlotsByReference: textureSlotsByReference)
+        }
+        let motionRowsByGeometryIndex = snapshot.items.indices.map {
+            motionDeltaRows(motionDeltas[$0])
+        }
         return GPUPathTracerAcceleration(
-            triangles: accelerationStructure.triangles.map {
-                packTriangle(
-                    $0,
-                    material: material(for: $0, in: snapshot),
-                    textureSlotsByReference: textureSlotsByReference,
-                    motionDelta: motionDeltas[$0.geometryIndex]
+            triangles: accelerationStructure.triangles.map { triangle in
+                let index = triangle.geometryIndex
+                guard lanesByGeometryIndex.indices.contains(index) else {
+                    // Triangle from an item the snapshot no longer carries: fall back to the material
+                    // the triangle itself captured, exactly as `material(for:in:)` did.
+                    return packTriangle(
+                        triangle,
+                        lanes: materialTriangleLanes(
+                            for: triangle.material,
+                            textureSlotsByReference: textureSlotsByReference
+                        ),
+                        motionRows: motionDeltaRows(motionDeltas[index])
+                    )
+                }
+                return packTriangle(
+                    triangle,
+                    lanes: lanesByGeometryIndex[index],
+                    motionRows: motionRowsByGeometryIndex[index]
                 )
             },
             nodes: accelerationStructure.nodes.map(packNode),
@@ -1552,6 +1572,12 @@ final class MetalPathTracerPass {
         guard range.lowerBound >= 0, range.upperBound <= triangles.count else { return }
         let vertices = item.vertices
         let indices = item.indices
+        // Resolved once per item, not once per triangle.
+        let lanes = materialTriangleLanes(
+            for: item.material,
+            textureSlotsByReference: textureSlotsByReference
+        )
+        let uvTransform = PathTracerInstancePlacementKey.uvTransform(of: item.material)
         for (offset, slot) in range.enumerated() {
             let base = offset * 3
             let i0: Int
@@ -1573,25 +1599,20 @@ final class MetalPathTracerPass {
             let p1 = transform(vertices[i1].position, by: item.worldMatrix)
             let p2 = transform(vertices[i2].position, by: item.worldMatrix)
             let crossProduct = Vector3.cross(p1 - p0, p2 - p0)
-            let renderTriangle = RenderTriangle(
-                geometryIndex: 0,
-                triangleIndex: offset,
+            // Packed directly. Routing through a `RenderTriangle` also computed an AABB (over an array
+            // literal) and a centroid per triangle — BVH bookkeeping this layout never reads.
+            triangles[slot] = packTriangle(
                 v0: p0,
                 v1: p1,
                 v2: p2,
-                uv0: transformedUV(vertices[i0].uv, material: item.material),
-                uv1: transformedUV(vertices[i1].uv, material: item.material),
-                uv2: transformedUV(vertices[i2].uv, material: item.material),
+                normal: (crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0)).normalized(),
+                uv0: transformedUV(vertices[i0].uv, transform: uvTransform),
+                uv1: transformedUV(vertices[i1].uv, transform: uvTransform),
+                uv2: transformedUV(vertices[i2].uv, transform: uvTransform),
                 lightmapUV0: vertices[i0].uv1,
                 lightmapUV1: vertices[i1].uv1,
                 lightmapUV2: vertices[i2].uv1,
-                normal: crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0),
-                material: item.material
-            )
-            triangles[slot] = packTriangle(
-                renderTriangle,
-                material: item.material,
-                textureSlotsByReference: textureSlotsByReference,
+                lanes: lanes,
                 motionRows: motionRows
             )
         }
@@ -1847,67 +1868,139 @@ final class MetalPathTracerPass {
         ))
     }
 
-    private static func packTriangle(
-        _ triangle: RenderTriangle,
-        material: RenderMaterialSnapshot,
-        textureSlotsByReference: [TextureReference: Float] = [:],
-        motionDelta: Matrix4x4? = nil
-    ) -> GPUPathTracerTriangle {
-        packTriangle(
-            triangle,
-            material: material,
-            textureSlotsByReference: textureSlotsByReference,
-            motionRows: motionDeltaRows(motionDelta)
-        )
+    /// Every packed-triangle lane that depends only on the owning item's material — fifteen derivations,
+    /// several of them dictionary lookups into the atlas slot table.
+    ///
+    /// They used to be recomputed for *every triangle*: a 25k-triangle repack ran ~380k redundant
+    /// material evaluations. Resolving them once per item and splatting the result is the whole content
+    /// of that optimization; the per-triangle work that remains is the transform bake, which is inherent
+    /// to storing world-space positions in the attribute array.
+    struct MaterialTriangleLanes {
+        var lightingFlag: Float
+        var baseColorAndRoughness: SIMD4<Float>
+        var material: SIMD4<Float>
+        var emissionColorAndStrength: SIMD4<Float>
+        var clearcoat: SIMD4<Float>
+        var sheen: SIMD4<Float>
+        var anisotropy: SIMD4<Float>
+        var textureSlots: SIMD4<Float>
+        var textureSlots2: SIMD4<Float>
+        var textureSlots3: SIMD4<Float>
+        var textureFactors: SIMD4<Float>
+        var transmission: SIMD4<Float>
+        var attenuationAndSubsurface: SIMD4<Float>
+        var subsurfaceColorAndRadius: SIMD4<Float>
+        var lightmapSlots: SIMD4<Float>
+        var lightmapLayerCount: Float
+        var lightLayerWeights: SIMD4<Float>
     }
 
-    private static func packTriangle(
-        _ triangle: RenderTriangle,
-        material: RenderMaterialSnapshot,
-        textureSlotsByReference: [TextureReference: Float],
-        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
-    ) -> GPUPathTracerTriangle {
+    /// Resolves a material's constant triangle lanes. Every call is the same expression the per-triangle
+    /// packer used, in the same order, so the packed bytes are unchanged.
+    static func materialTriangleLanes(
+        for material: RenderMaterialSnapshot,
+        textureSlotsByReference: [TextureReference: Float]
+    ) -> MaterialTriangleLanes {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
-        let secondarySlots = secondaryTextureSlots(for: material, in: textureSlotsByReference)
-        let tertiarySlots = tertiaryTextureSlots(for: material, in: textureSlotsByReference)
         let baked = bakedLightingSlots(for: material, in: textureSlotsByReference)
-        return GPUPathTracerTriangle(
-            v0: SIMD4<Float>(triangle.v0.x, triangle.v0.y, triangle.v0.z, 0),
-            v1: SIMD4<Float>(triangle.v1.x, triangle.v1.y, triangle.v1.z, 0),
-            v2: SIMD4<Float>(triangle.v2.x, triangle.v2.y, triangle.v2.z, 0),
-            normalAndLighting: SIMD4<Float>(
-                triangle.normal.x,
-                triangle.normal.y,
-                triangle.normal.z,
-                lightingFlag(for: material)
-            ),
+        return MaterialTriangleLanes(
+            lightingFlag: lightingFlag(for: material),
             baseColorAndRoughness: baseColorAndRoughness(for: material),
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
             emissionColorAndStrength: emissionColorAndStrength(for: material),
             clearcoat: clearcoatOptions(for: material),
             sheen: sheenOptions(for: material),
             anisotropy: anisotropyOptions(for: material, textureSlotsByReference: textureSlotsByReference),
-            uv0uv1: SIMD4<Float>(triangle.uv0.x, triangle.uv0.y, triangle.uv1.x, triangle.uv1.y),
-            uv2AndTexture: SIMD4<Float>(triangle.uv2.x, triangle.uv2.y, slots.x, 0),
             textureSlots: slots,
-            textureSlots2: secondarySlots,
-            textureSlots3: tertiarySlots,
+            textureSlots2: secondaryTextureSlots(for: material, in: textureSlotsByReference),
+            textureSlots3: tertiaryTextureSlots(for: material, in: textureSlotsByReference),
             textureFactors: textureFactors(for: material),
             transmission: transmissionOptions(for: material, textureSlotsByReference: textureSlotsByReference),
             attenuationAndSubsurface: attenuationAndSubsurfaceOptions(for: material),
             subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
+            lightmapSlots: baked.slots,
+            lightmapLayerCount: baked.count,
+            lightLayerWeights: bakedLightingWeights(for: material)
+        )
+    }
+
+    /// Assembles one packed triangle from its geometry and the owning item's precomputed lanes.
+    private static func packTriangle(
+        v0: Vector3,
+        v1: Vector3,
+        v2: Vector3,
+        normal: Vector3,
+        uv0: Vector2,
+        uv1: Vector2,
+        uv2: Vector2,
+        lightmapUV0: Vector2,
+        lightmapUV1: Vector2,
+        lightmapUV2: Vector2,
+        lanes: MaterialTriangleLanes,
+        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    ) -> GPUPathTracerTriangle {
+        GPUPathTracerTriangle(
+            v0: SIMD4<Float>(v0.x, v0.y, v0.z, 0),
+            v1: SIMD4<Float>(v1.x, v1.y, v1.z, 0),
+            v2: SIMD4<Float>(v2.x, v2.y, v2.z, 0),
+            normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lanes.lightingFlag),
+            baseColorAndRoughness: lanes.baseColorAndRoughness,
+            material: lanes.material,
+            emissionColorAndStrength: lanes.emissionColorAndStrength,
+            clearcoat: lanes.clearcoat,
+            sheen: lanes.sheen,
+            anisotropy: lanes.anisotropy,
+            uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
+            uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, lanes.textureSlots.x, 0),
+            textureSlots: lanes.textureSlots,
+            textureSlots2: lanes.textureSlots2,
+            textureSlots3: lanes.textureSlots3,
+            textureFactors: lanes.textureFactors,
+            transmission: lanes.transmission,
+            attenuationAndSubsurface: lanes.attenuationAndSubsurface,
+            subsurfaceColorAndRadius: lanes.subsurfaceColorAndRadius,
             motionRow0: motionRows.0,
             motionRow1: motionRows.1,
             motionRow2: motionRows.2,
-            lightmapUV01: SIMD4<Float>(
-                triangle.lightmapUV0.x, triangle.lightmapUV0.y,
-                triangle.lightmapUV1.x, triangle.lightmapUV1.y
-            ),
+            lightmapUV01: SIMD4<Float>(lightmapUV0.x, lightmapUV0.y, lightmapUV1.x, lightmapUV1.y),
             lightmapUV2AndCount: SIMD4<Float>(
-                triangle.lightmapUV2.x, triangle.lightmapUV2.y, baked.count, 0
+                lightmapUV2.x, lightmapUV2.y, lanes.lightmapLayerCount, 0
             ),
-            lightmapSlots: baked.slots,
-            lightLayerWeights: bakedLightingWeights(for: material)
+            lightmapSlots: lanes.lightmapSlots,
+            lightLayerWeights: lanes.lightLayerWeights
+        )
+    }
+
+    /// Test seam: the equivalence suite packs the same triangles through an independently written
+    /// reference formulation and compares the bytes.
+    static func packTriangleForTesting(
+        _ triangle: RenderTriangle,
+        lanes: MaterialTriangleLanes,
+        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    ) -> GPUPathTracerTriangle {
+        packTriangle(triangle, lanes: lanes, motionRows: motionRows)
+    }
+
+    /// Test seam for the atlas slot table (see ``packTriangleForTesting``).
+    static func textureSlotsByReferenceForTesting(
+        _ references: [TextureReference]
+    ) -> [TextureReference: Float] {
+        textureSlotsByReference(references)
+    }
+
+    private static func packTriangle(
+        _ triangle: RenderTriangle,
+        lanes: MaterialTriangleLanes,
+        motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+    ) -> GPUPathTracerTriangle {
+        packTriangle(
+            v0: triangle.v0, v1: triangle.v1, v2: triangle.v2, normal: triangle.normal,
+            uv0: triangle.uv0, uv1: triangle.uv1, uv2: triangle.uv2,
+            lightmapUV0: triangle.lightmapUV0,
+            lightmapUV1: triangle.lightmapUV1,
+            lightmapUV2: triangle.lightmapUV2,
+            lanes: lanes,
+            motionRows: motionRows
         )
     }
 
@@ -2424,5 +2517,18 @@ private func transformedUV(_ uv: Vector2, material: RenderMaterialSnapshot) -> V
     return Vector2(
         uv.x * material.uvTransform.scale.x + material.uvTransform.offset.x,
         uv.y * material.uvTransform.scale.y + material.uvTransform.offset.y
+    )
+}
+
+/// Applies an already-resolved UV transform, so a per-item pack loop does not re-switch over the
+/// material enum for every vertex. The identity transform `(scale 1, offset 0)` reproduces the
+/// non-texture case exactly.
+private func transformedUV(
+    _ uv: Vector2,
+    transform: (scale: SIMD2<Float>, offset: SIMD2<Float>)
+) -> Vector2 {
+    Vector2(
+        uv.x * transform.scale.x + transform.offset.x,
+        uv.y * transform.scale.y + transform.offset.y
     )
 }

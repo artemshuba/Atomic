@@ -2,6 +2,7 @@
 // Metal RT acceleration builder to decide when geometry/lighting/camera state has changed and the
 // progressive accumulation must restart. (Extracted from the removed CPU PathTracerWorker.)
 import Foundation
+import simd
 
 struct PathTracerAccelerationKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
@@ -13,7 +14,7 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
         /// Vertex count, so a resized vertex array (which topology versioning does not catch) still reads
         /// as a correspondence break.
         var vertexCount: Int
-        var worldMatrix: [Float]
+        var worldMatrix: simd_float4x4
         var material: RenderMaterialSnapshot
         /// Allocation-stable TextureReference equality intentionally ignores dynamic revisions. The path
         /// tracer, however, must rebuild texture atlases/triangle bindings and reset accumulation when a
@@ -30,7 +31,7 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
                 meshContentVersion: item.meshContentVersion,
                 meshTopologyVersion: item.meshTopologyVersion,
                 vertexCount: item.vertices.count,
-                worldMatrix: item.worldMatrix.m,
+                worldMatrix: item.worldMatrix.simdMatrix,
                 material: item.material.unpinnedTextureIdentity,
                 materialTextureContentKeys: Self.textureContentKeys(in: item.material)
             )
@@ -54,7 +55,7 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
         var normalized = self
         for index in normalized.items.indices {
             normalized.items[index].meshContentVersion = 0
-            normalized.items[index].worldMatrix = []
+            normalized.items[index].worldMatrix = matrix_identity_float4x4
             normalized.items[index].materialTextureContentKeys = []
         }
         return normalized
@@ -90,7 +91,7 @@ struct PathTracerGeometryKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
         var meshID: UUID
         var meshContentVersion: UInt64
-        var worldMatrix: [Float]
+        var worldMatrix: simd_float4x4
     }
 
     var items: [Item]
@@ -100,7 +101,7 @@ struct PathTracerGeometryKey: Equatable, Sendable {
             Item(
                 meshID: item.meshID,
                 meshContentVersion: item.meshContentVersion,
-                worldMatrix: item.worldMatrix.m
+                worldMatrix: item.worldMatrix.simdMatrix
             )
         }
     }
@@ -137,7 +138,7 @@ struct PathTracerGeometryContentKey: Equatable, Sendable {
 /// backend expresses the same split natively: the transform lives on the top-level instance descriptor.
 struct PathTracerInstancePlacementKey: Equatable, Sendable {
     struct Item: Equatable, Sendable {
-        var worldMatrix: [Float]
+        var worldMatrix: simd_float4x4
         var uvScale: SIMD2<Float>
         var uvOffset: SIMD2<Float>
     }
@@ -148,7 +149,7 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
         self.items = snapshot.items.map { item in
             let uvTransform = Self.uvTransform(of: item.material)
             return Item(
-                worldMatrix: item.worldMatrix.m,
+                worldMatrix: item.worldMatrix.simdMatrix,
                 uvScale: uvTransform.scale,
                 uvOffset: uvTransform.offset
             )
