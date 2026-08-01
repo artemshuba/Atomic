@@ -1744,6 +1744,17 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
     /// single frame. With the directional light this bounds the mask texture-array depth at
     /// `maxRayTracedShadowLights + 1`. Local RT lights beyond the budget fall back to their shadow map.
+    ///
+    /// - Note: There is no hard tier boundary inside this budget — cost scales with the work each
+    ///   half of the pass actually does, so N lights cost about N times one light. The **trace** is
+    ///   proportional to rays (`pixels x lights x rayTracedShadowSamplesPerLight`): measured on an
+    ///   M4 Pro at 1600x1000, cost per ray is flat across 1, 2, and 4 lights. The **denoise** is
+    ///   proportional to mask reads, not to rays: it shares one depth neighbourhood across every mask
+    ///   layer, so adding a light adds 25 mask taps per pixel and no extra depth taps. Budget against
+    ///   ``RendererStats/rayTracedShadowTraceMilliseconds`` and
+    ///   ``RendererStats/rayTracedShadowDenoiseMilliseconds``, which time the two dispatches
+    ///   separately; the frame graph's `rtShadows` bucket cannot attribute an async dispatch and will
+    ///   mislead.
     public static let maxRayTracedShadowLights = 4
 
     /// Analytic (point/spot/directional/area) lights the renderer evaluates in a single frame, shared by
@@ -2661,6 +2672,17 @@ public struct RendererStats: Equatable, Sendable {
     /// distinguishes trace cost from acceleration-structure churn (the latter shows up in
     /// ``pathTracerBottomLevelBuildCount`` instead).
     public var rayTracedShadowRayCount: Int = 0
+    /// GPU milliseconds the ray-traced shadow *trace* dispatch took, measured by timestamps sampled at
+    /// that compute encoder's own start/end rather than at frame-graph stage boundaries — so unlike the
+    /// `rtShadows` pass bucket this attributes an async dispatch correctly. Published one frame late
+    /// (a command-buffer completion handler resolves it) and `0` on a device with no timestamp counter
+    /// set, or on a frame where no light traced. Divide by ``rayTracedShadowRayCount`` for cost per ray.
+    public var rayTracedShadowTraceMilliseconds: Double = 0
+    /// GPU milliseconds the ray-traced shadow *denoise* dispatch took, measured the same way. `0` when
+    /// `RendererShadowSettings.rayTracedShadowDenoise` is off. Its cost scales with mask layers rather
+    /// than with rays, so a host comparing this against ``rayTracedShadowTraceMilliseconds`` can tell
+    /// trace cost from filter cost without a GPU capture.
+    public var rayTracedShadowDenoiseMilliseconds: Double = 0
     /// Compute encoders the path tracer created for this frame's *trace* dispatches (`0` when no traced
     /// frame ran). All inner samples of a multi-sample temporal frame share **one** encoder — binding the
     /// scene (including the bottom-level-structure residency sweep) once and issuing one dispatch per

@@ -195,46 +195,64 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     }
 }
 
-// Edge-aware 5x5 separable-ish box blur on the shadow mask, one layer at a time (dispatched per
-// layer via the z grid dimension). Depth from the prepass gates the blur so penumbrae don't bleed
-// across silhouettes. Cheap spatial denoise; temporal accumulation is the documented upgrade path.
+// Edge-aware 5x5 box blur on the shadow mask.
+//
+// One thread per *pixel*, not per pixel-and-layer: the depth neighbourhood that gates the blur is the
+// same for every mask layer, so reading it once and filtering all layers inside that loop turns 25
+// depth reads per layer into 25 for the whole pixel. The per-layer sums live in a fixed-size array
+// with a compile-time bound, which the compiler unrolls into registers — unlike a per-thread *tap
+// list*, which is what spills to scratch memory and measured worse.
+#define RT_SHADOW_MAX_MASK_LAYERS 4
+
 kernel void rt_shadow_denoise(texture2d<float, access::read> sceneDepth [[texture(0)]],
                               texture2d_array<float, access::read> maskIn [[texture(1)]],
                               texture2d_array<float, access::write> maskOut [[texture(2)]],
                               constant RTShadowUniforms& uniforms [[buffer(0)]],
-                              uint3 gid [[thread_position_in_grid]]) {
+                              uint2 gid [[thread_position_in_grid]]) {
     uint width = uint(uniforms.traceOptions.y);
     uint height = uint(uniforms.traceOptions.z);
     if (gid.x >= width || gid.y >= height) {
         return;
     }
-    uint layer = gid.z;
-    float centerDepth = sceneDepth.read(gid.xy).r;
+    uint layerCount = min(uint(uniforms.cameraAndCounts.w), (uint)RT_SHADOW_MAX_MASK_LAYERS);
+    float centerDepth = sceneDepth.read(gid).r;
     if (centerDepth >= 1.0) {
-        maskOut.write(maskIn.read(gid.xy, layer), gid.xy, layer);
+        for (uint l = 0; l < layerCount; ++l) {
+            maskOut.write(maskIn.read(gid, l), gid, l);
+        }
         return;
     }
 
     const int radius = 2;
-    float sum = 0.0;
+    float sums[RT_SHADOW_MAX_MASK_LAYERS] = { 0.0, 0.0, 0.0, 0.0 };
     float weight = 0.0;
     for (int dy = -radius; dy <= radius; ++dy) {
         for (int dx = -radius; dx <= radius; ++dx) {
-            int2 p = int2(gid.xy) + int2(dx, dy);
+            int2 p = int2(gid) + int2(dx, dy);
             if (p.x < 0 || p.y < 0 || p.x >= int(width) || p.y >= int(height)) {
                 continue;
             }
             uint2 sp = uint2(p);
             float sampleDepth = sceneDepth.read(sp).r;
             // Reject samples across a depth discontinuity to keep penumbrae attached to their caster.
+            // The test depends only on depth, so it is shared by every layer.
             float depthDelta = abs(sampleDepth - centerDepth);
             if (sampleDepth >= 1.0 || depthDelta > 0.002) {
                 continue;
             }
-            sum += maskIn.read(sp, layer).r;
+            for (uint l = 0; l < (uint)RT_SHADOW_MAX_MASK_LAYERS; ++l) {
+                if (l < layerCount) {
+                    sums[l] += maskIn.read(sp, l).r;
+                }
+            }
             weight += 1.0;
         }
     }
-    float result = weight > 0.0 ? sum / weight : maskIn.read(gid.xy, layer).r;
-    maskOut.write(float4(result), gid.xy, layer);
+
+    for (uint l = 0; l < (uint)RT_SHADOW_MAX_MASK_LAYERS; ++l) {
+        if (l < layerCount) {
+            float result = weight > 0.0 ? sums[l] / weight : maskIn.read(gid, l).r;
+            maskOut.write(float4(result), gid, l);
+        }
+    }
 }
