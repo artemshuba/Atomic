@@ -203,6 +203,9 @@ extension MetalRenderer {
         stats.rayTracedShadowRayCount =
             width * height * plan.lights.count
             * max(1, snapshot.settings.shadowSettings.rayTracedShadowSamplesPerLight)
+        let dispatchTiming = rtShadowPass.lastDispatchMilliseconds
+        stats.rayTracedShadowTraceMilliseconds = dispatchTiming.trace
+        stats.rayTracedShadowDenoiseMilliseconds = dispatchTiming.denoise
         return (mask, plan.lights.count)
     }
 
