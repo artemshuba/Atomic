@@ -43,6 +43,15 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     private var emptyDepthTexture: MTLTexture?
     private var emptyBloomTexture: MTLTexture?
     private var emptyAmbientOcclusionTexture: MTLTexture?
+    /// Debug-buffer-view pipelines, cached per (variant, colour format). Built lazily on first use:
+    /// a frame that never selects a buffer view pays nothing, and the drawable format is only known
+    /// at encode time.
+    private var debugBufferViewPipelines: [DebugBufferViewPipelineKey: MTLRenderPipelineState] = [:]
+
+    private struct DebugBufferViewPipelineKey: Hashable {
+        let isLayered: Bool
+        let colorFormat: MTLPixelFormat
+    }
 
     init(device: MTLDevice) {
         self.device = device
@@ -435,6 +444,55 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         encoder.setFragmentTexture(ambientOcclusionTexture ?? emptyAmbientOcclusion(), index: 5)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    /// Overwrites `drawableTexture` with a visualization of `source` — the frame's velocity, SSGI
+    /// injection, SSR, or ray-traced-shadow-mask target (see ``RendererDebugViewMode``).
+    ///
+    /// Runs after the composite (and after the render-scale upscale) so it presents at drawable
+    /// resolution whatever the buffer's own size is, and before editor chrome, which stays visible.
+    /// Returns `false` without encoding when the pipeline cannot be built, so the caller can report the
+    /// view as unavailable instead of leaving a shaded frame that reads as buffer contents.
+    @discardableResult
+    func encodeDebugBufferView(
+        mode: RendererDebugViewMode,
+        source: MTLTexture,
+        maxDisplayedMotionPixels: Float,
+        drawableTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        let isLayered = mode == .rayTracedShadowMask
+        let key = DebugBufferViewPipelineKey(isLayered: isLayered, colorFormat: drawableTexture.pixelFormat)
+        let pipeline: MTLRenderPipelineState
+        if let cached = debugBufferViewPipelines[key] {
+            pipeline = cached
+        } else {
+            guard let library,
+                  let built = try? MetalPipelineFactory.makeDebugBufferViewPipelineState(
+                      device: device,
+                      library: library,
+                      fragmentFunctionName: isLayered ? "f_debug_buffer_view_array" : "f_debug_buffer_view",
+                      colorPixelFormat: drawableTexture.pixelFormat
+                  ) else { return false }
+            debugBufferViewPipelines[key] = built
+            pipeline = built
+        }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = drawableTexture
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return false
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        // x = shader mode (0 = signed motion vectors, 1 = radiance), y = motion scale, z = array layer.
+        var params = SIMD4<Float>(mode == .velocity ? 0 : 1, maxDisplayedMotionPixels, 0, 0)
+        encoder.setFragmentBytes(&params, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true

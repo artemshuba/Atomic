@@ -52,7 +52,9 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     private(set) var gBufferDepthTexture: MTLTexture?
     private var colorSourceTexture: MTLTexture?
     private var colorSourceFormat: MTLPixelFormat = .invalid
-    private var reflectionTexture: MTLTexture?
+    /// The dedicated reflection target from the temporally stabilized path, or `nil` when the frame
+    /// composited SSR directly. Exposed for the `.screenSpaceReflections` debug buffer view.
+    private(set) var reflectionTexture: MTLTexture?
     private var historyTextures: [MTLTexture?] = [nil, nil]
     private var historyIndex = 0
     private var historyValid = false

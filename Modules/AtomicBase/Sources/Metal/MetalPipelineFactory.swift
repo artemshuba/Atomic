@@ -682,6 +682,23 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Debug buffer visualization (Render Lab slice 0a): presents an intermediate target instead of
+    /// the composited image. `fragmentFunctionName` selects the plain (`f_debug_buffer_view`) or
+    /// layered (`f_debug_buffer_view_array`) variant, because the shadow mask is a texture array and
+    /// Metal cannot bind one to a `texture2d` slot.
+    static func makeDebugBufferViewPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        fragmentFunctionName: String,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// HDR ordering: weighted-OIT HDR compose (`f_weighted_oit_compose`) — folds the transparent
     /// layer into the HDR scene color before the TAA resolve. Blend `source * 1 + destination *
     /// sourceAlpha` with the fragment emitting premultiplied `(transparent * (1 - revealage),

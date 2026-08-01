@@ -641,6 +641,14 @@ public final class MetalRenderer: @MainActor Renderer {
     private let selectionWirePass: MetalSelectionWirePass
     private let particlePass: MetalParticlePass
     private let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
+    /// This frame's SSR reflection target for the `.screenSpaceReflections` debug view. `nil` unless
+    /// SSR ran its temporally stabilized path, which is what owns a dedicated target — the direct
+    /// composite blends into the scene colour and has no separate buffer to show.
+    var screenSpaceReflectionDebugTexture: MTLTexture? { screenSpaceReflectionPass.reflectionTexture }
+    /// Screen-space motion, in pixels, that saturates the `.velocity` debug view's red/green channels.
+    /// Raw deltas are unbounded, so the view needs a display range; 16 px keeps ordinary camera pans
+    /// inside the ramp while a teleport or a broken reprojection clips visibly.
+    static let debugVelocityDisplayScalePixels: Float = 16
     private let velocityPass: MetalVelocityPass
     private let temporalAAPass: MetalTemporalAAPass
     private let ssgiPass: MetalScreenSpaceGIPass
@@ -1835,7 +1843,7 @@ public final class MetalRenderer: @MainActor Renderer {
             && sceneColorActive
             && velocityPass.isReady
             && temporalAAPass.isReady
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+            && rasterFrameSnapshot.settings.debugViewMode.usesShadedPipeline
         // HDR ordering: the scene-color pipeline runs scene-referred HDR — the transient becomes
         // `Self.hdrSceneColorFormat`, the forward/sky/particle writers defer exposure + tone mapping
         // (frame-uniform flag), OIT composes into the HDR scene color before the resolve, TAA
@@ -1847,7 +1855,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let hdrOrderingRequested = taaActive
             || (hdrOrdering == .always
                 && sceneColorActive
-                && rasterFrameSnapshot.settings.debugViewMode == .shaded)
+                && rasterFrameSnapshot.settings.debugViewMode.usesShadedPipeline)
         let hdrForwardSampleCount = useMSAA ? sampleCount : 1
         var hdrOrderingActive = hdrOrderingRequested
         var hdrForwardPipeline: MTLRenderPipelineState?
@@ -2237,7 +2245,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 sceneColorActive: sceneColorActive,
                 velocityReady: velocityPass.isReady,
                 taaResolveReady: temporalAAPass.isReady,
-                shadedView: rasterFrameSnapshot.settings.debugViewMode == .shaded,
+                shadedView: rasterFrameSnapshot.settings.debugViewMode.usesShadedPipeline,
                 taaActive: taaActive,
                 hdrOrderingActive: hdrOrderingActive,
                 ssgiEnabled: globalIlluminationStorage.screenSpaceGI.isEnabled,
@@ -3146,7 +3154,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let stillTransparentPipeline: MTLRenderPipelineState?
         if hdrOrdering == .always,
            options.includesPostProcessing,
-           debugViewMode == .shaded,
+           debugViewMode.usesShadedPipeline,
            let hdrOpaque = forwardPass.formatMatchedOpaquePipeline(colorFormat: Self.hdrSceneColorFormat),
            let hdrTransparent = forwardPass.reducedTargetTransparentPipeline(
                colorFormat: Self.hdrSceneColorFormat) {

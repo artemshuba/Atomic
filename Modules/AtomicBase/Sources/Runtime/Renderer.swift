@@ -28,6 +28,35 @@ public enum RendererDebugViewMode: Int, CaseIterable, Sendable, Equatable {
     case metallic = 7
     case specular = 8
     case ambientOcclusion = 9
+    /// The velocity/motion target, as `±maxDisplayedMotionPixels` screen-space pixel deltas mapped to
+    /// red (x) and green (y) around a neutral grey. Produced only while temporal AA is on.
+    case velocity = 10
+    /// The accumulated screen-space GI injection texture: the measured indirect bounce (RGB through a
+    /// fixed Reinhard preview curve) that the *next* frame's forward pass adds. Produced only while
+    /// SSGI is on.
+    case screenSpaceGI = 11
+    /// The screen-space reflection target before compositing (RGB through a fixed Reinhard preview
+    /// curve). Produced only while SSR is on.
+    case screenSpaceReflections = 12
+    /// Layer 0 of the ray-traced shadow mask (white = lit, black = shadowed) — the strongest
+    /// directional caster when one traces. Produced only while a light uses `.rayTraced` shadows.
+    case rayTracedShadowMask = 13
+
+    /// Whether this mode presents an intermediate render target instead of the composited image.
+    ///
+    /// Buffer visualizations do **not** change how the frame renders: the normal shaded pipeline runs
+    /// (it is what produces the buffer being inspected — a velocity view with temporal AA switched off
+    /// would have nothing to show), and only the final presentation is replaced. The other debug modes
+    /// replace forward *shading*, which is why they deliberately disable temporal and post features.
+    public var isBufferVisualization: Bool {
+        switch self {
+        case .velocity, .screenSpaceGI, .screenSpaceReflections, .rayTracedShadowMask: true
+        default: false
+        }
+    }
+
+    /// Whether the frame renders its normal shaded pipeline — plain shading or a buffer visualization.
+    public var usesShadedPipeline: Bool { self == .shaded || isBufferVisualization }
 }
 
 /// Tone-mapping operator applied when converting the linear HDR result to display output.
@@ -2327,6 +2356,14 @@ public struct RendererStats: Equatable, Sendable {
     /// not active (SSGI requires the temporal chain), or the pass could not encode. Diagnostics
     /// only.
     public var usedScreenSpaceGI = false
+    /// Set when ``Renderer/debugViewMode`` selected a buffer visualization this frame could not
+    /// present, because the target it inspects was not produced — its feature is off, or the pass did
+    /// not encode. `nil` when a shading mode was selected or the requested buffer *was* presented.
+    ///
+    /// Without this the frame would silently fall back to the composited image, which is
+    /// indistinguishable from "the buffer is uniformly black". Hosts should surface the unavailable
+    /// view rather than leave the user reading a shaded frame as buffer contents.
+    public var unavailableDebugBufferView: RendererDebugViewMode?
     /// True when this frame's SSR ran the temporally stabilized path (trace to the dedicated
     /// reflection target + history accumulation + composite —
     /// ``RendererScreenSpaceReflectionSettings/isTemporalStabilizationEnabled``); false when SSR

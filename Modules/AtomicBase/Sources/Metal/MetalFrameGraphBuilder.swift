@@ -271,7 +271,7 @@ struct MetalFrameGraphBuilder {
             && sceneColorActive
             && volumetricPass != nil
             && reducedResolutionCompositePass != nil
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+            && rasterFrameSnapshot.settings.debugViewMode.usesShadedPipeline
             && postForwardDepth?.usage.contains(.shaderRead) == true
         let volumetricWidth = max(1, Int((Float(graphWidth) * volumetricSettings.resolutionScale).rounded()))
         let volumetricHeight = max(1, Int((Float(graphHeight) * volumetricSettings.resolutionScale).rounded()))
@@ -307,7 +307,7 @@ struct MetalFrameGraphBuilder {
                 || inputs.taaActive)
             && sceneColorActive
             && ambientOcclusionPass != nil
-            && rasterFrameSnapshot.settings.debugViewMode == .shaded
+            && rasterFrameSnapshot.settings.debugViewMode.usesShadedPipeline
             && postForwardDepth?.usage.contains(.shaderRead) == true
         let aoDenoiseActive = usesDedicatedAO && ambientOcclusionSettings.usesDenoise
         let aoTemporalActive = usesDedicatedAO && inputs.taaActive
@@ -1260,6 +1260,39 @@ struct MetalFrameGraphBuilder {
                         depthSigma: 0.01,
                         commandBuffer: cmd
                     )
+                }
+            }
+        }
+
+        // Debug buffer visualization (Render Lab slice 0a): the frame rendered its normal shaded
+        // pipeline — that is what produced the buffer — and this node replaces the presented image with
+        // the selected target. Placed after the composite (and after the render-scale upscale, so it
+        // always writes the full-resolution drawable) and before the foreground/chrome nodes, which stay
+        // visible on top. Not added at all for shading modes, so the default frame is unchanged.
+        let debugBufferView = rasterFrameSnapshot.settings.debugViewMode
+        if debugBufferView.isBufferVisualization {
+            graph.addPass("debugBufferView", reads: [worldColorCompleteResource], writes: [drawableResource]) { [renderer] in
+                guard context.pipelineFailure == nil, let drawableTexture = context.drawableTexture else { return }
+                let source: MTLTexture?
+                switch debugBufferView {
+                case .velocity: source = velocityPass.motionTexture
+                case .screenSpaceGI: source = ssgiPass.injectionTexture
+                case .screenSpaceReflections: source = renderer.screenSpaceReflectionDebugTexture
+                case .rayTracedShadowMask: source = context.forwardShadows.rtShadowMaskTexture
+                default: source = nil
+                }
+                // No target (the inspected feature is off, or its pass did not encode) → leave the
+                // composited image and report the view as unavailable, rather than presenting a shaded
+                // frame the user would read as buffer contents.
+                guard let source, rasterPostProcessPass.encodeDebugBufferView(
+                    mode: debugBufferView,
+                    source: source,
+                    maxDisplayedMotionPixels: MetalRenderer.debugVelocityDisplayScalePixels,
+                    drawableTexture: drawableTexture,
+                    commandBuffer: cmd
+                ) else {
+                    statsBox.stats.unavailableDebugBufferView = debugBufferView
+                    return
                 }
             }
         }

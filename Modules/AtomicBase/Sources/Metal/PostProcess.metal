@@ -846,3 +846,46 @@ fragment float4 f_reduced_resolution_composite(
     }
     return accum / max(weightSum, 1e-4);
 }
+
+// MARK: - Debug buffer visualization (Render Lab slice 0a)
+//
+// Presents an intermediate render target instead of the composited image. The frame renders its
+// normal shaded pipeline — these views inspect what that pipeline produced — and this pass overwrites
+// the drawable afterwards, before editor chrome. `params` is `float4(mode, maxMotionPixels, 0, 0)`.
+//
+// Radiance buffers are shown through a fixed Reinhard curve at exposure 1, deliberately *not* the
+// scene's exposure/tone map: a debug view has to read the same whatever look the scene authored, and
+// a scene graded to darkness would otherwise hide the buffer's contents.
+
+static float3 debug_preview_curve(float3 radiance) {
+    float3 c = max(radiance, float3(0.0));
+    return c / (c + float3(1.0));
+}
+
+fragment float4 f_debug_buffer_view(RasterPostOut in [[stage_in]],
+                                    texture2d<float> source [[texture(0)]],
+                                    constant float4& params [[buffer(0)]]) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    uint mode = (uint)round(params.x);
+    float4 texel = source.sample(linearSampler, in.uv);
+
+    if (mode == 0) { // Velocity: screen-space pixel deltas (current→previous) as red (x) / green (y).
+        // Neutral grey is "no motion", so a static frame reads flat and any drift is immediately
+        // visible. Scaled by `maxMotionPixels` and clamped, because raw deltas are unbounded.
+        float2 motion = clamp(texel.rg / max(params.y, 1e-4), -1.0, 1.0);
+        return float4(0.5 + 0.5 * motion, 0.5, 1.0);
+    }
+    // mode 1 — radiance buffer (SSGI injection, SSR target).
+    return float4(debug_preview_curve(texel.rgb), 1.0);
+}
+
+// Layered variant for the ray-traced shadow mask (a texture array, one layer per traced light).
+// Layer 0 is the directional caster when one traces; white = lit, black = fully shadowed.
+fragment float4 f_debug_buffer_view_array(RasterPostOut in [[stage_in]],
+                                          texture2d_array<float> source [[texture(0)]],
+                                          constant float4& params [[buffer(0)]]) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    uint layer = (uint)max(round(params.z), 0.0);
+    float visibility = source.sample(linearSampler, in.uv, layer).r;
+    return float4(float3(visibility), 1.0);
+}
