@@ -2982,6 +2982,22 @@ public protocol Renderer: AnyObject {
     var outputDithering: Bool { get set }
     /// Shadow-map settings.
     var shadowSettings: RendererShadowSettings { get set }
+    /// Forces every shadow-casting light onto one shadow technique, ignoring each light's authored
+    /// ``LightComponent/shadowTechnique``. `nil` (the default) honours the per-light choice and is
+    /// byte-identical to the historical path.
+    ///
+    /// Shadow technique is authored per light, so an all-lights "ray-traced vs shadow maps"
+    /// comparison would otherwise mean editing every light in the scene and undoing it afterwards.
+    /// This is a **renderer-level, non-authored** override for that comparison: it is deliberately
+    /// not part of ``RendererShadowSettings``, because that value is serialized into `.ascene` and a
+    /// comparison toggle must never reach a document. Forcing ``LightShadowTechnique/rayTraced``
+    /// still respects the renderer's ray-tracing support and per-frame RT-shadow budgets — a light
+    /// that cannot get a ray-traced layer falls back to its shadow map exactly as an authored
+    /// `.rayTraced` light does.
+    ///
+    /// A default (fixed `nil`, no-op) is provided, so only backends with more than one shadow
+    /// technique need to override it.
+    var shadowTechniqueOverride: LightShadowTechnique? { get set }
     /// Realtime raster specular anti-aliasing. Backends that do not shade raster specular can ignore it.
     var specularAntialiasing: RendererSpecularAntialiasingSettings { get set }
     /// Realtime raster foreground mesh layer settings.
@@ -3412,6 +3428,13 @@ public extension Renderer {
     /// Default tone mapper for simple/stub renderers.
     var toneMappingMode: RendererToneMappingMode {
         get { .none }
+        set {}
+    }
+
+    /// Default: honour each light's authored shadow technique. Backends with more than one shadow
+    /// technique override this with a stored property.
+    var shadowTechniqueOverride: LightShadowTechnique? {
+        get { nil }
         set {}
     }
 

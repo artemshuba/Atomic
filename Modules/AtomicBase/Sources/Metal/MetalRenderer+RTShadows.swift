@@ -16,6 +16,22 @@ extension MetalRenderer {
         static let inactive = RTShadowPlan(lights: [], layerForLightIndex: [])
     }
 
+    /// Rewrites every shadow-casting light's technique to ``shadowTechniqueOverride``, if one is set.
+    ///
+    /// Called once per collected raster submission, before any consumer inspects `shadowTechnique`.
+    /// With no override (the default) this returns without touching the submission, so the array is
+    /// never copied and the frame stays byte-identical. Non-casting lights are left alone: forcing a
+    /// technique onto a light that casts no shadow would not change the image but would make the
+    /// RT-shadow budget count lights that never trace.
+    func applyShadowTechniqueOverride(to submission: inout SceneRenderSubmission) {
+        guard let shadowTechniqueOverride else { return }
+        for index in submission.lights.indices
+        where submission.lights[index].castsShadows
+            && submission.lights[index].shadowTechnique != shadowTechniqueOverride {
+            submission.lights[index].shadowTechnique = shadowTechniqueOverride
+        }
+    }
+
     /// Decides which submitted lights use ray-traced shadows this frame and assigns mask layers.
     ///
     /// A light qualifies when it casts shadows, opts into `.rayTraced`, and the renderer master enable

@@ -162,7 +162,99 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<(1 + budget)))
     }
 
+    // MARK: - Renderer-level technique override (Render Lab enabler)
+
+    func testShadowTechniqueOverrideDefaultsToNilAndLeavesSubmissionUnchanged() throws {
+        let renderer = try requireRenderer()
+        XCTAssertNil(renderer.shadowTechniqueOverride)
+
+        var submission = try mixedTechniqueSubmission()
+        let authored = submission.lights.map(\.shadowTechnique)
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        // No override: every authored technique survives, so the frame stays byte-identical.
+        XCTAssertEqual(submission.lights.map(\.shadowTechnique), authored)
+    }
+
+    func testShadowTechniqueOverrideForcesRayTracedOnCastersOnly() throws {
+        let renderer = try requireRenderer()
+        renderer.shadowTechniqueOverride = .rayTraced
+
+        var submission = try mixedTechniqueSubmission()
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        for light in submission.lights {
+            if light.castsShadows {
+                XCTAssertEqual(light.shadowTechnique, .rayTraced)
+            } else {
+                // A non-caster never traces, so forcing it would only consume RT budget.
+                XCTAssertEqual(light.shadowTechnique, .shadowMap)
+            }
+        }
+    }
+
+    func testShadowTechniqueOverrideMakesAnAuthoredShadowMapSceneTrace() throws {
+        let renderer = try requireRenderer()
+        guard renderer.device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+        var submission = try shadowMapOnlySubmission()
+        // Authored as shadow maps: no RT layers.
+        XCTAssertFalse(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+
+        renderer.shadowTechniqueOverride = .rayTraced
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        let plan = renderer.planRayTracedShadows(lights: submission.lights, settings: RendererShadowSettings())
+        XCTAssertTrue(plan.isActive)
+        XCTAssertEqual(plan.layerForLightIndex.filter { $0 >= 0 }.count, 1)
+    }
+
+    func testShadowTechniqueOverrideCanForceAnAuthoredRayTracedSceneBackToMaps() throws {
+        let renderer = try requireRenderer()
+        guard renderer.device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+        var submission = try rayTracedOnlySubmission()
+        XCTAssertTrue(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+
+        renderer.shadowTechniqueOverride = .shadowMap
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        // The other half of the comparison: an RT-authored scene rendered entirely with maps.
+        XCTAssertFalse(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+    }
+
     // MARK: - Helpers
+
+    /// One shadow-mapped caster, one ray-traced caster, and one non-casting light flagged `.shadowMap`.
+    private func mixedTechniqueSubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Mapped", type: .spot, castsShadows: true,
+                               shadowTechnique: .shadowMap, position: Vector3(0, 3, 0))
+            _ = scene.addLight(name: "Traced", type: .directional, castsShadows: true,
+                               shadowTechnique: .rayTraced, position: Vector3(0, 4, 0))
+            _ = scene.addLight(name: "Fill", type: .point, castsShadows: false,
+                               shadowTechnique: .shadowMap, position: Vector3(2, 1, 0))
+        }
+    }
+
+    private func shadowMapOnlySubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Key", type: .directional, castsShadows: true,
+                               shadowTechnique: .shadowMap, position: Vector3(0, 4, 0))
+        }
+    }
+
+    private func rayTracedOnlySubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Key", type: .directional, castsShadows: true,
+                               shadowTechnique: .rayTraced, position: Vector3(0, 4, 0))
+        }
+    }
+
+    private func collectSubmission(_ build: (Scene) -> Void) throws -> SceneRenderSubmission {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        build(scene)
+        return SceneRenderCollector().collect(scene: scene, camera: camera)
+    }
 
     private func directionalRTLight(direction: Vector3 = Vector3(0, -1, 0), angularRadius: Float = 0.02) -> RenderLight {
         RenderLight(type: .directional, position: .zero, direction: direction,

@@ -116,6 +116,15 @@ public final class MetalRenderer: @MainActor Renderer {
     /// writes an `rgba16Float` intermediate and must not dither). Deterministic — no frame index — so
     /// repeated renders of one frame stay bit-identical. `false` (default) is byte-identical.
     public var outputDithering: Bool = false
+    /// Forces every shadow-casting light onto one shadow technique (see
+    /// ``Renderer/shadowTechniqueOverride``). `nil` (default) honours the authored per-light choice
+    /// and leaves the submission untouched.
+    ///
+    /// Applied once to the collected submission, before any consumer reads `shadowTechnique`, so the
+    /// RT-shadow plan, the scene-item collection gate, and the still path can never disagree about
+    /// which lights are ray traced. Not applied to the path-tracer path, which traces its own shadows
+    /// and never reads this field.
+    public var shadowTechniqueOverride: LightShadowTechnique?
     /// Raster look/effect settings grouped out of the god-object. Pure value
     /// data; the sanitizing forwarders below preserve the exact historical assign-time clamp and the
     /// public API. Internal reads (`self.fog`, `bloom`, …) resolve through those forwarders unchanged.
@@ -1575,6 +1584,7 @@ public final class MetalRenderer: @MainActor Renderer {
             || ssrRayTracedFallbackActive
             || collectsSceneItemsForRayTracedShadows
         var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        applyShadowTechniqueOverride(to: &submission)
         // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
         // decision depends on the *light set*, which is only known after collection: the frame that
         // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps
@@ -1591,6 +1601,7 @@ public final class MetalRenderer: @MainActor Renderer {
             if wantsRayTracedShadows && !sceneRenderCollector.collectsSceneItems {
                 sceneRenderCollector.collectsSceneItems = true
                 submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+                applyShadowTechniqueOverride(to: &submission)
             }
             collectsSceneItemsForRayTracedShadows = wantsRayTracedShadows
         }
@@ -3179,7 +3190,8 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
-            let submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            applyShadowTechniqueOverride(to: &submission)
             var frameSettings = forwardRenderSettingsSnapshot()
             if renderViewSurface != nil {
                 // Render-view command buffers are intentionally committed without a CPU wait and
