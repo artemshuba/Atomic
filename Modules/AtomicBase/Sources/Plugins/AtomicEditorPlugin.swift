@@ -65,11 +65,35 @@ public struct AtomicEditorPluginSceneActionContext {
     /// Root of the open project package, when a project is open.
     public let projectURL: URL?
 
+    private let sceneDidChangeHandler: @MainActor (String?) -> Void
+
     /// Creates an action context. The editor builds this; plug-ins receive it.
-    public init(scene: Scene, sceneURL: URL?, projectURL: URL?) {
+    ///
+    /// - Parameter sceneDidChange: Editor-supplied reconciliation hook. It defaults to a no-op so a
+    ///   host constructing a context outside the editor (tests, tooling) need not supply one.
+    public init(
+        scene: Scene,
+        sceneURL: URL?,
+        projectURL: URL?,
+        sceneDidChange: @escaping @MainActor (String?) -> Void = { _ in }
+    ) {
         self.scene = scene
         self.sceneURL = sceneURL
         self.projectURL = projectURL
+        self.sceneDidChangeHandler = sceneDidChange
+    }
+
+    /// Declares that this action mutated the scene, so the editor reconciles the state it derives
+    /// from the scene graph: the hierarchy outline, a redraw, and an undo entry.
+    ///
+    /// An action that only reads the scene must not call this. Reconciliation runs once after the
+    /// action returns, not at the moment of the call, so mutating further afterwards is safe and
+    /// calling it several times costs nothing — the last non-nil `actionName` wins.
+    ///
+    /// - Parameter actionName: Title for the undo entry ("Undo Import Map"). Defaults to the
+    ///   action's own title when omitted.
+    public func sceneDidChange(actionName: String? = nil) {
+        sceneDidChangeHandler(actionName)
     }
 }
 
