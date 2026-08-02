@@ -340,7 +340,10 @@ final class MetalPathTracerPreviewDriver {
             }
         }
 
-        if let depthTexture {
+        // Only open the grid encoder when the grid will actually draw into it: this encoder loads and
+        // stores both attachments, so a no-draw pass is pure overhead and ends without GPU work.
+        if let depthTexture,
+           forwardPass.viewportGridOverlayWouldDraw(settings: viewportGrid, frameUniforms: frameUniforms) {
             let gridDescriptor = MTLRenderPassDescriptor()
             gridDescriptor.colorAttachments[0].texture = drawableTexture
             gridDescriptor.colorAttachments[0].loadAction = .load

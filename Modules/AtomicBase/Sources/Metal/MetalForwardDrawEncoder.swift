@@ -517,6 +517,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// remaining opaque meshes cut (clip enabled), then fills the exposed cut faces with the cap pass.
     /// Only called when a clip plane is active; the no-clip path stays on the single-group draw above,
     /// so a clip-free scene is byte-identical.
+    ///
+    /// - Returns: `true` when the frame-uniform bytes still bound at vertex/fragment index 1 match
+    ///   `frameUniforms` on return, so the caller's next layer can skip rebinding them. `false` after
+    ///   the clip-disabled variant is left bound, which happens only when opted-out meshes drew and
+    ///   the cap pass did not follow.
+    @discardableResult
     func encodeClippedOpaqueMainItems(
         frameUniforms: inout GPUFrameUniforms,
         cold: [RasterRenderItemCold],
@@ -528,7 +534,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         sampleCount: Int,
         hiZCulledObjectIDs: Set<UInt64>?,
         shaderColorFormat: MTLPixelFormat? = nil
-    ) {
+    ) -> Bool {
         clipParticipatingOpaqueItems.removeAll(keepingCapacity: true)
         clipExemptOpaqueItems.removeAll(keepingCapacity: true)
         for item in opaqueMainItemSnapshots {
@@ -554,7 +560,13 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             shaderColorFormat: shaderColorFormat
         )
 
-        // Opted-out meshes render whole: disable the cut for their draw, then restore it.
+        // Opted-out meshes render whole: disable the cut for their draw, then restore it on the CPU
+        // copy. Re-uploading the restored plane here would be dead weight — the cap pass below binds
+        // its own copy of the same bytes before anything else draws, and when the cap pass is skipped
+        // the caller rebinds on the returned `false`. (Unconditionally rebinding it is what tripped
+        // "unused vertex/fragment binding in render encoder at Buffer index 1", once per section-cut
+        // encoder.)
+        var frameUniformBytesCurrent = true
         if !clipExemptOpaqueItems.isEmpty {
             bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
             encoderState.setRenderPipelineState(pipeline, on: encoder)
@@ -570,11 +582,13 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 sampleCount: sampleCount,
                 shaderColorFormat: shaderColorFormat
             )
-            bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
+            frameUniforms.clipPlane = activeClipPlaneEquation
+            frameUniformBytesCurrent = false
         }
 
-        // Fill the exposed cut faces of the participating (closed) meshes.
-        encodeClipCapPass(
+        // Fill the exposed cut faces of the participating (closed) meshes. It binds `frameUniforms`
+        // verbatim at index 1, which is exactly what the caller's next layer expects to find there.
+        if encodeClipCapPass(
             items: clipParticipatingOpaqueItems,
             frameUniforms: frameUniforms,
             encoder: encoder,
@@ -584,15 +598,21 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             sampleCount: sampleCount,
             hiZCulledObjectIDs: hiZCulledObjectIDs,
             shaderColorFormat: shaderColorFormat
-        )
+        ) {
+            frameUniformBytesCurrent = true
+        }
 
         // Restore the standard forward pipeline for any layers drawn after the opaque block.
         encoderState.setRenderPipelineState(pipeline, on: encoder)
+        return frameUniformBytesCurrent
     }
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
     /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid. The cap draw
     /// reads only hot geometry, so it needs no cold material lookup.
+    ///
+    /// - Returns: `true` when the pass encoded, having bound its own copy of `frameUniforms` at
+    ///   vertex/fragment index 1.
     private func encodeClipCapPass(
         items: [RasterRenderItemHot],
         frameUniforms: GPUFrameUniforms,
@@ -603,9 +623,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         sampleCount: Int,
         hiZCulledObjectIDs: Set<UInt64>?,
         shaderColorFormat: MTLPixelFormat? = nil
-    ) {
+    ) -> Bool {
         guard !items.isEmpty,
-              let capPipeline = pipelines.clipCapPipeline(sampleCount: sampleCount, colorFormat: shaderColorFormat) else { return }
+              let capPipeline = pipelines.clipCapPipeline(sampleCount: sampleCount, colorFormat: shaderColorFormat) else { return false }
         var frame = frameUniforms
         encoderState.setRenderPipelineState(capPipeline, on: encoder)
         encoderState.setCullMode(.front, on: encoder) // draw only interior back-faces; their fronts were cut away
@@ -634,6 +654,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             scalarClipControl: SIMD4<Float>(1, 1, 0, 0)
         )
         encoderState.setCullMode(.back, on: encoder)
+        return true
     }
 
     /// Patches the frame uniform's section-cut plane on or off and rebinds it. `enabled == false`
@@ -668,6 +689,19 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
     }
 
+    /// Whether a draw loop over `items` would encode anything — that is, whether at least one item
+    /// has non-degenerate geometry with GPU buffers currently resident in the resource cache.
+    ///
+    /// A pass that binds pass-wide state up front (frame uniforms, viewport, depth state) asks this
+    /// before binding: when every item's buffers are missing the pass encodes no draw at all, and the
+    /// debug layer reports each of those binds as an unused binding. The path-tracer preview's chrome
+    /// depth prepass is the standing case — a PT-only session uploads raster mesh buffers only when
+    /// particles or selection outlines need them.
+    func hasDrawableMeshBuffers<Items: RandomAccessCollection>(_ items: Items) -> Bool
+    where Items.Element == RasterRenderItemHot {
+        items.contains { $0.vertexCount > 0 && resourceCache.cachedBuffers(for: $0.mesh) != nil }
+    }
+
     /// Buffers resolved for `slot` this pass, or `nil` when the mesh has no cached GPU buffers — the
     /// draw is then skipped, exactly as the old per-draw cache lookup skipped a miss.
     private func meshBufferSlot(_ slot: UInt32) -> GPUMeshBuffers? {
@@ -690,7 +724,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         clipControl: SIMD4<Float> = .zero,
         isInstancingFallback: Bool
     ) {
-        guard item.vertexCount > 0 else { return }
+        // Resolve the geometry before binding anything. A mesh whose GPU buffers are not resident is
+        // skipped, and every bind made ahead of that verdict is dead state on the encoder — which the
+        // debug layer reports once per binding. Not hypothetical: the path-tracer preview's chrome
+        // depth prepass runs over items the PT-only session deliberately never uploaded raster buffers
+        // for (`MetalRenderer.encodePathTracerFrame`), so its whole item list resolves to nothing.
+        guard item.vertexCount > 0, let buffers = meshBufferSlot(item.meshSlot) else { return }
 
         if let basePipeline {
             encoderState.setRenderPipelineState(basePipeline, on: encoder)
@@ -723,7 +762,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // buffer so a following instanced draw re-binds it.
         encoderState.invalidateVertexBuffer(index: 2)
 
-        guard let buffers = meshBufferSlot(item.meshSlot) else { return }
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
 
         if let indexBuffer = buffers.indexBuffer {
@@ -761,7 +799,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         bindsMaterial: Bool,
         bindsCullMode: Bool
     ) {
-        guard item.vertexCount > 0, instanceCount > 1 else { return }
+        // Same ordering rule as `drawMesh`: no binds before the geometry is known to be drawable.
+        guard item.vertexCount > 0, instanceCount > 1, let buffers = meshBufferSlot(item.meshSlot) else { return }
 
         if let basePipeline {
             encoderState.setRenderPipelineState(basePipeline, on: encoder)
@@ -781,7 +820,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
         }
 
-        guard let buffers = meshBufferSlot(item.meshSlot) else { return }
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
         // Identical for every instanced draw in the pass — deduped to a single bind by encoderState.
         encoderState.setVertexBuffer(instanceBuffer, offset: 0, index: 2, on: encoder)

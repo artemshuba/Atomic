@@ -45,6 +45,10 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
 
 // Metal RT traversal path. It resolves camera hits, direct-light visibility, reflected specular
 // rays, and the one diffuse bounce through the TLAS.
+//
+// Buffer index 3 (the CPU-built BVH node array the compute kernel above traverses) is deliberately
+// absent: traversal goes through `accelerationStructure`, so declaring it would leave the host
+// binding an argument this kernel never reads — an unused compute binding under Metal validation.
 kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previousAccumulation [[texture(0)]],
                                                  texture2d<float, access::write> nextAccumulation [[texture(1)]],
                                                  texture2d<float, access::write> attributes [[texture(2)]],
@@ -56,7 +60,6 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  constant PathTracerTriangle* triangles [[buffer(0)]],
                                                  constant PathTracerLight* lights [[buffer(1)]],
                                                  constant PathTracerUniforms& uniforms [[buffer(2)]],
-                                                 constant PathTracerBVHNode* nodes [[buffer(3)]],
                                                  constant uint* instancePrimitiveOffsets [[buffer(4)]],
                                                  constant uint* primitiveTriangleIndices [[buffer(5)]],
                                                  instance_acceleration_structure accelerationStructure [[buffer(6)]],
