@@ -592,7 +592,11 @@ final class MetalPathTracerPass {
         encoder.setTexture(roughnessAOV, index: 8)
         encoder.setBuffer(triangleBuffer, offset: 0, index: 0)
         encoder.setBuffer(lightsBuffer, offset: 0, index: 1)
-        encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+        if metalRTAccelerationFrame == nil {
+            // Only the compute kernel traverses the CPU-built BVH; the Metal RT kernel goes through the
+            // acceleration structure and does not declare buffer index 3 at all.
+            encoder.setBuffer(nodeBuffer, offset: 0, index: 3)
+        }
         if let metalRTAccelerationFrame, let primitiveMapBuffer {
             encoder.setBuffer(metalRTAccelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 4)
             encoder.setBuffer(primitiveMapBuffer, offset: 0, index: 5)
