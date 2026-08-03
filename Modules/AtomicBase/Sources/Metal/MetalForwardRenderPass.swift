@@ -1022,6 +1022,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     typealias ForwardLightTileBindings = MetalForwardLightTiling.Bindings
 
+    /// Lights the last CPU tile binning could not fit into their tiles' lists, summed over both grids the
+    /// pass can bin into. Read after encoding to publish ``RendererStats/forwardTileLightOverflowCount``;
+    /// the GPU tiling path clamps inside its kernel and contributes nothing here.
+    var lastTileLightOverflowCount: Int {
+        lightTiling.tileLightOverflowCount + reducedResolutionLightTiling.tileLightOverflowCount
+    }
+
     /// Packs the frame's forward lights with their shadow slice assignments and uploads them into
     /// `frameSlot`'s light ring — byte-identical to what every forward encode of the same frame
     /// uploads — so the deferred volumetric pass marches against the same light + shadow data the

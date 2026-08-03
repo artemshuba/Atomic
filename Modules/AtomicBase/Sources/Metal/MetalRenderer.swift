@@ -500,12 +500,18 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Analytic (point/spot/directional/area) lights the raster forward path evaluates per frame. This is
     /// also the collector's budget, so it bounds how many lights reach any backend.
     nonisolated static let maxRasterForwardLights = RendererShadowSettings.maxAnalyticLights
-    /// Analytic lights the path tracer evaluates directly. Equal to ``maxRasterForwardLights`` — the two
-    /// backends share the collector's budget, so a scene does not go dark when it switches to the path
-    /// tracer, and a host never has to invent a ranking to fit a tighter path-tracer cap. Emissive
-    /// geometry is sampled separately (ReSTIR DI over the emissive triangle list) and is not bounded by
-    /// this number.
-    nonisolated static let maxPathTracerAnalyticLights = maxRasterForwardLights
+    /// Analytic lights the path tracer evaluates directly.
+    ///
+    /// This used to alias ``maxRasterForwardLights`` so the two backends could not disagree. They now can:
+    /// the raster budget is tiled (per-fragment cost is bounded by the per-tile list), while the tracer
+    /// evaluates every analytic light per bounce with no tiling, so the raster number is not affordable
+    /// here. Holding the historical value keeps traced output and cost exactly as they were; a scene
+    /// between this and the raster budget renders more lights in raster than in the tracer, and the
+    /// surplus is reported in ``RendererStats/droppedLightCount``. Raising it needs its own measurement.
+    ///
+    /// Emissive geometry is sampled separately (ReSTIR DI over the emissive triangle list) and is not
+    /// bounded by this number.
+    nonisolated static let maxPathTracerAnalyticLights = 64
     /// Half-angle (radians) of the spot-like perspective projection an `.area` light's shadow-map
     /// fallback renders from the rect center (~69°). Wide enough to shadow the softbox's main
     /// throw; the rect's full emitting hemisphere cannot fit one perspective map, so geometry
@@ -1633,6 +1639,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // Unlike the index counters above, a retained (cache-hit) submission's drop count is still true
         // of the frame being presented — the same lights were selected from the same scene.
         frameStats.droppedLightCount = submission.droppedLightCount
+        frameStats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
         // A cache-hit frame re-ran no selection, so no slot changed hands — publishing the retained
         // count would report churn that did not happen this frame.
         frameStats.lightSelectionChangeCount = sceneRenderCollector.lastCollectWasCacheHit

@@ -1757,19 +1757,27 @@ public struct RendererShadowSettings: Equatable, Sendable {
     ///   mislead.
     public static let maxRayTracedShadowLights = 4
 
-    /// Analytic (point/spot/directional/area) lights the renderer evaluates in a single frame, shared by
-    /// the raster forward path and the path tracer — a scene therefore does not go dark when it switches
-    /// backends, and a host never needs its own ranking to fit a tighter path-tracer cap.
+    /// Analytic (point/spot/directional/area) lights the **raster forward path** evaluates in a single
+    /// frame.
     ///
     /// When a scene submits more, the renderer selects by camera-relative importance (directional first,
     /// then power over distance) and reports the surplus in ``RendererStats/droppedLightCount`` rather
     /// than dropping silently.
     ///
+    /// - Important: this budget buys *submitted* lights, not per-fragment cost. Fragment cost is bounded by
+    ///   the per-tile budget (64), so the number above is only reachable through the tiled forward path.
+    ///   Three paths deliberately keep the historical 64: the untiled forward fallback, the volumetric
+    ///   raymarch (which evaluates lights per step), and the path tracer. A scene between 64 and this
+    ///   budget therefore looks different across those paths — the surplus is reported, never silent.
+    ///   Raising them is measured work, not a constant bump.
+    /// - Note: a dense tile can still overflow its 64-light list. That surplus is reported separately in
+    ///   ``RendererStats/forwardTileLightOverflowCount``.
+    ///
     /// - Important: Emissive *geometry* is not bounded by this budget. A scene lit by its own surfaces —
     ///   ceiling panels, signage, screens — feeds the path tracer's emissive triangle list and ReSTIR DI
     ///   sampler, which have no per-frame light cap; see ``RendererStats/pathTracerEmissiveTriangleCount``.
     ///   Authoring both an emissive surface *and* a coincident analytic light double-counts that energy.
-    public static let maxAnalyticLights = 64
+    public static let maxAnalyticLights = 512
 
     /// Default budget of simultaneous shadow-casting point lights — the value the per-instance
     /// ``maxPointShadowLights-swift.property`` takes when not configured. Each granted caster owns
@@ -2552,12 +2560,22 @@ public struct RendererStats: Equatable, Sendable {
     /// light popping in and out.
     public var lightSelectionChangeCount: Int = 0
     /// Scene lights the renderer dropped this frame because the per-frame analytic-light budget
-    /// (``MetalRenderer.maxRasterForwardLights``, shared by the raster and path-tracer backends) was
-    /// exceeded. `0` when every light was submitted. The selection is renderer-owned and documented
-    /// (importance by power and camera distance, directional first) so hosts do not reimplement a
-    /// ranking; this counter is what keeps the drop from being silent. Emissive *geometry* is not
-    /// bounded by this budget and never appears here.
+    /// (``RendererShadowSettings/maxAnalyticLights``) was exceeded. `0` when every light was submitted.
+    /// The selection is renderer-owned and documented (importance by power and camera distance,
+    /// directional first) so hosts do not reimplement a ranking; this counter is what keeps the drop from
+    /// being silent. Emissive *geometry* is not bounded by this budget and never appears here.
+    ///
+    /// This counts drops at *submission*. A submitted light can still miss a dense tile's list — that is
+    /// counted separately in ``forwardTileLightOverflowCount``.
     public var droppedLightCount: Int = 0
+    /// Per-tile light-list slots the CPU forward binning could not fill this frame, summed over tiles: the
+    /// tile budget is 64 regardless of how many lights the frame submitted, so a dense cluster loses light
+    /// even when nothing was dropped at submission. One light overflowing three tiles counts three times —
+    /// the quantity is how much shading the frame lost, not how many distinct lights were involved.
+    ///
+    /// `0` on the GPU tiling path, which clamps inside the culling kernel rather than here; treat a
+    /// persistently non-zero value on the CPU path as "this scene wants clustered/z-binned culling".
+    public var forwardTileLightOverflowCount: Int = 0
     /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
     /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the

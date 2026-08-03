@@ -28,9 +28,10 @@ constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant uint toneMappingACESApproximationNormalized = 3;
-constant uint maxForwardLights = 64;
-constant uint maxForwardLightsPerTile = 64;
 
+// The forward-lighting budgets (`maxForwardLights`, `maxForwardLightsPerTile`, …) come from
+// AtomicLightingABI.h — they used to be declared here *and* in the engine's own shaders, which is exactly
+// the divergence that header exists to prevent.
 #include "AtomicLightingABI.h"
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --

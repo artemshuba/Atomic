@@ -230,9 +230,20 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {
-        let source = try forwardShadingSource()
+        // `includeCommon` pulls in AtomicLightingABI.h, which now single-sources the light budgets that
+        // used to be declared in Shaders.metal (and, divergently, in the public AtomicSurfaceShader.h).
+        let source = try forwardShadingSource(includeCommon: true)
 
-        XCTAssertTrue(source.contains("maxForwardLights = 64"))
+        // The submitted-light budget is large, but per-fragment cost is bounded by the per-tile list —
+        // that pairing is the whole point, so pin both numbers together.
+        XCTAssertTrue(source.contains("maxForwardLights = 512"))
+        XCTAssertTrue(source.contains("maxForwardLightsPerTile = 64"))
+        // The untiled fallback walks the submitted array directly, so it must stay clamped to its own
+        // budget; without this the raised submitted budget would cost 8x per fragment wherever the tile
+        // grid is absent.
+        XCTAssertTrue(source.contains("min(submittedLightCount, maxForwardLightsWithoutTiles)"))
+        // Volumetrics evaluates lights per raymarch step and reads no tile list, so it keeps its own bound.
+        XCTAssertTrue(source.contains("min((uint)frame.ambientColorAndLightCount.w, maxVolumetricLights)"))
         XCTAssertTrue(source.contains("lightTileHeaders"))
         XCTAssertTrue(source.contains("lightTileIndices"))
         XCTAssertTrue(source.contains("frame.forwardTileOptions"))

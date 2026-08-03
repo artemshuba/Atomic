@@ -145,6 +145,37 @@ final class LightSelectionStabilityTests: XCTestCase {
         }
     }
 
+    /// The regression this suite was missing: nothing asserted that a *many*-light scene actually reaches
+    /// the renderer, so the budget could sit at 64 while the `lights512` fixture authored 512 and the
+    /// committed Release baseline recorded `lightCount: 64` — a green frame time that measured a quarter
+    /// of the intended workload. Fails on the original budget (128 submitted → 64 kept, 64 dropped).
+    func testSceneWellAboveTheLegacySixtyFourLightBudgetIsSubmittedWhole() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 60), lookAt: .zero, fov: 70, far: 400)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let lightCount = 128
+        for index in 0..<lightCount {
+            let angle = Float(index) / Float(lightCount) * 2 * .pi
+            scene.addLight(type: .point, color: Vector3(1, 1, 1), intensity: 10, range: 30,
+                           position: Vector3(cos(angle) * 20, sin(angle) * 20, 0))
+        }
+        let collector = SceneRenderCollector(maxLights: RendererShadowSettings.maxAnalyticLights)
+
+        let submission = collector.collect(scene: scene, camera: camera)
+
+        XCTAssertEqual(submission.lights.count, lightCount,
+                       "every light is submitted: 128 is under the raised analytic budget")
+        XCTAssertEqual(submission.droppedLightCount, 0)
+    }
+
+    /// The budget bounds *submitted* lights; per-fragment cost is bounded by the per-tile list instead.
+    /// Pinning the pair here keeps a future budget bump from being read as a free per-fragment increase.
+    func testAnalyticBudgetIsTheSubmissionBoundNotThePerFragmentBound() {
+        XCTAssertEqual(RendererShadowSettings.maxAnalyticLights, 512)
+        XCTAssertGreaterThan(RendererShadowSettings.maxAnalyticLights, 64,
+                             "raised above the historical budget the tiled path was capped at")
+    }
+
     private func keptIdentities(_ submission: SceneRenderSubmission) -> Set<ObjectIdentifier> {
         Set(submission.lights.compactMap(\.nodeID))
     }

@@ -18,6 +18,12 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
+    /// Lights this frame's CPU binning could not fit into a tile's `maxLightsPerTile` list, summed over
+    /// tiles (one light overflowing three tiles counts three times — the quantity that matters is how much
+    /// shading a dense frame lost, not how many distinct lights were involved). Reported so the drop is
+    /// visible: the per-tile list is the one place where raising the submitted-light budget can still lose
+    /// light silently. GPU-tiled frames leave this at zero — the kernel owns the clamp there.
+    private(set) var tileLightOverflowCount: Int = 0
     /// Number of independent per-frame buffer slots (see `init(device:frameSlotCount:)`).
     private let frameSlotCount: Int
     /// Per-slot light/tile buffers, ringed across frames in flight. These are rewritten every frame
@@ -96,6 +102,9 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         let tileSize = Self.tileSizePixels
         let maxLightsPerTile = Self.maxLightsPerTile
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
+        // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
+        tileLightOverflowCount = 0
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -213,6 +222,9 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         let tileSize = Self.tileSizePixels
         let maxLightsPerTile = Self.maxLightsPerTile
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
+        // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
+        tileLightOverflowCount = 0
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -298,7 +310,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
         let tileIndex = tileY * columns + tileX
         let currentCount = forwardLightTileHeaders[tileIndex].y
-        guard currentCount < UInt32(Self.maxLightsPerTile) else { return }
+        guard currentCount < UInt32(Self.maxLightsPerTile) else {
+            tileLightOverflowCount += 1
+            return
+        }
 
         forwardLightTileHeaders[tileIndex].y = currentCount + 1
     }

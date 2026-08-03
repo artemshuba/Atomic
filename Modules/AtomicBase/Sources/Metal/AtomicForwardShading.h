@@ -208,7 +208,9 @@ static float4 integrate_volumetric_medium(float3 worldPos,
     float transmittance = 1.0;
     float3 inScatter = float3(0.0);
     float3 ambientScatter = max(frame.volumetricAmbient.rgb, float3(0.0)) * max(frame.volumetricAmbient.w, 0.0);
-    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+    // Volumetrics evaluates every light at *every* raymarch step and reads no tile list, so its bound is
+    // the dedicated (lower) volumetric budget rather than the submitted-light budget.
+    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxVolumetricLights);
 
     for (int i = 0; i < sampleCount; ++i) {
         float travel = (float(i) + stepOffset01) * stepLength;
@@ -646,7 +648,9 @@ static float3 additive_light_overlay(float3 albedo,
         && frame.forwardTileOptions.y > 0.5
         && frame.forwardTileOptions.z > 0.5;
     uint tileLightBase = 0;
-    uint tileLightCount = submittedLightCount;
+    // Untiled fallback: this walks the submitted array directly, so it is bounded by the untiled budget.
+    // Only the tiled path below is allowed to scale with `maxForwardLights`.
+    uint tileLightCount = min(submittedLightCount, maxForwardLightsWithoutTiles);
     if (hasTileGrid) {
         uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
         uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
@@ -1107,7 +1111,9 @@ static float4 shade_surface(ForwardSurface surface,
         && frame.forwardTileOptions.y > 0.5
         && frame.forwardTileOptions.z > 0.5;
     uint tileLightBase = 0;
-    uint tileLightCount = submittedLightCount;
+    // Untiled fallback: this walks the submitted array directly, so it is bounded by the untiled budget.
+    // Only the tiled path below is allowed to scale with `maxForwardLights`.
+    uint tileLightCount = min(submittedLightCount, maxForwardLightsWithoutTiles);
     if (hasTileGrid) {
         uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
         uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);

@@ -56,9 +56,8 @@ constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant uint toneMappingACESApproximationNormalized = 3;
-constant uint maxForwardLights = 64;
-constant uint maxForwardLightsPerTile = 64;
-// `pi` is shared via ShaderCommon.h.
+// `pi` is shared via ShaderCommon.h; the forward-lighting budgets come from AtomicLightingABI.h (via
+// ShaderCommon.h) so this file and the public AtomicSurfaceShader.h can no longer disagree about them.
 
 // Derivative-based TBN calculation (Perturb Normal)
 // http://www.thetenthplanet.de/archives/1180

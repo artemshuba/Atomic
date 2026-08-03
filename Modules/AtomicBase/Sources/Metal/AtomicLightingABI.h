@@ -18,6 +18,31 @@ using namespace metal;
 // view of this buffer for custom non-surface fragments — stays separate by design; a test pins its
 // atmosphere block to the byte offset it has here.)
 
+// Forward-lighting budgets. Single-sourced here for the same reason the uniform structs are: they were
+// declared twice (engine `Shaders.metal` and the public `AtomicSurfaceShader.h`) and nothing made the two
+// agree, so raising one and not the other would silently light two code paths differently.
+//
+// These bound *loops and array reads*, not any buffer layout — the light array is a device buffer sized at
+// runtime — so raising `maxForwardLights` is source-compatible. A host surface shader compiled against an
+// older header keeps its old (lower) bound and simply stops shading the surplus; rebuild host shaders
+// against the engine version they ship with.
+
+/// Analytic lights one frame may submit. Bounds the `lights` buffer reads; the per-fragment cost is bounded
+/// by the *per-tile* budget below, not by this number.
+constant uint maxForwardLights = 512;
+/// Lights one screen tile may list. The per-fragment loop bound on the tiled path, so it — not
+/// `maxForwardLights` — is what fragment cost scales with. Surplus lights in a dense tile are dropped by the
+/// binning pass, which reports the count (`RendererStats.forwardTileLightOverflowCount`).
+constant uint maxForwardLightsPerTile = 64;
+/// Loop bound when no tile grid is bound (the untiled fallback iterates the submitted array directly, so it
+/// has no per-tile bound to protect it). Keeping this at the historical budget stops a high-light scene from
+/// silently costing 8× per fragment on a path that was never tiled; the surplus is reported the same way.
+constant uint maxForwardLightsWithoutTiles = 64;
+/// Loop bound inside the volumetric raymarch, which evaluates lights *per step* (up to 32) and consumes no
+/// tile list. The product is what matters here, so this budget stays at the historical value independently
+/// of `maxForwardLights`.
+constant uint maxVolumetricLights = 64;
+
 struct MaterialUniforms {
     float4 color;
     float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
