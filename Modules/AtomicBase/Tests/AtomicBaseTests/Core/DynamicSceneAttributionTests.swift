@@ -1,0 +1,304 @@
+import AppKit
+import MetalKit
+import XCTest
+@testable import AtomicBase
+
+/// Measures what a *moving* object actually costs the live raster path, and where that cost lands.
+///
+/// The cost of dynamic scenes must be re-measured and
+/// attributed with a same-session A/B before an implementation is chosen. The committed
+/// `grid10kMovers` baseline cannot answer that on its own: it alternates the incremental index path
+/// against a forced full rebuild every other frame, so its number is an upper bound, and it holds the
+/// mover count fixed at 200, so it cannot separate "cost per mover" from "cost of the scene being
+/// dirty at all".
+///
+/// Two experiments, both interleaved inside one renderer session (the methodology rule in
+/// Only same-session deltas are trustworthy timing):
+///   - ``testMoverCountScaling`` holds the scene at `grid10k` and sweeps the mover count
+///     (0, 1, 10, 50, 200, 1000) round-robin across frames. A per-mover cost shows up as a slope; a
+///     whole-scene invalidation shows up as a step between 0 and 1.
+///   - ``testOneMoverCostVersusSceneSize`` holds the mover count at one and sweeps the scene size,
+///     interleaving static and one-mover frames per size. This is the number that predicts a host's
+///     steady-state budget: what one continuously moving object costs in an M-instance scene.
+///
+/// Under a plain `swift test` both run at CI scale and assert only that the fixtures render — never
+/// wall-clock timing. `ATOMIC_PERF_REPORT=1` runs them full size at 1440² and prints the tables.
+@MainActor
+final class DynamicSceneAttributionTests: XCTestCase {
+    private final class DrawDriver: NSObject, MTKViewDelegate {
+        var onDraw: (() -> Void)?
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        func draw(in view: MTKView) { onDraw?() }
+    }
+
+    private var window: NSWindow?
+
+    private var perfReportEnabled: Bool {
+        ProcessInfo.processInfo.environment["ATOMIC_PERF_REPORT"] == "1"
+    }
+
+    override func tearDown() async throws {
+        window?.contentView = nil
+        window = nil
+        try await super.tearDown()
+    }
+
+    // MARK: - Harness
+
+    private func makeHostedView(size: CGFloat) throws -> MTKView {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let rect = NSRect(x: 0, y: 0, width: size, height: size)
+        let view = MTKView(frame: rect, device: device)
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        view.autoResizeDrawable = false
+        view.drawableSize = CGSize(width: size, height: size)
+        let host = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
+        host.contentView = view
+        window = host
+        return view
+    }
+
+    @discardableResult
+    private func renderFrame(
+        renderer: MetalRenderer,
+        scene: Scene,
+        view: MTKView,
+        driver: DrawDriver,
+        timeout: TimeInterval = 120
+    ) -> RendererStats {
+        let frameDone = expectation(description: "frame completion")
+        driver.onDraw = { [weak renderer] in
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in
+                frameDone.fulfill()
+            }
+        }
+        view.draw()
+        wait(for: [frameDone], timeout: timeout)
+        return renderer.stats
+    }
+
+    /// One frame's measured CPU split, in milliseconds.
+    private struct Sample {
+        var active = 0.0
+        var mainPrep = 0.0
+        var workerEncode = 0.0
+        var collect = 0.0
+        var snapshot = 0.0
+        var meshPrepare = 0.0
+        var indexEntriesUpdated = 0
+
+        init(_ stats: RendererStats) {
+            active = stats.cpuActiveFrameTimeSeconds * 1000
+            mainPrep = stats.cpuMainPreparationTimeSeconds * 1000
+            workerEncode = stats.cpuWorkerEncodeTimeSeconds * 1000
+            collect = stats.cpuCollectTimeSeconds * 1000
+            snapshot = stats.cpuSnapshotCaptureTimeSeconds * 1000
+            meshPrepare = stats.cpuMeshPrepareTimeSeconds * 1000
+            indexEntriesUpdated = stats.indexEntriesUpdatedCount
+        }
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    private static func percentile95(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[min(sorted.count - 1, Int((Double(sorted.count) * 0.95).rounded(.down)))]
+    }
+
+    private static func format(_ value: Double) -> String {
+        String(format: "%6.3f", value)
+    }
+
+    /// Prints one row per measured level: the median of every stage plus the p95 of active CPU.
+    private static func report(title: String, rows: [(label: String, samples: [Sample])]) {
+        print("PERF \(title)")
+        print("PERF   level          | activeP50 | activeP95 |  mainPrep |   collect |  snapshot | meshPrep |  worker | idxUpd")
+        for row in rows {
+            let s = row.samples
+            let line = "PERF   \(row.label.padding(toLength: 14, withPad: " ", startingAt: 0)) |"
+                + "    \(format(percentileInput(s, \.active, median: true))) |"
+                + "    \(format(percentileInput(s, \.active, median: false))) |"
+                + "    \(format(percentileInput(s, \.mainPrep, median: true))) |"
+                + "    \(format(percentileInput(s, \.collect, median: true))) |"
+                + "    \(format(percentileInput(s, \.snapshot, median: true))) |"
+                + "   \(format(percentileInput(s, \.meshPrepare, median: true))) |"
+                + "  \(format(percentileInput(s, \.workerEncode, median: true))) |"
+                + " \(s.map(\.indexEntriesUpdated).max() ?? 0)"
+            print(line)
+        }
+    }
+
+    private static func percentileInput(
+        _ samples: [Sample],
+        _ keyPath: KeyPath<Sample, Double>,
+        median wantsMedian: Bool
+    ) -> Double {
+        let values = samples.map { $0[keyPath: keyPath] }
+        return wantsMedian ? Self.median(values) : Self.percentile95(values)
+    }
+
+    // MARK: - Experiment 1: cost vs. mover count, fixed scene
+
+    func testMoverCountScaling() throws {
+        let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+        // Build one mover pool spread evenly across the grid, then sub-sample it per level so every
+        // level keeps the same spatial spread (the worst case for the BVH refit's ancestor chains).
+        let poolFraction = perfReportEnabled ? 0.1 : 1.0
+        let fixture = StressSceneFactory.makeGrid10kMovers(scale: scale, movingFraction: poolFraction)
+        let scene = fixture.fixture.scene
+        let info = fixture.fixture.info
+        let pool = fixture.movers
+
+        let levels: [Int] = perfReportEnabled
+            ? [0, 1, 10, 50, 200, 1000].filter { $0 <= pool.count }
+            : [0, 1]
+        let moverSets: [[Node]] = levels.map { level in
+            guard level > 0 else { return [] }
+            let stride = max(1, pool.count / level)
+            var picked: [Node] = []
+            var index = 0
+            while index < pool.count && picked.count < level {
+                picked.append(pool[index])
+                index += stride
+            }
+            return picked
+        }
+
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        var tick = 0
+        func jitter(_ nodes: [Node]) {
+            guard !nodes.isEmpty else { return }
+            tick += 1
+            // Bounded oscillation: a genuine transform delta every frame without drifting the scene
+            // far enough to trip the index's refit-quality rebuild threshold.
+            let dy = sin(Float(tick) * 0.37) * 0.004
+            for node in nodes {
+                var position = node.position
+                position.y += dy
+                node.position = position
+            }
+        }
+
+        let warmupFrames = perfReportEnabled ? 24 : 4
+        for _ in 0..<warmupFrames {
+            jitter(moverSets.last ?? [])
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertTrue(stats.didRenderFrame)
+
+        guard perfReportEnabled else { return }
+
+        // Round-robin across levels so thermal/background drift hits every level equally.
+        let framesPerLevel = 40
+        var samples: [[Sample]] = Array(repeating: [], count: levels.count)
+        for round in 0..<(framesPerLevel * levels.count) {
+            let levelIndex = round % levels.count
+            jitter(moverSets[levelIndex])
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            samples[levelIndex].append(Sample(frameStats))
+        }
+
+        print("PERF dynamic-attribution scene grid10k @\(Int(viewSize))² "
+            + "[instances \(info.meshInstances), uniqueMeshes \(info.uniqueMeshes), triangles \(info.triangles)]")
+        Self.report(
+            title: "mover-count scaling (ms, same session, round-robin interleaved)",
+            rows: zip(levels, samples).map { (label: "\($0) movers", samples: $1) }
+        )
+    }
+
+    // MARK: - Experiment 2: cost of a single mover vs. scene size
+
+    func testOneMoverCostVersusSceneSize() throws {
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+        let scales: [Double] = perfReportEnabled ? [1.0, 0.5, 0.2, 0.1] : [0.02]
+
+        for scaleValue in scales {
+            let scale = StressSceneFactory.Scale(scaleValue)
+            let fixture = StressSceneFactory.makeGrid10kMovers(scale: scale, movingFraction: 0.0001)
+            let scene = fixture.fixture.scene
+            let info = fixture.fixture.info
+            let mover = Array(fixture.movers.prefix(1))
+
+            let view = try makeHostedView(size: viewSize)
+            let renderer = try MetalRenderer()
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            renderer.collectsDetailedStats = true
+            let driver = DrawDriver()
+            view.delegate = driver
+
+            var tick = 0
+            func jitter() {
+                tick += 1
+                let dy = sin(Float(tick) * 0.37) * 0.004
+                for node in mover {
+                    var position = node.position
+                    position.y += dy
+                    node.position = position
+                }
+            }
+
+            let warmupFrames = perfReportEnabled ? 24 : 4
+            for _ in 0..<warmupFrames {
+                jitter()
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            }
+
+            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            XCTAssertEqual(stats.frameStatus, .rendered)
+
+            guard perfReportEnabled else {
+                window?.contentView = nil
+                window = nil
+                continue
+            }
+
+            var staticSamples: [Sample] = []
+            var moverSamples: [Sample] = []
+            for index in 0..<80 {
+                let movesThisFrame = index.isMultiple(of: 2)
+                if movesThisFrame { jitter() }
+                let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                if movesThisFrame {
+                    moverSamples.append(Sample(frameStats))
+                } else {
+                    staticSamples.append(Sample(frameStats))
+                }
+            }
+
+            Self.report(
+                title: "one mover vs static — \(info.meshInstances) instances @\(Int(viewSize))² "
+                    + "(ms, same session, alternating frames)",
+                rows: [
+                    (label: "static", samples: staticSamples),
+                    (label: "1 mover", samples: moverSamples)
+                ]
+            )
+            let delta = Self.median(moverSamples.map(\.active)) - Self.median(staticSamples.map(\.active))
+            print("PERF   → one mover costs \(Self.format(delta)) ms active CPU in a "
+                + "\(info.meshInstances)-instance scene")
+
+            window?.contentView = nil
+            window = nil
+        }
+    }
+}

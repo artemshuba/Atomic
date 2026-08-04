@@ -2444,6 +2444,17 @@ public struct RendererStats: Equatable, Sendable {
     /// Sum of the three active CPU phases for a submitted live-raster frame. This excludes drawable/
     /// throttle waits, async queue latency, GPU execution, and callback latency.
     public var cpuActiveFrameTimeSeconds: Double = 0
+    // Measurement-only breakdown of ``cpuMainPreparationTimeSeconds`` into the three stages a
+    // transform-only scene change invalidates (the design notes P0.4: "attribute the
+    // delta with same-session A/B before choosing the implementation"). Deliberately internal: these
+    // are diagnostic stopwatches for the dynamic-scene attribution harness, not a host contract, and
+    // main preparation minus the three is the remaining plan/graph/attachment work.
+    /// Main-actor time inside ``SceneRenderCollector/collect(scene:camera:)`` this frame.
+    var cpuCollectTimeSeconds: Double = 0
+    /// Main-actor time capturing (or reusing) the immutable raster frame snapshot this frame.
+    var cpuSnapshotCaptureTimeSeconds: Double = 0
+    /// Main-actor time in the per-item mesh-residency walk (visible + shadow meshes) this frame.
+    var cpuMeshPrepareTimeSeconds: Double = 0
     /// GPU execution time of the most recently completed frame's command buffer.
     /// Reported one frame late because completion is asynchronous; `0` until the
     /// first frame completes or when the backend cannot measure GPU time.

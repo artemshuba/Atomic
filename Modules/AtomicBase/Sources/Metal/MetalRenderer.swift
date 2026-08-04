@@ -1597,8 +1597,10 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
             || ssrRayTracedFallbackActive
             || collectsSceneItemsForRayTracedShadows
+        let collectStart = CACurrentMediaTime()
         var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         applyShadowTechniqueOverride(to: &submission)
+        frameStats.cpuCollectTimeSeconds = CACurrentMediaTime() - collectStart
         // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
         // decision depends on the *light set*, which is only known after collection: the frame that
         // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps
@@ -1742,6 +1744,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // refresh only settings/target/time. Gated to the common non-RT path (the ray-traced scene
         // snapshot re-derives from the submission; leave it to the full capture).
         let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
+        let snapshotStart = CACurrentMediaTime()
         let capturedRasterFrameSnapshot: RenderFrameSnapshot
         if sceneRenderCollector.lastCollectWasCacheHit,
            !capturesRayTracedSnapshot,
@@ -1764,6 +1767,7 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
         lastCapturedRasterFrameSnapshot = capturedRasterFrameSnapshot
+        frameStats.cpuSnapshotCaptureTimeSeconds = CACurrentMediaTime() - snapshotStart
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: capturedRasterFrameSnapshot,
@@ -1790,6 +1794,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         let hiZCullingSignature = hiZFrameDecision.signature
         let hiZCulledObjectIDs = hiZFrameDecision.culledObjectIDs
+        let meshPrepareStart = CACurrentMediaTime()
         var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
         var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
             submission: submission,
@@ -1806,6 +1811,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &frameStats
             ))
         }
+        frameStats.cpuMeshPrepareTimeSeconds = CACurrentMediaTime() - meshPrepareStart
         frameResourcePreparer.prepareSelectionWireResources(
             settings: rasterFrameSnapshot.settings.objectOutlines,
             submission: submission,
