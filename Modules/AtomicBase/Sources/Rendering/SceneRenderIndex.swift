@@ -272,6 +272,12 @@ final class SceneRenderIndex {
         changedPayloadsScratch.removeAll(keepingCapacity: true)
         var updatedCount = 0
         var boundednessChanged = false
+        // A stable-ID mesh swap or an in-place geometry generation always bumps the scene's geometry
+        // revision (`MeshComponent.mesh` didSet; a *different* mesh id bumps the content revision and
+        // rebuilds instead). So when the geometry revision is unchanged, no entry's mesh can have
+        // changed and the per-entry mesh read — a `Mesh` struct copy, and ARC traffic on its buffers,
+        // for every entry in the scene — is pure cost on the overwhelmingly common transform-only frame.
+        let mayHaveGeometryChange = geometryRevision != builtGeometryRevision
 
         for entryIndex in entries.indices {
             let node = entries[entryIndex].node
@@ -279,16 +285,21 @@ final class SceneRenderIndex {
             // write (a descendant of a dirty ancestor only re-bumps after its world matrix is read).
             let worldMatrix = node.worldMatrix
             let version = node.worldTransformVersion
-            let currentMesh = entries[entryIndex].meshComponent.mesh
             let transformChanged = version != entries[entryIndex].transformVersion
-            let geometryChanged = currentMesh.id != entries[entryIndex].mesh.id
-                || currentMesh.contentVersion != entries[entryIndex].mesh.contentVersion
+            var geometryChanged = false
+            var currentMesh: Mesh?
+            if mayHaveGeometryChange {
+                let mesh = entries[entryIndex].meshComponent.mesh
+                geometryChanged = mesh.id != entries[entryIndex].mesh.id
+                    || mesh.contentVersion != entries[entryIndex].mesh.contentVersion
+                currentMesh = mesh
+            }
             guard transformChanged || geometryChanged else { continue }
 
             updatedCount += 1
             changedEntryIndices.append(entryIndex)
             let wasBounded = entries[entryIndex].worldBounds != nil
-            if geometryChanged {
+            if geometryChanged, let currentMesh {
                 entries[entryIndex].mesh = currentMesh
             }
             if transformChanged {

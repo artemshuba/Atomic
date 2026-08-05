@@ -39,26 +39,52 @@ struct DynamicTextureFramePinRegistry {
 /// Slot `0` is never memoized: for a collector item it means "no material", but a manually assembled
 /// item carries `0` whatever its material, so sharing there would hand one item another's surface.
 struct RasterMaterialSnapshotMemo {
-    private var snapshots: [RasterMaterialSnapshot?] = []
+    private var projections: [RasterMaterialProjection?] = []
 
     @MainActor
-    mutating func snapshot(
+    mutating func projection(
         for item: RenderItem,
         pinningWith texturePins: inout DynamicTextureFramePinRegistry
-    ) -> RasterMaterialSnapshot {
+    ) -> RasterMaterialProjection {
         let slot = Int(item.materialIdentitySlot)
         guard slot > 0 else {
-            return RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+            return RasterMaterialProjection(
+                RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins))
         }
-        if slot < snapshots.count, let cached = snapshots[slot] {
+        if slot < projections.count, let cached = projections[slot] {
             return cached
         }
-        let snapshot = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
-        if slot >= snapshots.count {
-            snapshots.append(contentsOf: repeatElement(nil, count: slot - snapshots.count + 1))
+        let projection = RasterMaterialProjection(
+            RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins))
+        if slot >= projections.count {
+            projections.append(contentsOf: repeatElement(nil, count: slot - projections.count + 1))
         }
-        snapshots[slot] = snapshot
-        return snapshot
+        projections[slot] = projection
+        return projection
+    }
+}
+
+/// A captured material plus the scalars every hot render item derives from it.
+///
+/// Those scalars are pure functions of the snapshot, so deriving them per item re-walked the
+/// multi-payload material enum five times for each of (at T1 scale) 10,000 items that share 16
+/// materials. Deriving them once per material and carrying them alongside the snapshot makes the
+/// per-item projection a struct copy.
+struct RasterMaterialProjection {
+    let snapshot: RasterMaterialSnapshot
+    let cullMode: MaterialCullMode
+    let transmission: Float
+    let kind: RasterMaterialKind
+    let depthPolicyHash: Int
+    let reducesResolution: Bool
+
+    init(_ snapshot: RasterMaterialSnapshot) {
+        self.snapshot = snapshot
+        self.cullMode = snapshot.cullMode
+        self.transmission = snapshot.rasterTransmission
+        self.kind = snapshot.kind
+        self.depthPolicyHash = snapshot.rasterDepthPolicyHash
+        self.reducesResolution = snapshot.reducesRasterResolution
     }
 }
 
@@ -155,24 +181,34 @@ public struct RasterRenderItemHot: Sendable {
     /// Projects a live ``RenderItem`` (plus its already-captured material snapshot) into hot data.
     @MainActor
     init(item: RenderItem, material: RasterMaterialSnapshot, coldIndex: Int) {
+        self.init(item: item, material: RasterMaterialProjection(material), coldIndex: coldIndex)
+    }
+
+    /// Projects a live ``RenderItem`` into hot data using a material whose derived scalars were
+    /// computed once for every item sharing it.
+    @MainActor
+    init(item: RenderItem, material: RasterMaterialProjection, coldIndex: Int) {
+        // One binding: `item.mesh` was read seven times here, and each read is a formal access to a
+        // struct holding COW buffers.
+        let mesh = item.mesh
+        let isNonIndexed = mesh.indices.isEmpty
+        let vertexCount = mesh.vertices.count
         self.objectID = RendererObjectID(node: item.node)
         self.visibilityObjectID = item.node.visibilityID
         self.instanceBufferIndex = coldIndex
-        self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
+        self.mesh = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
         self.meshSlot = item.meshIdentitySlot
-        self.geometryKind = item.mesh.indices.isEmpty ? .nonIndexed : .indexed
-        self.vertexCount = item.mesh.vertices.count
-        self.triangleCount = item.mesh.indices.isEmpty
-            ? item.mesh.vertices.count / 3
-            : item.mesh.indices.count / 3
-        self.localBounds = item.mesh.bounds
+        self.geometryKind = isNonIndexed ? .nonIndexed : .indexed
+        self.vertexCount = vertexCount
+        self.triangleCount = isNonIndexed ? vertexCount / 3 : mesh.indices.count / 3
+        self.localBounds = mesh.bounds
         self.worldBounds = item.worldBounds
         self.worldMatrix = item.worldMatrix
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
-        let transmission = material.rasterTransmission
+        let transmission = material.transmission
         let kind = material.kind
         self.cullMode = material.cullMode
         self.rasterTransmission = transmission
@@ -180,10 +216,10 @@ public struct RasterRenderItemHot: Sendable {
         self.materialIdentitySlot = item.materialIdentitySlot
         self.isInstanceBatchEligible = item.isInstanceBatchEligible
             && transmission <= 0.001
-            && !material.reducesRasterResolution
-        self.depthPolicyHash = material.rasterDepthPolicyHash
+            && !material.reducesResolution
+        self.depthPolicyHash = material.depthPolicyHash
         self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
-        self.reducesResolution = material.reducesRasterResolution
+        self.reducesResolution = material.reducesResolution
         self.coldIndex = coldIndex
     }
 }
@@ -320,9 +356,9 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
         hot.reserveCapacity(items.count)
         cold.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
-            let material = memo.snapshot(for: item, pinningWith: &texturePins)
+            let material = memo.projection(for: item, pinningWith: &texturePins)
             hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
-            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material))
+            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material.snapshot))
         }
         self.hot = hot
         self.cold = cold
