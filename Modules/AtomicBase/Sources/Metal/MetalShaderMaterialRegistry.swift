@@ -18,6 +18,20 @@ public struct MetalShaderMaterialDefinition: @unchecked Sendable {
     /// material composites through the engine's weighted-OIT transparent pass instead of falling back to
     /// fallback-surface shading. When nil, transparent draws use fallback-surface OIT shading.
     public var oitFragmentFunctionName: String?
+    /// Optional vertex function (in the same library as the fragment) replacing Atomic's fixed forward
+    /// vertex stage for this material, so the host can displace geometry on the GPU — wind sway, water
+    /// surfaces, flags — without turning static instances into per-frame movers.
+    ///
+    /// Write it with `ATOMIC_SHADER_MATERIAL_VERTEX` from `AtomicVertexShader.h`, which supplies the
+    /// engine's vertex ABI and the standard transform so the host writes only the displacement. When
+    /// nil, the material keeps Atomic's `v_main`.
+    ///
+    /// - Important: Displacement is a *raster forward* stage. Shadow maps, the velocity pass used by
+    ///   TAA, the SSR G-buffer prepass, and RT/PT all keep the undisplaced geometry, so a large
+    ///   displacement detaches its shadow and ghosts under TAA. Culling reads mesh bounds, which know
+    ///   nothing about displacement — declare the extra reach with ``MeshComponent/boundsPadding`` or
+    ///   swaying geometry pops at the screen edge.
+    public var vertexFunctionName: String?
     /// Optional host metallib. When nil, the renderer uses Atomic's default library.
     public var library: MTLLibrary?
 
@@ -26,11 +40,13 @@ public struct MetalShaderMaterialDefinition: @unchecked Sendable {
         shaderID: String,
         fragmentFunctionName: String,
         oitFragmentFunctionName: String? = nil,
+        vertexFunctionName: String? = nil,
         library: MTLLibrary? = nil
     ) {
         self.shaderID = shaderID
         self.fragmentFunctionName = fragmentFunctionName
         self.oitFragmentFunctionName = oitFragmentFunctionName
+        self.vertexFunctionName = vertexFunctionName
         self.library = library
     }
 }
@@ -39,11 +55,13 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
     private struct StoredDefinition: @unchecked Sendable {
         var fragmentFunctionName: String
         var oitFragmentFunctionName: String?
+        var vertexFunctionName: String?
         var library: MTLLibrary?
 
         func matches(_ other: Self) -> Bool {
             fragmentFunctionName == other.fragmentFunctionName
                 && oitFragmentFunctionName == other.oitFragmentFunctionName
+                && vertexFunctionName == other.vertexFunctionName
                 && sameLibrary(as: other)
         }
 
@@ -95,6 +113,14 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
             throw MetalRendererError.functionNotFound(functionName)
         }
 
+        let trimmedVertexName = definition.vertexFunctionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vertexFunctionName = (trimmedVertexName?.isEmpty == false) ? trimmedVertexName : nil
+        if let vertexFunctionName {
+            guard fragmentLibrary.makeFunction(name: vertexFunctionName) != nil else {
+                throw MetalRendererError.functionNotFound(vertexFunctionName)
+            }
+        }
+
         let trimmedOITName = definition.oitFragmentFunctionName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let oitFunctionName = (trimmedOITName?.isEmpty == false) ? trimmedOITName : nil
         if let oitFunctionName {
@@ -107,6 +133,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         definitions[shaderID] = StoredDefinition(
             fragmentFunctionName: functionName,
             oitFragmentFunctionName: oitFunctionName,
+            vertexFunctionName: vertexFunctionName,
             library: definition.library
         )
         pipelineCache = pipelineCache.filter { $0.key.shaderID != shaderID }
@@ -174,8 +201,9 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         do {
             pipeline = try MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
                 device: device,
-                vertexLibrary: vertexLibrary,
+                vertexLibrary: definition.vertexFunctionName == nil ? vertexLibrary : fragmentLibrary,
                 fragmentLibrary: fragmentLibrary,
+                vertexFunctionName: definition.vertexFunctionName,
                 fragmentFunctionName: definition.fragmentFunctionName,
                 colorPixelFormat: colorPixelFormat,
                 depthPixelFormat: depthPixelFormat,

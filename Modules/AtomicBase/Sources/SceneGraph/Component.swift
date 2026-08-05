@@ -161,6 +161,31 @@ public class MeshComponent: Component {
 
     /// The mesh's axis-aligned bounds in world space, or `nil` if the mesh has none. Cached and
     /// recomputed only when the node's transform or the mesh changes.
+    /// Extra object-space reach, added to the mesh bounds before they are transformed to world space.
+    ///
+    /// Culling and Hi-Z occlusion test the mesh's bounds, which describe the geometry *as authored*.
+    /// Anything that moves vertices at draw time — a host shader material with a vertex function
+    /// (wind sway, water displacement) — reaches outside them, so at the screen edge the renderer
+    /// culls geometry that is in fact still visible, and Hi-Z can occlude it against the wrong
+    /// silhouette. Declare the maximum displacement here and the bounds cover it.
+    ///
+    /// Units match the mesh's object space and are applied before the node transform, so a scaled node
+    /// scales the padding with the geometry. Negative values are clamped to zero. Default `0`.
+    ///
+    /// - Performance: padding enlarges the culling volume, so an over-generous value keeps
+    ///   off-screen work alive. Declare the real amplitude, not a safe-looking round number.
+    public var boundsPadding: Float = 0 {
+        didSet {
+            guard boundsPadding != oldValue else { return }
+            boundsPadding = max(0, boundsPadding)
+            cachedWorldBounds = nil
+            cachedWorldBoundsNode = nil
+            cachedWorldBoundsMeshID = nil
+            cachedWorldBoundsTransformVersion = nil
+            Node.bumpGeometryRevision(for: node)
+        }
+    }
+
     public var worldBounds: AxisAlignedBoundingBox? {
         guard let node,
               let localBounds = mesh.bounds else {
@@ -174,7 +199,7 @@ public class MeshComponent: Component {
             return cachedWorldBounds
         }
 
-        let worldBounds = localBounds.transformed(by: node.worldMatrix)
+        let worldBounds = localBounds.expanded(by: boundsPadding).transformed(by: node.worldMatrix)
         cachedWorldBounds = worldBounds
         cachedWorldBoundsNode = node
         cachedWorldBoundsMeshID = mesh.id

@@ -324,6 +324,15 @@ final class MetalMaterialBinder: @unchecked Sendable {
             length: MemoryLayout<ShaderMaterialParameters>.stride,
             index: 5
         )
+        // Mirrored to the vertex stage at the same index so a material with a host vertex function
+        // (GPU displacement — wind, waves) reads the same parameter block the fragment does. Bound
+        // unconditionally: vertex buffer 5 is otherwise unused, and binding it for every shader
+        // material keeps the slot contract identical whether or not this material displaces.
+        encoder.setVertexBytes(
+            &parameters,
+            length: MemoryLayout<ShaderMaterialParameters>.stride,
+            index: 5
+        )
 
         // Empty custom slots get the 2D placeholder, not nil: these slots are shared with f_main's
         // baked-lighting layers (see `lightLayerTextureBaseSlot`), and a nil left here would turn a

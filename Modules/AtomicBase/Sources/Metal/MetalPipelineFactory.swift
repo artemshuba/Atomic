@@ -263,18 +263,26 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Forward pipeline for a host shader material.
+    ///
+    /// `vertexFunctionName` is the material's optional host vertex stage (looked up in
+    /// `vertexLibrary`, which the caller points at the host's metallib in that case); `nil` keeps
+    /// Atomic's `v_main`. Either way the vertex descriptor, attachment formats, and blend state are
+    /// the engine's, so a displaced material stays a normal forward draw and keeps instancing.
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
         fragmentLibrary: MTLLibrary,
+        vertexFunctionName: String? = nil,
         fragmentFunctionName: String,
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false
     ) throws -> MTLRenderPipelineState {
-        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
-            throw MetalRendererError.functionNotFound("v_main")
+        let resolvedVertexName = vertexFunctionName ?? "v_main"
+        guard let vertexFunction = vertexLibrary.makeFunction(name: resolvedVertexName) else {
+            throw MetalRendererError.functionNotFound(resolvedVertexName)
         }
         guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
             throw MetalRendererError.functionNotFound(fragmentFunctionName)

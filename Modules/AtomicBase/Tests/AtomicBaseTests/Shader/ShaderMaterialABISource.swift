@@ -28,4 +28,14 @@ enum ShaderMaterialABISource {
             of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
         return source
     }
+
+    /// `AtomicVertexShader.h` with its includes inlined, ready to prepend to a host vertex function.
+    /// Includes the shader-material header it depends on, so this alone is a complete prefix.
+    static func vertexHeader(file: StaticString = #filePath) throws -> String {
+        let dir = metalDirectory(file: file)
+        let source = try String(
+            contentsOf: dir.appendingPathComponent("AtomicVertexShader.h"), encoding: .utf8)
+        return source.replacingOccurrences(
+            of: "#include \"AtomicShaderMaterial.h\"", with: try header(file: file))
+    }
 }
