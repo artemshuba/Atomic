@@ -1601,6 +1601,10 @@ public final class MetalRenderer: @MainActor Renderer {
         var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         applyShadowTechniqueOverride(to: &submission)
         frameStats.cpuCollectTimeSeconds = CACurrentMediaTime() - collectStart
+        if !sceneRenderCollector.lastCollectWasCacheHit {
+            frameStats.cpuCollectItemsTimeSeconds = submission.collectItemsSeconds
+            frameStats.cpuCollectSortTimeSeconds = submission.collectSortSeconds
+        }
         // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
         // decision depends on the *light set*, which is only known after collection: the frame that
         // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps

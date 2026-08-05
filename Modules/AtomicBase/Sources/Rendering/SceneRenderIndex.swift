@@ -59,6 +59,17 @@ final class SceneRenderIndex {
 
     private(set) var updateStats = UpdateStats()
 
+    /// Indices into ``entries`` whose transform or stable-ID geometry changed during the most recent
+    /// incremental update, in ascending order. Reset by ``resetUpdateStats()`` each collect.
+    ///
+    /// Lets a consumer that caches per-entry derived data (the collector's emission cache) refresh
+    /// exactly what moved instead of re-deriving the whole scene. It stays valid across the refit-
+    /// quality rebuild fallback: that rebuild re-snapshots the same unchanged content, so it produces
+    /// the same entries in the same order and only the already-listed movers hold new transforms. A
+    /// *content* change is a different entry set entirely — consumers must key their cache on the
+    /// scene's content/geometry revisions and re-derive when those move, not on this list.
+    private(set) var changedEntryIndices: [Int] = []
+
     /// When `false`, a transform/geometry-only delta takes the full-rebuild path instead of the
     /// incremental update+refit — i.e. the pre-optimization behavior. Kept as a switch so a same-session
     /// A/B can measure incremental vs. rebuild in one
@@ -66,9 +77,11 @@ final class SceneRenderIndex {
     /// Default `true` (incremental).
     var incrementalUpdatesEnabled = true
 
-    /// Resets the per-update counters. Call once per collect before `rebuildIfNeeded`.
+    /// Resets the per-update counters and the changed-entry list. Call once per collect before
+    /// `rebuildIfNeeded`.
     func resetUpdateStats() {
         updateStats = UpdateStats()
+        changedEntryIndices.removeAll(keepingCapacity: true)
     }
 
     /// Refit-vs-rebuild threshold: if a bottom-up refit grows the BVH root's surface area past this
@@ -273,6 +286,7 @@ final class SceneRenderIndex {
             guard transformChanged || geometryChanged else { continue }
 
             updatedCount += 1
+            changedEntryIndices.append(entryIndex)
             let wasBounded = entries[entryIndex].worldBounds != nil
             if geometryChanged {
                 entries[entryIndex].mesh = currentMesh

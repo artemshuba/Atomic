@@ -86,6 +86,8 @@ final class DynamicSceneAttributionTests: XCTestCase {
         var mainPrep = 0.0
         var workerEncode = 0.0
         var collect = 0.0
+        var collectItems = 0.0
+        var collectSort = 0.0
         var snapshot = 0.0
         var meshPrepare = 0.0
         var indexEntriesUpdated = 0
@@ -95,6 +97,8 @@ final class DynamicSceneAttributionTests: XCTestCase {
             mainPrep = stats.cpuMainPreparationTimeSeconds * 1000
             workerEncode = stats.cpuWorkerEncodeTimeSeconds * 1000
             collect = stats.cpuCollectTimeSeconds * 1000
+            collectItems = stats.cpuCollectItemsTimeSeconds * 1000
+            collectSort = stats.cpuCollectSortTimeSeconds * 1000
             snapshot = stats.cpuSnapshotCaptureTimeSeconds * 1000
             meshPrepare = stats.cpuMeshPrepareTimeSeconds * 1000
             indexEntriesUpdated = stats.indexEntriesUpdatedCount
@@ -120,7 +124,7 @@ final class DynamicSceneAttributionTests: XCTestCase {
     /// Prints one row per measured level: the median of every stage plus the p95 of active CPU.
     private static func report(title: String, rows: [(label: String, samples: [Sample])]) {
         print("PERF \(title)")
-        print("PERF   level          | activeP50 | activeP95 |  mainPrep |   collect |  snapshot | meshPrep |  worker | idxUpd")
+        print("PERF   level          | activeP50 | activeP95 |  mainPrep |   collect | cItems | cSort |  snapshot | meshPrep |  worker | idxUpd")
         for row in rows {
             let s = row.samples
             let line = "PERF   \(row.label.padding(toLength: 14, withPad: " ", startingAt: 0)) |"
@@ -128,6 +132,8 @@ final class DynamicSceneAttributionTests: XCTestCase {
                 + "    \(format(percentileInput(s, \.active, median: false))) |"
                 + "    \(format(percentileInput(s, \.mainPrep, median: true))) |"
                 + "    \(format(percentileInput(s, \.collect, median: true))) |"
+                + " \(format(percentileInput(s, \.collectItems, median: true))) |"
+                + " \(format(percentileInput(s, \.collectSort, median: true))) |"
                 + "    \(format(percentileInput(s, \.snapshot, median: true))) |"
                 + "   \(format(percentileInput(s, \.meshPrepare, median: true))) |"
                 + "  \(format(percentileInput(s, \.workerEncode, median: true))) |"
@@ -223,6 +229,77 @@ final class DynamicSceneAttributionTests: XCTestCase {
             title: "mover-count scaling (ms, same session, round-robin interleaved)",
             rows: zip(levels, samples).map { (label: "\($0) movers", samples: $1) }
         )
+    }
+
+    // MARK: - Experiment 3: camera-only motion in a fully static scene
+
+    /// The collect cache keys on the view/projection matrices as well as the scene revisions, so a
+    /// moving camera invalidates it exactly like a moving object does. A game camera pans nearly every
+    /// frame, which makes this — not the mover count — the common case. Interleaves "camera still" and
+    /// "camera nudged" frames in one session over a scene where nothing else ever moves.
+    func testCameraOnlyMotionCost() throws {
+        let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+
+        let fixture = StressSceneFactory.make(.grid10k, scale: scale)
+        let scene = fixture.scene
+        let info = fixture.info
+        let cameraNode = try XCTUnwrap(scene.activeCamera, "grid10k must ship an active camera")
+
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        var tick = 0
+        func nudgeCamera() {
+            tick += 1
+            // A pan far smaller than one grid cell: enough to change the view matrix (and so the
+            // collect cache key) without materially changing what is visible or the GPU workload.
+            var position = cameraNode.position
+            position.x += sin(Float(tick) * 0.37) * 0.002
+            cameraNode.position = position
+        }
+
+        let warmupFrames = perfReportEnabled ? 24 : 4
+        for _ in 0..<warmupFrames {
+            nudgeCamera()
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.indexEntriesUpdatedCount, 0, "a camera-only frame must do no index work")
+
+        guard perfReportEnabled else { return }
+
+        var stillSamples: [Sample] = []
+        var movingSamples: [Sample] = []
+        for index in 0..<80 {
+            let movesThisFrame = index.isMultiple(of: 2)
+            if movesThisFrame { nudgeCamera() }
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            if movesThisFrame {
+                movingSamples.append(Sample(frameStats))
+            } else {
+                stillSamples.append(Sample(frameStats))
+            }
+        }
+
+        Self.report(
+            title: "camera-only motion, fully static scene — \(info.meshInstances) instances @\(Int(viewSize))² "
+                + "(ms, same session, alternating frames)",
+            rows: [
+                (label: "camera still", samples: stillSamples),
+                (label: "camera moved", samples: movingSamples)
+            ]
+        )
+        let delta = Self.median(movingSamples.map(\.active)) - Self.median(stillSamples.map(\.active))
+        print("PERF   → moving only the camera costs \(Self.format(delta)) ms active CPU in a "
+            + "\(info.meshInstances)-instance scene with zero movers")
     }
 
     // MARK: - Experiment 2: cost of a single mover vs. scene size

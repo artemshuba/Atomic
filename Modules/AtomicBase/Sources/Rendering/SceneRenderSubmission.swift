@@ -45,6 +45,17 @@ struct RenderItemSortKey: Equatable, Comparable {
         return RenderItemSortKey(hi: hi, lo: lo)
     }
 
+    /// The same key with a different collected-order tiebreak, keeping every render-state field.
+    ///
+    /// Lets a caller that derived the render-state half once (per scene content) stamp the per-frame
+    /// visible-order tiebreak on without re-reading the material or mesh.
+    func withTraversalIndex(_ traversalIndex: Int) -> RenderItemSortKey {
+        RenderItemSortKey(
+            hi: hi,
+            lo: (lo & ~UInt64(UInt32.max)) | UInt64(UInt32(truncatingIfNeeded: traversalIndex))
+        )
+    }
+
     static func traversal(renderLayer: MeshRenderLayer, traversalIndex: Int) -> RenderItemSortKey {
         packed(renderLayerRank: renderLayer.rawValue, cullRank: 0, materialKindRank: 0,
                materialSlot: 0, meshSlot: 0, traversalIndex: traversalIndex)
@@ -278,6 +289,13 @@ public struct SceneRenderSubmission {
     public var sceneVertexCount: Int
     /// Total triangle count in the collected scene.
     public var sceneTriangleCount: Int
+    // Measurement-only split of a cache-missing collect, consumed by the dynamic-scene attribution
+    // harness. Internal: diagnostic stopwatches, not a host contract. Both stay at their previous
+    // value on a cache hit (no collect ran), so read them only alongside a miss.
+    /// Seconds spent building the per-entry render items (cull test, item construction, bookkeeping).
+    var collectItemsSeconds: Double = 0
+    /// Seconds spent in the render-state sort of the visible items.
+    var collectSortSeconds: Double = 0
 
     /// Creates a render submission value.
     public init(
@@ -454,6 +472,53 @@ public final class SceneRenderCollector {
         let clipPlane: ClipPlane?
         let clipCapMaterial: ClipCapMaterial
     }
+    /// Per-entry collect output that only scene *content* can change, held across frames so a frame
+    /// that merely moved the camera or a few objects neither rebuilds nor re-sorts it.
+    ///
+    /// The render-state sort key is built from render layer, cull mode, material kind, material slot,
+    /// mesh slot, and the collected-order tiebreak — **no transform-derived term**. So while content is
+    /// unchanged the relative order of any visible subset is fixed, and ``order`` (entry indices in that
+    /// order) lets the collector emit an already-sorted ``SceneRenderSubmission/renderItems`` without a
+    /// per-frame sort. The tiebreak stays faithful because the collected-order index is monotonic in
+    /// entry order among visible entries, so ordering by entry index is the same stable order the sort
+    /// produced.
+    ///
+    /// Only the persistent-index path builds this. Level-of-detail entries opt the whole scene out:
+    /// their resolved mesh — and therefore their mesh slot and sort key — is a per-frame,
+    /// camera-relative choice, which is exactly the content-stability this cache rests on.
+    private struct IndexEmissionCache {
+        /// One prebuilt item per ``SceneRenderIndex`` entry, in entry order, transform fields current.
+        var items: [RenderItem]
+        /// Entry indices in render-state sort order (stable by entry index within equal keys).
+        var order: [Int]
+        /// Whether each entry contributes to `shadowItems` (caster with a shadow-casting material).
+        var castsShadowItem: [Bool]
+        /// Whether each entry contributes to `sceneItems` when the caller asks for the pre-cull set.
+        var contributesToPathTracing: [Bool]
+        /// Content-stable collect outputs, reproduced by assignment instead of per-entry work.
+        var activeMeshIDs: Set<UUID>
+        var materials: [any Material]
+        var sceneVertexCount: Int
+        var sceneTriangleCount: Int
+    }
+
+    /// When `false`, the persistent-index path rebuilds and re-sorts per-entry items every frame — the
+    /// pre-optimization behavior. Kept as a switch so an equivalence test can compare both paths in one
+    /// process, and as a safety valve if a cache-staleness issue is ever suspected in the field.
+    /// Default `true`.
+    var usesIndexEmissionCache = true
+
+    private var indexEmissionCache: IndexEmissionCache?
+    /// Scene + revisions + sort mode the emission cache was derived from. Any drift re-derives it.
+    private var indexEmissionCacheKey: (content: UInt64, geometry: UInt64, sortMode: RenderItemSortMode)?
+    private weak var indexEmissionCacheScene: Scene?
+    /// Scratch reused across frames: per-entry position among visible entries in entry order, or `-1`
+    /// when culled. Kept as a member so the emission pass allocates nothing per frame.
+    private var visibleEntrySequence: [Int] = []
+    /// Diagnostic: whether the most recent ``collect`` emitted from the cache instead of rebuilding
+    /// and sorting per-entry items. Test seam only; not read on the render path.
+    public private(set) var lastCollectUsedEmissionCache = false
+
     private var lastCollectKey: CollectCacheKey?
     /// The scene the cache key was built from, held **weakly**: a freed scene's reused heap address
     /// must not masquerade as "same scene". A fresh `Scene` allocated where a just-collected one was
@@ -469,6 +534,9 @@ public final class SceneRenderCollector {
     public func invalidateCollectCache() {
         lastCollectKey = nil
         lastCollectedScene = nil
+        indexEmissionCache = nil
+        indexEmissionCacheKey = nil
+        indexEmissionCacheScene = nil
     }
 
     /// Creates a scene render collector.
@@ -512,6 +580,7 @@ public final class SceneRenderCollector {
         lastCollectKey = cacheKey
         lastCollectedScene = scene
         lastCollectWasCacheHit = false
+        lastCollectUsedEmissionCache = false
 
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
@@ -544,9 +613,16 @@ public final class SceneRenderCollector {
             reusableSubmission.indexEntriesUpdated = sceneRenderIndex.updateStats.entriesUpdated
             reusableSubmission.indexRebuildCount = sceneRenderIndex.updateStats.rebuildCount
             reusableSubmission.indexRefitCount = sceneRenderIndex.updateStats.refitCount
-            for entry in sceneRenderIndex.entries {
-                collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
+            let itemsStart = CFAbsoluteTimeGetCurrent()
+            if prepareIndexEmissionCache(scene: scene) {
+                emitFromIndexEmissionCache(frustum: frustum, submission: &reusableSubmission)
+                lastCollectUsedEmissionCache = true
+            } else {
+                for entry in sceneRenderIndex.entries {
+                    collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
+                }
             }
+            reusableSubmission.collectItemsSeconds = CFAbsoluteTimeGetCurrent() - itemsStart
             for light in sceneRenderIndex.lightComponents {
                 collectLight(
                     from: light.component,
@@ -606,13 +682,206 @@ public final class SceneRenderCollector {
         // re-upload each frame as it came back around — the churn the animated asset exists to avoid.
         expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
 
-        sortRenderItems(&reusableSubmission.renderItems)
+        let sortStart = CFAbsoluteTimeGetCurrent()
+        // The emission cache already walked the entries in sort order, so its output is sorted by
+        // construction and re-sorting it would be pure cost.
+        if !lastCollectUsedEmissionCache {
+            sortRenderItems(&reusableSubmission.renderItems)
+        }
+        reusableSubmission.collectSortSeconds = CFAbsoluteTimeGetCurrent() - sortStart
         reusableSubmission.ambientLight = Vector3(
             min(reusableSubmission.ambientLight.x, 1.0),
             min(reusableSubmission.ambientLight.y, 1.0),
             min(reusableSubmission.ambientLight.z, 1.0)
         )
         return reusableSubmission
+    }
+
+    // MARK: - Index emission cache
+
+    /// Brings the emission cache up to date for this frame, or reports that this scene cannot use it.
+    ///
+    /// Returns `true` when ``emitFromIndexEmissionCache(frustum:submission:)`` may run: either the
+    /// cache was already valid for the scene's current content/geometry revisions (then only the
+    /// entries the index reported as moved are refreshed, cost proportional to what moved), or it was
+    /// re-derived from scratch (cost proportional to scene size, paid only on a content change).
+    /// Returns `false` for scenes the cache cannot represent — currently any scene using
+    /// level-of-detail, whose resolved mesh is a per-frame camera-relative choice.
+    private func prepareIndexEmissionCache(scene: Scene) -> Bool {
+        guard usesIndexEmissionCache else { return false }
+        let content = scene.revisions.contentRevision
+        let geometry = scene.revisions.geometryRevision
+        if indexEmissionCacheScene === scene,
+           let key = indexEmissionCacheKey,
+           key.content == content,
+           key.geometry == geometry,
+           key.sortMode == renderItemSortMode,
+           indexEmissionCache != nil {
+            refreshChangedEmissionItems()
+            return true
+        }
+        return rebuildIndexEmissionCache(scene: scene, content: content, geometry: geometry)
+    }
+
+    /// Re-derives every entry's cached item, sort slots, and emission order. O(entries log entries),
+    /// paid only when scene content or stable-ID geometry changed.
+    private func rebuildIndexEmissionCache(scene: Scene, content: UInt64, geometry: UInt64) -> Bool {
+        let entries = sceneRenderIndex.entries
+        // Level-of-detail resolves the mesh per frame against the camera, which moves the mesh slot and
+        // therefore the sort key. Such a scene keeps the per-frame build-and-sort path.
+        if entries.contains(where: { !$0.meshComponent.levelsOfDetail.isEmpty }) {
+            indexEmissionCache = nil
+            indexEmissionCacheKey = nil
+            indexEmissionCacheScene = nil
+            return false
+        }
+
+        // Slots are assigned in entry order, exactly as the per-frame path assigns them, so the keys
+        // (and therefore the emitted order) are identical to what the sort produced.
+        materialSortSlots.removeAll(keepingCapacity: true)
+        meshSortSlots.removeAll(keepingCapacity: true)
+        nextMaterialSortSlot = 1
+        nextMeshSortSlot = 0
+        collectedMaterialIDs.removeAll(keepingCapacity: true)
+        collectedMaterials.removeAll(keepingCapacity: true)
+
+        var cache = IndexEmissionCache(
+            items: [],
+            order: [],
+            castsShadowItem: [],
+            contributesToPathTracing: [],
+            activeMeshIDs: [],
+            materials: [],
+            sceneVertexCount: 0,
+            sceneTriangleCount: 0
+        )
+        cache.items.reserveCapacity(entries.count)
+        cache.castsShadowItem.reserveCapacity(entries.count)
+        cache.contributesToPathTracing.reserveCapacity(entries.count)
+        var sortKeys: [RenderItemSortKey] = []
+        sortKeys.reserveCapacity(entries.count)
+
+        for (entryIndex, entry) in entries.enumerated() {
+            let mesh = entry.mesh
+            let material = entry.material
+            cache.activeMeshIDs.insert(mesh.id)
+            noteMaterial(material)
+            cache.sceneVertexCount += mesh.vertices.count
+            cache.sceneTriangleCount += triangleCount(for: mesh)
+
+            let materialKey = materialSortKey(for: material)
+            let materialIdentitySlot = materialSortSlot(for: materialKey.identity)
+            var item = RenderItem(
+                node: entry.node,
+                mesh: mesh,
+                material: material,
+                worldMatrix: entry.worldMatrix,
+                normalMatrix: entry.normalMatrix,
+                worldBounds: entry.worldBounds,
+                traversalIndex: entryIndex,
+                renderLayer: entry.renderLayer,
+                ignoresClipPlane: entry.meshComponent.ignoresClipPlane
+            )
+            item.materialIdentitySlot = materialIdentitySlot
+            item.meshIdentitySlot = meshSortSlot(for: mesh.id)
+            item.isInstanceBatchEligible = true
+            let key = makeRenderSortKey(
+                mesh: mesh,
+                materialKindRank: materialKey.kindRank,
+                materialIdentitySlot: materialIdentitySlot,
+                cullMode: material?.cullMode ?? .back,
+                renderLayer: entry.renderLayer,
+                traversalIndex: entryIndex
+            )
+            item.renderSortKey = key
+            sortKeys.append(key)
+            cache.items.append(item)
+            cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
+            cache.contributesToPathTracing.append(entry.contributesToPathTracing)
+        }
+
+        cache.materials = collectedMaterials
+        switch renderItemSortMode {
+        case .sceneTraversal:
+            cache.order = Array(entries.indices)
+        case .byRenderState:
+            // Keys embed the entry index as their low-order tiebreak, so this is already the stable
+            // order the per-frame sort produced.
+            cache.order = entries.indices.sorted { sortKeys[$0] < sortKeys[$1] }
+        }
+
+        indexEmissionCache = cache
+        indexEmissionCacheKey = (content: content, geometry: geometry, sortMode: renderItemSortMode)
+        indexEmissionCacheScene = scene
+        return true
+    }
+
+    /// Refreshes only the cached items the index reported as moved or re-meshed this frame.
+    private func refreshChangedEmissionItems() {
+        let changed = sceneRenderIndex.changedEntryIndices
+        guard !changed.isEmpty, var cache = indexEmissionCache else { return }
+        // Drop the property's reference first so `cache` owns its storage uniquely and the writes
+        // below mutate in place instead of copying the whole item array.
+        indexEmissionCache = nil
+        let entries = sceneRenderIndex.entries
+        for entryIndex in changed where entryIndex < entries.count && entryIndex < cache.items.count {
+            let entry = entries[entryIndex]
+            cache.items[entryIndex].worldMatrix = entry.worldMatrix
+            cache.items[entryIndex].normalMatrix = entry.normalMatrix
+            cache.items[entryIndex].worldBounds = entry.worldBounds
+        }
+        indexEmissionCache = cache
+    }
+
+    /// Emits the frame's items from the cache: one cheap culling pass in entry order (which also
+    /// numbers the survivors exactly as the build-and-sort path numbered them), then one pass in
+    /// cached sort order that appends the visible items already ordered.
+    private func emitFromIndexEmissionCache(frustum: Frustum, submission: inout SceneRenderSubmission) {
+        guard let cache = indexEmissionCache else { return }
+        let count = cache.items.count
+
+        if visibleEntrySequence.count != count {
+            visibleEntrySequence = Array(repeating: -1, count: count)
+        }
+        var visibleCount = 0
+        for entryIndex in 0..<count {
+            if let bounds = cache.items[entryIndex].worldBounds, !frustum.intersects(bounds) {
+                visibleEntrySequence[entryIndex] = -1
+                submission.culledMeshCount += 1
+                continue
+            }
+            visibleEntrySequence[entryIndex] = visibleCount
+            visibleCount += 1
+        }
+
+        // Pre-cull sets keep entry order, matching the per-frame path's append order exactly.
+        if collectsSceneItems {
+            submission.sceneItems.reserveCapacity(count)
+            for entryIndex in 0..<count where cache.contributesToPathTracing[entryIndex] {
+                submission.sceneItems.append(cache.items[entryIndex])
+            }
+        }
+        for entryIndex in 0..<count where cache.castsShadowItem[entryIndex] {
+            submission.shadowItems.append(cache.items[entryIndex])
+        }
+
+        submission.renderItems.reserveCapacity(visibleCount)
+        for entryIndex in cache.order {
+            let sequence = visibleEntrySequence[entryIndex]
+            guard sequence >= 0 else { continue }
+            var item = cache.items[entryIndex]
+            // The cached key carries the entry index as its tiebreak (which is what fixed this
+            // emission order); the emitted item must carry the visible-order tiebreak the
+            // build-and-sort path stamped, so downstream parity holds field for field.
+            item.traversalIndex = sequence
+            item.renderSortKey = item.renderSortKey.withTraversalIndex(sequence)
+            submission.renderItems.append(item)
+        }
+
+        submission.activeMeshIDs = cache.activeMeshIDs
+        submission.sceneVertexCount = cache.sceneVertexCount
+        submission.sceneTriangleCount = cache.sceneTriangleCount
+        collectedMaterials = cache.materials
     }
 
     /// Live path (graph walk): reads geometry data from the component/node getters.

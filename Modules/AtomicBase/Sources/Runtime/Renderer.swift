@@ -2455,6 +2455,10 @@ public struct RendererStats: Equatable, Sendable {
     var cpuSnapshotCaptureTimeSeconds: Double = 0
     /// Main-actor time in the per-item mesh-residency walk (visible + shadow meshes) this frame.
     var cpuMeshPrepareTimeSeconds: Double = 0
+    /// Portion of ``cpuCollectTimeSeconds`` spent building per-entry render items.
+    var cpuCollectItemsTimeSeconds: Double = 0
+    /// Portion of ``cpuCollectTimeSeconds`` spent in the render-state sort.
+    var cpuCollectSortTimeSeconds: Double = 0
     /// GPU execution time of the most recently completed frame's command buffer.
     /// Reported one frame late because completion is asynchronous; `0` until the
     /// first frame completes or when the backend cannot measure GPU time.
