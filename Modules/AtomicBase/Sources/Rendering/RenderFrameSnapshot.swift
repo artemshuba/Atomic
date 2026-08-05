@@ -27,6 +27,41 @@ struct DynamicTextureFramePinRegistry {
     }
 }
 
+/// Reuses one ``RasterMaterialSnapshot`` per collector-assigned material slot while a frame snapshot
+/// is being captured.
+///
+/// The collector assigns a dense slot per unique material *object*, so two items sharing a slot share
+/// a material and therefore an identical snapshot — the T1 fixture is 10,000 items over 16 materials,
+/// and capturing the value enum (with its texture pins) per item instead of per material dominated the
+/// snapshot build. Pinning stays identical because ``DynamicTextureFramePinRegistry`` already returns
+/// the same pinned reference for a repeated texture.
+///
+/// Slot `0` is never memoized: for a collector item it means "no material", but a manually assembled
+/// item carries `0` whatever its material, so sharing there would hand one item another's surface.
+struct RasterMaterialSnapshotMemo {
+    private var snapshots: [RasterMaterialSnapshot?] = []
+
+    @MainActor
+    mutating func snapshot(
+        for item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> RasterMaterialSnapshot {
+        let slot = Int(item.materialIdentitySlot)
+        guard slot > 0 else {
+            return RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        }
+        if slot < snapshots.count, let cached = snapshots[slot] {
+            return cached
+        }
+        let snapshot = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        if slot >= snapshots.count {
+            snapshots.append(contentsOf: repeatElement(nil, count: slot - snapshots.count + 1))
+        }
+        snapshots[slot] = snapshot
+        return snapshot
+    }
+}
+
 /// Stable key for a mesh resource already owned by the renderer's resource cache.
 ///
 /// Unlike ``RenderGeometrySnapshot``, this key does not copy vertex or index data. A raster worker
@@ -268,12 +303,24 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
     /// of the owning frame snapshot.
     @MainActor
     init(items: [RenderItem], pinningWith texturePins: inout DynamicTextureFramePinRegistry) {
+        var memo = RasterMaterialSnapshotMemo()
+        self.init(items: items, pinningWith: &texturePins, reusingMaterialsWith: &memo)
+    }
+
+    /// Captures live render items while sharing both the frame's dynamic-texture registry and its
+    /// per-material snapshot memo, so a material shared by many items is captured once per frame.
+    @MainActor
+    init(
+        items: [RenderItem],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry,
+        reusingMaterialsWith memo: inout RasterMaterialSnapshotMemo
+    ) {
         var hot: [RasterRenderItemHot] = []
         var cold: [RasterRenderItemCold] = []
         hot.reserveCapacity(items.count)
         cold.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
-            let material = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+            let material = memo.snapshot(for: item, pinningWith: &texturePins)
             hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
             cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material))
         }
@@ -802,12 +849,17 @@ public struct RenderFrameSnapshot: Sendable {
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
         var texturePins = DynamicTextureFramePinRegistry()
+        // One memo across both stores: shadow casters are a subset of the same scene and reuse the
+        // same materials, so a caster costs no extra material capture.
+        var materialMemo = RasterMaterialSnapshotMemo()
         self.visibleItems = RasterRenderItemStore(
             items: submission.renderItems,
-            pinningWith: &texturePins)
+            pinningWith: &texturePins,
+            reusingMaterialsWith: &materialMemo)
         self.shadowItems = RasterRenderItemStore(
             items: submission.shadowItems,
-            pinningWith: &texturePins)
+            pinningWith: &texturePins,
+            reusingMaterialsWith: &materialMemo)
         self.particleBatches = submission.particleBatches.map { batch in
             var pinned = batch
             pinned.texture = texturePins.pin(batch.texture)
