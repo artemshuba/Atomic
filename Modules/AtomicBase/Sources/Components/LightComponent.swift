@@ -134,6 +134,9 @@ public enum LightShadowTechnique: Equatable, Sendable {
 /// Makes a node emit light. Position and direction come from the owning node's transform; the
 /// remaining properties shape intensity, falloff, shadows, and (for spots) the cone.
 public class LightComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     public weak var node: Node?
     /// The light's kind (see ``LightType``).
     public var type: LightType

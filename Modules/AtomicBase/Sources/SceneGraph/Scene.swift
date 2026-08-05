@@ -157,6 +157,45 @@ public class Scene {
     /// runs from ``root``. The contact channel is cleared before systems run.
     ///
     /// - Parameter deltaTime: Fixed simulation step in seconds.
+    /// Components that answered ``Component/wantsFixedUpdate`` `true`, in the depth-first order the
+    /// recursive node walk visited them, so tick order is unchanged.
+    private var fixedUpdateComponents: [any Component] = []
+    /// ``SceneRevisionClock/contentRevision`` the tick list was gathered at. Component attach/detach,
+    /// node add/remove/reparent, and a root swap all bump it, which is exactly when the list can go
+    /// stale — so the gather is amortized across every step in between.
+    private var gatheredFixedUpdateRevision: UInt64?
+    /// Number of components ticked by the most recent ``update(_:)``. Proves the step costs what
+    /// behaves rather than what exists; asserted by tests instead of wall-clock timing.
+    public private(set) var lastFixedUpdateComponentCount = 0
+
+    /// Rebuilds the tick list when scene content changed since it was gathered.
+    private func gatherFixedUpdateComponentsIfNeeded() {
+        let revision = revisions.contentRevision
+        guard gatheredFixedUpdateRevision != revision else { return }
+        fixedUpdateComponents.removeAll(keepingCapacity: true)
+        appendFixedUpdateComponents(of: root)
+        gatheredFixedUpdateRevision = revision
+    }
+
+    /// Depth-first, node's own components before its children — the order ``Node/update(deltaTime:)``
+    /// used, preserved so a component that depends on tick order sees no change.
+    private func appendFixedUpdateComponents(of node: Node) {
+        for component in node.components where component.wantsFixedUpdate {
+            fixedUpdateComponents.append(component)
+        }
+        for child in node.children {
+            appendFixedUpdateComponents(of: child)
+        }
+    }
+
+    /// Drops the gathered tick list so the next ``update(_:)`` re-gathers it.
+    ///
+    /// The list is normally kept honest by the content revision. Call this only when a component's
+    /// ``Component/wantsFixedUpdate`` answer itself changed — which the contract asks types not to do.
+    public func invalidateFixedUpdateComponents() {
+        gatheredFixedUpdateRevision = nil
+    }
+
     public func update(_ deltaTime: Float) {
         contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(
@@ -172,6 +211,14 @@ public class Scene {
         simulationTime += Double(deltaTime)
         simulationFrameIndex &+= 1
 
-        root.update(deltaTime: deltaTime)
+        // Tick the gathered list rather than re-walking the graph: a scene of mostly-declarative
+        // content (geometry, lights, cameras) used to pay a recursive visit and a component-array
+        // scan per node every step, for nodes that could not do anything. Cost is now proportional
+        // to the components that actually behave.
+        gatherFixedUpdateComponentsIfNeeded()
+        lastFixedUpdateComponentCount = fixedUpdateComponents.count
+        for component in fixedUpdateComponents {
+            component.update(deltaTime: deltaTime)
+        }
     }
 }

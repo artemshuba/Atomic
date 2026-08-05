@@ -16,6 +16,21 @@ public protocol Component: AnyObject {
     var node: Node? { get set }
     /// Called once per fixed update step while attached. Default implementation does nothing.
     func update(deltaTime: Float)
+    /// Whether ``update(deltaTime:)`` must be called each fixed step.
+    ///
+    /// ``Scene`` collects the components that answer `true` once per content revision and ticks that
+    /// list, so a scene of mostly-inert content costs update time proportional to what actually
+    /// behaves rather than to node count. Purely declarative components — geometry, lights, cameras —
+    /// answer `false`.
+    ///
+    /// Defaults to `true`, so a component that does not think about this keeps being ticked. Answer
+    /// `false` only when ``update(deltaTime:)`` genuinely does nothing; a component that answers
+    /// `false` and then relies on being ticked will silently never run.
+    ///
+    /// - Important: Read when the scene rebuilds its tick list (on a content-revision change), not
+    ///   every step. It must be a stable property of the type, not per-frame state — to start or stop
+    ///   behaving at runtime, gate the work inside ``update(deltaTime:)``.
+    var wantsFixedUpdate: Bool { get }
 }
 
 /// A ``Component`` that wants a callback when it is attached to a node.
@@ -33,6 +48,9 @@ public protocol ComponentDetachable: Component {
 extension Component {
     /// Default no-op fixed-step update.
     public func update(deltaTime: Float) {}
+
+    /// Ticked by default: a component that has not opted out keeps its previous behavior exactly.
+    public var wantsFixedUpdate: Bool { true }
 }
 
 /// Draw ordering bucket for meshes. Layers are drawn in declaration order so background surfaces
@@ -68,6 +86,9 @@ public struct MeshLODLevel {
 
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
 public class MeshComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     /// Node this component is attached to.
     public weak var node: Node?
     /// Geometry to render. Assigning a new mesh invalidates the cached world bounds.
@@ -231,6 +252,9 @@ public class MeshComponent: Component {
 /// Makes a node a camera. The owning node's transform provides the view; ``projection`` provides
 /// the lens (FOV, clip planes, aspect, optical-center offset).
 public class CameraComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     /// Node this component is attached to.
     public weak var node: Node?
 

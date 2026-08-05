@@ -311,16 +311,25 @@ public final class Node {
     }
     
     // MARK: - Update
-    
-    func update(deltaTime: Float) {
-        for component in components {
+
+    /// Ticks this subtree's update-bearing components, for a node that is deliberately **outside**
+    /// a ``Scene``.
+    ///
+    /// Nodes inside a scene are ticked from ``Scene/update(_:)``, which gathers the components
+    /// answering ``Component/wantsFixedUpdate`` once per content revision and ticks that list — a
+    /// scene of mostly-declarative content then costs update time proportional to what behaves, not
+    /// to node count. This walk exists only for the host-owned nodes that never enter the graph, such
+    /// as an editor viewport camera rig. Do not call it for a node in a scene: the scene already
+    /// ticked it, and a second call double-steps it.
+    func updateDetachedSubtree(deltaTime: Float) {
+        for component in components where component.wantsFixedUpdate {
             component.update(deltaTime: deltaTime)
         }
-        
         for child in children {
-            child.update(deltaTime: deltaTime)
+            child.updateDetachedSubtree(deltaTime: deltaTime)
         }
     }
+
     // MARK: - Transform Helpers
 
     /// Transforms a local-space direction into world space and normalizes it.

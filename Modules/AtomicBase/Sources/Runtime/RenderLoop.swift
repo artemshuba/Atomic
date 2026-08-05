@@ -189,7 +189,7 @@ public final class RenderLoop {
             scene.update(step)
             deltaAccumulator -= step
         }
-        renderCameraOverride?.update(deltaTime: clampedDelta)
+        renderCameraOverride?.updateDetachedSubtree(deltaTime: clampedDelta)
 
         if renderCameraOverride == nil && scene.activeCamera == nil && !didLogMissingRenderCamera {
             Self.logger.warning("Rendering scene without viewport override or scene active camera")
@@ -233,7 +233,7 @@ public final class RenderLoop {
     public func step(fixedDeltaTime: Float) {
         guard let scene = scene else { return }
         scene.update(fixedDeltaTime)
-        renderCameraOverride?.update(deltaTime: fixedDeltaTime)
+        renderCameraOverride?.updateDetachedSubtree(deltaTime: fixedDeltaTime)
     }
 
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.
