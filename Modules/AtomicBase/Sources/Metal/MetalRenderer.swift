@@ -1750,17 +1750,19 @@ public final class MetalRenderer: @MainActor Renderer {
             on: cmd,
             frameSlot: frameSlot,
             gpuFrameTime: gpuFrameTime)
-        // Snapshot capture: on a collect cache hit the submission + camera are byte-identical to
-        // last frame, so reuse the previous snapshot's per-item SoA stores (the ~9 ms build) and
-        // refresh only settings/target/time. Gated to the common non-RT path (the ray-traced scene
-        // snapshot re-derives from the submission; leave it to the full capture).
+        // Snapshot capture: on a collect cache hit the submission + camera are byte-identical to last
+        // frame, so reuse the previous snapshot's per-item SoA stores and refresh only
+        // settings/target/time. This includes the ray-traced scene capture, which is derived from the
+        // same submission and is by far the most expensive part of a ray-traced frame — it captures
+        // the whole pre-cull set plus the visible and caster sets. The reuse requires the previous
+        // frame to have captured the same *kind* of snapshot: turning ray tracing on (or off) must
+        // fall through to a full capture, since the previous one lacks (or carries) that data.
         let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
         let snapshotStart = CACurrentMediaTime()
         let capturedRasterFrameSnapshot: RenderFrameSnapshot
         if sceneRenderCollector.lastCollectWasCacheHit,
-           !capturesRayTracedSnapshot,
            let previous = lastCapturedRasterFrameSnapshot,
-           previous.rayTracedSceneSnapshot == nil {
+           capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
             capturedRasterFrameSnapshot = RenderFrameSnapshot(
                 reusingItemStoresFrom: previous,
                 settings: forwardRenderSettingsSnapshot(),

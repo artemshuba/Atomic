@@ -91,6 +91,9 @@ final class DynamicSceneAttributionTests: XCTestCase {
         var snapshot = 0.0
         var meshPrepare = 0.0
         var indexEntriesUpdated = 0
+        var accelerationBuild = 0.0
+        var bottomLevelBuilt = 0
+        var bottomLevelReused = 0
 
         init(_ stats: RendererStats) {
             active = stats.cpuActiveFrameTimeSeconds * 1000
@@ -102,6 +105,9 @@ final class DynamicSceneAttributionTests: XCTestCase {
             snapshot = stats.cpuSnapshotCaptureTimeSeconds * 1000
             meshPrepare = stats.cpuMeshPrepareTimeSeconds * 1000
             indexEntriesUpdated = stats.indexEntriesUpdatedCount
+            accelerationBuild = stats.pathTracerAccelerationBuildTimeSeconds * 1000
+            bottomLevelBuilt = stats.pathTracerBottomLevelBuildCount
+            bottomLevelReused = stats.pathTracerBottomLevelReuseCount
         }
     }
 
@@ -124,7 +130,7 @@ final class DynamicSceneAttributionTests: XCTestCase {
     /// Prints one row per measured level: the median of every stage plus the p95 of active CPU.
     private static func report(title: String, rows: [(label: String, samples: [Sample])]) {
         print("PERF \(title)")
-        print("PERF   level          | activeP50 | activeP95 |  mainPrep |   collect | cItems | cSort |  snapshot | meshPrep |  worker | idxUpd")
+        print("PERF   level          | activeP50 | activeP95 |  mainPrep |   collect | cItems | cSort |  snapshot | accel |  meshPrep |  worker | idxUpd")
         for row in rows {
             let s = row.samples
             let line = "PERF   \(row.label.padding(toLength: 14, withPad: " ", startingAt: 0)) |"
@@ -135,6 +141,7 @@ final class DynamicSceneAttributionTests: XCTestCase {
                 + " \(format(percentileInput(s, \.collectItems, median: true))) |"
                 + " \(format(percentileInput(s, \.collectSort, median: true))) |"
                 + "    \(format(percentileInput(s, \.snapshot, median: true))) |"
+                + " \(format(percentileInput(s, \.accelerationBuild, median: true))) |"
                 + "   \(format(percentileInput(s, \.meshPrepare, median: true))) |"
                 + "  \(format(percentileInput(s, \.workerEncode, median: true))) |"
                 + " \(s.map(\.indexEntriesUpdated).max() ?? 0)"
@@ -229,6 +236,87 @@ final class DynamicSceneAttributionTests: XCTestCase {
             title: "mover-count scaling (ms, same session, round-robin interleaved)",
             rows: zip(levels, samples).map { (label: "\($0) movers", samples: $1) }
         )
+    }
+
+    // MARK: - Experiment 5: ray-traced shadows over a moving crowd
+
+    /// A consumer reports that ray-traced shadows cost ~+3 ms on a still scene but ~+15 ms once 300
+    /// rigs are walking, and reads that as per-frame acceleration-structure rebuilds for skinned
+    /// meshes. These rigs are *rigid* hierarchies, not skinned meshes, and the bottom-level cache is
+    /// already keyed so that a moving rigid mesh reuses its structure — so this measures where the
+    /// mover-scaled cost actually lands, by interleaving still and walking frames with the sun switched
+    /// to `.rayTraced` in one session.
+    func testRayTracedShadowCostUnderAMovingCrowd() throws {
+        let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+
+        let crowd = StressSceneFactory.makeRiggedCrowd(scale: scale)
+        let scene = crowd.fixture.scene
+        let info = crowd.fixture.info
+        let sunLight = try XCTUnwrap(crowd.sun.getComponent(LightComponent.self))
+        sunLight.shadowTechnique = .rayTraced
+
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        var tick = 0
+        func walk() {
+            tick += 1
+            let step = sin(Float(tick) * 0.31) * 0.02
+            for root in crowd.rigRoots {
+                var position = root.position
+                position.x += step
+                root.position = position
+            }
+        }
+
+        let warmupFrames = perfReportEnabled ? 24 : 4
+        for _ in 0..<warmupFrames {
+            walk()
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        guard renderer.device.supportsRaytracing else {
+            throw XCTSkip("hardware ray tracing unavailable on this device")
+        }
+
+        guard perfReportEnabled else { return }
+
+        var stillSamples: [Sample] = []
+        var walkingSamples: [Sample] = []
+        for index in 0..<60 {
+            let movesThisFrame = index.isMultiple(of: 2)
+            if movesThisFrame { walk() }
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            if movesThisFrame {
+                walkingSamples.append(Sample(frameStats))
+            } else {
+                stillSamples.append(Sample(frameStats))
+            }
+        }
+
+        print("PERF rigged crowd + ray-traced sun @\(Int(viewSize))² "
+            + "[meshInstances \(info.meshInstances), rigs \(crowd.rigRoots.count)]")
+        Self.report(
+            title: "ray-traced shadows: still vs walking (ms, same session, alternating frames)",
+            rows: [
+                (label: "still", samples: stillSamples),
+                (label: "walking", samples: walkingSamples)
+            ]
+        )
+        let stillBuild = Self.median(stillSamples.map(\.accelerationBuild))
+        let walkingBuild = Self.median(walkingSamples.map(\.accelerationBuild))
+        print("PERF   → acceleration build \(Self.format(stillBuild)) ms still vs "
+            + "\(Self.format(walkingBuild)) ms walking; BLAS built/reused "
+            + "\(walkingSamples.map(\.bottomLevelBuilt).max() ?? 0)/"
+            + "\(walkingSamples.map(\.bottomLevelReused).max() ?? 0) on a walking frame")
     }
 
     // MARK: - Experiment 3: camera-only motion in a fully static scene

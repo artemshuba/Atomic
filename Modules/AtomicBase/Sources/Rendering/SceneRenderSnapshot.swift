@@ -44,15 +44,18 @@ public struct SceneRenderSnapshot: Sendable {
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
     ) {
         var texturePins = DynamicTextureFramePinRegistry()
+        // One memo across all three sets: they are three views of one scene, so an item appearing in
+        // the pre-cull, visible, and caster sets captures its material once rather than three times.
+        var materialMemo = RenderMaterialSnapshotMemo()
         self.camera = RenderCameraSnapshot(camera: camera)
         self.items = submission.sceneItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
         }
         self.visibleItems = submission.renderItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
         }
         self.shadowItems = submission.shadowItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
         }
         self.lights = submission.lights
         self.environment = submission.environment
@@ -69,23 +72,30 @@ public struct SceneRenderSnapshot: Sendable {
     /// Captures a render submission using an already-captured camera snapshot. Lets the (main-actor)
     /// raster frame-graph assembly build the geometry snapshot the RT-shadow acceleration builder
     /// needs from a ``RenderFrameSnapshot``'s camera without a live ``CameraComponent``.
+    /// - Parameter capturesViewDependentSets: When `false`, ``visibleItems`` and ``shadowItems`` are
+    ///   left empty and only ``items`` — the pre-cull set an acceleration structure is built from — is
+    ///   captured. The ray-traced-shadow-on-raster path needs only that set, and capturing all three
+    ///   made it capture the same scene three times per frame. Defaults to `true` so existing callers
+    ///   are unaffected.
     @MainActor
     public init(
         submission: SceneRenderSubmission,
         camera: RenderCameraSnapshot,
-        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        capturesViewDependentSets: Bool = true
     ) {
         var texturePins = DynamicTextureFramePinRegistry()
+        var materialMemo = RenderMaterialSnapshotMemo()
         self.camera = camera
         self.items = submission.sceneItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
         }
-        self.visibleItems = submission.renderItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
-        }
-        self.shadowItems = submission.shadowItems.map {
-            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins)
-        }
+        self.visibleItems = capturesViewDependentSets ? submission.renderItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        } : []
+        self.shadowItems = capturesViewDependentSets ? submission.shadowItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        } : []
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
@@ -171,6 +181,37 @@ public struct RenderCameraSnapshot: Sendable {
 
 /// A `Sendable` per-object capture (geometry, transforms, bounds, material) used to build
 /// acceleration structures and shade hits off the main actor.
+/// Reuses one ``RenderMaterialSnapshot`` per collector-assigned material slot while a scene capture
+/// runs. The non-raster capture builds three views of the same scene — the pre-cull set for
+/// acceleration structures, the visible set, and the caster set — so without this an item present in
+/// all three captured its material three times, on top of once per item sharing that material.
+///
+/// Slot `0` is never shared, for the same reason as the raster memo: it means "no material" for a
+/// collector item but is also what a manually assembled item carries whatever its material.
+struct RenderMaterialSnapshotMemo {
+    private var snapshots: [RenderMaterialSnapshot?] = []
+
+    @MainActor
+    mutating func snapshot(
+        for item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> RenderMaterialSnapshot {
+        let slot = Int(item.materialIdentitySlot)
+        guard slot > 0 else {
+            return RenderMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        }
+        if slot < snapshots.count, let cached = snapshots[slot] {
+            return cached
+        }
+        let snapshot = RenderMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        if slot >= snapshots.count {
+            snapshots.append(contentsOf: repeatElement(nil, count: slot - snapshots.count + 1))
+        }
+        snapshots[slot] = snapshot
+        return snapshot
+    }
+}
+
 public struct RenderGeometrySnapshot: Sendable {
     /// Stable renderer object identity.
     public let objectID: RendererObjectID
@@ -220,6 +261,18 @@ public struct RenderGeometrySnapshot: Sendable {
     /// Captures one render item using the owning scene snapshot's shared dynamic revision choice.
     @MainActor
     init(item: RenderItem, pinningWith texturePins: inout DynamicTextureFramePinRegistry) {
+        var memo = RenderMaterialSnapshotMemo()
+        self.init(item: item, pinningWith: &texturePins, reusingMaterialsWith: &memo)
+    }
+
+    /// Captures one render item, sharing both the frame's dynamic-texture registry and its per-material
+    /// snapshot memo with the rest of the scene capture.
+    @MainActor
+    init(
+        item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry,
+        reusingMaterialsWith memo: inout RenderMaterialSnapshotMemo
+    ) {
         self.objectID = RendererObjectID(node: item.node)
         self.nodeName = item.node.name
         self.meshID = item.mesh.id
@@ -234,9 +287,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
-        self.material = RenderMaterialSnapshot(
-            material: item.material,
-            pinningWith: &texturePins)
+        self.material = memo.snapshot(for: item, pinningWith: &texturePins)
     }
 
     /// Triangle count (indexed or sequential).

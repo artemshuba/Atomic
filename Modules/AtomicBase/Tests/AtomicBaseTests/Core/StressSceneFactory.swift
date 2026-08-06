@@ -160,6 +160,8 @@ enum StressSceneFactory {
         let rigRoots: [Node]
         /// Every joint under every rig root, so a measurement can also drive joints individually.
         let rigJoints: [Node]
+        /// The shadow-casting sun, so a measurement can switch it between shadow techniques.
+        let sun: Node
     }
 
     /// A crowd of small articulated rigs walking through a field of static props, lit by a
@@ -187,7 +189,7 @@ enum StressSceneFactory {
         scene.addCamera(
             position: Vector3(0, 26, 60), lookAt: Vector3(0, 0, 0), fov: 65, far: 800)
         // Casting sun: the caster set, the cascade fit, and the shadow encode all become live work.
-        scene.addLight(
+        let sunNode = scene.addLight(
             type: .directional,
             intensity: 3,
             castsShadows: true,
@@ -261,7 +263,8 @@ enum StressSceneFactory {
         return RiggedCrowdFixture(
             fixture: Fixture(scene: scene, info: info),
             rigRoots: rigRoots,
-            rigJoints: rigJoints
+            rigJoints: rigJoints,
+            sun: sunNode
         )
     }
 

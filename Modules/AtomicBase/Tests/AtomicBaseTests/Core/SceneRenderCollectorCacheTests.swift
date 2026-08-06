@@ -192,4 +192,81 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
         XCTAssertEqual(reused.target.width, 256)
         XCTAssertEqual(reused.time, 2.0)
     }
+
+    /// The ray-traced capture is the most expensive part of a ray-traced frame — it captures the whole
+    /// pre-cull set — and it is derived from the same submission the reuse path already proved
+    /// unchanged. Dropping it on reuse would rebuild it every frame of a motionless scene, which is
+    /// exactly what made ray-traced shadows cost several milliseconds with nothing moving.
+    @MainActor
+    func testReusedSnapshotCarriesTheRayTracedCaptureForward() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Traced", mesh: Primitives.cube(),
+            material: BasicMaterial(color: Vector3(1, 1, 1)), position: .zero)
+
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        // The ray-traced capture is built from `sceneItems`, which the raster path skips by default.
+        collector.collectsSceneItems = true
+        let submission = collector.collect(scene: scene, camera: camera)
+
+        let full = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: RenderFrameSettingsSnapshot(exposure: 1.0),
+            target: RenderFrameTargetSnapshot(width: 128, height: 128),
+            time: 1.0,
+            capturesRayTracedSceneSnapshot: true
+        )
+        let tracedItemCount = try XCTUnwrap(full.rayTracedSceneSnapshot?.items.count)
+        XCTAssertGreaterThan(tracedItemCount, 0, "the fixture must produce a traced item to carry")
+
+        let reused = RenderFrameSnapshot(
+            reusingItemStoresFrom: full,
+            settings: RenderFrameSettingsSnapshot(exposure: 2.0),
+            target: RenderFrameTargetSnapshot(width: 128, height: 128),
+            time: 2.0
+        )
+
+        XCTAssertEqual(
+            reused.rayTracedSceneSnapshot?.items.count, tracedItemCount,
+            "a reused frame must keep the ray-traced capture instead of rebuilding or dropping it")
+        XCTAssertEqual(
+            reused.rayTracedSceneSnapshot?.items.map(\.meshID),
+            full.rayTracedSceneSnapshot?.items.map(\.meshID))
+    }
+
+    /// The raster path serves every view-dependent need from its own hot/cold stores, so the
+    /// ray-traced capture it requests holds only the pre-cull set. Capturing all three sets made a
+    /// ray-traced frame capture the same scene three times.
+    @MainActor
+    func testRasterRayTracedCaptureHoldsOnlyThePreCullSet() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Traced", mesh: Primitives.cube(),
+            material: BasicMaterial(color: Vector3(1, 1, 1)), position: .zero)
+
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        collector.collectsSceneItems = true
+        let submission = collector.collect(scene: scene, camera: camera)
+        XCTAssertFalse(submission.renderItems.isEmpty, "the fixture must have a visible item to omit")
+
+        let snapshot = RenderFrameSnapshot(
+            submission: submission,
+            camera: camera,
+            settings: RenderFrameSettingsSnapshot(),
+            target: RenderFrameTargetSnapshot(width: 128, height: 128),
+            time: 0,
+            capturesRayTracedSceneSnapshot: true
+        )
+        let traced = try XCTUnwrap(snapshot.rayTracedSceneSnapshot)
+        XCTAssertFalse(traced.items.isEmpty, "the acceleration input must still be captured")
+        XCTAssertTrue(traced.visibleItems.isEmpty, "the raster path does not read the visible set here")
+        XCTAssertTrue(traced.shadowItems.isEmpty, "the raster path does not read the caster set here")
+    }
 }

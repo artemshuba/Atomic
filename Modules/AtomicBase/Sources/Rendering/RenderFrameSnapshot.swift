@@ -876,11 +876,14 @@ public struct RenderFrameSnapshot: Sendable {
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
+        // Only the pre-cull set is captured: this snapshot exists to feed the acceleration structure,
+        // and the raster path serves every view-dependent need from its own hot/cold stores.
         self.rayTracedSceneSnapshot = capturesRayTracedSceneSnapshot
             ? SceneRenderSnapshot(
                 submission: submission,
                 camera: self.camera,
-                volumetric: self.settings.volumetric)
+                volumetric: self.settings.volumetric,
+                capturesViewDependentSets: false)
             : nil
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
@@ -938,7 +941,11 @@ public struct RenderFrameSnapshot: Sendable {
     ) {
         self.camera = previous.camera
         self.settings = settings
-        self.rayTracedSceneSnapshot = nil
+        // Carried forward, not dropped. This initializer runs only when the collect returned a
+        // byte-identical submission, so the ray-traced capture derived from it is identical too —
+        // and rebuilding it is the single most expensive thing a ray-traced frame does, because it
+        // captures the whole pre-cull set plus the visible and caster sets with their materials.
+        self.rayTracedSceneSnapshot = previous.rayTracedSceneSnapshot
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
         self.visibleItems = previous.visibleItems
