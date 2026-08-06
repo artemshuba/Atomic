@@ -14,10 +14,16 @@ struct ShadowVSOut {
     float clipDistance [[clip_distance]];
 };
 
+// `draws` is indexed by `instance_id`, so one cascade encodes a run of compatible casters as a single
+// instanced draw whose `baseInstance` selects the run's first record — the same immutable per-frame
+// upload the forward pass uses, shared unchanged across every cascade. A scalar draw is the degenerate
+// case: `instanceCount = 1` with the item's own index as `baseInstance`.
 vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
                             constant float4x4& cascadeViewProjection [[buffer(1)]],
-                            constant DrawUniforms& D [[buffer(2)]],
-                            constant float4& clipPlane [[buffer(3)]]) {
+                            device const DrawUniforms* draws [[buffer(2)]],
+                            constant float4& clipPlane [[buffer(3)]],
+                            uint instanceID [[instance_id]]) {
+    device const DrawUniforms& D = draws[instanceID];
     float4 worldPos = D.model * float4(in.position, 1.0);
     ShadowVSOut out;
     out.position = cascadeViewProjection * worldPos;

@@ -684,9 +684,11 @@ public final class SceneRenderCollector {
 
         let sortStart = CFAbsoluteTimeGetCurrent()
         // The emission cache already walked the entries in sort order, so its output is sorted by
-        // construction and re-sorting it would be pure cost.
+        // construction — for the visible set and, for the batching reason documented there, the shadow
+        // caster set too. Re-sorting either would be pure cost.
         if !lastCollectUsedEmissionCache {
             sortRenderItems(&reusableSubmission.renderItems)
+            sortRenderItems(&reusableSubmission.shadowItems)
         }
         reusableSubmission.collectSortSeconds = CFAbsoluteTimeGetCurrent() - sortStart
         reusableSubmission.ambientLight = Vector3(
@@ -861,7 +863,12 @@ public final class SceneRenderCollector {
                 submission.sceneItems.append(cache.items[entryIndex])
             }
         }
-        for entryIndex in 0..<count where cache.castsShadowItem[entryIndex] {
+        // Shadow casters are emitted in render-state order, not entry order. The shadow passes write
+        // depth only, so their output does not depend on draw order — but their *batching* does: the
+        // instance-run planner can only merge adjacent compatible draws, and entry order interleaves
+        // meshes and materials arbitrarily. Emitting in the same cached order the visible set uses
+        // makes same-mesh, same-material casters contiguous for free.
+        for entryIndex in cache.order where cache.castsShadowItem[entryIndex] {
             submission.shadowItems.append(cache.items[entryIndex])
         }
 

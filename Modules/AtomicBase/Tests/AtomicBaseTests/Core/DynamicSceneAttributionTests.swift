@@ -354,9 +354,23 @@ final class DynamicSceneAttributionTests: XCTestCase {
         let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertTrue(stats.didRenderFrame)
+        let casterCount = renderer.shadowDiagnostics.shadowCasterMeshCount
         XCTAssertGreaterThan(
-            renderer.shadowDiagnostics.shadowCasterMeshCount, 0,
+            casterCount, 0,
             "the sun must actually cast — otherwise this fixture measures the same shape as grid10k")
+        // The rigs are one mesh and one material, so their casters must collapse into runs rather than
+        // one draw each. Asserted as a ratio against the caster count so it holds at both scales, and
+        // it fails loudly if shadow items stop being emitted in render-state order (which is what makes
+        // compatible casters adjacent, and so batchable at all).
+        let cascades = max(1, renderer.shadowDiagnostics.directionalCascadeCount)
+        XCTAssertGreaterThan(stats.shadowDrawCallCount, 0, "the cascade must submit draws")
+        XCTAssertLessThan(
+            stats.shadowDrawCallCount, casterCount * cascades / 4,
+            "shadow casters must batch: \(stats.shadowDrawCallCount) draws for "
+                + "\(casterCount) casters across \(cascades) cascade(s)")
+        XCTAssertGreaterThan(
+            stats.shadowInstancedDrawCallCount, 0,
+            "at least one caster run must submit as an instanced draw")
 
         guard perfReportEnabled else { return }
 
@@ -377,6 +391,32 @@ final class DynamicSceneAttributionTests: XCTestCase {
             default: idle.append(Sample(frameStats))
             }
         }
+
+        // Instanced-vs-scalar shadow encoding, interleaved on the same running renderer so both sides
+        // meet identical machine load — the only comparison the methodology rule treats as trustworthy.
+        var instancedWorker: [Double] = []
+        var scalarWorker: [Double] = []
+        var instancedShadowDraws = 0
+        var scalarShadowDraws = 0
+        for round in 0..<80 {
+            walkRigRoots()
+            let usesInstancing = round.isMultiple(of: 2)
+            renderer.usesInstancedShadowSubmission = usesInstancing
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            if usesInstancing {
+                instancedWorker.append(frameStats.cpuWorkerEncodeTimeSeconds * 1000)
+                instancedShadowDraws = frameStats.shadowDrawCallCount
+            } else {
+                scalarWorker.append(frameStats.cpuWorkerEncodeTimeSeconds * 1000)
+                scalarShadowDraws = frameStats.shadowDrawCallCount
+            }
+        }
+        renderer.usesInstancedShadowSubmission = true
+        print("PERF rigged crowd shadow encoding A/B (worker encode ms, same session, interleaved): "
+            + "instanced \(Self.format(Self.median(instancedWorker))) "
+            + "[\(instancedShadowDraws) shadow draws] vs "
+            + "scalar \(Self.format(Self.median(scalarWorker))) "
+            + "[\(scalarShadowDraws) shadow draws]")
 
         print("PERF rigged crowd @\(Int(viewSize))² [meshInstances \(info.meshInstances), "
             + "rigs \(crowd.rigRoots.count) x \(crowd.rigJoints.count / max(1, crowd.rigRoots.count)) joints, "

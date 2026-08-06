@@ -451,6 +451,13 @@ public final class MetalRenderer: @MainActor Renderer {
     /// rebuilds the spatial index instead of incrementally updating + refitting it. Used by
     /// `ScaleBaselineTests` for a same-session incremental-vs-rebuild A/B; production leaves it `true`.
     var incrementalIndexUpdatesEnabled = true
+    /// Test/diagnostic switch (see ``MetalShadowPass``): when `false`, directional cascades encode one
+    /// draw per shadow caster instead of instanced runs. Used for a same-session instanced-vs-scalar
+    /// A/B; production leaves it `true`.
+    var usesInstancedShadowSubmission: Bool {
+        get { shadowPass.usesInstancedSubmission }
+        set { shadowPass.usesInstancedSubmission = newValue }
+    }
     /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
     /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true
@@ -2506,6 +2513,7 @@ public final class MetalRenderer: @MainActor Renderer {
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         shadowStage: ShadowStagePlan,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) {
@@ -2518,6 +2526,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 snapshot: snapshot,
                 shadowFrame: shadowFrame,
                 settings: shadowSettings,
+                frameSlot: frameSlot,
                 commandBuffer: commandBuffer,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -3339,6 +3348,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
                 shadowStage: shadowStage,
+                frameSlot: MetalDrawUniformRing.offscreenFrameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             )

@@ -364,6 +364,7 @@ struct MetalFrameGraphBuilder {
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
                 shadowStage: shadowStage,
+                frameSlot: frameSlot,
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             )

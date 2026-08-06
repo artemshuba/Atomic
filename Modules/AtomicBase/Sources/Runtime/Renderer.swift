@@ -2469,6 +2469,14 @@ public struct RendererStats: Equatable, Sendable {
     public var drawCallCount: Int
     /// Number of physical raster mesh draws submitted with `instanceCount > 1` this frame.
     public var instancedDrawCallCount: Int = 0
+    /// Physical directional-cascade shadow draws submitted this frame, summed over cascades. With
+    /// batching a run of compatible casters is one draw, so this is well below the caster count.
+    public var shadowDrawCallCount: Int = 0
+    /// Subset of ``shadowDrawCallCount`` submitted with `instanceCount > 1`.
+    public var shadowInstancedDrawCallCount: Int = 0
+    /// Peak bytes of the per-frame shadow caster draw-uniform upload. Footprint, not copy traffic:
+    /// the records are uploaded once and reused by every cascade.
+    public var shadowInstanceBufferByteCount: Int = 0
     /// Number of physical mesh draws submitted by the shared forward/depth/G-buffer encoder. Unlike
     /// ``drawCallCount``, this excludes fullscreen post, sky, particles, and auxiliary shadow passes.
     public var forwardMeshDrawCallCount: Int = 0

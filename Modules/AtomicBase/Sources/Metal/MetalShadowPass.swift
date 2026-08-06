@@ -15,6 +15,16 @@ final class MetalShadowPass: @unchecked Sendable {
     private(set) var depthTexture: MTLTexture?
     private var mapSize = 0
     private var cascadeCount = 1
+    /// Caster draw-uniform records, slot-isolated like the forward ring so a cascade never rewrites a
+    /// slot the GPU is still reading.
+    private let drawUniformRing: MetalDrawUniformRing
+    /// Reused across cascades and frames so run planning allocates nothing per cascade.
+    private var instanceRuns: [RasterInstanceBatchRun] = []
+    /// When `false`, cascades encode one draw per caster instead of instanced runs — the
+    /// pre-optimization behavior. Kept as a switch so a same-session interleaved A/B can measure the
+    /// two encodings under identical load, and as a
+    /// safety valve if a batching defect is ever suspected. Default `true`.
+    var usesInstancedSubmission = true
 
     /// Logarithmic/uniform split blend for cascade distances (1 = fully logarithmic). A moderate
     /// blend packs some resolution near the camera while keeping the cascades close enough in size
@@ -23,6 +33,7 @@ final class MetalShadowPass: @unchecked Sendable {
 
     init(device: MTLDevice) {
         self.device = device
+        self.drawUniformRing = MetalDrawUniformRing(device: device)
     }
 
     @MainActor
@@ -264,6 +275,7 @@ final class MetalShadowPass: @unchecked Sendable {
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         settings: RendererShadowSettings,
+        frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -272,6 +284,16 @@ final class MetalShadowPass: @unchecked Sendable {
               let depthState,
               let depthTexture
         else { return }
+
+        // The caster uniforms do not depend on the cascade, so they are uploaded once and every cascade
+        // draws from the same immutable records. `nil` (no eligible caster, or a ring allocation that
+        // could not grow) falls back to the scalar path below rather than dropping shadows.
+        let instanceBinding = prepareShadowInstanceFrame(
+            items: snapshot.shadowItems.hot,
+            hasClipPlane: snapshot.clipPlane != nil,
+            frameSlot: frameSlot,
+            stats: &stats
+        )
 
         // One depth-only pass per cascade, each rendering the frozen caster snapshot into its array slice.
         for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
@@ -306,14 +328,24 @@ final class MetalShadowPass: @unchecked Sendable {
             var clipEquation = clipPlaneEquation(snapshot.clipPlane)
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
-            for item in snapshot.shadowItems.hot where item.castsShadow {
-                drawShadowMesh(
-                    item: item,
-                    participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
+            if let instanceBinding {
+                encodeInstancedCascade(
+                    items: snapshot.shadowItems.hot,
+                    binding: instanceBinding,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
                 )
+            } else {
+                for item in snapshot.shadowItems.hot where item.castsShadow {
+                    drawShadowMesh(
+                        item: item,
+                        participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
+                }
             }
 
             encoder.endEncoding()
@@ -380,6 +412,94 @@ final class MetalShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Uploads one immutable draw-uniform record per caster for this frame slot.
+    ///
+    /// The records are cascade-independent — a cascade only changes the view-projection bound at
+    /// buffer 1 — so every cascade draws from this one upload instead of re-pushing per-item bytes
+    /// `casters × cascades` times. Returns `nil` when there is nothing to batch or the ring could not
+    /// grow, and the caller keeps the scalar path.
+    private func prepareShadowInstanceFrame(
+        items: [RasterRenderItemHot],
+        hasClipPlane: Bool,
+        frameSlot: Int,
+        stats: inout RendererStats
+    ) -> MetalDrawUniformRing.Binding? {
+        guard usesInstancedSubmission, !items.isEmpty else { return nil }
+        for (index, item) in items.enumerated() where item.instanceBufferIndex != index {
+            // A manually assembled snapshot cannot safely index one immutable upload.
+            return nil
+        }
+        guard items.contains(where: { $0.castsShadow && $0.isInstanceBatchEligible }) else { return nil }
+        guard let binding = drawUniformRing.prepare(instanceCount: items.count, frameSlot: frameSlot) else {
+            return nil
+        }
+
+        let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
+        for item in items {
+            destination[item.instanceBufferIndex] = GPUDrawUniforms(
+                model: item.worldMatrix.metalSIMD,
+                normalMatrix: item.normalMatrix,
+                clipControl: SIMD4<Float>(
+                    shadowItemParticipatesInClip(item, hasClipPlane: hasClipPlane) ? 1 : 0, 0, 0, 0)
+            )
+        }
+        stats.shadowInstanceBufferByteCount = max(stats.shadowInstanceBufferByteCount, binding.usedByteCount)
+        return binding
+    }
+
+    /// Encodes one cascade as instanced runs over the shared caster upload.
+    private func encodeInstancedCascade(
+        items: [RasterRenderItemHot],
+        binding: MetalDrawUniformRing.Binding,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        // A non-caster emits nothing and must split the run around it, which is exactly the planner's
+        // exclusion contract. The set is built only when the snapshot actually holds one.
+        var excluded: Set<UInt64>?
+        if items.contains(where: { !$0.castsShadow }) {
+            excluded = Set(items.lazy.filter { !$0.castsShadow }.map(\.visibilityObjectID))
+        }
+        RasterInstanceBatchPlanner.fillRuns(items: items, excludedObjectIDs: excluded, into: &instanceRuns)
+
+        encoder.setVertexBuffer(binding.buffer, offset: binding.offset, index: 2)
+        var boundMesh: RenderMeshResourceKey?
+        for run in instanceRuns {
+            let item = items[run.itemRange.lowerBound]
+            guard item.castsShadow, item.vertexCount > 0 else { continue }
+            guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { continue }
+            if boundMesh != item.mesh {
+                encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                boundMesh = item.mesh
+            }
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0,
+                    instanceCount: run.instanceCount,
+                    baseVertex: 0,
+                    baseInstance: run.firstInstance
+                )
+            } else {
+                encoder.drawPrimitives(
+                    type: .triangle,
+                    vertexStart: 0,
+                    vertexCount: buffers.vertexCount,
+                    instanceCount: run.instanceCount,
+                    baseInstance: run.firstInstance
+                )
+            }
+            stats.shadowDrawCallCount += 1
+            if run.mode == .instanced {
+                stats.shadowInstancedDrawCallCount += 1
+            }
+        }
+    }
+
     private func drawShadowMesh(
         item: RasterRenderItemHot,
         participatesInClip: Bool,
@@ -410,6 +530,9 @@ final class MetalShadowPass: @unchecked Sendable {
         } else {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
         }
+        // Counted on both paths: a draw counter that only the batched encoder incremented would report
+        // zero for the scalar encoding and make an A/B of the two unreadable.
+        stats.shadowDrawCallCount += 1
     }
 
     @MainActor
