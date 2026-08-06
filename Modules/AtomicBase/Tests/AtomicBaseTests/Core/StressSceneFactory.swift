@@ -152,6 +152,119 @@ enum StressSceneFactory {
         return MoverFixture(fixture: built, movers: movers)
     }
 
+    /// A built rigged-crowd fixture plus the root of each articulated rig, so a measurement can drive
+    /// the rigs the way a host animates them: move the root, let the hierarchy inherit.
+    struct RiggedCrowdFixture {
+        let fixture: Fixture
+        /// One node per rig — the node a host would drive. Its descendants inherit the transform.
+        let rigRoots: [Node]
+        /// Every joint under every rig root, so a measurement can also drive joints individually.
+        let rigJoints: [Node]
+    }
+
+    /// A crowd of small articulated rigs walking through a field of static props, lit by a
+    /// **shadow-casting** directional light.
+    ///
+    /// This exists because `grid10k` cannot see two costs a real animated scene pays. Its instances are
+    /// flat, so it never propagates a transform down a hierarchy — a rig moves one root and dirties
+    /// every joint beneath it. And its directional light does not cast, so the shadow caster set,
+    /// shadow-map fitting, and the scalar per-item shadow encoding never run. A workload of many small
+    /// moving hierarchies under a sun is a distinct shape, not a bigger `grid10k`.
+    ///
+    /// Nominal full size: 2,000 static props plus 300 rigs of 20 joints (6,000 animated nodes).
+    static func makeRiggedCrowd(
+        scale: Scale,
+        rigCount: Int = 300,
+        jointsPerRig: Int = 20,
+        staticPropCount: Int = 2_000
+    ) -> RiggedCrowdFixture {
+        let rigs = max(1, scale.count(rigCount))
+        let joints = max(1, jointsPerRig)
+        let props = max(1, scale.count(staticPropCount))
+        var rng = SplitMix64(seed: 0xC0FFEE_C0FFEE)
+
+        let scene = Scene()
+        scene.addCamera(
+            position: Vector3(0, 26, 60), lookAt: Vector3(0, 0, 0), fov: 65, far: 800)
+        // Casting sun: the caster set, the cascade fit, and the shadow encode all become live work.
+        scene.addLight(
+            type: .directional,
+            intensity: 3,
+            castsShadows: true,
+            rotation: Vector3(-0.85, 0.5, 0))
+        scene.environment = SceneEnvironment(
+            background: .color(Vector3(0.35, 0.45, 0.55)),
+            ambientLight: .color(Vector3(0.08, 0.09, 0.11)))
+
+        // A small shared palette: many small objects over few mesh and material identities is the shape
+        // this workload has, and it keeps the draw path batching rather than measuring mesh variety.
+        let propMeshes = (0..<8).map { index in
+            Primitives.cube(size: 0.6 + Float(index) * 0.12)
+        }
+        let jointMesh = Primitives.cube(size: 0.22)
+        let propMaterials: [any Material] = (0..<4).map { index in
+            BasicMaterial(color: Vector3(0.28 + Float(index) * 0.12, 0.34, 0.24))
+        }
+        let rigMaterial = BasicMaterial(color: Vector3(0.72, 0.58, 0.42))
+
+        let fieldExtent: Float = 90
+        var info = FixtureInfo()
+        for index in 0..<props {
+            let mesh = propMeshes[index % propMeshes.count]
+            scene.addMesh(
+                name: "prop\(index)",
+                mesh: mesh,
+                material: propMaterials[index % propMaterials.count],
+                position: Vector3(
+                    randomFloat(in: -fieldExtent...fieldExtent, using: &rng),
+                    0.3,
+                    randomFloat(in: -fieldExtent...fieldExtent, using: &rng))
+            )
+            info.meshInstances += 1
+            info.triangles += mesh.indices.count / 3
+        }
+
+        // Each rig is a chain: root -> joint0 -> joint1 -> ... Moving the root propagates down the whole
+        // chain, which is the cost a flat fixture cannot express.
+        var rigRoots: [Node] = []
+        var rigJoints: [Node] = []
+        rigRoots.reserveCapacity(rigs)
+        rigJoints.reserveCapacity(rigs * joints)
+        for rigIndex in 0..<rigs {
+            let root = Node(name: "rig\(rigIndex)")
+            root.position = Vector3(
+                randomFloat(in: -fieldExtent...fieldExtent, using: &rng),
+                0,
+                randomFloat(in: -fieldExtent...fieldExtent, using: &rng))
+            scene.root.addChild(root)
+            rigRoots.append(root)
+
+            var parent = root
+            for jointIndex in 0..<joints {
+                let joint = Node(name: "rig\(rigIndex).joint\(jointIndex)")
+                joint.position = Vector3(0, 0.25, 0)
+                let component = MeshComponent(mesh: jointMesh, material: rigMaterial)
+                joint.addComponent(component)
+                parent.addChild(joint)
+                parent = joint
+                rigJoints.append(joint)
+                info.meshInstances += 1
+                info.triangles += jointMesh.indices.count / 3
+            }
+        }
+
+        info.uniqueMeshes = propMeshes.count + 1
+        info.uniqueMaterials = propMaterials.count + 1
+        info.meshMaterialCombinations = propMeshes.count * propMaterials.count + 1
+        info.lights = 1
+        info.nodes = props + rigs * (joints + 1) + 2
+        return RiggedCrowdFixture(
+            fixture: Fixture(scene: scene, info: info),
+            rigRoots: rigRoots,
+            rigJoints: rigJoints
+        )
+    }
+
     // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, 16 shared materials
 
     private static func makeGrid10k(scale: Scale) -> Fixture {

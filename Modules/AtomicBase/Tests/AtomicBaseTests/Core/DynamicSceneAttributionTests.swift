@@ -302,6 +302,95 @@ final class DynamicSceneAttributionTests: XCTestCase {
             + "\(info.meshInstances)-instance scene with zero movers")
     }
 
+    // MARK: - Experiment 3: an animated crowd of rigs under a casting sun
+
+    /// `grid10k` is flat and unshadowed, so it cannot see either cost a real animated scene pays:
+    /// propagating one transform down a hierarchy, and the shadow caster set / cascade fit / scalar
+    /// shadow encoding that a casting sun turns on. This drives the rigged-crowd fixture three ways in
+    /// one session — nothing moving, rig roots moving (one write each, whole chain inherits), and every
+    /// joint moving — so the hierarchy and shadow terms are attributable.
+    func testRiggedCrowdUnderCastingSun() throws {
+        let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
+        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+
+        let crowd = StressSceneFactory.makeRiggedCrowd(scale: scale)
+        let scene = crowd.fixture.scene
+        let info = crowd.fixture.info
+
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        var tick = 0
+        func walkRigRoots() {
+            tick += 1
+            let step = sin(Float(tick) * 0.31) * 0.02
+            for root in crowd.rigRoots {
+                var position = root.position
+                position.x += step
+                root.position = position
+            }
+        }
+        func flexJoints() {
+            tick += 1
+            let angle = sin(Float(tick) * 0.23) * 0.01
+            for joint in crowd.rigJoints {
+                var rotation = joint.rotation
+                rotation.z += angle
+                joint.rotation = rotation
+            }
+        }
+
+        let warmupFrames = perfReportEnabled ? 24 : 4
+        for _ in 0..<warmupFrames {
+            walkRigRoots()
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertTrue(stats.didRenderFrame)
+        XCTAssertGreaterThan(
+            renderer.shadowDiagnostics.shadowCasterMeshCount, 0,
+            "the sun must actually cast — otherwise this fixture measures the same shape as grid10k")
+
+        guard perfReportEnabled else { return }
+
+        let framesPerMode = 40
+        var idle: [Sample] = []
+        var rootsMoving: [Sample] = []
+        var jointsMoving: [Sample] = []
+        for round in 0..<(framesPerMode * 3) {
+            switch round % 3 {
+            case 1: walkRigRoots()
+            case 2: flexJoints()
+            default: break
+            }
+            let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            switch round % 3 {
+            case 1: rootsMoving.append(Sample(frameStats))
+            case 2: jointsMoving.append(Sample(frameStats))
+            default: idle.append(Sample(frameStats))
+            }
+        }
+
+        print("PERF rigged crowd @\(Int(viewSize))² [meshInstances \(info.meshInstances), "
+            + "rigs \(crowd.rigRoots.count) x \(crowd.rigJoints.count / max(1, crowd.rigRoots.count)) joints, "
+            + "animated nodes \(crowd.rigJoints.count), triangles \(info.triangles), casting sun]")
+        Self.report(
+            title: "rigged crowd — hierarchy + casting sun (ms, same session, round-robin)",
+            rows: [
+                (label: "idle", samples: idle),
+                (label: "rig roots", samples: rootsMoving),
+                (label: "all joints", samples: jointsMoving)
+            ]
+        )
+    }
+
     // MARK: - Experiment 2: cost of a single mover vs. scene size
 
     func testOneMoverCostVersusSceneSize() throws {
