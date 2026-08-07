@@ -291,6 +291,8 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
+        node.setRecipeAssetReference(asset.recipeAssetReference)
+        node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
@@ -366,6 +368,8 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
+        node.setRecipeAssetReference(asset.recipeAssetReference)
+        node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
