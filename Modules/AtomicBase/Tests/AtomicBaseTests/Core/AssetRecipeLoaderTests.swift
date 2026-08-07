@@ -242,7 +242,158 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertTrue(scene.issues[0].underlyingErrorDescription.contains("unsupportedRecipeVersion"))
     }
 
+    // MARK: - Parameters
+
+    func testPlacementOverridesDriveGeometryThroughParameterReferences() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Default", "recipe": { "asset": "tent.arecipe" } },
+                { "name": "Tall", "recipe": { "asset": "tent.arecipe", "parameters": { "height": 4 } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        XCTAssertEqual(scene.issues.count, 0)
+        let byDefault = try XCTUnwrap(scene.nodes.first { $0.name == "Default" })
+        let tall = try XCTUnwrap(scene.nodes.first { $0.name == "Tall" })
+
+        // The declared default drives the first placement…
+        XCTAssertEqual(byDefault.children[0].scale.y, 2, accuracy: 0.0001)
+        // …and the override drives the second, from the same document.
+        XCTAssertEqual(tall.children[0].scale.y, 4, accuracy: 0.0001)
+        // A reference with scale/offset applies both: height * 0.5 + 0.05.
+        XCTAssertEqual(byDefault.children[1].position.y, 1.05, accuracy: 0.0001)
+        XCTAssertEqual(tall.children[1].position.y, 2.05, accuracy: 0.0001)
+        // Literal components alongside a reference are untouched.
+        XCTAssertEqual(tall.children[0].scale.x, 0.1, accuracy: 0.0001)
+    }
+
+    func testOverrideOutsideTheDeclaredRangeIsClamped() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Huge", "recipe": { "asset": "tent.arecipe", "parameters": { "height": 99 } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // Pinned to the declared maximum rather than producing geometry the author called impossible.
+        XCTAssertEqual(scene.nodes[0].children[0].scale.y, 5, accuracy: 0.0001)
+    }
+
+    func testUnknownParameterReferenceFallsBackToItsOwnDefault() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "parameters": [{ "key": "height", "default": 2 }],
+              "nodes": [
+                { "name": "Pole", "procedural": { "type": "cube" },
+                  "scale": [1, { "param": "heigth", "default": 3 }, 1] }
+              ]
+            }
+            """,
+            to: directory,
+            named: "typo.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "typo.arecipe" } }] }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        // A misspelled parameter must not silently collapse the part to zero; it falls back to the
+        // reference's own declared default. (Reporting it is a documented residual — resolution runs
+        // on the nonisolated load path too, where the issue collector is unreachable.)
+        XCTAssertEqual(scene.nodes[0].children[0].scale.y, 3, accuracy: 0.0001)
+    }
+
+    func testOverrideOfAnUndeclaredParameterIsIgnored() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Placed", "recipe": { "asset": "tent.arecipe", "parameters": { "width": 9 } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // The recipe's parameter list is its contract: an override it never declared changes nothing.
+        XCTAssertEqual(scene.nodes[0].children[0].scale.y, 2, accuracy: 0.0001)
+        XCTAssertEqual(scene.issues.count, 0)
+    }
+
+    func testOrdinarySceneVectorsAreUnaffectedByTheReferenceForm() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [{ "name": "Plain", "procedural": { "type": "cube" }, "scale": [2, 3, 4] }]
+            }
+            """,
+            to: directory,
+            named: "plain.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("plain.ascene"))
+
+        // Plain numeric vectors decode exactly as before parameters existed.
+        XCTAssertEqual(scene.nodes[0].scale.x, 2, accuracy: 0.0001)
+        XCTAssertEqual(scene.nodes[0].scale.y, 3, accuracy: 0.0001)
+        XCTAssertEqual(scene.nodes[0].scale.z, 4, accuracy: 0.0001)
+        XCTAssertEqual(scene.issues.count, 0)
+    }
+
     // MARK: - Helpers
+
+    private static let parameterizedTent = """
+        {
+          "version": 1,
+          "name": "Tent",
+          "parameters": [
+            { "key": "height", "title": "Height", "default": 2, "min": 1, "max": 5, "group": "Proportions" }
+          ],
+          "nodes": [
+            { "name": "Pole", "procedural": { "type": "cube" },
+              "scale": [0.1, { "param": "height" }, 0.1] },
+            { "name": "Ridge", "procedural": { "type": "cube" },
+              "position": [0, { "param": "height", "scale": 0.5, "offset": 0.05 }, 0] }
+          ]
+        }
+        """
 
     private static let tentRecipe = """
         {

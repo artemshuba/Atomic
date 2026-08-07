@@ -1292,7 +1292,8 @@ struct SceneNodeFile: Decodable {
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
-        issues: SceneAssetIssueCollector
+        issues: SceneAssetIssueCollector,
+        bindings: RecipeParameterBindings = .empty
     ) async throws -> SceneNodeAsset {
         let meshAsset = try await makeOptionalMeshAsset(
             path: path,
@@ -1325,7 +1326,8 @@ struct SceneNodeFile: Decodable {
                 context: context,
                 proceduralMeshes: proceduralMeshes,
                 proceduralCache: &proceduralCache,
-                issues: issues
+                issues: issues,
+                bindings: bindings
             ))
         }
         let materialAsset: MaterialAsset?
@@ -1345,9 +1347,9 @@ struct SceneNodeFile: Decodable {
             name: name ?? defaultName,
             isVisible: visible ?? true,
             isSelectable: selectable ?? true,
-            position: position?.makeVector(path: "\(path).position") ?? .zero,
-            rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
-            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
+            position: position?.makeVector(path: "\(path).position", bindings: bindings) ?? .zero,
+            rotation: rotation?.makeVector(path: "\(path).rotation", bindings: bindings) ?? .zero,
+            scale: scale?.makeVector(path: "\(path).scale", bindings: bindings) ?? Vector3(1, 1, 1),
             mesh: meshAsset,
             material: materialAsset,
             materialAssetReference: meshAsset == nil ? nil : material?.asset,
@@ -1989,24 +1991,89 @@ private struct SceneUVTransformFile: Decodable {
     }
 }
 
+/// One component of a vector in a scene or recipe document: a plain number, or — inside a
+/// `.arecipe` — a reference to one of the recipe's parameters.
+///
+/// Decoding accepts both forms everywhere so there is one node grammar rather than two; a reference
+/// simply has nothing to resolve against outside a recipe and falls back to its literal default.
+enum RecipeValueComponent: Decodable {
+    case literal(Float)
+    case reference(parameter: String, scale: Float, offset: Float, fallback: Float)
+
+    private enum CodingKeys: String, CodingKey {
+        case param, scale, offset, `default`
+    }
+
+    init(from decoder: Decoder) throws {
+        if let value = try? decoder.singleValueContainer().decode(Float.self) {
+            self = .literal(value)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self = .reference(
+            parameter: try container.decode(String.self, forKey: .param),
+            scale: try container.decodeIfPresent(Float.self, forKey: .scale) ?? 1,
+            offset: try container.decodeIfPresent(Float.self, forKey: .offset) ?? 0,
+            fallback: try container.decodeIfPresent(Float.self, forKey: .default) ?? 0
+        )
+    }
+
+    /// Resolves against `bindings`.
+    ///
+    /// An unknown parameter yields the reference's own `default` rather than zero — a typo must not
+    /// silently collapse geometry to nothing. It is currently not *reported*: resolution runs on the
+    /// nonisolated value-first load path too, where the main-actor issue collector cannot be
+    /// touched. Surfacing undeclared references belongs with the editor's recipe validation.
+    func resolve(bindings: RecipeParameterBindings) -> Float {
+        switch self {
+        case let .literal(value):
+            return value
+        case let .reference(parameter, scale, offset, fallback):
+            return (bindings.value(for: parameter) ?? fallback) * scale + offset
+        }
+    }
+}
+
+/// Resolved parameter values for one recipe expansion: declared defaults, overridden by whatever the
+/// placement supplied. Empty outside a recipe, which is why an ordinary `.ascene` behaves exactly as
+/// it did before parameters existed.
+struct RecipeParameterBindings {
+    static let empty = RecipeParameterBindings(values: [:])
+
+    private let values: [String: Float]
+
+    init(values: [String: Float]) {
+        self.values = values
+    }
+
+    func value(for key: String) -> Float? { values[key] }
+}
+
 private struct Vector3Value: Decodable {
-    var values: [Float]
+    var components: [RecipeValueComponent]
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        values = try container.decode([Float].self)
+        components = try container.decode([RecipeValueComponent].self)
     }
 
-    func makeVector(path: String) throws -> Vector3 {
-        guard values.count == 3 else {
+    func makeVector(
+        path: String,
+        bindings: RecipeParameterBindings = .empty
+    ) throws -> Vector3 {
+        guard components.count == 3 else {
             throw AtomicSceneAssetLoaderError.invalidVectorLength(
                 path: path,
                 expected: 3,
-                actual: values.count
+                actual: components.count
             )
         }
 
-        return Vector3(values[0], values[1], values[2])
+        return Vector3(
+            components[0].resolve(bindings: bindings),
+            components[1].resolve(bindings: bindings),
+            components[2].resolve(bindings: bindings)
+        )
     }
 }
 

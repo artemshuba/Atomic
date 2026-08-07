@@ -2,10 +2,11 @@ import Foundation
 
 /// Reference-containment-aware expansion of `.arecipe` procedural-asset documents.
 ///
-/// A recipe is a scene with parameters and a seed. Slice 1
-/// implements the *instance* half: a scene node carrying a `recipe` source expands that document's
-/// node tree in place. Parameters, seeds and the seed-resolved node kinds (slot / scatter / choice)
-/// arrive in later slices; this file is their home.
+/// A recipe is a scene with parameters and a seed. Implemented
+/// here: a scene node carrying a `recipe` source expands that document's node tree in place, with
+/// the recipe's declared parameters resolved against the placement's overrides. The seed and the
+/// seed-resolved node kinds (slot / scatter / choice) arrive in a later slice; this file is their
+/// home.
 ///
 /// The node grammar is deliberately shared with `.ascene` — recipes decode through the same
 /// ``SceneNodeFile`` — so there is exactly one node parser and the two documents cannot drift.
@@ -47,12 +48,26 @@ enum AssetRecipeExpansionChain {
 
 /// The `recipe` node source in an `.ascene`/`.arecipe` node: the document to expand in place.
 ///
-/// `seed` and `parameters` are not decoded yet — they belong to the seed/parameter slices. Unknown
-/// keys are ignored by `JSONDecoder`, so a document written by a newer editor still loads here with
-/// its expansion intact rather than failing.
+/// `seed` is not decoded yet — it belongs to the seed slice. Unknown keys are ignored by
+/// `JSONDecoder`, so a document written by a newer editor still loads here with its expansion intact
+/// rather than failing.
 struct SceneRecipeReferenceFile: Decodable {
     /// Document-relative path of the `.arecipe` to expand.
     let asset: String
+    /// Parameter overrides for this placement; declared defaults fill the rest.
+    let parameters: [String: Float]
+
+    private enum CodingKeys: String, CodingKey {
+        case asset, parameters
+    }
+
+    // Written out rather than synthesized: a synthesized `Decodable` ignores property defaults, so
+    // `parameters` would become a required key and every existing placement would fail to decode.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        asset = try container.decode(String.self, forKey: .asset)
+        parameters = try container.decodeIfPresent([String: Float].self, forKey: .parameters) ?? [:]
+    }
 
     /// Expands the referenced recipe into the placing node's children.
     ///
@@ -110,7 +125,8 @@ struct SceneRecipeReferenceFile: Decodable {
                     context: context,
                     proceduralMeshes: proceduralMeshes,
                     proceduralCache: &recipeCache,
-                    issues: issues
+                    issues: issues,
+                    bindings: file.bindings(overrides: parameters)
                 )
                 return true
             } catch {
@@ -161,6 +177,76 @@ struct SceneRecipeReferenceFile: Decodable {
     }
 }
 
+/// One dial a procedural asset exposes: what a placement may override, and what a generated panel
+/// shows.
+///
+/// Deliberately the same named/ranged/grouped shape as the renderer's `RenderSettingMetadata`, so a
+/// host renders recipe dials and shader-material dials with one control surface rather than two.
+public struct AssetRecipeParameter: Decodable, Equatable, Sendable {
+    /// Stable key that value references and placement overrides address.
+    public var key: String
+    /// Human-readable label; falls back to ``key``.
+    public var title: String
+    /// Value used when a placement does not override it.
+    public var defaultValue: Float
+    /// Inclusive lower bound, if the author declared one.
+    public var minimum: Float?
+    /// Inclusive upper bound, if the author declared one.
+    public var maximum: Float?
+    /// Optional grouping for the generated panel.
+    public var group: String?
+    /// Optional one-line explanation.
+    public var help: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case key, title, group, help
+        case defaultValue = "default"
+        case minimum = "min"
+        case maximum = "max"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? key
+        defaultValue = try container.decodeIfPresent(Float.self, forKey: .defaultValue) ?? 0
+        minimum = try container.decodeIfPresent(Float.self, forKey: .minimum)
+        maximum = try container.decodeIfPresent(Float.self, forKey: .maximum)
+        group = try container.decodeIfPresent(String.self, forKey: .group)
+        help = try container.decodeIfPresent(String.self, forKey: .help)
+    }
+
+    /// Creates a parameter declaration.
+    public init(
+        key: String,
+        title: String? = nil,
+        defaultValue: Float,
+        minimum: Float? = nil,
+        maximum: Float? = nil,
+        group: String? = nil,
+        help: String? = nil
+    ) {
+        self.key = key
+        self.title = title ?? key
+        self.defaultValue = defaultValue
+        self.minimum = minimum
+        self.maximum = maximum
+        self.group = group
+        self.help = help
+    }
+
+    /// Clamps `value` into the declared range. A range declared backwards is ignored rather than
+    /// trapping — a malformed document should not crash a load.
+    public func clamped(_ value: Float) -> Float {
+        guard let minimum, let maximum, minimum <= maximum else {
+            if let minimum { return max(minimum, value) }
+            if let maximum { return min(maximum, value) }
+            return value
+        }
+        return min(max(value, minimum), maximum)
+    }
+}
+
 /// Loads `.arecipe` procedural-asset documents outside of a scene load.
 ///
 /// Scene loading expands a recipe through a node's `recipe` source; this is the entry point for a
@@ -171,6 +257,8 @@ public enum AtomicAssetRecipeLoader {
     public struct Content: Sendable {
         /// The recipe's top-level nodes, ready to materialize.
         public var nodes: [SceneNodeAsset]
+        /// The dials this asset exposes, for a generated tuning panel.
+        public var parameters: [AssetRecipeParameter]
         /// Non-fatal problems (unresolvable nested recipes, missing meshes) recorded while expanding.
         public var issues: [SceneAssetIssue]
     }
@@ -189,6 +277,7 @@ public enum AtomicAssetRecipeLoader {
     public static func load(
         at url: URL,
         context: AssetLoadingContext,
+        parameters: [String: Float] = [:],
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn(),
         referenceContainmentRootURL: URL? = nil
     ) async throws -> Content {
@@ -204,10 +293,11 @@ public enum AtomicAssetRecipeLoader {
                     context: context,
                     proceduralMeshes: proceduralMeshes,
                     proceduralCache: &cache,
-                    issues: issues
+                    issues: issues,
+                    bindings: file.bindings(overrides: parameters)
                 )
             }
-            return Content(nodes: nodes ?? [], issues: issues.issues)
+            return Content(nodes: nodes ?? [], parameters: file.parameters, issues: issues.issues)
         }
     }
 }
@@ -221,17 +311,35 @@ struct AssetRecipeFile: Decodable {
 
     var version: Int?
     var name: String?
+    var parameters: [AssetRecipeParameter]
     var nodes: [SceneNodeFile]
 
     private enum CodingKeys: String, CodingKey {
-        case version, name, nodes
+        case version, name, parameters, nodes
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decodeIfPresent(Int.self, forKey: .version)
         name = try container.decodeIfPresent(String.self, forKey: .name)
+        parameters = try container.decodeIfPresent([AssetRecipeParameter].self, forKey: .parameters) ?? []
         nodes = try container.decodeIfPresent([SceneNodeFile].self, forKey: .nodes) ?? []
+    }
+
+    /// Declared defaults, overridden by whatever the placement supplied and clamped to each
+    /// parameter's declared range.
+    ///
+    /// Clamping rather than rejecting: an out-of-range override is a tuning mistake, and silently
+    /// producing geometry from a value the author declared impossible is worse than pinning it to
+    /// the edge the author allowed. Overrides naming a parameter the recipe does not declare are
+    /// ignored — a recipe's parameter list is its contract.
+    func bindings(overrides: [String: Float]) -> RecipeParameterBindings {
+        var values: [String: Float] = [:]
+        for parameter in parameters {
+            let requested = overrides[parameter.key] ?? parameter.defaultValue
+            values[parameter.key] = parameter.clamped(requested)
+        }
+        return RecipeParameterBindings(values: values)
     }
 
     /// Rejects documents from a newer format than this build understands, rather than silently
@@ -250,7 +358,8 @@ struct AssetRecipeFile: Decodable {
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
-        issues: SceneAssetIssueCollector
+        issues: SceneAssetIssueCollector,
+        bindings: RecipeParameterBindings = .empty
     ) async throws -> [SceneNodeAsset] {
         var result: [SceneNodeAsset] = []
         result.reserveCapacity(nodes.count)
@@ -261,7 +370,8 @@ struct AssetRecipeFile: Decodable {
                 context: context,
                 proceduralMeshes: proceduralMeshes,
                 proceduralCache: &proceduralCache,
-                issues: issues
+                issues: issues,
+                bindings: bindings
             ))
         }
         return result
