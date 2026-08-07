@@ -310,7 +310,7 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
-        node.setRecipeAssetReference(asset.recipeAssetReference)
+        node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {
@@ -387,7 +387,7 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
-        node.setRecipeAssetReference(asset.recipeAssetReference)
+        node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {
