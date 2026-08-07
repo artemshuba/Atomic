@@ -40,6 +40,25 @@ public extension Scene {
     ///   Defaults to `false` so all callers stay behavior-identical. It must stay off for hosts that
     ///   mutate a node's inline material *in place* (e.g. the editor's surface editing), because a
     ///   shared instance would bleed one node's edits onto every content-equal sibling.
+    /// Materializes a node value tree under `parent` (or ``Scene/root``) and returns the created
+    /// top-level nodes.
+    ///
+    /// The node half of ``addSceneAsset(_:parent:componentBuilders:deduplicateInlineMaterials:)``,
+    /// without its document-level effects: this touches neither ``environment`` nor
+    /// ``renderSettings``, so it is the right entry point for adding *content* to a scene that
+    /// already has its own look — placing a procedural asset
+    /// (``AtomicAssetRecipeLoader``), or committing any partial hierarchy a host has loaded.
+    @discardableResult
+    func addSceneNodes(
+        _ nodes: [SceneNodeAsset],
+        parent: Node? = nil,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry()
+    ) -> [Node] {
+        nodes.map { node in
+            addSceneNode(node, parent: parent, componentBuilders: componentBuilders, materialCache: nil)
+        }
+    }
+
     @discardableResult
     func addSceneAsset(
         _ asset: SceneAsset,

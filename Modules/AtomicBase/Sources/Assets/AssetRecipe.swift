@@ -161,6 +161,57 @@ struct SceneRecipeReferenceFile: Decodable {
     }
 }
 
+/// Loads `.arecipe` procedural-asset documents outside of a scene load.
+///
+/// Scene loading expands a recipe through a node's `recipe` source; this is the entry point for a
+/// host that wants the content directly — placing an asset into a live scene, or previewing one.
+/// Materialize the returned value tree with ``Scene/addSceneNodes(_:parent:componentBuilders:)``.
+public enum AtomicAssetRecipeLoader {
+    /// The content of one recipe document.
+    public struct Content: Sendable {
+        /// The recipe's top-level nodes, ready to materialize.
+        public var nodes: [SceneNodeAsset]
+        /// Non-fatal problems (unresolvable nested recipes, missing meshes) recorded while expanding.
+        public var issues: [SceneAssetIssue]
+    }
+
+    /// Loads and expands the recipe at `url`.
+    ///
+    /// - Parameter referenceContainmentRootURL: When non-nil, every reference the recipe resolves
+    ///   (meshes, materials, nested recipes) must stay inside this directory — the same containment
+    ///   policy scene loading applies to untrusted documents.
+    /// - Throws: ``AtomicSceneAssetLoaderError/unsupportedRecipeVersion(path:version:)`` for a
+    ///   document from a newer format, or a decoding/IO error. Problems *inside* a valid recipe are
+    ///   reported as issues rather than thrown, matching scene loading.
+    /// - Important: Nested recipes are expanded, and a reference cycle is refused (reported as an
+    ///   issue) rather than followed.
+    @MainActor
+    public static func load(
+        at url: URL,
+        context: AssetLoadingContext,
+        proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn(),
+        referenceContainmentRootURL: URL? = nil
+    ) async throws -> Content {
+        try await SceneAssetReferenceContainment.$rootURL.withValue(referenceContainmentRootURL) {
+            let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: url))
+            try file.validateVersion(path: url.lastPathComponent)
+            let issues = SceneAssetIssueCollector()
+            var cache: [ProceduralMeshSource: MeshAsset] = [:]
+            let nodes = try await AssetRecipeExpansionChain.withRecipe(at: url) {
+                try await file.makeNodes(
+                    path: url.lastPathComponent,
+                    baseURL: url.deletingLastPathComponent(),
+                    context: context,
+                    proceduralMeshes: proceduralMeshes,
+                    proceduralCache: &cache,
+                    issues: issues
+                )
+            }
+            return Content(nodes: nodes ?? [], issues: issues.issues)
+        }
+    }
+}
+
 /// The decoded contents of a `.arecipe` document.
 ///
 /// Its `nodes` use the `.ascene` node grammar verbatim; the recipe adds only its own version. The
