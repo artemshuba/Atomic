@@ -1301,7 +1301,8 @@ struct SceneNodeFile: Decodable {
             context: context,
             proceduralMeshes: proceduralMeshes,
             proceduralCache: &proceduralCache,
-            issues: issues
+            issues: issues,
+            bindings: bindings
         )
 
         // A recipe expands *before* the authored children so the recipe's content is the base and
@@ -1391,7 +1392,8 @@ struct SceneNodeFile: Decodable {
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
-        issues: SceneAssetIssueCollector
+        issues: SceneAssetIssueCollector,
+        bindings: RecipeParameterBindings = .empty
     ) async throws -> MeshAsset? {
         guard primitive == nil || procedural == nil else {
             throw AtomicSceneAssetLoaderError.invalidMeshSource(path: path, name: name)
@@ -1430,7 +1432,7 @@ struct SceneNodeFile: Decodable {
                 return nil
             }
         case (.none, .some(let procedural)):
-            let source = procedural.source
+            let source = procedural.source.resolvingRecipeReferences(bindings: bindings)
             if let cached = proceduralCache[source] {
                 return cached
             }
@@ -2045,6 +2047,10 @@ struct RecipeParameterBindings {
     init(values: [String: Float]) {
         self.values = values
     }
+
+    /// True outside a recipe expansion. Callers skip reference resolution entirely when this holds,
+    /// so ordinary scene loading pays nothing for the feature.
+    var isEmpty: Bool { values.isEmpty }
 
     func value(for key: String) -> Float? { values[key] }
 }
