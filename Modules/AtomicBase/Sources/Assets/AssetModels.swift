@@ -575,6 +575,10 @@ public struct SceneAssetIssue: Equatable, Sendable {
         case missingMaterialAsset
         /// A referenced mesh file could not be loaded.
         case missingMeshFile
+        /// A referenced `.arecipe` procedural-asset file could not be loaded, or referencing it
+        /// would close a cycle. The owning node keeps its transform and authored children and
+        /// expands to nothing.
+        case missingRecipeFile
     }
 
     /// Issue category.
@@ -983,6 +987,11 @@ public struct SceneNodeAsset: Sendable {
     /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
     /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
     public var materialAssetReference: String?
+    /// Scene-relative path of the `.arecipe` this node was expanded from, or `nil` for an ordinary
+    /// node. Provenance, exactly like ``materialAssetReference``: the expanded ``children`` are the
+    /// recipe's content, so a host that re-serializes must write the reference back rather than the
+    /// expansion, and an editor can tell authored children from generated ones.
+    public var recipeAssetReference: String?
     /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
@@ -1006,6 +1015,7 @@ public struct SceneNodeAsset: Sendable {
         mesh: MeshAsset? = nil,
         material: MaterialAsset? = nil,
         materialAssetReference: String? = nil,
+        recipeAssetReference: String? = nil,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
@@ -1020,6 +1030,7 @@ public struct SceneNodeAsset: Sendable {
         self.mesh = mesh
         self.material = material
         self.materialAssetReference = materialAssetReference
+        self.recipeAssetReference = recipeAssetReference
         self.camera = camera
         self.light = light
         self.components = components

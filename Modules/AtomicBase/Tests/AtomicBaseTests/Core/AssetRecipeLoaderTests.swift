@@ -1,0 +1,282 @@
+import XCTest
+@testable import AtomicBase
+
+/// A scene node carrying a `recipe` source expands
+/// that `.arecipe` document's node tree in place. These tests pin the expansion contract — content,
+/// ordering, provenance, transitive nesting — and the two ways a reference can go wrong (missing
+/// file, reference cycle), both of which must degrade to a single reported node rather than a
+/// failed or hung load.
+@MainActor
+final class AssetRecipeLoaderTests: XCTestCase {
+    func testRecipeNodeExpandsRecipeContentAsChildren() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Camp", "recipe": { "asset": "tent.arecipe" }, "position": [2, 0, 0] }
+              ]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        XCTAssertEqual(scene.issues.count, 0, "A resolvable recipe must load without issues")
+        XCTAssertEqual(scene.nodes.count, 1)
+        let camp = scene.nodes[0]
+        XCTAssertEqual(camp.name, "Camp")
+        XCTAssertEqual(camp.position.x, 2, accuracy: 0.0001, "The placing node keeps its own transform")
+        XCTAssertEqual(camp.children.map(\.name), ["Pole", "Canvas"])
+        XCTAssertNotNil(camp.children[0].mesh, "Expanded children carry the recipe's geometry")
+        XCTAssertEqual(camp.children[1].position.y, 1.5, accuracy: 0.0001)
+    }
+
+    func testExpandedNodeRecordsRecipeProvenance() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "tent.arecipe" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // Provenance is what lets a host re-serialize the reference instead of the expansion, and
+        // lets an editor tell generated children from authored ones.
+        XCTAssertEqual(scene.nodes[0].recipeAssetReference, "tent.arecipe")
+        XCTAssertNil(scene.nodes[0].children[0].recipeAssetReference, "Only the placing node is a reference")
+    }
+
+    func testAuthoredChildrenFollowTheExpansion() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [{
+                "name": "Camp",
+                "recipe": { "asset": "tent.arecipe" },
+                "children": [{ "name": "Banner", "procedural": { "type": "cube" } }]
+              }]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // The recipe is the base; anything authored on the placing node reads as an addition on top.
+        XCTAssertEqual(scene.nodes[0].children.map(\.name), ["Pole", "Canvas", "Banner"])
+    }
+
+    func testRecipeReferencingAnotherRecipeExpandsTransitively() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Tent A", "recipe": { "asset": "tent.arecipe" }, "position": [-1, 0, 0] },
+                { "name": "Tent B", "recipe": { "asset": "tent.arecipe" }, "position": [1, 0, 0] }
+              ]
+            }
+            """,
+            to: directory,
+            named: "camp.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Site", "recipe": { "asset": "camp.arecipe" } }] }
+            """,
+            to: directory,
+            named: "site.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("site.ascene"))
+
+        XCTAssertEqual(scene.issues.count, 0)
+        let site = scene.nodes[0]
+        XCTAssertEqual(site.children.map(\.name), ["Tent A", "Tent B"])
+        XCTAssertEqual(site.children[0].children.map(\.name), ["Pole", "Canvas"])
+        XCTAssertEqual(site.children[1].children.map(\.name), ["Pole", "Canvas"])
+        XCTAssertEqual(site.children[1].position.x, 1, accuracy: 0.0001)
+    }
+
+    func testSelfReferencingRecipeReportsACycleInsteadOfRecursing() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Body", "procedural": { "type": "cube" } },
+                { "name": "Nested", "recipe": { "asset": "loop.arecipe" } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "loop.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "loop.arecipe" } }] }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        // The outer expansion succeeds; only the inner self-reference is refused, so the recipe's
+        // own geometry still loads.
+        let placed = scene.nodes[0]
+        XCTAssertEqual(placed.children.map(\.name), ["Body", "Nested"])
+        XCTAssertTrue(placed.children[1].children.isEmpty, "The cyclic reference expands to nothing")
+
+        let issue = try XCTUnwrap(scene.issues.first)
+        XCTAssertEqual(scene.issues.count, 1)
+        XCTAssertEqual(issue.kind, .missingRecipeFile)
+        XCTAssertEqual(issue.referencedPath, "loop.arecipe")
+        XCTAssertTrue(
+            issue.underlyingErrorDescription.contains("cycle"),
+            "Expected a cycle diagnosis, got: \(issue.underlyingErrorDescription)"
+        )
+    }
+
+    func testMutualRecipeCycleIsRefusedAtTheSecondHop() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "A Body", "recipe": { "asset": "b.arecipe" } }] }
+            """,
+            to: directory,
+            named: "a.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "B Body", "recipe": { "asset": "a.arecipe" } }] }
+            """,
+            to: directory,
+            named: "b.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "a.arecipe" } }] }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        XCTAssertEqual(scene.nodes[0].children.map(\.name), ["A Body"])
+        XCTAssertEqual(scene.nodes[0].children[0].children.map(\.name), ["B Body"])
+        XCTAssertTrue(scene.nodes[0].children[0].children[0].children.isEmpty)
+        XCTAssertEqual(scene.issues.count, 1)
+        XCTAssertEqual(scene.issues[0].kind, .missingRecipeFile)
+    }
+
+    func testMissingRecipeFileDegradesToAnIssueAndKeepsTheNode() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [{
+                "name": "Camp",
+                "recipe": { "asset": "absent.arecipe" },
+                "position": [0, 3, 0],
+                "children": [{ "name": "Banner", "procedural": { "type": "cube" } }]
+              }]
+            }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        let camp = scene.nodes[0]
+        XCTAssertEqual(camp.position.y, 3, accuracy: 0.0001, "An unresolved recipe keeps the node's transform")
+        XCTAssertEqual(camp.children.map(\.name), ["Banner"], "and its authored children")
+        XCTAssertEqual(scene.issues.count, 1)
+        XCTAssertEqual(scene.issues[0].kind, .missingRecipeFile)
+        XCTAssertEqual(scene.issues[0].referencedPath, "absent.arecipe")
+        XCTAssertEqual(scene.issues[0].path, "nodes[0].recipe.asset")
+    }
+
+    func testRecipeFromANewerFormatVersionIsRefused() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            { "version": 99, "nodes": [{ "name": "Body", "procedural": { "type": "cube" } }] }
+            """,
+            to: directory,
+            named: "future.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "future.arecipe" } }] }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        // Expanding a partially-understood recipe would silently drop content; refusing it reports.
+        XCTAssertTrue(scene.nodes[0].children.isEmpty)
+        XCTAssertEqual(scene.issues.count, 1)
+        XCTAssertEqual(scene.issues[0].kind, .missingRecipeFile)
+        XCTAssertTrue(scene.issues[0].underlyingErrorDescription.contains("unsupportedRecipeVersion"))
+    }
+
+    // MARK: - Helpers
+
+    private static let tentRecipe = """
+        {
+          "version": 1,
+          "name": "Tent",
+          "nodes": [
+            { "name": "Pole", "procedural": { "type": "cube" }, "scale": [0.1, 2, 0.1] },
+            { "name": "Canvas", "procedural": { "type": "plane" }, "position": [0, 1.5, 0] }
+          ]
+        }
+        """
+
+    private func loadScene(at url: URL) async throws -> SceneAsset {
+        let registry = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let context = AssetLoadingContext(registry: registry)
+        let asset = try await registry.load(
+            AssetLoadRequest(url: url, requestedKind: .scene),
+            context: context
+        )
+        guard case .scene(let sceneAsset) = asset else {
+            throw XCTSkip("Expected a scene asset")
+        }
+        return sceneAsset
+    }
+
+    private func write(_ json: String, to directory: URL, named name: String) throws {
+        try Data(json.utf8).write(to: directory.appendingPathComponent(name))
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+}
