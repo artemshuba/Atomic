@@ -992,6 +992,14 @@ public struct SceneNodeAsset: Sendable {
     /// recipe's content, so a host that re-serializes must write the reference back rather than the
     /// expansion, and an editor can tell authored children from generated ones.
     public var recipeAssetReference: String?
+    /// Whether this node was produced by expanding a `recipe` reference rather than authored in the
+    /// document being loaded.
+    ///
+    /// Set on the roots of an expansion. A recipe instance's `children` hold the expansion *followed
+    /// by* whatever the document authored on the placing node, so a host that re-serializes needs
+    /// this to write the reference back while keeping the authored additions — dropping the whole
+    /// child list instead would silently delete them.
+    public var isGeneratedContent: Bool
     /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
@@ -1016,6 +1024,7 @@ public struct SceneNodeAsset: Sendable {
         material: MaterialAsset? = nil,
         materialAssetReference: String? = nil,
         recipeAssetReference: String? = nil,
+        isGeneratedContent: Bool = false,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
@@ -1031,6 +1040,7 @@ public struct SceneNodeAsset: Sendable {
         self.material = material
         self.materialAssetReference = materialAssetReference
         self.recipeAssetReference = recipeAssetReference
+        self.isGeneratedContent = isGeneratedContent
         self.camera = camera
         self.light = light
         self.components = components

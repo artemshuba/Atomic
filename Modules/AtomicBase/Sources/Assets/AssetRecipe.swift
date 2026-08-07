@@ -134,7 +134,14 @@ struct SceneRecipeReferenceFile: Decodable {
         }
 
         proceduralCache = recipeCache
-        return expanded
+        // Mark the expansion roots so a host re-serializing the scene writes the reference back and
+        // keeps whatever the document authored on the placing node, instead of dropping the whole
+        // child list (which would silently delete the authored additions).
+        return expanded.map { node in
+            var node = node
+            node.isGeneratedContent = true
+            return node
+        }
     }
 
     @MainActor
