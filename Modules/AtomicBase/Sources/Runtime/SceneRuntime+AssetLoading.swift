@@ -349,7 +349,7 @@ private extension SceneBuildProduct {
     var requiresAssetRegistryFallback: Bool {
         sceneAsset.issues.contains { issue in
             switch issue.kind {
-            case .missingMaterialAsset, .missingMeshFile:
+            case .missingMaterialAsset, .missingMeshFile, .missingRecipeFile:
                 return true
             }
         }

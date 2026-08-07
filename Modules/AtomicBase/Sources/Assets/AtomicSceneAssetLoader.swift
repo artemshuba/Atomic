@@ -3,6 +3,7 @@ import Foundation
 /// Errors thrown while parsing an `.ascene` document (path-aware, for diagnostics).
 public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedSceneVersion(path: String, version: Int)
+    case unsupportedRecipeVersion(path: String, version: Int)
     case invalidVectorLength(path: String, expected: Int, actual: Int)
     case invalidMeshSource(path: String, name: String?)
     case unsupportedLightType(path: String, type: String, name: String?)
@@ -1199,25 +1200,30 @@ private struct DynamicComponentKey: CodingKey {
     }
 }
 
-private struct SceneNodeFile: Decodable {
-    var name: String?
-    var visible: Bool?
-    var selectable: Bool?
-    var mesh: String?
-    var primitive: ProceduralMeshSource?
-    var procedural: ProceduralMeshSource?
-    var material: SceneMaterialFile?
-    var camera: SceneNodeCameraFile?
-    var light: SceneNodeLightFile?
-    var position: Vector3Value?
-    var rotation: Vector3Value?
-    var scale: Vector3Value?
+/// One node descriptor in an `.ascene` or `.arecipe` document. Internal rather than file-private so
+/// the procedural-asset recipe loader (`AssetRecipe.swift`) decodes the *same* node grammar — a
+/// recipe is a scene with parameters and a seed, so there must
+/// be exactly one node parser, not a second one that drifts.
+struct SceneNodeFile: Decodable {
+    private var name: String?
+    private var visible: Bool?
+    private var selectable: Bool?
+    private var mesh: String?
+    private var primitive: ProceduralMeshSource?
+    private var procedural: ProceduralMeshSource?
+    private var recipe: SceneRecipeReferenceFile?
+    private var material: SceneMaterialFile?
+    private var camera: SceneNodeCameraFile?
+    private var light: SceneNodeLightFile?
+    private var position: Vector3Value?
+    private var rotation: Vector3Value?
+    private var scale: Vector3Value?
     /// Opaque, namespaced host component payloads. Absent field decodes to an empty bag.
-    var components: SceneNodeComponentBag = SceneNodeComponentBag()
-    var children: [SceneNodeFile]?
+    private var components: SceneNodeComponentBag = SceneNodeComponentBag()
+    private var children: [SceneNodeFile]?
 
     private enum CodingKeys: String, CodingKey {
-        case name, visible, selectable, mesh, primitive, procedural, material
+        case name, visible, selectable, mesh, primitive, procedural, recipe, material
         case camera, light, position, rotation, scale, components, children
     }
 
@@ -1229,6 +1235,7 @@ private struct SceneNodeFile: Decodable {
         mesh = try container.decodeIfPresent(String.self, forKey: .mesh)
         primitive = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .primitive)
         procedural = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .procedural)
+        recipe = try container.decodeIfPresent(SceneRecipeReferenceFile.self, forKey: .recipe)
         material = try container.decodeIfPresent(SceneMaterialFile.self, forKey: .material)
         camera = try container.decodeIfPresent(SceneNodeCameraFile.self, forKey: .camera)
         light = try container.decodeIfPresent(SceneNodeLightFile.self, forKey: .light)
@@ -1296,8 +1303,21 @@ private struct SceneNodeFile: Decodable {
             issues: issues
         )
 
+        // A recipe expands *before* the authored children so the recipe's content is the base and
+        // anything authored on the placing node reads as an addition on top of it.
         var childNodes: [SceneNodeAsset] = []
-        childNodes.reserveCapacity(children?.count ?? 0)
+        if let recipe {
+            childNodes = await recipe.expand(
+                path: "\(path).recipe",
+                ownerName: name,
+                baseURL: baseURL,
+                context: context,
+                proceduralMeshes: proceduralMeshes,
+                proceduralCache: &proceduralCache,
+                issues: issues
+            )
+        }
+        childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0))
         for (index, child) in (children ?? []).enumerated() {
             childNodes.append(try await child.makeNode(
                 path: "\(path).children[\(index)]",
@@ -1331,6 +1351,7 @@ private struct SceneNodeFile: Decodable {
             mesh: meshAsset,
             material: materialAsset,
             materialAssetReference: meshAsset == nil ? nil : material?.asset,
+            recipeAssetReference: recipe?.asset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
@@ -1344,6 +1365,9 @@ private struct SceneNodeFile: Decodable {
         }
         if let proceduralSource {
             return proceduralSource.source.type
+        }
+        if let recipe {
+            return URL(fileURLWithPath: recipe.asset).deletingPathExtension().lastPathComponent
         }
         return "Node"
     }
@@ -1439,6 +1463,19 @@ private struct SceneNodeFile: Decodable {
             issues: &issues
         )
 
+        // A recipe reference is an external document, so this value-first path cannot expand it.
+        // Recording the issue flags the product for the AssetRegistry-backed fallback (which does
+        // expand it) — the same contract external mesh references use above.
+        if let recipe {
+            issues.append(SceneAssetIssue(
+                kind: .missingRecipeFile,
+                path: "\(path).recipe.asset",
+                ownerName: name,
+                referencedPath: recipe.asset,
+                underlyingErrorDescription: "Recipe references require AssetRegistry-backed loading"
+            ))
+        }
+
         var childNodes: [SceneNodeAsset] = []
         childNodes.reserveCapacity(children?.count ?? 0)
         for (index, child) in (children ?? []).enumerated() {
@@ -1466,6 +1503,7 @@ private struct SceneNodeFile: Decodable {
             mesh: meshAsset,
             material: materialAsset,
             materialAssetReference: meshAsset == nil ? nil : material?.asset,
+            recipeAssetReference: recipe?.asset,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
