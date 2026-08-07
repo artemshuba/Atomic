@@ -355,6 +355,87 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertEqual(scene.issues.count, 0)
     }
 
+    func testParameterReferencesReachInsideProceduralPayloads() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "parameters": [{ "key": "width", "default": 1, "min": 0.5, "max": 8 }],
+              "nodes": [
+                { "name": "Slab", "procedural": {
+                    "type": "plane",
+                    "data": { "width": { "param": "width" }, "depth": 2 } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "slab.arecipe"
+        )
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Narrow", "recipe": { "asset": "slab.arecipe" } },
+                { "name": "Wide", "recipe": { "asset": "slab.arecipe", "parameters": { "width": 6 } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        XCTAssertEqual(scene.issues.count, 0)
+        let narrow = try XCTUnwrap(scene.nodes.first { $0.name == "Narrow" }?.children.first?.mesh)
+        let wide = try XCTUnwrap(scene.nodes.first { $0.name == "Wide" }?.children.first?.mesh)
+
+        // The dial reaches a generator's own parameter, not just the node transform: the two
+        // placements build genuinely different geometry from one document.
+        let narrowSpan = narrow.vertices.map(\.position.x)
+        let wideSpan = wide.vertices.map(\.position.x)
+        let narrowWidth = (narrowSpan.max() ?? 0) - (narrowSpan.min() ?? 0)
+        let wideWidth = (wideSpan.max() ?? 0) - (wideSpan.min() ?? 0)
+        XCTAssertEqual(narrowWidth, 1, accuracy: 0.0001)
+        XCTAssertEqual(wideWidth, 6, accuracy: 0.0001)
+    }
+
+    func testProceduralPayloadKeepsObjectsThatMerelyContainAParamKey() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(
+            """
+            {
+              "version": 1,
+              "parameters": [{ "key": "size", "default": 2 }],
+              "nodes": [
+                { "name": "Box", "procedural": {
+                    "type": "cube",
+                    "data": { "size": { "param": "size" }, "note": { "param": "size", "extra": 1 } } } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "box.arecipe"
+        )
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "box.arecipe" } }] }
+            """,
+            to: directory,
+            named: "scene.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("scene.ascene"))
+
+        // `note` carries a foreign key alongside `param`, so it is a generator's own object, not a
+        // reference — it must survive untouched while the real reference resolves.
+        let mesh = try XCTUnwrap(scene.nodes[0].children.first?.mesh)
+        let span = mesh.vertices.map(\.position.x)
+        XCTAssertEqual((span.max() ?? 0) - (span.min() ?? 0), 2, accuracy: 0.0001)
+    }
+
     func testOrdinarySceneVectorsAreUnaffectedByTheReferenceForm() async throws {
         let directory = try makeTemporaryDirectory()
         try write(

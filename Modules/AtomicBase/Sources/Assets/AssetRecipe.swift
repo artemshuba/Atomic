@@ -177,6 +177,68 @@ struct SceneRecipeReferenceFile: Decodable {
     }
 }
 
+extension ProceduralMeshSource {
+    /// This source with every parameter reference in its payload resolved.
+    /// Unchanged — and allocation-free — outside a recipe.
+    ///
+    /// Resolving before the generator runs also keeps this type sound as the mesh cache key: two
+    /// placements with different dial values resolve to different sources, so they build their own
+    /// meshes instead of sharing the first one.
+    func resolvingRecipeReferences(bindings: RecipeParameterBindings) -> ProceduralMeshSource {
+        guard !bindings.isEmpty else { return self }
+        return ProceduralMeshSource(
+            type: type,
+            parameters: parameters.resolvingRecipeReferences(bindings: bindings)
+        )
+    }
+}
+
+extension JSONValue {
+    /// Replaces every parameter reference in this tree with its resolved number.
+    ///
+    /// A generator's parameters are free-form JSON that only the generator understands, so the
+    /// reference form has to be resolved *before* the payload reaches it — a generator must keep
+    /// seeing plain numbers and needs no awareness of recipes at all. Resolving here also keeps
+    /// `ProceduralMeshSource` correct as a mesh cache key: two placements with different dial values
+    /// produce different resolved sources, so they do not share one cached mesh.
+    ///
+    /// An object counts as a reference only when it has a string `param` **and** every other key is
+    /// one of `scale`/`offset`/`default`. That keeps a generator free to use `param` as an ordinary
+    /// field name alongside its own keys.
+    func resolvingRecipeReferences(bindings: RecipeParameterBindings) -> JSONValue {
+        switch self {
+        case .object(let entries):
+            if let resolved = Self.reference(in: entries)?.resolve(bindings: bindings) {
+                return .number(Double(resolved))
+            }
+            return .object(entries.mapValues { $0.resolvingRecipeReferences(bindings: bindings) })
+        case .array(let values):
+            return .array(values.map { $0.resolvingRecipeReferences(bindings: bindings) })
+        case .string, .number, .bool, .null:
+            return self
+        }
+    }
+
+    private static let referenceKeys: Set<String> = ["param", "scale", "offset", "default"]
+
+    private static func reference(in entries: [String: JSONValue]) -> RecipeValueComponent? {
+        guard case .string(let parameter)? = entries["param"],
+              entries.keys.allSatisfy({ referenceKeys.contains($0) }) else {
+            return nil
+        }
+        func number(_ key: String, default fallback: Float) -> Float {
+            guard case .number(let value)? = entries[key] else { return fallback }
+            return Float(value)
+        }
+        return .reference(
+            parameter: parameter,
+            scale: number("scale", default: 1),
+            offset: number("offset", default: 0),
+            fallback: number("default", default: 0)
+        )
+    }
+}
+
 /// One dial a procedural asset exposes: what a placement may override, and what a generated panel
 /// shows.
 ///
