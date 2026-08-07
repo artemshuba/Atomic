@@ -32,9 +32,16 @@ public final class SceneNodeRecipeReferenceComponent: Component {
     /// field.
     public var assetReferencePath: String
 
+    /// Parameter overrides this placement applies, keyed by the recipe's parameter keys.
+    ///
+    /// Only what this placement actually overrides — the recipe's declared defaults fill the rest, so
+    /// raising a default later reaches every placement that never disagreed with it.
+    public var parameterOverrides: [String: Float]
+
     /// Creates the carrier for a node's procedural-asset provenance.
-    public init(assetReferencePath: String) {
+    public init(assetReferencePath: String, parameterOverrides: [String: Float] = [:]) {
         self.assetReferencePath = assetReferencePath
+        self.parameterOverrides = parameterOverrides
     }
 }
 
@@ -86,6 +93,12 @@ public extension Node {
         getComponent(SceneNodeRecipeReferenceComponent.self)?.assetReferencePath
     }
 
+    /// Parameter overrides carried by this recipe instance, or an empty dictionary when it is not one
+    /// (or overrides nothing).
+    var recipeParameterOverrides: [String: Float] {
+        getComponent(SceneNodeRecipeReferenceComponent.self)?.parameterOverrides ?? [:]
+    }
+
     /// Records (a non-nil `path`) or clears (`nil`) the procedural-asset provenance carried by this
     /// node. A non-nil path attaches (or updates) a ``SceneNodeRecipeReferenceComponent``; `nil`
     /// removes any existing carrier so the node stays identical to one that never placed a recipe.
@@ -93,12 +106,16 @@ public extension Node {
     /// - Important: Clearing the reference does not remove the expanded children — it converts the
     ///   instance into an ordinary authored group, which is exactly what "detach from the asset"
     ///   means and what a serializer will then write out in full.
-    func setRecipeAssetReference(_ path: String?) {
+    func setRecipeAssetReference(_ path: String?, parameterOverrides: [String: Float] = [:]) {
         if let path {
             if let component = getComponent(SceneNodeRecipeReferenceComponent.self) {
                 component.assetReferencePath = path
+                component.parameterOverrides = parameterOverrides
             } else {
-                addComponent(SceneNodeRecipeReferenceComponent(assetReferencePath: path))
+                addComponent(SceneNodeRecipeReferenceComponent(
+                    assetReferencePath: path,
+                    parameterOverrides: parameterOverrides
+                ))
             }
         } else if let component = getComponent(SceneNodeRecipeReferenceComponent.self) {
             removeComponent(component)

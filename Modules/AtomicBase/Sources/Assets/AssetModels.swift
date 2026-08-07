@@ -992,6 +992,9 @@ public struct SceneNodeAsset: Sendable {
     /// recipe's content, so a host that re-serializes must write the reference back rather than the
     /// expansion, and an editor can tell authored children from generated ones.
     public var recipeAssetReference: String?
+    /// Parameter overrides the placement applied, when this node is a recipe instance. Empty
+    /// otherwise; the recipe's declared defaults cover everything not listed here.
+    public var recipeParameterOverrides: [String: Float] = [:]
     /// Whether this node was produced by expanding a `recipe` reference rather than authored in the
     /// document being loaded.
     ///
@@ -1024,6 +1027,7 @@ public struct SceneNodeAsset: Sendable {
         material: MaterialAsset? = nil,
         materialAssetReference: String? = nil,
         recipeAssetReference: String? = nil,
+        recipeParameterOverrides: [String: Float] = [:],
         isGeneratedContent: Bool = false,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
@@ -1040,6 +1044,7 @@ public struct SceneNodeAsset: Sendable {
         self.material = material
         self.materialAssetReference = materialAssetReference
         self.recipeAssetReference = recipeAssetReference
+        self.recipeParameterOverrides = recipeParameterOverrides
         self.isGeneratedContent = isGeneratedContent
         self.camera = camera
         self.light = light
