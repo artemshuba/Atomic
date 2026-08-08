@@ -571,6 +571,39 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertEqual(scene.issues.first?.kind, .missingRecipeFile)
     }
 
+    // MARK: - Size limit
+
+    func testSizeLimitIsPositionalNotJustDimensional() {
+        let manifest = AtomicAssetPackage.Manifest(
+            kind: .recipe,
+            name: "Camp",
+            maximumSize: [6, 4, 6]
+        )
+
+        // A 1 m cube standing on the ground at the centre fits.
+        let centred = AxisAlignedBoundingBox(min: Vector3(-0.5, 0, -0.5), max: Vector3(0.5, 1, 0.5))
+        XCTAssertEqual(manifest.exceededAxes(for: centred), [])
+
+        // The same cube moved outside the footprint does NOT fit, even though it is still 1 m wide.
+        // Comparing sizes alone would call this a fit and contradict the grid the author is looking at.
+        let outside = AxisAlignedBoundingBox(min: Vector3(3.2, 0, -0.5), max: Vector3(4.2, 1, 0.5))
+        XCTAssertEqual(manifest.exceededAxes(for: outside), ["width"])
+
+        // Height is measured from the ground up, not centred: a tall object breaches upward only.
+        let tall = AxisAlignedBoundingBox(min: Vector3(-0.5, 0, -0.5), max: Vector3(0.5, 5, 0.5))
+        XCTAssertEqual(manifest.exceededAxes(for: tall), ["height"])
+
+        // Sunk below the floor also counts — the limit box stands on y = 0.
+        let sunk = AxisAlignedBoundingBox(min: Vector3(-0.5, -1, -0.5), max: Vector3(0.5, 1, 0.5))
+        XCTAssertEqual(manifest.exceededAxes(for: sunk), ["height"])
+    }
+
+    func testNoLimitDeclaredNeverReportsAnything() {
+        let manifest = AtomicAssetPackage.Manifest(kind: .recipe, name: "Free")
+        let huge = AxisAlignedBoundingBox(min: Vector3(-50, 0, -50), max: Vector3(50, 50, 50))
+        XCTAssertEqual(manifest.exceededAxes(for: huge), [])
+    }
+
     // MARK: - Helpers
 
     private static let parameterizedTent = """
