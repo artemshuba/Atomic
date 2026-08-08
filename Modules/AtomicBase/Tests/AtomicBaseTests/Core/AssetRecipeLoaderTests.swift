@@ -537,7 +537,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
         let directory = try makeTemporaryDirectory()
         let packageURL = directory.appendingPathComponent("Tent.aasset")
         try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
-        try Data(Self.tentRecipe.utf8).write(to: packageURL.appendingPathComponent("recipe.json"))
+        try Data(Self.tentRecipe.utf8).write(to: packageURL.appendingPathComponent("recipe.ascene"))
         try write(
             """
             { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
@@ -627,7 +627,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
             { "version": \(manifestVersion), "type": "\(kind)", "name": "\(name)" }
             """
         try Data(manifest.utf8).write(to: packageURL.appendingPathComponent("asset.json"))
-        try Data(payload.utf8).write(to: packageURL.appendingPathComponent("recipe.json"))
+        try Data(payload.utf8).write(to: packageURL.appendingPathComponent("recipe.ascene"))
     }
 
     private static let triangleMeshJSON = """

@@ -6,7 +6,7 @@ import Foundation
 /// ```
 /// Tent.aasset/
 ///   asset.json      { "version": 1, "type": "recipe", "name": "Tent" }
-///   recipe.json     the kind's payload
+///   recipe.ascene   the kind's payload
 ///   Meshes/*.amesh  geometry the payload references, relative to the package
 /// ```
 ///
@@ -30,7 +30,7 @@ public enum AtomicAssetPackage {
 
     /// Kinds this build understands. Open by construction — an unknown kind is reported, not crashed on.
     public enum Kind: String, Sendable {
-        /// A procedural asset recipe; payload is `recipe.json`.
+        /// A procedural asset recipe; payload is `recipe.ascene`.
         case recipe
     }
 
@@ -103,7 +103,10 @@ public enum AtomicAssetPackage {
     /// Payload file name for a kind.
     public static func payloadName(for kind: Kind) -> String {
         switch kind {
-        case .recipe: return "recipe.json"
+        // `.ascene`, not `.json`: a recipe payload *is* a scene node tree (plus a parameter
+        // block the scene loader ignores), so naming it one lets the editor open an asset for
+        // editing through the ordinary scene-open path instead of a parallel one.
+        case .recipe: return "recipe.ascene"
         }
     }
 
