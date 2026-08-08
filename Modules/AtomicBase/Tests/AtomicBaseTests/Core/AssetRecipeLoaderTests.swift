@@ -2,7 +2,7 @@ import XCTest
 @testable import AtomicBase
 
 /// A scene node carrying a `recipe` source expands
-/// that `.arecipe` document's node tree in place. These tests pin the expansion contract — content,
+/// that `.aasset` package's recipe payload in place. These tests pin the expansion contract — content,
 /// ordering, provenance, transitive nesting — and the two ways a reference can go wrong (missing
 /// file, reference cycle), both of which must degrade to a single reported node rather than a
 /// failed or hung load.
@@ -10,13 +10,13 @@ import XCTest
 final class AssetRecipeLoaderTests: XCTestCase {
     func testRecipeNodeExpandsRecipeContentAsChildren() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(Self.tentRecipe, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Camp", "recipe": { "asset": "tent.arecipe" }, "position": [2, 0, 0] }
+                { "name": "Camp", "recipe": { "asset": "tent.aasset" }, "position": [2, 0, 0] }
               ]
             }
             """,
@@ -38,10 +38,10 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
     func testExpandedNodeRecordsRecipeProvenance() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(Self.tentRecipe, to: directory, named: "tent.aasset")
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "tent.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "tent.aasset" } }] }
             """,
             to: directory,
             named: "camp.ascene"
@@ -51,20 +51,20 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
         // Provenance is what lets a host re-serialize the reference instead of the expansion, and
         // lets an editor tell generated children from authored ones.
-        XCTAssertEqual(scene.nodes[0].recipeAssetReference, "tent.arecipe")
+        XCTAssertEqual(scene.nodes[0].recipeAssetReference, "tent.aasset")
         XCTAssertNil(scene.nodes[0].children[0].recipeAssetReference, "Only the placing node is a reference")
     }
 
     func testAuthoredChildrenFollowTheExpansion() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(Self.tentRecipe, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [{
                 "name": "Camp",
-                "recipe": { "asset": "tent.arecipe" },
+                "recipe": { "asset": "tent.aasset" },
                 "children": [{ "name": "Banner", "procedural": { "type": "cube" } }]
               }]
             }
@@ -81,23 +81,23 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
     func testRecipeReferencingAnotherRecipeExpandsTransitively() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        try write(Self.tentRecipe, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Tent A", "recipe": { "asset": "tent.arecipe" }, "position": [-1, 0, 0] },
-                { "name": "Tent B", "recipe": { "asset": "tent.arecipe" }, "position": [1, 0, 0] }
+                { "name": "Tent A", "recipe": { "asset": "../tent.aasset" }, "position": [-1, 0, 0] },
+                { "name": "Tent B", "recipe": { "asset": "../tent.aasset" }, "position": [1, 0, 0] }
               ]
             }
             """,
             to: directory,
-            named: "camp.arecipe"
+            named: "camp.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Site", "recipe": { "asset": "camp.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Site", "recipe": { "asset": "camp.aasset" } }] }
             """,
             to: directory,
             named: "site.ascene"
@@ -121,16 +121,16 @@ final class AssetRecipeLoaderTests: XCTestCase {
               "version": 1,
               "nodes": [
                 { "name": "Body", "procedural": { "type": "cube" } },
-                { "name": "Nested", "recipe": { "asset": "loop.arecipe" } }
+                { "name": "Nested", "recipe": { "asset": "../loop.aasset" } }
               ]
             }
             """,
             to: directory,
-            named: "loop.arecipe"
+            named: "loop.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "loop.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "loop.aasset" } }] }
             """,
             to: directory,
             named: "scene.ascene"
@@ -147,7 +147,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
         let issue = try XCTUnwrap(scene.issues.first)
         XCTAssertEqual(scene.issues.count, 1)
         XCTAssertEqual(issue.kind, .missingRecipeFile)
-        XCTAssertEqual(issue.referencedPath, "loop.arecipe")
+        XCTAssertEqual(issue.referencedPath, "../loop.aasset", "Reported exactly as the document wrote it")
         XCTAssertTrue(
             issue.underlyingErrorDescription.contains("cycle"),
             "Expected a cycle diagnosis, got: \(issue.underlyingErrorDescription)"
@@ -158,21 +158,21 @@ final class AssetRecipeLoaderTests: XCTestCase {
         let directory = try makeTemporaryDirectory()
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "A Body", "recipe": { "asset": "b.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "A Body", "recipe": { "asset": "../b.aasset" } }] }
             """,
             to: directory,
-            named: "a.arecipe"
+            named: "a.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "B Body", "recipe": { "asset": "a.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "B Body", "recipe": { "asset": "../a.aasset" } }] }
             """,
             to: directory,
-            named: "b.arecipe"
+            named: "b.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "a.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "a.aasset" } }] }
             """,
             to: directory,
             named: "scene.ascene"
@@ -195,7 +195,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
               "version": 1,
               "nodes": [{
                 "name": "Camp",
-                "recipe": { "asset": "absent.arecipe" },
+                "recipe": { "asset": "absent.aasset" },
                 "position": [0, 3, 0],
                 "children": [{ "name": "Banner", "procedural": { "type": "cube" } }]
               }]
@@ -212,7 +212,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertEqual(camp.children.map(\.name), ["Banner"], "and its authored children")
         XCTAssertEqual(scene.issues.count, 1)
         XCTAssertEqual(scene.issues[0].kind, .missingRecipeFile)
-        XCTAssertEqual(scene.issues[0].referencedPath, "absent.arecipe")
+        XCTAssertEqual(scene.issues[0].referencedPath, "absent.aasset")
         XCTAssertEqual(scene.issues[0].path, "nodes[0].recipe.asset")
     }
 
@@ -223,11 +223,11 @@ final class AssetRecipeLoaderTests: XCTestCase {
             { "version": 99, "nodes": [{ "name": "Body", "procedural": { "type": "cube" } }] }
             """,
             to: directory,
-            named: "future.arecipe"
+            named: "future.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "future.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "future.aasset" } }] }
             """,
             to: directory,
             named: "scene.ascene"
@@ -246,14 +246,14 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
     func testPlacementOverridesDriveGeometryThroughParameterReferences() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(Self.parameterizedTent, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Default", "recipe": { "asset": "tent.arecipe" } },
-                { "name": "Tall", "recipe": { "asset": "tent.arecipe", "parameters": { "height": 4 } } }
+                { "name": "Default", "recipe": { "asset": "tent.aasset" } },
+                { "name": "Tall", "recipe": { "asset": "tent.aasset", "parameters": { "height": 4 } } }
               ]
             }
             """,
@@ -280,13 +280,13 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
     func testOverrideOutsideTheDeclaredRangeIsClamped() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(Self.parameterizedTent, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Huge", "recipe": { "asset": "tent.arecipe", "parameters": { "height": 99 } } }
+                { "name": "Huge", "recipe": { "asset": "tent.aasset", "parameters": { "height": 99 } } }
               ]
             }
             """,
@@ -314,11 +314,11 @@ final class AssetRecipeLoaderTests: XCTestCase {
             }
             """,
             to: directory,
-            named: "typo.arecipe"
+            named: "typo.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "typo.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "typo.aasset" } }] }
             """,
             to: directory,
             named: "scene.ascene"
@@ -334,13 +334,13 @@ final class AssetRecipeLoaderTests: XCTestCase {
 
     func testOverrideOfAnUndeclaredParameterIsIgnored() async throws {
         let directory = try makeTemporaryDirectory()
-        try write(Self.parameterizedTent, to: directory, named: "tent.arecipe")
+        try write(Self.parameterizedTent, to: directory, named: "tent.aasset")
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Placed", "recipe": { "asset": "tent.arecipe", "parameters": { "width": 9 } } }
+                { "name": "Placed", "recipe": { "asset": "tent.aasset", "parameters": { "width": 9 } } }
               ]
             }
             """,
@@ -370,15 +370,15 @@ final class AssetRecipeLoaderTests: XCTestCase {
             }
             """,
             to: directory,
-            named: "slab.arecipe"
+            named: "slab.aasset"
         )
         try write(
             """
             {
               "version": 1,
               "nodes": [
-                { "name": "Narrow", "recipe": { "asset": "slab.arecipe" } },
-                { "name": "Wide", "recipe": { "asset": "slab.arecipe", "parameters": { "width": 6 } } }
+                { "name": "Narrow", "recipe": { "asset": "slab.aasset" } },
+                { "name": "Wide", "recipe": { "asset": "slab.aasset", "parameters": { "width": 6 } } }
               ]
             }
             """,
@@ -417,11 +417,11 @@ final class AssetRecipeLoaderTests: XCTestCase {
             }
             """,
             to: directory,
-            named: "box.arecipe"
+            named: "box.aasset"
         )
         try write(
             """
-            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "box.arecipe" } }] }
+            { "version": 1, "nodes": [{ "name": "Placed", "recipe": { "asset": "box.aasset" } }] }
             """,
             to: directory,
             named: "scene.ascene"
@@ -624,7 +624,7 @@ final class AssetRecipeLoaderTests: XCTestCase {
         let packageURL = directory.appendingPathComponent("\(name).aasset")
         try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
         let manifest = """
-            { "version": \(manifestVersion), "kind": "\(kind)", "name": "\(name)" }
+            { "version": \(manifestVersion), "type": "\(kind)", "name": "\(name)" }
             """
         try Data(manifest.utf8).write(to: packageURL.appendingPathComponent("asset.json"))
         try Data(payload.utf8).write(to: packageURL.appendingPathComponent("recipe.json"))
@@ -641,8 +641,19 @@ final class AssetRecipeLoaderTests: XCTestCase {
         }
         """
 
+    /// Writes a test document. A `.aasset` name produces a package (manifest + payload); anything
+    /// else is written verbatim, which is what scene documents need.
     private func write(_ json: String, to directory: URL, named name: String) throws {
-        try Data(json.utf8).write(to: directory.appendingPathComponent(name))
+        let url = directory.appendingPathComponent(name)
+        guard AtomicAssetPackage.isPackage(url) else {
+            try Data(json.utf8).write(to: url)
+            return
+        }
+        try writePackage(
+            named: url.deletingPathExtension().lastPathComponent,
+            payload: json,
+            in: directory
+        )
     }
 
     private func makeTemporaryDirectory() throws -> URL {

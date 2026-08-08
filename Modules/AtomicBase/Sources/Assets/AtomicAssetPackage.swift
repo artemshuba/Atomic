@@ -5,7 +5,7 @@ import Foundation
 ///
 /// ```
 /// Tent.aasset/
-///   asset.json      { "version": 1, "kind": "recipe", "name": "Tent" }
+///   asset.json      { "version": 1, "type": "recipe", "name": "Tent" }
 ///   recipe.json     the kind's payload
 ///   Meshes/*.amesh  geometry the payload references, relative to the package
 /// ```
@@ -15,7 +15,7 @@ import Foundation
 /// 1. **Generated content stays with the asset it belongs to.** A procedural asset's meshes used to
 ///    live in a sibling `Generated/` tree, so renaming, moving or deleting the asset orphaned them.
 ///    Inside the package those operations are atomic because there is only one item to move.
-/// 2. **New kinds cost no new extension.** ``kind`` is an open string, the way
+/// 2. **New kinds cost no new extension.** ``Manifest/type`` is an open string, the way
 ///    ``ProceduralMeshSource/type`` is: a reader dispatches on it and refuses what it does not know,
 ///    rather than every asset shape minting a top-level format.
 ///
@@ -40,17 +40,24 @@ public enum AtomicAssetPackage {
 
         /// Bumped on breaking manifest changes; readers refuse newer versions.
         public var version: Int
-        /// What this asset is. Open string so a newer editor's kind round-trips through an older
+        /// What this asset is. Open string so a newer editor's type round-trips through an older
         /// reader as an explicit refusal rather than a misparse.
-        public var kind: String
+        ///
+        /// Named `type` to match every other on-disk discriminator in Atomic's formats (a scene
+        /// background, a light, a material, a procedural mesh source all key on `type`); the Swift
+        /// spelling of such a discriminator is `Kind`, which is why the enum below is ``Kind``.
+        public var type: String
         /// Display name, independent of the folder name so renaming the package does not rewrite it.
         public var name: String
 
         public init(version: Int = Manifest.currentVersion, kind: Kind, name: String) {
             self.version = version
-            self.kind = kind.rawValue
+            self.type = kind.rawValue
             self.name = name
         }
+
+        /// The declared kind, or `nil` when this build does not implement it.
+        public var kind: Kind? { Kind(rawValue: type) }
     }
 
     /// Why a package could not be read.
@@ -87,8 +94,8 @@ public enum AtomicAssetPackage {
         guard manifest.version <= Manifest.currentVersion else {
             throw Error.unsupportedVersion(manifest.version)
         }
-        guard Kind(rawValue: manifest.kind) != nil else {
-            throw Error.unsupportedKind(manifest.kind)
+        guard manifest.kind != nil else {
+            throw Error.unsupportedKind(manifest.type)
         }
         return manifest
     }
@@ -100,17 +107,16 @@ public enum AtomicAssetPackage {
         }
     }
 
-    /// Resolves `url` to the document to actually read for `kind`.
+    /// Resolves `url` — a `.aasset` package — to the payload document to read for `kind`.
     ///
-    /// Accepts both a package and a bare payload file. The bare form is the pre-package layout
-    /// (`Tent.arecipe`); it is still read so existing content keeps loading, while everything written
-    /// from now on is a package. Remove the fallback once no bare files remain.
+    /// A non-package URL is returned unchanged so callers that already hold a payload path (the
+    /// editor resolves references to it once) need no special case.
     public static func payloadURL(for kind: Kind, at url: URL) throws -> URL {
         guard isPackage(url) else { return url }
 
         let manifest = try readManifest(at: url)
-        guard manifest.kind == kind.rawValue else {
-            throw Error.kindMismatch(expected: kind.rawValue, found: manifest.kind)
+        guard manifest.type == kind.rawValue else {
+            throw Error.kindMismatch(expected: kind.rawValue, found: manifest.type)
         }
         let payloadURL = url.appendingPathComponent(payloadName(for: kind))
         guard FileManager.default.fileExists(atPath: payloadURL.path) else {
