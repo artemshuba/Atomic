@@ -587,15 +587,16 @@ final class AssetRecipeLoaderTests: XCTestCase {
         // The same cube moved outside the footprint does NOT fit, even though it is still 1 m wide.
         // Comparing sizes alone would call this a fit and contradict the grid the author is looking at.
         let outside = AxisAlignedBoundingBox(min: Vector3(3.2, 0, -0.5), max: Vector3(4.2, 1, 0.5))
-        XCTAssertEqual(manifest.exceededAxes(for: outside), ["width"])
+        XCTAssertEqual(manifest.exceededAxes(for: outside), ["past the width"])
 
         // Height is measured from the ground up, not centred: a tall object breaches upward only.
         let tall = AxisAlignedBoundingBox(min: Vector3(-0.5, 0, -0.5), max: Vector3(0.5, 5, 0.5))
-        XCTAssertEqual(manifest.exceededAxes(for: tall), ["height"])
+        XCTAssertEqual(manifest.exceededAxes(for: tall), ["over the height"])
 
-        // Sunk below the floor also counts — the limit box stands on y = 0.
+        // Sunk below the floor also counts — the limit box stands on y = 0 — and says so, rather
+        // than reporting "height" and reading as "too tall".
         let sunk = AxisAlignedBoundingBox(min: Vector3(-0.5, -1, -0.5), max: Vector3(0.5, 1, 0.5))
-        XCTAssertEqual(manifest.exceededAxes(for: sunk), ["height"])
+        XCTAssertEqual(manifest.exceededAxes(for: sunk), ["below the ground"])
     }
 
     func testNoLimitDeclaredNeverReportsAnything() {

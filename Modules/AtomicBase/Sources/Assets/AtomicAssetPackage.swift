@@ -80,8 +80,8 @@ public enum AtomicAssetPackage {
             return Vector3(maximumSize[0], maximumSize[1], maximumSize[2])
         }
 
-        /// Axes on which `bounds` falls outside the declared limit, empty when it fits or none is
-        /// declared.
+        /// Why `bounds` falls outside the declared limit, empty when it fits or none is declared.
+        /// Each entry reads as a phrase ("below the ground"), not just an axis name.
         ///
         /// Positional, not just dimensional: the limit is drawn as the viewport grid, centred on the
         /// origin and standing on y = 0, so an object that is small enough but sits beyond the grid
@@ -92,17 +92,23 @@ public enum AtomicAssetPackage {
             // A small tolerance: geometry authored exactly to the limit must not read as violating it
             // because of float accumulation through transforms.
             let tolerance: Float = 0.0005
-            var axes: [String] = []
+            // Each breach names its own direction. "height" alone read as "too tall" even when the
+            // real cause was geometry sunk below the floor, which is a different mistake with a
+            // different fix.
+            var reasons: [String] = []
             if bounds.min.x < -limit.x / 2 - tolerance || bounds.max.x > limit.x / 2 + tolerance {
-                axes.append("width")
+                reasons.append("past the width")
             }
-            if bounds.min.y < -tolerance || bounds.max.y > limit.y + tolerance {
-                axes.append("height")
+            if bounds.min.y < -tolerance {
+                reasons.append("below the ground")
+            }
+            if bounds.max.y > limit.y + tolerance {
+                reasons.append("over the height")
             }
             if bounds.min.z < -limit.z / 2 - tolerance || bounds.max.z > limit.z / 2 + tolerance {
-                axes.append("depth")
+                reasons.append("past the depth")
             }
-            return axes
+            return reasons
         }
 
         /// The declared kind, or `nil` when this build does not implement it.
