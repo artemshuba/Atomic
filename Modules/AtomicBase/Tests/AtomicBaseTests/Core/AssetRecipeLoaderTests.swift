@@ -458,6 +458,119 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertEqual(scene.issues.count, 0)
     }
 
+    // MARK: - .aasset packages
+
+    func testRecipeInsideAnAssetPackageExpandsLikeABareOne() async throws {
+        let directory = try makeTemporaryDirectory()
+        try writePackage(named: "Tent", payload: Self.tentRecipe, in: directory)
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        XCTAssertEqual(scene.issues.count, 0)
+        XCTAssertEqual(scene.nodes[0].children.map(\.name), ["Pole", "Canvas"])
+        XCTAssertEqual(scene.nodes[0].recipeAssetReference, "Tent.aasset")
+    }
+
+    func testPackageResolvesMeshReferencesRelativeToItself() async throws {
+        let directory = try makeTemporaryDirectory()
+        // A recipe's generated geometry lives inside its package; the payload addresses it relative to
+        // the package root, which is the whole point of keeping the two together.
+        try writePackage(
+            named: "Tent",
+            payload: """
+                {
+                  "version": 1,
+                  "nodes": [{ "name": "Body", "mesh": "Meshes/body.amesh" }]
+                }
+                """,
+            in: directory
+        )
+        let meshesURL = directory.appendingPathComponent("Tent.aasset/Meshes")
+        try FileManager.default.createDirectory(at: meshesURL, withIntermediateDirectories: true)
+        try Data(Self.triangleMeshJSON.utf8).write(to: meshesURL.appendingPathComponent("body.amesh"))
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let registry = AssetRegistry(loaders: [AtomicMeshAssetLoader(), AtomicSceneAssetLoader()])
+        let context = AssetLoadingContext(registry: registry)
+        let asset = try await registry.load(
+            AssetLoadRequest(url: directory.appendingPathComponent("camp.ascene"), requestedKind: .scene),
+            context: context
+        )
+        guard case .scene(let scene) = asset else { return XCTFail("Expected a scene") }
+
+        XCTAssertEqual(scene.issues.count, 0, "The in-package mesh must resolve")
+        XCTAssertNotNil(scene.nodes[0].children.first?.mesh)
+    }
+
+    func testPackageDeclaringAnotherKindIsRefused() async throws {
+        let directory = try makeTemporaryDirectory()
+        try writePackage(named: "Tent", payload: Self.tentRecipe, in: directory, kind: "somethingElse")
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // Refused rather than guessed: the manifest is the authority on what the payload is.
+        XCTAssertTrue(scene.nodes[0].children.isEmpty)
+        XCTAssertEqual(scene.issues.first?.kind, .missingRecipeFile)
+    }
+
+    func testPackageWithoutAManifestIsRefused() async throws {
+        let directory = try makeTemporaryDirectory()
+        let packageURL = directory.appendingPathComponent("Tent.aasset")
+        try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
+        try Data(Self.tentRecipe.utf8).write(to: packageURL.appendingPathComponent("recipe.json"))
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        // A directory with a payload but no manifest is not an asset — otherwise any folder named
+        // `.aasset` would be silently adopted.
+        XCTAssertTrue(scene.nodes[0].children.isEmpty)
+        XCTAssertEqual(scene.issues.first?.kind, .missingRecipeFile)
+    }
+
+    func testManifestFromANewerVersionIsRefused() async throws {
+        let directory = try makeTemporaryDirectory()
+        try writePackage(named: "Tent", payload: Self.tentRecipe, in: directory, manifestVersion: 99)
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Camp", "recipe": { "asset": "Tent.aasset" } }] }
+            """,
+            to: directory,
+            named: "camp.ascene"
+        )
+
+        let scene = try await loadScene(at: directory.appendingPathComponent("camp.ascene"))
+
+        XCTAssertTrue(scene.nodes[0].children.isEmpty)
+        XCTAssertEqual(scene.issues.first?.kind, .missingRecipeFile)
+    }
+
     // MARK: - Helpers
 
     private static let parameterizedTent = """
@@ -499,6 +612,34 @@ final class AssetRecipeLoaderTests: XCTestCase {
         }
         return sceneAsset
     }
+
+    /// Writes a `.aasset` package: manifest plus payload, the shape the editor creates.
+    private func writePackage(
+        named name: String,
+        payload: String,
+        in directory: URL,
+        kind: String = "recipe",
+        manifestVersion: Int = 1
+    ) throws {
+        let packageURL = directory.appendingPathComponent("\(name).aasset")
+        try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
+        let manifest = """
+            { "version": \(manifestVersion), "kind": "\(kind)", "name": "\(name)" }
+            """
+        try Data(manifest.utf8).write(to: packageURL.appendingPathComponent("asset.json"))
+        try Data(payload.utf8).write(to: packageURL.appendingPathComponent("recipe.json"))
+    }
+
+    private static let triangleMeshJSON = """
+        {
+          "vertices": [
+            { "position": [0, 0, 0] },
+            { "position": [1, 0, 0] },
+            { "position": [0, 1, 0] }
+          ],
+          "indices": [0, 1, 2]
+        }
+        """
 
     private func write(_ json: String, to directory: URL, named name: String) throws {
         try Data(json.utf8).write(to: directory.appendingPathComponent(name))

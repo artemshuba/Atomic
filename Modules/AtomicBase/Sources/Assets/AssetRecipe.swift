@@ -117,11 +117,16 @@ struct SceneRecipeReferenceFile: Decodable {
 
         let completed = await AssetRecipeExpansionChain.withRecipe(at: url) { () async -> Bool in
             do {
-                let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: url))
+                // A `.aasset` package resolves to its payload; a bare `.arecipe` is returned as-is.
+                let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
+                let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: documentURL))
                 try file.validateVersion(path: path)
                 expanded = try await file.makeNodes(
                     path: path,
-                    baseURL: url.deletingLastPathComponent(),
+                    // References inside the payload resolve against the payload's own directory:
+                    // the package root for a package (recipe.json sits there, alongside Meshes/), and
+                    // the containing folder for a bare recipe. One expression covers both.
+                    baseURL: documentURL.deletingLastPathComponent(),
                     context: context,
                     proceduralMeshes: proceduralMeshes,
                     proceduralCache: &recipeCache,
@@ -344,14 +349,15 @@ public enum AtomicAssetRecipeLoader {
         referenceContainmentRootURL: URL? = nil
     ) async throws -> Content {
         try await SceneAssetReferenceContainment.$rootURL.withValue(referenceContainmentRootURL) {
-            let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: url))
+            let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
+            let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: documentURL))
             try file.validateVersion(path: url.lastPathComponent)
             let issues = SceneAssetIssueCollector()
             var cache: [ProceduralMeshSource: MeshAsset] = [:]
             let nodes = try await AssetRecipeExpansionChain.withRecipe(at: url) {
                 try await file.makeNodes(
                     path: url.lastPathComponent,
-                    baseURL: url.deletingLastPathComponent(),
+                    baseURL: documentURL.deletingLastPathComponent(),
                     context: context,
                     proceduralMeshes: proceduralMeshes,
                     proceduralCache: &cache,
