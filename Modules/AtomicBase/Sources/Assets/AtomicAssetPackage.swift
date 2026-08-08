@@ -49,11 +49,48 @@ public enum AtomicAssetPackage {
         public var type: String
         /// Display name, independent of the folder name so renaming the package does not rewrite it.
         public var name: String
+        /// World-space distance between minor grid lines while this asset is open for editing, in
+        /// meters. Stored per asset because scale is per asset: a building wants a 1 m grid and a
+        /// door handle wants 0.05 m, and opening an asset should land the author in its own frame
+        /// rather than whatever the last one used. Nil uses the editor default.
+        public var gridSpacing: Float?
+        /// Optional size budget in meters (width, height, depth). Purely advisory: exceeding it is
+        /// reported, never corrected — silently shrinking an author's geometry to fit would be worse
+        /// than the mismatch it hides.
+        public var maximumSize: [Float]?
 
-        public init(version: Int = Manifest.currentVersion, kind: Kind, name: String) {
+        public init(
+            version: Int = Manifest.currentVersion,
+            kind: Kind,
+            name: String,
+            gridSpacing: Float? = nil,
+            maximumSize: [Float]? = nil
+        ) {
             self.version = version
             self.type = kind.rawValue
             self.name = name
+            self.gridSpacing = gridSpacing
+            self.maximumSize = maximumSize
+        }
+
+        /// The size budget as a vector, when three finite positive components were declared.
+        public var maximumSizeVector: Vector3? {
+            guard let maximumSize, maximumSize.count == 3,
+                  maximumSize.allSatisfy({ $0.isFinite && $0 > 0 }) else { return nil }
+            return Vector3(maximumSize[0], maximumSize[1], maximumSize[2])
+        }
+
+        /// Axes on which `size` exceeds the declared budget, empty when it fits or none is declared.
+        public func exceededAxes(for size: Vector3) -> [String] {
+            guard let limit = maximumSizeVector else { return [] }
+            // A small tolerance: geometry authored exactly to the budget must not read as violating
+            // it because of float accumulation through transforms.
+            let tolerance: Float = 0.0005
+            var axes: [String] = []
+            if size.x > limit.x + tolerance { axes.append("width") }
+            if size.y > limit.y + tolerance { axes.append("height") }
+            if size.z > limit.z + tolerance { axes.append("depth") }
+            return axes
         }
 
         /// The declared kind, or `nil` when this build does not implement it.
