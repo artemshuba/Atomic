@@ -124,7 +124,7 @@ struct SceneRecipeReferenceFile: Decodable {
                 expanded = try await file.makeNodes(
                     path: path,
                     // References inside the payload resolve against the payload's own directory:
-                    // the package root for a package (recipe.json sits there, alongside Meshes/), and
+                    // the package root for a package (recipe.ascene sits there, alongside Meshes/), and
                     // the containing folder for a bare recipe. One expression covers both.
                     baseURL: documentURL.deletingLastPathComponent(),
                     context: context,
