@@ -80,16 +80,28 @@ public enum AtomicAssetPackage {
             return Vector3(maximumSize[0], maximumSize[1], maximumSize[2])
         }
 
-        /// Axes on which `size` exceeds the declared budget, empty when it fits or none is declared.
-        public func exceededAxes(for size: Vector3) -> [String] {
+        /// Axes on which `bounds` falls outside the declared limit, empty when it fits or none is
+        /// declared.
+        ///
+        /// Positional, not just dimensional: the limit is drawn as the viewport grid, centred on the
+        /// origin and standing on y = 0, so an object that is small enough but sits beyond the grid
+        /// edge is outside the limit and has to report as such. Comparing sizes alone would call
+        /// that a fit, which contradicts what the author is looking at.
+        public func exceededAxes(for bounds: AxisAlignedBoundingBox) -> [String] {
             guard let limit = maximumSizeVector else { return [] }
-            // A small tolerance: geometry authored exactly to the budget must not read as violating
-            // it because of float accumulation through transforms.
+            // A small tolerance: geometry authored exactly to the limit must not read as violating it
+            // because of float accumulation through transforms.
             let tolerance: Float = 0.0005
             var axes: [String] = []
-            if size.x > limit.x + tolerance { axes.append("width") }
-            if size.y > limit.y + tolerance { axes.append("height") }
-            if size.z > limit.z + tolerance { axes.append("depth") }
+            if bounds.min.x < -limit.x / 2 - tolerance || bounds.max.x > limit.x / 2 + tolerance {
+                axes.append("width")
+            }
+            if bounds.min.y < -tolerance || bounds.max.y > limit.y + tolerance {
+                axes.append("height")
+            }
+            if bounds.min.z < -limit.z / 2 - tolerance || bounds.max.z > limit.z / 2 + tolerance {
+                axes.append("depth")
+            }
             return axes
         }
 
