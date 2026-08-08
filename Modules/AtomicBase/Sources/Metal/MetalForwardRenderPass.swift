@@ -1150,14 +1150,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     private func makeViewportGridPlaneVertices(settings: RendererViewportGridSettings) -> [GPUViewportGridPlaneVertex] {
         let extent = settings.extent
+        let depth = settings.depthExtent ?? settings.extent
         let y = settings.elevation
         return [
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y,  extent)),
-            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  extent))
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y, -depth)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -depth)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  depth)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y, -depth)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>( extent, y,  depth)),
+            GPUViewportGridPlaneVertex(position: SIMD3<Float>(-extent, y,  depth))
         ]
     }
 

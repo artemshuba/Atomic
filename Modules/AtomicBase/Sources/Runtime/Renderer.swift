@@ -1967,8 +1967,13 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
     public var visibility: RendererViewportGridVisibility
     /// World-space Y height of the grid plane.
     public var elevation: Float
-    /// Half-extent of the grid in world units.
+    /// Half-extent of the grid along X, in world units.
     public var extent: Float
+    /// Half-extent along Z, in world units. `nil` keeps the grid square (uses ``extent``).
+    ///
+    /// Exists so the grid can be drawn to a rectangular footprint — an asset's declared size budget
+    /// is width × depth, and a square grid could only show one of the two.
+    public var depthExtent: Float?
     /// World-space distance between minor grid lines.
     public var spacing: Float
     /// Number of minor intervals between major grid lines.
@@ -2004,6 +2009,7 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
         visibility: RendererViewportGridVisibility = .twoSided,
         elevation: Float = 0,
         extent: Float = 24,
+        depthExtent: Float? = nil,
         spacing: Float = 1,
         majorLineEvery: Int = 4,
         minorColor: Vector3 = Vector3(1, 1, 1),
@@ -2024,6 +2030,8 @@ public struct RendererViewportGridSettings: Equatable, Sendable {
         self.visibility = visibility
         self.elevation = elevation
         self.extent = max(extent, sanitizedSpacing)
+        // Sanitized like `extent`: a depth smaller than one cell would draw a grid with no lines.
+        self.depthExtent = depthExtent.map { max($0, sanitizedSpacing) }
         self.spacing = sanitizedSpacing
         self.majorLineEvery = max(majorLineEvery, 1)
         self.minorColor = minorColor
