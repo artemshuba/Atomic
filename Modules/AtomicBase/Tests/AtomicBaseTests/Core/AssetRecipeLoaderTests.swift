@@ -605,6 +605,65 @@ final class AssetRecipeLoaderTests: XCTestCase {
         XCTAssertEqual(manifest.exceededAxes(for: huge), [])
     }
 
+    func testRewrittenSceneNeedsCacheBypassOnOneRegistry() async throws {
+        let directory = try makeTemporaryDirectory()
+        try write(Self.tentRecipe, to: directory, named: "tent.arecipe")
+        let sceneURL = directory.appendingPathComponent("main.ascene")
+        try write(
+            """
+            { "version": 1, "nodes": [{ "name": "Lone Light", "light": { "type": "directional" } }] }
+            """,
+            to: directory,
+            named: "main.ascene"
+        )
+
+        // ONE registry across the whole cycle - the editor holds one for the lifetime of a project,
+        // and every earlier round-trip test built a fresh registry per load, which is exactly why
+        // none of them caught this.
+        let registry = AssetRegistry(loaders: [AtomicSceneAssetLoader()])
+        let context = AssetLoadingContext(registry: registry)
+
+        let first = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene), context: context
+        )
+        guard case .scene(let template) = first else { throw XCTSkip("expected scene") }
+        XCTAssertEqual(template.nodes.count, 1)
+
+        // The scene gains a placement ON DISK - what the asset-editing flow's entry save does.
+        try write(
+            """
+            {
+              "version": 1,
+              "nodes": [
+                { "name": "Lone Light", "light": { "type": "directional" } },
+                { "name": "Camp", "recipe": { "asset": "tent.arecipe" } }
+              ]
+            }
+            """,
+            to: directory,
+            named: "main.ascene"
+        )
+
+        // .useCached serves the stale pre-placement scene - the documented trap that made a placed
+        // asset vanish when leaving the asset editor.
+        let cached = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene), context: context
+        )
+        guard case .scene(let stale) = cached else { throw XCTSkip("expected scene") }
+        XCTAssertEqual(stale.nodes.count, 1, "useCached must serve the cache - that is its contract")
+
+        // .reloadIgnoringCache is what the flow must use after writing the file it is about to read.
+        let fresh = try await registry.load(
+            AssetLoadRequest(url: sceneURL, requestedKind: .scene, cachePolicy: .reloadIgnoringCache),
+            context: context
+        )
+        guard case .scene(let reloaded) = fresh else { throw XCTSkip("expected scene") }
+        XCTAssertEqual(reloaded.nodes.count, 2)
+        let camp = try XCTUnwrap(reloaded.nodes.first { $0.name == "Camp" })
+        XCTAssertEqual(camp.recipeAssetReference, "tent.arecipe")
+        XCTAssertFalse(camp.children.isEmpty, "The placement must come back expanded")
+    }
+
     // MARK: - Helpers
 
     private static let parameterizedTent = """
