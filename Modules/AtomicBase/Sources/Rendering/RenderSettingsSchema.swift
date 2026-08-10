@@ -1,9 +1,12 @@
 import Foundation
 
-/// Compile-time generated, renderer-backend-neutral description of editable render settings.
+/// Renderer-backend-neutral description of editable render settings.
 ///
 /// The engine owns this contract; hosts such as Atomic Editor decide how controls are presented.
 /// There is deliberately no SwiftUI, Metal, persistence, or localization dependency here.
+///
+/// A settings type declares its schema once as a `static let` (see ``RenderSettingsProviding``), so
+/// building it costs nothing per frame and settings values stay plain stored properties.
 public struct RenderSettingsSchema<Root>: @unchecked Sendable {
     public let title: String
     public let namespace: String
@@ -16,7 +19,27 @@ public struct RenderSettingsSchema<Root>: @unchecked Sendable {
     }
 }
 
-/// A settings type marked with ``RenderSettings(title:namespace:)``.
+/// A settings type that publishes an editable schema for its stored properties.
+///
+/// Conform in an extension next to the type and list one ``RenderSettingsNode/infer(_:_:title:help:visibleWhen:)``
+/// entry per stored property, in the order hosts should present them:
+///
+/// ```swift
+/// extension RendererFogSettings: RenderSettingsProviding {
+///     public static let renderSettingsSchema = RenderSettingsSchema<Self>(
+///         title: "Fog",
+///         namespace: "fog",
+///         nodes: [
+///             .infer("isEnabled", \.isEnabled, title: "Fog"),
+///             .infer("density", \.density, min: 0, max: 1, step: 0.005, visibleWhen: \.isEnabled)
+///         ]
+///     )
+/// }
+/// ```
+///
+/// - Important: The schema is the only list of editable settings, so a stored property left out of
+///   it is invisible to hosts. `RenderSettingsSchemaGoldenTests` fails on an unlisted property; add
+///   the node rather than the exclusion unless the value is genuinely not scene-authored state.
 public protocol RenderSettingsProviding {
     static var renderSettingsSchema: RenderSettingsSchema<Self> { get }
 }
@@ -342,24 +365,157 @@ private func renderSettingsHumanized(_ identifier: String) -> String {
     }.joined(separator: " ")
 }
 
-@attached(member, names: named(renderSettingsSchema))
-@attached(extension, conformances: RenderSettingsProviding)
-public macro RenderSettings(
-    title: String? = nil,
-    namespace: String? = nil
-) = #externalMacro(module: "AtomicMacros", type: "RenderSettingsMacro")
+// MARK: - Declaring a schema
 
-@attached(peer)
-public macro RenderSetting(
-    id: String? = nil,
-    title: String? = nil,
-    min: Double? = nil,
-    max: Double? = nil,
+/// Node factories used to declare a ``RenderSettingsProviding`` schema.
+///
+/// The control is chosen from the property's Swift type — `Bool` becomes a toggle, `Float`/`Int` a
+/// numeric control, ``Vector3`` a linear-RGB colour, a ``RenderSettingChoice`` enum a picker, and a
+/// nested ``RenderSettingsProviding`` value a group. There is deliberately no catch-all overload: a
+/// property whose type has no representation fails to compile at its schema entry.
+public extension RenderSettingsNode {
+    /// Declares a toggle for a `Bool` property.
+    ///
+    /// - Parameters:
+    ///   - id: Stable identity of the setting, by convention the property name. Hosts compose it
+    ///     into a dotted path (`scene.render.fog.isEnabled`) and persist it, and
+    ///     ``EngineFeatureID`` coverage prefixes match against it — so keep it unchanged when the
+    ///     Swift property is renamed.
+    ///   - keyPath: Writable path to the stored property this control edits.
+    ///   - title: Product-facing label. Defaults to the humanized `id`.
+    ///   - help: Optional explanation for a host to surface next to the control.
+    ///   - visibleWhen: Boolean sibling that gates the control; `nil` means always visible.
+    static func infer(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Bool>,
+        title: String? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(id: id, title: title, help: help),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+
+    /// Declares a numeric control for a `Float` property. Supplying both `min` and `max` makes it a
+    /// bounded slider; without them the host presents an unbounded numeric field.
+    static func infer(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Float>,
+        title: String? = nil,
+        min: Double? = nil,
+        max: Double? = nil,
+        step: Double? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(
+                id: id,
+                title: title,
+                minimum: min,
+                maximum: max,
+                step: step,
+                help: help
+            ),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+
+    /// Declares a numeric control for an `Int` property. Ranges and steps follow the `Float` rules.
+    static func infer(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Int>,
+        title: String? = nil,
+        min: Double? = nil,
+        max: Double? = nil,
+        step: Double? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(
+                id: id,
+                title: title,
+                minimum: min,
+                maximum: max,
+                step: step,
+                help: help
+            ),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+
+    /// Declares a linear-RGB colour control for a ``Vector3`` property.
+    static func infer(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Vector3>,
+        title: String? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(id: id, title: title, help: help),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+
+    /// Declares a picker over a ``RenderSettingChoice`` enum's cases, in `allCases` order.
+    static func infer<Value: RenderSettingChoice>(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Value>,
+        title: String? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(id: id, title: title, help: help),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+
+    /// Declares a nested group from another settings type's schema, with every id, visibility, and
+    /// accessor rebased onto this root.
+    static func infer<Value: RenderSettingsProviding>(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Value>,
+        title: String? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .infer(
+            metadata: renderSettingMetadata(id: id, title: title, help: help),
+            keyPath: keyPath,
+            isVisible: renderSettingVisibility(visibleWhen)
+        )
+    }
+}
+
+private func renderSettingMetadata(
+    id: String,
+    title: String?,
+    minimum: Double? = nil,
+    maximum: Double? = nil,
     step: Double? = nil,
-    visibleWhen: String? = nil,
-    help: String? = nil
-) = #externalMacro(module: "AtomicMacros", type: "RenderSettingMarkerMacro")
+    help: String?
+) -> RenderSettingMetadata {
+    RenderSettingMetadata(
+        id: id,
+        title: title ?? renderSettingsHumanized(id),
+        minimum: minimum,
+        maximum: maximum,
+        step: step,
+        help: help
+    )
+}
 
-@attached(peer)
-public macro RenderSettingIgnored() =
-    #externalMacro(module: "AtomicMacros", type: "RenderSettingIgnoredMacro")
+private func renderSettingVisibility<Root>(_ keyPath: KeyPath<Root, Bool>?) -> (Root) -> Bool {
+    guard let keyPath else { return { _ in true } }
+    return { $0[keyPath: keyPath] }
+}
