@@ -68,11 +68,11 @@ public class TextureLoader {
         guard drew else { throw TextureLoaderError.decodeFailed(url) }
 
         // Radiance can encode inf/NaN; clamp to a finite range and pack to half precision.
-        let maxValue: Float = 65504 // Float16.greatestFiniteMagnitude
-        var halfPixels = [Float16](repeating: 0, count: componentCount)
+        let maxValue: Float = 65504 // Half.greatestFiniteMagnitude
+        var halfPixels = [Half](repeating: 0, count: componentCount)
         for i in 0..<componentCount {
             let v = floatPixels[i]
-            halfPixels[i] = Float16(v.isFinite ? min(max(v, 0), maxValue) : maxValue)
+            halfPixels[i] = Half(v.isFinite ? min(max(v, 0), maxValue) : maxValue)
         }
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -85,7 +85,7 @@ public class TextureLoader {
         halfPixels.withUnsafeBytes { raw in
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
                             withBytes: raw.baseAddress!,
-                            bytesPerRow: width * 4 * MemoryLayout<Float16>.size)
+                            bytesPerRow: width * 4 * MemoryLayout<Half>.size)
         }
         return texture
     }
@@ -381,7 +381,7 @@ public class TextureLoader {
             return bytes
         }
 
-        let halfStride = MemoryLayout<Float16>.stride
+        let halfStride = MemoryLayout<Half>.stride
         let pixelStride = TextureAssetPixelFormat.rgba16Float.bytesPerPixel
         var linearBytes = bytes
         linearBytes.withUnsafeMutableBytes { raw in
@@ -392,15 +392,15 @@ public class TextureLoader {
                     for channel in 0..<4 {
                         let offset = pixelOffset + channel * halfStride
                         let bits = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
-                        let encoded = Float(Float16(bitPattern: bits))
+                        let encoded = Float(Half(bitPattern: bits))
                         let decoded = channel < 3
                             ? ColorEncoding.sRGB.decodeToLinear(encoded)
                             : encoded
                         let linear = decoded.isFinite
-                            ? min(max(decoded, 0), Float(Float16.greatestFiniteMagnitude))
+                            ? min(max(decoded, 0), Float(Half.greatestFiniteMagnitude))
                             : 1
                         raw.storeBytes(
-                            of: Float16(linear).bitPattern,
+                            of: Half(linear).bitPattern,
                             toByteOffset: offset,
                             as: UInt16.self)
                     }

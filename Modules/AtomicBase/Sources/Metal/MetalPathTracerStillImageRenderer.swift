@@ -367,7 +367,7 @@ final class PathTracerStillSession {
     }
 
     private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) {
-        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Half>.stride
         let blitEncoder = commandBuffer.makeBlitCommandEncoder()
         blitEncoder?.copy(
             from: texture,
@@ -389,13 +389,13 @@ extension MetalPathTracerStillImageRenderer {
         guard texture.pixelFormat == .rgba16Float else {
             return nil
         }
-        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Half>.stride
         return device.makeBuffer(length: bytesPerRow * texture.height, options: .storageModeShared)
     }
 
     static func readRGBA16FloatImage(from buffer: MTLBuffer, width: Int, height: Int) -> RenderedImage {
         let pixelCount = width * height
-        let components = buffer.contents().bindMemory(to: Float16.self, capacity: pixelCount * 4)
+        let components = buffer.contents().bindMemory(to: Half.self, capacity: pixelCount * 4)
         var pixels = [UInt8](repeating: 255, count: pixelCount * 4)
         for index in 0..<pixelCount {
             let source = index * 4

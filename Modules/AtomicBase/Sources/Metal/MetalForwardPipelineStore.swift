@@ -452,12 +452,12 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
         descriptor.usage = [.shaderRead]
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
+        var pixel: [Half] = [0, 0, 0, 1]
         texture?.replace(
             region: MTLRegionMake2D(0, 0, 1, 1),
             mipmapLevel: 0,
             withBytes: &pixel,
-            bytesPerRow: 4 * MemoryLayout<Float16>.size
+            bytesPerRow: 4 * MemoryLayout<Half>.size
         )
         dummyEnvironmentTexture = texture
         return texture
@@ -475,7 +475,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
+        var pixel: [Half] = [0, 0, 0, 1]
         texture?.replace(
             region: MTLRegion(
                 origin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -483,8 +483,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             mipmapLevel: 0,
             slice: 0,
             withBytes: &pixel,
-            bytesPerRow: 4 * MemoryLayout<Float16>.size,
-            bytesPerImage: 4 * MemoryLayout<Float16>.size
+            bytesPerRow: 4 * MemoryLayout<Half>.size,
+            bytesPerImage: 4 * MemoryLayout<Half>.size
         )
         dummyVolumeTexture = texture
         return texture
@@ -501,15 +501,15 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
+        var pixel: [Half] = [0, 0, 0, 1]
         for face in 0..<6 {
             texture?.replace(
                 region: MTLRegionMake2D(0, 0, 1, 1),
                 mipmapLevel: 0,
                 slice: face,
                 withBytes: &pixel,
-                bytesPerRow: 4 * MemoryLayout<Float16>.size,
-                bytesPerImage: 4 * MemoryLayout<Float16>.size
+                bytesPerRow: 4 * MemoryLayout<Half>.size,
+                bytesPerImage: 4 * MemoryLayout<Half>.size
             )
         }
         dummyEnvironmentCubeTexture = texture
@@ -559,12 +559,12 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
         descriptor.usage = [.shaderRead]
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 0]
+        var pixel: [Half] = [0, 0, 0, 0]
         texture?.replace(
             region: MTLRegionMake2D(0, 0, 1, 1),
             mipmapLevel: 0,
             withBytes: &pixel,
-            bytesPerRow: 4 * MemoryLayout<Float16>.size
+            bytesPerRow: 4 * MemoryLayout<Half>.size
         )
         dummySSGITexture = texture
         return texture

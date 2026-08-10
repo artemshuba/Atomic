@@ -28,7 +28,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var sourceIndex: Int
         var width: Int
         var height: Int
-        var pixels: [Float16]
+        var pixels: [Half]
     }
 
     private struct Placement: Sendable {
@@ -53,7 +53,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
 
     private struct PackedAtlas: Sendable {
         var layout: AtlasLayout
-        var pixels: [Float16]
+        var pixels: [Half]
         var regions: [GPUPathTracerTextureRegion]
 
         var width: Int { layout.width }
@@ -93,7 +93,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var y: Int
         var width: Int
         var height: Int
-        var pixels: [Float16]
+        var pixels: [Half]
     }
 
     /// The product of an incremental build: the tiles to upload plus the complete region table for the
@@ -395,7 +395,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                     region: MTLRegionMake2D(tile.x, tile.y, tile.width, tile.height),
                     mipmapLevel: 0,
                     withBytes: baseAddress,
-                    bytesPerRow: tile.width * componentsPerPixel * MemoryLayout<Float16>.stride
+                    bytesPerRow: tile.width * componentsPerPixel * MemoryLayout<Half>.stride
                 )
             }
         }
@@ -539,7 +539,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     ) -> AppendedTile {
         let tileWidth = image.width + border * 2
         let tileHeight = image.height + border * 2
-        var tilePixels = [Float16](repeating: 1, count: tileWidth * tileHeight * 4)
+        var tilePixels = [Half](repeating: 1, count: tileWidth * tileHeight * 4)
         copy(
             image: image,
             into: &tilePixels,
@@ -786,13 +786,13 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             return nil
         }
 
-        let pixel: [Float16] = [1, 1, 1, 1]
+        let pixel: [Half] = [1, 1, 1, 1]
         pixel.withUnsafeBytes { raw in
             fallback.replace(
                 region: MTLRegionMake2D(0, 0, 1, 1),
                 mipmapLevel: 0,
                 withBytes: raw.baseAddress!,
-                bytesPerRow: 4 * MemoryLayout<Float16>.stride
+                bytesPerRow: 4 * MemoryLayout<Half>.stride
             )
         }
         return fallback
@@ -822,7 +822,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
 
         let width = layout.width
         let height = layout.height
-        var atlasPixels = [Float16](repeating: 1, count: width * height * 4)
+        var atlasPixels = [Half](repeating: 1, count: width * height * 4)
         var regions = Array(repeating: Self.invalidRegion, count: max(referenceCount, 1))
         let imagesByIndex = Dictionary(uniqueKeysWithValues: images.map { ($0.sourceIndex, $0) })
 
@@ -854,7 +854,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 region: MTLRegionMake2D(0, 0, atlas.width, atlas.height),
                 mipmapLevel: 0,
                 withBytes: raw.baseAddress!,
-                bytesPerRow: atlas.width * 4 * MemoryLayout<Float16>.stride
+                bytesPerRow: atlas.width * 4 * MemoryLayout<Half>.stride
             )
         }
         return texture
@@ -979,7 +979,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         guard width > 0, height > 0, sourcePixels.count >= width * height * 4 else {
             return nil
         }
-        var pixels = [Float16](repeating: 0, count: width * height * 4)
+        var pixels = [Half](repeating: 0, count: width * height * 4)
         for pixelIndex in 0..<(width * height) {
             let byteIndex = pixelIndex * 4
             let encoded = Vector3(
@@ -989,10 +989,10 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             )
             let linear = colorEncoding.decodeToLinear(encoded)
             let outputIndex = pixelIndex * 4
-            pixels[outputIndex] = Float16(clampedFinite(linear.x))
-            pixels[outputIndex + 1] = Float16(clampedFinite(linear.y))
-            pixels[outputIndex + 2] = Float16(clampedFinite(linear.z))
-            pixels[outputIndex + 3] = Float16(Float(sourcePixels[byteIndex + 3]) / 255)
+            pixels[outputIndex] = Half(clampedFinite(linear.x))
+            pixels[outputIndex + 1] = Half(clampedFinite(linear.y))
+            pixels[outputIndex + 2] = Half(clampedFinite(linear.z))
+            pixels[outputIndex + 3] = Half(Float(sourcePixels[byteIndex + 3]) / 255)
         }
 
         return SourceImage(sourceIndex: sourceIndex, width: width, height: height, pixels: pixels)
@@ -1012,26 +1012,26 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         let componentCount = pixelCount * 4
         guard width > 0,
               height > 0,
-              sourceBytes.count >= componentCount * MemoryLayout<Float16>.stride else {
+              sourceBytes.count >= componentCount * MemoryLayout<Half>.stride else {
             return nil
         }
 
-        var pixels = [Float16](repeating: 0, count: componentCount)
+        var pixels = [Half](repeating: 0, count: componentCount)
         sourceBytes.withUnsafeBytes { raw in
             for pixelIndex in 0..<pixelCount {
                 let componentIndex = pixelIndex * 4
                 func value(_ channel: Int) -> Float {
                     let bitPattern = raw.loadUnaligned(
-                        fromByteOffset: (componentIndex + channel) * MemoryLayout<Float16>.stride,
+                        fromByteOffset: (componentIndex + channel) * MemoryLayout<Half>.stride,
                         as: UInt16.self)
-                    return Float(Float16(bitPattern: bitPattern))
+                    return Float(Half(bitPattern: bitPattern))
                 }
                 let linear = colorEncoding.decodeToLinear(Vector3(
                     value(0), value(1), value(2)))
-                pixels[componentIndex] = Float16(clampedFinite(linear.x))
-                pixels[componentIndex + 1] = Float16(clampedFinite(linear.y))
-                pixels[componentIndex + 2] = Float16(clampedFinite(linear.z))
-                pixels[componentIndex + 3] = Float16(clampedFinite(value(3)))
+                pixels[componentIndex] = Half(clampedFinite(linear.x))
+                pixels[componentIndex + 1] = Half(clampedFinite(linear.y))
+                pixels[componentIndex + 2] = Half(clampedFinite(linear.z))
+                pixels[componentIndex + 3] = Half(clampedFinite(value(3)))
             }
         }
         return SourceImage(
@@ -1129,7 +1129,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     ///   not a per-texel computation.
     private nonisolated static func copy(
         image: SourceImage,
-        into atlasPixels: inout [Float16],
+        into atlasPixels: inout [Half],
         atlasWidth: Int,
         placement: Placement
     ) {
