@@ -838,6 +838,37 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         }
     }
 
+    /// Both reduced-resolution effects spell ``RendererUpsampleFilter`` the same way, and an
+    /// unrecognized spelling is a path-aware load error rather than a silent fallback.
+    func testLoadsEveryUpsampleFilterNameAndRejectsUnknownOnes() async throws {
+        for (name, expected) in [("bilinear", RendererUpsampleFilter.bilinear),
+                                 ("depthAware", .depthAware),
+                                 ("depth_aware", .depthAware)] {
+            let json = """
+            {"formatVersion": 1, "nodes": [], "renderSettings": {
+              "volumetric": {"upsampleFilter": "\(name)"},
+              "ambientOcclusion": {"upsampleFilter": "\(name)"}}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.volumetric.upsampleFilter, expected, "name: \(name)")
+            XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.upsampleFilter, expected, "name: \(name)")
+        }
+
+        do {
+            _ = try await loadSceneAsset("""
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"volumetric": {"upsampleFilter": "cubic"}}}
+            """)
+            XCTFail("An unknown upsample filter must fail the load")
+        } catch let error as AtomicSceneAssetLoaderError {
+            guard case let .unsupportedRenderSetting(path, value) = error else {
+                return XCTFail("Unexpected loader error: \(error)")
+            }
+            XCTAssertEqual(path, "renderSettings.volumetric.upsampleFilter")
+            XCTAssertEqual(value, "cubic")
+        }
+    }
+
     func testLoadsSceneRenderSettings() async throws {
         let sceneAsset = try await loadSceneAsset(Self.renderSettingsSceneJSON)
 
@@ -865,6 +896,16 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.renderSettings.shadow.mapSize, 4096)
         XCTAssertEqual(sceneAsset.renderSettings.shadow.cascadeCount, 4)
         XCTAssertEqual(sceneAsset.renderSettings.shadow.softness, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.upsampleFilter, .bilinear)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.spotShadowMapSize, 2048)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.allowsRayTracedShadows, false)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.rayTracedShadowSamplesPerLight, 4)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.rayTracedShadowDenoise, false)
+        // The init-time slice budgets are not scene state: an .ascene never moves them.
+        XCTAssertEqual(
+            sceneAsset.renderSettings.shadow.maxPointShadowLights,
+            RendererShadowSettings().maxPointShadowLights
+        )
 
         let scene = Scene()
         scene.addSceneAsset(sceneAsset)
@@ -1607,7 +1648,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "heightFalloff": 0.045,
           "height": 0,
           "resolutionScale": 1,
-          "jitterStrength": 1
+          "jitterStrength": 1,
+          "upsampleFilter": "bilinear"
         },
         "fog": {
           "isEnabled": true,
@@ -1620,7 +1662,11 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "mapSize": 4096,
           "strength": 1.0,
           "softness": 1.5,
-          "cascadeCount": 4
+          "cascadeCount": 4,
+          "spotShadowMapSize": 2048,
+          "allowsRayTracedShadows": false,
+          "rayTracedShadowSamplesPerLight": 4,
+          "rayTracedShadowDenoise": false
         }
       }
     }

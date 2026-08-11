@@ -457,6 +457,7 @@ private struct RendererVolumetricSettingsFile: Decodable {
     var height: Float?
     var resolutionScale: Float?
     var jitterStrength: Float?
+    var upsampleFilter: String?
 
     func makeVolumetric(path: String, defaults: RendererVolumetricSettings) throws -> RendererVolumetricSettings {
         RendererVolumetricSettings(
@@ -471,8 +472,32 @@ private struct RendererVolumetricSettingsFile: Decodable {
             heightFalloff: heightFalloff ?? defaults.heightFalloff,
             height: height ?? defaults.height,
             resolutionScale: resolutionScale ?? defaults.resolutionScale,
-            jitterStrength: jitterStrength ?? defaults.jitterStrength
+            jitterStrength: jitterStrength ?? defaults.jitterStrength,
+            upsampleFilter: try makeRendererUpsampleFilter(
+                upsampleFilter,
+                path: "\(path).upsampleFilter",
+                defaultValue: defaults.upsampleFilter
+            )
         )
+    }
+}
+
+/// Shared spelling of ``RendererUpsampleFilter`` in `.ascene`, used by every reduced-resolution
+/// effect that composites a side target back to full resolution.
+private func makeRendererUpsampleFilter(
+    _ value: String?,
+    path: String,
+    defaultValue: RendererUpsampleFilter
+) throws -> RendererUpsampleFilter {
+    switch value {
+    case nil:
+        return defaultValue
+    case "bilinear":
+        return .bilinear
+    case "depthAware", "depth_aware":
+        return .depthAware
+    case let value?:
+        throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
     }
 }
 
@@ -503,8 +528,14 @@ private struct RendererShadowSettingsFile: Decodable {
     var softness: Float?
     var cascadeCount: Int?
     var normalBias: Float?
+    var spotShadowMapSize: Int?
+    var allowsRayTracedShadows: Bool?
+    var rayTracedShadowSamplesPerLight: Int?
+    var rayTracedShadowDenoise: Bool?
 
     func makeShadow(defaults: RendererShadowSettings) -> RendererShadowSettings {
+        // The point/spot slice budgets are deliberately absent: they are init-time renderer
+        // allocations chosen through RenderConfiguration, not scene-authored look.
         RendererShadowSettings(
             isEnabled: isEnabled ?? defaults.isEnabled,
             mapSize: mapSize ?? defaults.mapSize,
@@ -513,7 +544,12 @@ private struct RendererShadowSettingsFile: Decodable {
             strength: strength ?? defaults.strength,
             softness: softness ?? defaults.softness,
             cascadeCount: cascadeCount ?? defaults.cascadeCount,
-            normalBias: normalBias ?? defaults.normalBias
+            normalBias: normalBias ?? defaults.normalBias,
+            spotShadowMapSize: spotShadowMapSize ?? defaults.spotShadowMapSize,
+            allowsRayTracedShadows: allowsRayTracedShadows ?? defaults.allowsRayTracedShadows,
+            rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight
+                ?? defaults.rayTracedShadowSamplesPerLight,
+            rayTracedShadowDenoise: rayTracedShadowDenoise ?? defaults.rayTracedShadowDenoise
         )
     }
 }
@@ -603,7 +639,8 @@ private struct RendererAmbientOcclusionSettingsFile: Decodable {
             radiusMode: makeRadiusMode(path: "\(path).radiusMode", defaultValue: defaults.radiusMode),
             worldRadius: worldRadius ?? defaults.worldRadius,
             resolutionScale: resolutionScale ?? defaults.resolutionScale,
-            upsampleFilter: makeUpsampleFilter(
+            upsampleFilter: makeRendererUpsampleFilter(
+                upsampleFilter,
                 path: "\(path).upsampleFilter",
                 defaultValue: defaults.upsampleFilter
             ),
@@ -624,22 +661,6 @@ private struct RendererAmbientOcclusionSettingsFile: Decodable {
             return .pixels
         case "world":
             return .world
-        case let value?:
-            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
-        }
-    }
-
-    private func makeUpsampleFilter(
-        path: String,
-        defaultValue: RendererUpsampleFilter
-    ) throws -> RendererUpsampleFilter {
-        switch upsampleFilter {
-        case nil:
-            return defaultValue
-        case "bilinear":
-            return .bilinear
-        case "depthAware", "depth_aware":
-            return .depthAware
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
         }
