@@ -14,7 +14,7 @@ final class RenderSettingsSchemaTests: XCTestCase {
         XCTAssertFalse(paths.contains("shadow.maxSpotShadowLights"))
     }
 
-    func testGeneratedFloatDescriptorCarriesRangeVisibilityAndWritableContract() throws {
+    func testFloatDescriptorCarriesRangeVisibilityAndWritableContract() throws {
         let fields = flatten(SceneRenderSettings.renderSettingsSchema.nodes)
         let threshold = try XCTUnwrap(fields.first { $0.path == "bloom.threshold" }?.descriptor)
         guard case let .float(value) = threshold.control else {
@@ -30,7 +30,7 @@ final class RenderSettingsSchemaTests: XCTestCase {
         XCTAssertEqual(settings.bloom.threshold, 2.5)
     }
 
-    func testGeneratedEnumDescriptorMutatesThroughTypeErasedPicker() throws {
+    func testEnumDescriptorMutatesThroughTypeErasedPicker() throws {
         let toneMap = try XCTUnwrap(
             flatten(SceneRenderSettings.renderSettingsSchema.nodes)
                 .first { $0.path == "toneMappingMode" }?.descriptor
