@@ -27,6 +27,25 @@ let package = Package(
         .executable(
             name: "atomic",
             targets: ["AtomicCLI"]
+        ),
+        // AtomicRoom — the shared plan-authoring core: author a metric 2D floor plan, get 3D rooms.
+        // It lives in Modules/AtomicRoom and used to be its own SwiftPM package. It is declared here
+        // instead because SwiftPM cannot resolve a package nested inside a repository: a remote
+        // dependency must point at a repository root, and a package consumed remotely may not carry
+        // local path dependencies ("required using a revision-based requirement and it depends on
+        // local package"). Folding it in is what lets hosts depend on this repository by URL and pin
+        // a commit. The directory layout is unchanged.
+        .library(
+            name: "AtomicPlanDomain",
+            targets: ["AtomicPlanDomain"]
+        ),
+        .library(
+            name: "AtomicPlanScene",
+            targets: ["AtomicPlanScene"]
+        ),
+        .library(
+            name: "AtomicPlanCanvas",
+            targets: ["AtomicPlanCanvas"]
         )
     ],
     targets: [
@@ -76,6 +95,64 @@ let package = Package(
             resources: [
                 .process("Resources")
             ]
+        ),
+
+        // MARK: - AtomicRoom (Modules/AtomicRoom)
+
+        // AtomicPlanDomain is engine-free (Foundation/CoreGraphics only) and MUST stay that way:
+        // it must never gain a dependency on AtomicBase. That invariant used to be enforced
+        // structurally, by AtomicRoom being a separate package; here it is a rule about this
+        // target's dependency list, guarded by the hosts' architecture-boundary tests.
+        .target(
+            name: "AtomicPlanDomain",
+            path: "Modules/AtomicRoom/Sources/AtomicPlanDomain"
+        ),
+        // AtomicPlanScene generates AtomicBase scenes from plans.
+        .target(
+            name: "AtomicPlanScene",
+            dependencies: ["AtomicPlanDomain", "AtomicBase"],
+            path: "Modules/AtomicRoom/Sources/AtomicPlanScene",
+            swiftSettings: [
+                // The scene generator was authored under the app's default-MainActor isolation;
+                // explicit `nonisolated` marks the deliberate exceptions, exactly as in the app.
+                .defaultIsolation(MainActor.self)
+            ]
+        ),
+        // AtomicPlanCanvas is the reusable 2D canvas core (engine-free: AtomicPlanDomain +
+        // SwiftUI/AppKit only).
+        .target(
+            name: "AtomicPlanCanvas",
+            dependencies: ["AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Sources/AtomicPlanCanvas",
+            swiftSettings: [
+                // The 2D canvas was authored under the app's default-MainActor isolation;
+                // explicit `nonisolated` marks the pure-geometry exceptions, as in the app.
+                .defaultIsolation(MainActor.self)
+            ]
+        ),
+        .target(
+            name: "AtomicPlanTestSupport",
+            dependencies: ["AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanTestSupport"
+        ),
+        .testTarget(
+            name: "AtomicPlanDomainTests",
+            dependencies: ["AtomicPlanDomain", "AtomicPlanTestSupport"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanDomainTests",
+            // Golden/schema fixtures are read via #filePath, not Bundle resources.
+            exclude: ["Fixtures"]
+        ),
+        .testTarget(
+            name: "AtomicPlanSceneTests",
+            dependencies: ["AtomicPlanScene", "AtomicPlanTestSupport", "AtomicBase"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanSceneTests",
+            // The scene-graph golden fixture is read via #filePath, not a Bundle resource.
+            exclude: ["Fixtures"]
+        ),
+        .testTarget(
+            name: "AtomicPlanCanvasTests",
+            dependencies: ["AtomicPlanCanvas", "AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanCanvasTests"
         )
     ]
 )
