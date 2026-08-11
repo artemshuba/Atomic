@@ -37,14 +37,17 @@ let package = Package(
         // a commit. The directory layout is unchanged.
         .library(
             name: "AtomicPlanDomain",
+            type: .dynamic,
             targets: ["AtomicPlanDomain"]
         ),
         .library(
             name: "AtomicPlanScene",
+            type: .dynamic,
             targets: ["AtomicPlanScene"]
         ),
         .library(
             name: "AtomicPlanCanvas",
+            type: .dynamic,
             targets: ["AtomicPlanCanvas"]
         )
     ],
