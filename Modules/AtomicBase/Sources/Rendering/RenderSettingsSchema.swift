@@ -120,6 +120,23 @@ public struct RenderSettingChoiceValue<Root> {
     public let setSelectedIndex: (inout Root, Int) -> Void
 }
 
+/// Helpers for settings whose supported values are a fixed list rather than a range.
+///
+/// A settings type that quantizes a stored property on init and the
+/// ``RenderSettingsNode/choices(_:_:values:title:help:visibleWhen:)`` control that edits it must
+/// agree on the value list *and* on how an off-list value resolves, or the host shows a value the
+/// type will rewrite. Both read this one rule.
+public enum RenderSettingOptions {
+    /// Snaps `value` to the largest option not greater than it, falling back to the smallest option.
+    ///
+    /// - Parameters:
+    ///   - value: The requested value.
+    ///   - options: Supported values in ascending order. Empty returns `value` unchanged.
+    public static func snapped(_ value: Int, to options: [Int]) -> Int {
+        options.last { $0 <= value } ?? options.first ?? value
+    }
+}
+
 /// Enum contract used to infer a picker. The default label is derived from the case name; an enum
 /// can override ``renderSettingTitle`` when a product-facing term differs from its Swift spelling.
 public protocol RenderSettingChoice: CaseIterable, Equatable {
@@ -478,6 +495,53 @@ public extension RenderSettingsNode {
             keyPath: keyPath,
             isVisible: renderSettingVisibility(visibleWhen)
         )
+    }
+
+    /// Declares a picker over the discrete values an `Int` property actually supports.
+    ///
+    /// Use this instead of ``infer(_:_:title:min:max:step:help:visibleWhen:)`` when the settings
+    /// type quantizes the property on init — shadow-map resolutions are the example. A slider would
+    /// let a host set, display, and persist a value the next reconstruction of the type silently
+    /// rewrites; a picker can only offer values that survive.
+    ///
+    /// - Parameters:
+    ///   - id: Stable identity of the setting, exactly as for `infer`.
+    ///   - keyPath: Writable path to the stored property this control edits.
+    ///   - values: Supported values, ascending, in presentation order. Pass the same list the
+    ///     settings type quantizes against — expose it as a `public static let` there rather than
+    ///     writing the numbers twice.
+    ///   - title: Product-facing label. Defaults to the humanized `id`.
+    ///   - help: Optional explanation for a host to surface next to the control.
+    ///   - visibleWhen: Boolean sibling that gates the control; `nil` means always visible.
+    ///
+    /// A stored value outside `values` — a legacy or hand-edited scene — selects the option
+    /// ``RenderSettingOptions/snapped(_:to:)`` resolves it to, so the host shows the size the
+    /// renderer will actually use instead of an arbitrary first entry.
+    static func choices(
+        _ id: String,
+        _ keyPath: WritableKeyPath<Root, Int>,
+        values: [Int],
+        title: String? = nil,
+        help: String? = nil,
+        visibleWhen: KeyPath<Root, Bool>? = nil
+    ) -> Self {
+        .setting(RenderSettingDescriptor(
+            metadata: renderSettingMetadata(id: id, title: title, help: help),
+            isVisible: renderSettingVisibility(visibleWhen),
+            control: .choice(RenderSettingChoiceValue(
+                options: values.enumerated().map {
+                    RenderSettingChoiceOption(id: $0.offset, title: String($0.element))
+                },
+                selectedIndex: { root in
+                    let snapped = RenderSettingOptions.snapped(root[keyPath: keyPath], to: values)
+                    return values.firstIndex(of: snapped) ?? 0
+                },
+                setSelectedIndex: { root, index in
+                    guard values.indices.contains(index) else { return }
+                    root[keyPath: keyPath] = values[index]
+                }
+            ))
+        ))
     }
 
     /// Declares a nested group from another settings type's schema, with every id, visibility, and

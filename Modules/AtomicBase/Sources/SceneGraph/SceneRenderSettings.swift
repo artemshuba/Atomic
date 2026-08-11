@@ -43,6 +43,12 @@ public struct SceneRenderSettings: Sendable, Equatable {
     public var antiAliasing: RendererAntiAliasingSettings?
 
     /// Creates sanitized scene render settings.
+    ///
+    /// Every nested settings group is sanitized here, not just the post-stack ones: the stored
+    /// properties are `var`s, so a host that mutates one in place (the Inspector writes through the
+    /// render-settings schema) can leave a value the group's own `init` would have rejected.
+    /// ``Scene/renderSettings`` re-sanitizes on assignment, which is what makes that write path
+    /// converge instead of drifting until the next `.ascene` load.
     public init(
         includesPostProcessing: Bool = true,
         exposure: Float = 0,
@@ -65,10 +71,10 @@ public struct SceneRenderSettings: Sendable, Equatable {
         self.ambientOcclusion = ambientOcclusion.sanitized()
         self.globalIllumination = globalIllumination.sanitized()
         self.screenSpaceReflection = screenSpaceReflection.sanitized()
-        self.volumetric = volumetric
-        self.fog = fog
-        self.shadow = shadow
-        self.antiAliasing = antiAliasing
+        self.volumetric = volumetric.sanitized()
+        self.fog = fog.sanitized()
+        self.shadow = shadow.sanitized()
+        self.antiAliasing = antiAliasing?.sanitized()
     }
 
     /// Returns a sanitized copy of these settings.

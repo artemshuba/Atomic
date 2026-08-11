@@ -914,6 +914,18 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(scene.renderSettings, sceneAsset.renderSettings)
     }
 
+    /// Shadow map sizes are quantized, not free numbers. A hand-edited size loads (it is not an
+    /// error) as the resolution the renderer allocates, so what the scene holds is what it renders.
+    func testUnsupportedShadowMapSizesLoadAsTheResolutionTheRendererAllocates() async throws {
+        let sceneAsset = try await loadSceneAsset("""
+        {"version": 1, "nodes": [],
+         "renderSettings": {"shadow": {"mapSize": 3152, "spotShadowMapSize": 1600}}}
+        """)
+
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.mapSize, 2048)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.spotShadowMapSize, 1024)
+    }
+
     func testProceduralSkyBackgroundFallsBackToDefaultsForMissingFields() async throws {
         let sceneAsset = try await loadSceneAsset(Self.sparseProceduralSkySceneJSON)
 

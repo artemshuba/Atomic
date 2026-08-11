@@ -1855,7 +1855,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// ``allowsRayTracedShadows`` cannot honour it. Never ``LightShadowTechnique/inherit`` itself
     /// (sanitized to `.shadowMap`): this is the value being inherited.
     public var technique: LightShadowTechnique
-    /// Directional cascade shadow-map resolution (per cascade slice).
+    /// Directional cascade shadow-map resolution (per cascade slice). Quantized on init to one of
+    /// ``supportedMapSizes``; an off-list value is not preserved.
     public var mapSize: Int
     /// Constant depth bias used for shadow-map comparisons.
     public var bias: Float
@@ -1878,6 +1879,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
     public var normalBias: Float
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
+    /// Quantized on init to one of ``supportedSpotShadowMapSizes``.
     public var spotShadowMapSize: Int
     /// Budget of simultaneous shadow-casting point lights; each granted caster owns one slice of
     /// the shared shadow cube array. Clamped to `1...16` on init.
@@ -1921,6 +1923,18 @@ public struct RendererShadowSettings: Equatable, Sendable {
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
+
+    /// Directional cascade shadow-map resolutions the renderer allocates, ascending.
+    ///
+    /// ``mapSize`` is not a continuous knob: init snaps any other value to the largest entry not
+    /// greater than it. This list is therefore the whole editable domain — the Inspector schema
+    /// offers exactly these values, so a host cannot set a resolution the next reconstruction of
+    /// these settings (a `.ascene` round trip, `sanitized()`) would silently rewrite.
+    public static let supportedMapSizes = [1024, 2048, 4096]
+
+    /// Spot shadow-map resolutions, ascending. Same quantization and Inspector contract as
+    /// ``supportedMapSizes``; kept a tier lower because every shadow-casting spot light owns one.
+    public static let supportedSpotShadowMapSizes = [512, 1024, 2048]
 
     /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
     /// single frame. With the directional light this bounds the mask texture-array depth at
@@ -2038,29 +2052,11 @@ public struct RendererShadowSettings: Equatable, Sendable {
     }
 
     private static func clampedMapSize(_ value: Int) -> Int {
-        switch value {
-        case ..<1024:
-            return 1024
-        case 1024..<2048:
-            return 1024
-        case 2048..<4096:
-            return 2048
-        default:
-            return 4096
-        }
+        RenderSettingOptions.snapped(value, to: supportedMapSizes)
     }
 
     private static func clampedSpotMapSize(_ value: Int) -> Int {
-        switch value {
-        case ..<512:
-            return 512
-        case 512..<1024:
-            return 512
-        case 1024..<2048:
-            return 1024
-        default:
-            return 2048
-        }
+        RenderSettingOptions.snapped(value, to: supportedSpotShadowMapSizes)
     }
 }
 
@@ -2093,9 +2089,10 @@ extension RendererShadowSettings: RenderSettingsProviding {
                     }
                 ))
             )),
-            .infer(
+            .choices(
                 "mapSize", \.mapSize,
-                title: "Map Size", min: 128, max: 8192, step: 128, visibleWhen: \.isEnabled
+                values: RendererShadowSettings.supportedMapSizes,
+                title: "Map Size", visibleWhen: \.isEnabled
             ),
             .infer("bias", \.bias, min: 0, max: 0.05, step: 0.0001, visibleWhen: \.isEnabled),
             .infer(
@@ -2109,9 +2106,10 @@ extension RendererShadowSettings: RenderSettingsProviding {
                 min: 1, max: 4, step: 1, visibleWhen: \.isEnabled
             ),
             .infer("normalBias", \.normalBias, min: 0, max: 8, step: 0.01, visibleWhen: \.isEnabled),
-            .infer(
+            .choices(
                 "spotShadowMapSize", \.spotShadowMapSize,
-                title: "Spot Map Size", min: 128, max: 4096, step: 128, visibleWhen: \.isEnabled
+                values: RendererShadowSettings.supportedSpotShadowMapSizes,
+                title: "Spot Map Size", visibleWhen: \.isEnabled
             ),
             .infer(
                 "allowsRayTracedShadows", \.allowsRayTracedShadows,
