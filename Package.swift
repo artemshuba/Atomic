@@ -11,7 +11,6 @@ let package = Package(
     products: [
         .library(
             name: "AtomicBase",
-            type: .dynamic,
             targets: ["AtomicBase"]
         ),
         // Headless project/scene validator for hosts and scripts: loads an .atomicproject or
@@ -37,17 +36,14 @@ let package = Package(
         // a commit. The directory layout is unchanged.
         .library(
             name: "AtomicPlanDomain",
-            type: .dynamic,
             targets: ["AtomicPlanDomain"]
         ),
         .library(
             name: "AtomicPlanScene",
-            type: .dynamic,
             targets: ["AtomicPlanScene"]
         ),
         .library(
             name: "AtomicPlanCanvas",
-            type: .dynamic,
             targets: ["AtomicPlanCanvas"]
         )
     ],
