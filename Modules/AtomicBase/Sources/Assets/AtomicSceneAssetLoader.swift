@@ -1235,6 +1235,7 @@ struct SceneNodeFile: Decodable {
     private var primitive: ProceduralMeshSource?
     private var procedural: ProceduralMeshSource?
     private var recipe: SceneRecipeReferenceFile?
+    private var repeatSource: SceneRepeatFile?
     private var material: SceneMaterialFile?
     private var camera: SceneNodeCameraFile?
     private var light: SceneNodeLightFile?
@@ -1248,6 +1249,7 @@ struct SceneNodeFile: Decodable {
     private enum CodingKeys: String, CodingKey {
         case name, visible, selectable, mesh, primitive, procedural, recipe, material
         case camera, light, position, rotation, scale, components, children
+        case repeatSource = "repeat"
     }
 
     init(from decoder: Decoder) throws {
@@ -1259,6 +1261,7 @@ struct SceneNodeFile: Decodable {
         primitive = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .primitive)
         procedural = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .procedural)
         recipe = try container.decodeIfPresent(SceneRecipeReferenceFile.self, forKey: .recipe)
+        repeatSource = try container.decodeIfPresent(SceneRepeatFile.self, forKey: .repeatSource)
         material = try container.decodeIfPresent(SceneMaterialFile.self, forKey: .material)
         camera = try container.decodeIfPresent(SceneNodeCameraFile.self, forKey: .camera)
         light = try container.decodeIfPresent(SceneNodeLightFile.self, forKey: .light)
@@ -1342,17 +1345,30 @@ struct SceneNodeFile: Decodable {
                 issues: issues
             )
         }
-        childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0))
-        for (index, child) in (children ?? []).enumerated() {
-            childNodes.append(try await child.makeNode(
-                path: "\(path).children[\(index)]",
-                baseURL: baseURL,
-                context: context,
-                proceduralMeshes: proceduralMeshes,
-                proceduralCache: &proceduralCache,
-                issues: issues,
-                bindings: bindings
-            ))
+        // A repeat lays its authored children out `count` times. Copy 0 IS the authored subtree, so
+        // what the document declares stays editable and serializable; copies 1... are generated
+        // beside it.
+        let plan = repeatSource?.makeDescriptor(bindings: bindings).plan()
+        let copies = plan?.count ?? 1
+        childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0) * copies)
+        for copy in 0..<copies {
+            let copyBindings = repeatBindings(bindings, copy: copy, count: copies)
+            for (index, child) in (children ?? []).enumerated() {
+                var node = try await child.makeNode(
+                    path: copies > 1 ? "\(path).children[\(index)]#\(copy)" : "\(path).children[\(index)]",
+                    baseURL: baseURL,
+                    context: context,
+                    proceduralMeshes: proceduralMeshes,
+                    proceduralCache: &proceduralCache,
+                    issues: issues,
+                    bindings: copyBindings
+                )
+                if let plan, copy > 0 {
+                    node.position = node.position + plan.step * Float(copy)
+                    node.isGeneratedContent = true
+                }
+                childNodes.append(node)
+            }
         }
         let materialAsset: MaterialAsset?
         if meshAsset != nil {
@@ -1386,8 +1402,25 @@ struct SceneNodeFile: Decodable {
             // Unresolved on purpose: inside a recipe the payload may hold `{ param: … }` references,
             // and writing the placement's resolved numbers back would destroy the binding on the
             // next save.
-            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source
+            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source,
+            repeatSource: repeatSource?.raw
         )
+    }
+
+    /// Bindings for one copy of a run: the enclosing ones plus `$index`/`$total`/`$seed`/`$fraction`.
+    /// Outside a repeat this returns the enclosing bindings untouched, so an ordinary node pays
+    /// nothing.
+    private func repeatBindings(
+        _ bindings: RecipeParameterBindings,
+        copy: Int,
+        count: Int
+    ) -> RecipeParameterBindings {
+        guard let repeatSource, count > 0 else { return bindings }
+        return bindings.adding(RepeatBindingKeys.values(
+            index: copy,
+            total: count,
+            seed: repeatSource.makeDescriptor(bindings: bindings).seed
+        ))
     }
 
     private var defaultName: String {
@@ -1509,14 +1542,23 @@ struct SceneNodeFile: Decodable {
         }
 
         var childNodes: [SceneNodeAsset] = []
-        childNodes.reserveCapacity(children?.count ?? 0)
-        for (index, child) in (children ?? []).enumerated() {
-            childNodes.append(try child.makeSelfContainedNode(
-                path: "\(path).children[\(index)]",
-                baseURL: baseURL,
-                proceduralCache: &proceduralCache,
-                issues: &issues
-            ))
+        let plan = repeatSource?.makeDescriptor(bindings: .empty).plan()
+        let copies = plan?.count ?? 1
+        childNodes.reserveCapacity((children?.count ?? 0) * copies)
+        for copy in 0..<copies {
+            for (index, child) in (children ?? []).enumerated() {
+                var node = try child.makeSelfContainedNode(
+                    path: copies > 1 ? "\(path).children[\(index)]#\(copy)" : "\(path).children[\(index)]",
+                    baseURL: baseURL,
+                    proceduralCache: &proceduralCache,
+                    issues: &issues
+                )
+                if let plan, copy > 0 {
+                    node.position = node.position + plan.step * Float(copy)
+                    node.isGeneratedContent = true
+                }
+                childNodes.append(node)
+            }
         }
         let materialAsset = try meshAsset == nil ? nil : material?.makeInlineMaterial(
             baseURL: baseURL,
@@ -1541,7 +1583,8 @@ struct SceneNodeFile: Decodable {
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
             children: childNodes,
-            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source
+            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source,
+            repeatSource: repeatSource?.raw
         )
     }
 
@@ -2077,6 +2120,17 @@ struct RecipeParameterBindings {
     var isEmpty: Bool { values.isEmpty }
 
     func value(for key: String) -> Float? { values[key] }
+
+    /// These bindings plus `additional`, which wins on a collision.
+    ///
+    /// How a repeat hands `$index`/`$total`/`$seed` to the subtree it copies: the child resolves them
+    /// through the ordinary reference path, so nothing about repetition reaches the value machinery.
+    /// A nested repeat therefore shadows the outer one's values for its own subtree, which is the
+    /// only sane reading of `$index` inside two runs at once.
+    func adding(_ additional: [String: Float]) -> RecipeParameterBindings {
+        guard !additional.isEmpty else { return self }
+        return RecipeParameterBindings(values: values.merging(additional) { _, new in new })
+    }
 }
 
 private struct Vector3Value: Decodable {

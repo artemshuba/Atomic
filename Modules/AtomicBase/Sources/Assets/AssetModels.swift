@@ -1019,6 +1019,11 @@ public struct SceneNodeAsset: Sendable {
     public var components: SceneNodeComponentBag
     /// Child nodes.
     public var children: [SceneNodeAsset]
+    /// The `repeat` field exactly as authored, or `nil` for an ordinary node.
+    ///
+    /// Provenance, like ``proceduralSource``: this node's generated children are copies of its
+    /// authored ones, so a host that re-serializes writes the repeat back and skips the copies.
+    public var repeatSource: JSONValue?
     /// The `procedural`/`primitive` source this node's ``mesh`` was generated from, exactly as
     /// authored, or `nil` when the geometry came from a mesh file or an import.
     ///
@@ -1046,7 +1051,8 @@ public struct SceneNodeAsset: Sendable {
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
         children: [SceneNodeAsset] = [],
-        proceduralSource: ProceduralMeshSource? = nil
+        proceduralSource: ProceduralMeshSource? = nil,
+        repeatSource: JSONValue? = nil
     ) {
         self.name = name
         self.isVisible = isVisible
@@ -1065,6 +1071,7 @@ public struct SceneNodeAsset: Sendable {
         self.components = components
         self.children = children
         self.proceduralSource = proceduralSource
+        self.repeatSource = repeatSource
     }
 }
 
