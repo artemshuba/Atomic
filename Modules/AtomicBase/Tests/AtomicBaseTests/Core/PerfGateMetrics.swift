@@ -70,6 +70,10 @@ enum PerfGateMetrics {
             "instancingFallbackCount": stats.instancingFallbackCount,
             "culledMeshCount": stats.culledMeshCount,
             "lightCount": stats.lightCount,
+            // The submitted-light count alone cannot prove a many-light fixture is being shaded: a light
+            // can reach the renderer and still miss a dense tile's 64-entry list. Gate both so a future
+            // budget change cannot look green while quietly losing light in tiles.
+            "forwardTileLightOverflowCount": stats.forwardTileLightOverflowCount,
             "indexEntriesUpdatedCount": stats.indexEntriesUpdatedCount,
             "indexRebuildCount": stats.indexRebuildCount,
             "meshUploadCount": stats.meshUploadCount,
