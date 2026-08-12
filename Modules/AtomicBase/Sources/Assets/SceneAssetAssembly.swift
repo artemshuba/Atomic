@@ -313,6 +313,7 @@ public extension Scene {
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
         node.setProceduralMeshSource(asset.proceduralSource)
+        node.setRepeatSource(asset.repeatSource)
         node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
@@ -391,6 +392,7 @@ public extension Scene {
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
         node.setProceduralMeshSource(asset.proceduralSource)
+        node.setRepeatSource(asset.repeatSource)
         node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
