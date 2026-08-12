@@ -74,6 +74,9 @@ enum PerfGateMetrics {
             // can reach the renderer and still miss a dense tile's 64-entry list. Gate both so a future
             // budget change cannot look green while quietly losing light in tiles.
             "forwardTileLightOverflowCount": stats.forwardTileLightOverflowCount,
+            // Redundant per-encode re-uploads of byte-identical light data. Gated
+            // so the dedupe cannot silently regress once it lands.
+            "forwardLightRingWriteCount": stats.forwardLightRingWriteCount,
             "indexEntriesUpdatedCount": stats.indexEntriesUpdatedCount,
             "indexRebuildCount": stats.indexRebuildCount,
             "meshUploadCount": stats.meshUploadCount,

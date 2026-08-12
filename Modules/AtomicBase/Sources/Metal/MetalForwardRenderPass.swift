@@ -1029,6 +1029,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         lightTiling.tileLightOverflowCount + reducedResolutionLightTiling.tileLightOverflowCount
     }
 
+    /// Light-ring writes since the last read, across both grids. Read-and-clear (see
+    /// `MetalForwardLightTiling.takeLightRingWriteCount`).
+    func takeLightRingWriteCount() -> Int {
+        lightTiling.takeLightRingWriteCount() + reducedResolutionLightTiling.takeLightRingWriteCount()
+    }
+
     /// Packs the frame's forward lights with their shadow slice assignments and uploads them into
     /// `frameSlot`'s light ring — byte-identical to what every forward encode of the same frame
     /// uploads — so the deferred volumetric pass marches against the same light + shadow data the

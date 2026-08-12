@@ -484,8 +484,21 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     /// Uploads the frame's GPU light array into `frameSlot`'s light buffer (CPU-written per frame,
     /// so it rings across frames in flight like the tile buffers).
     func uploadLights(_ lights: [GPULight], frameSlot: Int) -> MTLBuffer? {
-        uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+        lightRingWriteCount += 1
+        return uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
     }
+
+    /// Light-ring writes since the last read. Every forward encode of one frame writes the *same*
+    /// bytes (the packing comment on `uploadForwardLights` says so outright), so anything above one
+    /// write per frame is the redundant whole-snapshot traffic the plan is about.
+    /// Read-and-clear: the renderer takes it when it publishes frame stats, which is the only point
+    /// that knows where a frame ends.
+    func takeLightRingWriteCount() -> Int {
+        defer { lightRingWriteCount = 0 }
+        return lightRingWriteCount
+    }
+
+    private var lightRingWriteCount = 0
 
     /// Test hook: the per-slot bounds buffer the GPU culling kernel reads (CPU-written each frame).
     func debugLightBoundsBuffer(frameSlot: Int) -> MTLBuffer? {
