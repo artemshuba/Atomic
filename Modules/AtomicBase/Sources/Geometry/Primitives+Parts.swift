@@ -436,12 +436,13 @@ private extension Primitives {
             let incoming = index > 0 ? segmentNormals[index - 1] : segmentNormals[0]
             let outgoing = index < segmentNormals.count ? segmentNormals[index] : segmentNormals[segmentNormals.count - 1]
             let isInterior = index > 0 && index < points.count - 1
-            let isSmooth = isInterior && (incoming.x * outgoing.x + incoming.y * outgoing.y) >= smoothingAngleCosine
-            let shared = isSmooth ? (incoming + outgoing).normalized() : incoming
+            let isSmooth = isInterior && Vector2.dot(incoming, outgoing) >= smoothingAngleCosine
+            // A smoothed joint shares one averaged normal; a corner keeps each side's own.
+            let shared = isSmooth ? (incoming + outgoing).normalized() : nil
             plans.append(RingPlan(
                 position: points[index],
-                incomingNormal: isSmooth ? shared : incoming,
-                outgoingNormal: isSmooth ? shared : outgoing,
+                incomingNormal: shared ?? incoming,
+                outgoingNormal: shared ?? outgoing,
                 isSplit: isInterior && !isSmooth,
                 v: arclengths[index] / totalLength
             ))
