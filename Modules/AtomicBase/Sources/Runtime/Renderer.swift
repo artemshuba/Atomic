@@ -2777,6 +2777,11 @@ public struct RendererStats: Equatable, Sendable {
     /// `0` on the GPU tiling path, which clamps inside the culling kernel rather than here; treat a
     /// persistently non-zero value on the CPU path as "this scene wants clustered/z-binned culling".
     public var forwardTileLightOverflowCount: Int = 0
+    /// Times this frame wrote the forward light ring. Every forward encode of one frame packs and
+    /// uploads *byte-identical* light data, so the useful value is `1`: anything higher is redundant
+    /// whole-snapshot traffic that scales with both the light count and the number of encoders a
+    /// frame runs.
+    public var forwardLightRingWriteCount: Int = 0
     /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
     /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the

@@ -1653,6 +1653,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // of the frame being presented — the same lights were selected from the same scene.
         frameStats.droppedLightCount = submission.droppedLightCount
         frameStats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
+        frameStats.forwardLightRingWriteCount = forwardPass.takeLightRingWriteCount()
         // A cache-hit frame re-ran no selection, so no slot changed hands — publishing the retained
         // count would report churn that did not happen this frame.
         frameStats.lightSelectionChangeCount = sceneRenderCollector.lastCollectWasCacheHit
