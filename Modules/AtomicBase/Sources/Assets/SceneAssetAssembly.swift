@@ -132,6 +132,7 @@ public extension Scene {
                 parent: parent
             )
             node.setMaterialAssetReference(entry.materialAssetReference)
+            node.setProceduralMeshSource(entry.proceduralSource)
             return node
         }
 
@@ -239,6 +240,7 @@ public extension Scene {
                 parent: parent
             )
             node.setMaterialAssetReference(entry.materialAssetReference)
+            node.setProceduralMeshSource(entry.proceduralSource)
             nodes.append(node)
             onSubtreeRootAdded?(node)
             await commitState.didMaterializeUnit(message: "Committing meshes")
@@ -310,6 +312,7 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
+        node.setProceduralMeshSource(asset.proceduralSource)
         node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
@@ -387,6 +390,7 @@ public extension Scene {
             ))
         }
         node.setMaterialAssetReference(asset.materialAssetReference)
+        node.setProceduralMeshSource(asset.proceduralSource)
         node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 

@@ -1049,7 +1049,8 @@ private struct SceneMeshFile: Decodable {
             materialAssetReference: material?.asset,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
-            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
+            proceduralSource: proceduralSource?.source
         )
     }
 
@@ -1162,7 +1163,8 @@ private struct SceneMeshFile: Decodable {
             materialAssetReference: material?.asset,
             position: position?.makeVector(path: "\(path).position") ?? .zero,
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
-            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1)
+            scale: scale?.makeVector(path: "\(path).scale") ?? Vector3(1, 1, 1),
+            proceduralSource: proceduralSource?.source
         )
     }
 
@@ -1380,7 +1382,11 @@ struct SceneNodeFile: Decodable {
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
-            children: childNodes
+            children: childNodes,
+            // Unresolved on purpose: inside a recipe the payload may hold `{ param: … }` references,
+            // and writing the placement's resolved numbers back would destroy the binding on the
+            // next save.
+            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source
         )
     }
 
@@ -1534,7 +1540,8 @@ struct SceneNodeFile: Decodable {
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
-            children: childNodes
+            children: childNodes,
+            proceduralSource: meshAsset == nil ? nil : proceduralSource?.source
         )
     }
 
@@ -1966,26 +1973,20 @@ private func makeBuiltInSelfContainedMeshAsset(from source: ProceduralMeshSource
         return MeshAsset(mesh: Primitives.cube(size: parameters.size ?? 1))
     case "quad":
         return MeshAsset(mesh: Primitives.quad(size: parameters.size ?? 1))
-    case "plane":
-        return MeshAsset(
-            mesh: Primitives.plane(
-                width: parameters.width ?? parameters.size ?? 1,
-                depth: parameters.depth ?? parameters.size ?? 1,
-                segmentsX: parameters.segmentsX ?? 1,
-                segmentsZ: parameters.segmentsZ ?? 1
-            )
-        )
     default:
-        throw ProceduralMeshGeneratorError.unsupportedType(source.type)
+        // Parametric parts build identically here and on the registry path — one implementation,
+        // called from both.
+        guard let mesh = try ProceduralPartLibrary.makeMesh(from: source) else {
+            throw ProceduralMeshGeneratorError.unsupportedType(source.type)
+        }
+        return MeshAsset(mesh: mesh)
     }
 }
 
+/// The legacy `cube`/`quad` payload. Every other built-in type reads its payload through its
+/// ``ProceduralPartSchema`` instead.
 private struct SelfContainedPrimitiveParameters: Decodable {
     var size: Float?
-    var width: Float?
-    var depth: Float?
-    var segmentsX: Int?
-    var segmentsZ: Int?
 }
 
 private struct SceneMaterialTextureFactorsFile: Decodable {

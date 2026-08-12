@@ -943,6 +943,9 @@ public struct SceneMeshAsset: Sendable {
     public var rotation: Vector3
     /// Mesh scale.
     public var scale: Vector3
+    /// The `procedural`/`primitive` source this mesh was generated from, exactly as authored, or
+    /// `nil` when it came from a mesh file. See ``SceneNodeAsset/proceduralSource``.
+    public var proceduralSource: ProceduralMeshSource?
 
     /// Creates a top-level mesh asset.
     public init(
@@ -952,7 +955,8 @@ public struct SceneMeshAsset: Sendable {
         materialAssetReference: String? = nil,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
-        scale: Vector3 = Vector3(1, 1, 1)
+        scale: Vector3 = Vector3(1, 1, 1),
+        proceduralSource: ProceduralMeshSource? = nil
     ) {
         self.name = name
         self.mesh = mesh
@@ -961,6 +965,7 @@ public struct SceneMeshAsset: Sendable {
         self.position = position
         self.rotation = rotation
         self.scale = scale
+        self.proceduralSource = proceduralSource
     }
 }
 
@@ -1014,6 +1019,14 @@ public struct SceneNodeAsset: Sendable {
     public var components: SceneNodeComponentBag
     /// Child nodes.
     public var children: [SceneNodeAsset]
+    /// The `procedural`/`primitive` source this node's ``mesh`` was generated from, exactly as
+    /// authored, or `nil` when the geometry came from a mesh file or an import.
+    ///
+    /// Provenance like ``materialAssetReference``, and load-bearing for the same reason: a generated
+    /// mesh with no memory of its parameters can be rendered but never edited again.
+    /// Kept **unresolved** — inside a recipe a payload value may
+    /// be a `{ param: … }` reference, and the resolved number belongs to the placement, not the node.
+    public var proceduralSource: ProceduralMeshSource?
 
     /// Creates a hierarchy node asset.
     public init(
@@ -1032,7 +1045,8 @@ public struct SceneNodeAsset: Sendable {
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
-        children: [SceneNodeAsset] = []
+        children: [SceneNodeAsset] = [],
+        proceduralSource: ProceduralMeshSource? = nil
     ) {
         self.name = name
         self.isVisible = isVisible
@@ -1050,6 +1064,7 @@ public struct SceneNodeAsset: Sendable {
         self.light = light
         self.components = components
         self.children = children
+        self.proceduralSource = proceduralSource
     }
 }
 

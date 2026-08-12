@@ -12,8 +12,19 @@ public enum ProceduralMeshGeneratorError: Error, Equatable, Sendable {
 public protocol ProceduralMeshGenerator: AnyObject {
     /// The `type` string this generator handles.
     var type: String { get }
+    /// Self-description for editors: the payload's fields, their defaults and ranges.
+    ///
+    /// `nil` — the default — means the generator is reachable by a document that names its type but
+    /// is not offered in a palette and cannot be edited field by field. That is the right answer for
+    /// a host generator whose payload only its own code understands.
+    var partSchema: ProceduralPartSchema? { get }
     /// Builds a mesh asset from the procedural source parameters.
     func makeMeshAsset(from source: ProceduralMeshSource) throws -> MeshAsset
+}
+
+public extension ProceduralMeshGenerator {
+    /// Generators that do not describe themselves are usable but not listable.
+    var partSchema: ProceduralPartSchema? { nil }
 }
 
 /// A request for a procedural mesh: a `type` tag plus free-form ``parameters`` (decoded on demand).
@@ -129,13 +140,21 @@ public final class ProceduralMeshGeneratorRegistry {
         }
     }
 
-    /// A registry preloaded with the built-in primitive generators (`cube`, `quad`, `plane`).
+    /// A registry preloaded with the built-in parametric parts
+    /// plus the legacy `cube`/`quad` primitive types.
+    ///
+    /// The legacy types stay registered and unchanged so scenes written before the part palette keep
+    /// loading byte-identically; they carry no ``ProceduralPartSchema``, so they do not appear in a
+    /// palette — ``ProceduralPartLibrary`` supersedes them (`box` is the general `cube`).
     public static func builtIn() -> ProceduralMeshGeneratorRegistry {
-        ProceduralMeshGeneratorRegistry(generators: [
+        let registry = ProceduralMeshGeneratorRegistry(generators: [
             BuiltInPrimitiveMeshGenerator(type: "cube"),
-            BuiltInPrimitiveMeshGenerator(type: "quad"),
-            BuiltInPrimitiveMeshGenerator(type: "plane")
+            BuiltInPrimitiveMeshGenerator(type: "quad")
         ])
+        for generator in ProceduralPartLibrary.makeGenerators() {
+            registry.register(generator)
+        }
+        return registry
     }
 
     /// Registers or replaces a generator for its type.
@@ -151,6 +170,24 @@ public final class ProceduralMeshGeneratorRegistry {
     /// Returns the generator registered for `type`, if any.
     public func generator(for type: String) -> (any ProceduralMeshGenerator)? {
         generators[type]
+    }
+
+    /// Schemas of every registered part, ordered by category then title — the single source an Add
+    /// menu enumerates.
+    ///
+    /// Generators without a schema are omitted: they are reachable by name from a document but have
+    /// nothing an editor could put on screen.
+    public var partSchemas: [ProceduralPartSchema] {
+        generators.values
+            .compactMap(\.partSchema)
+            .sorted { lhs, rhs in
+                lhs.category == rhs.category ? lhs.title < rhs.title : lhs.category < rhs.category
+            }
+    }
+
+    /// The schema for `type`, when the registered generator describes itself.
+    public func partSchema(for type: String) -> ProceduralPartSchema? {
+        generators[type]?.partSchema
     }
 
     /// Builds a mesh for `source` using the registered generator for its type.
