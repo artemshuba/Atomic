@@ -182,6 +182,23 @@ struct SceneRecipeReferenceFile: Decodable {
     }
 }
 
+public extension ProceduralMeshSource {
+    /// The recipe parameter driving a top-level payload field, or `nil` when the field holds a plain
+    /// value.
+    ///
+    /// A host needs this to *show* a bound field honestly: the number it would otherwise display is
+    /// the placement's resolved value, not something this node owns, and offering it as an editable
+    /// number invites an edit that the next expansion silently overwrites.
+    func boundParameter(forField key: String) -> String? {
+        guard case .object(let payload) = parameters,
+              case .object(let entries)? = payload[key],
+              case .string(let parameter)? = entries["param"] else {
+            return nil
+        }
+        return parameter
+    }
+}
+
 extension ProceduralMeshSource {
     /// This source with every parameter reference in its payload resolved.
     /// Unchanged — and allocation-free — outside a recipe.
