@@ -314,7 +314,13 @@ public extension Scene {
         node.setMaterialAssetReference(asset.materialAssetReference)
         node.setProceduralMeshSource(asset.proceduralSource)
         node.setRepeatSource(asset.repeatSource)
-        node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
+        node.setChoiceSource(asset.choiceSource)
+        node.setScatterSource(asset.scatterSource)
+        node.setRecipeAssetReference(
+            asset.recipeAssetReference,
+            parameterOverrides: asset.recipeParameterOverrides,
+            seed: asset.recipeSeed
+        )
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {
@@ -393,7 +399,13 @@ public extension Scene {
         node.setMaterialAssetReference(asset.materialAssetReference)
         node.setProceduralMeshSource(asset.proceduralSource)
         node.setRepeatSource(asset.repeatSource)
-        node.setRecipeAssetReference(asset.recipeAssetReference, parameterOverrides: asset.recipeParameterOverrides)
+        node.setChoiceSource(asset.choiceSource)
+        node.setScatterSource(asset.scatterSource)
+        node.setRecipeAssetReference(
+            asset.recipeAssetReference,
+            parameterOverrides: asset.recipeParameterOverrides,
+            seed: asset.recipeSeed
+        )
         node.setGeneratedFromRecipe(asset.isGeneratedContent)
 
         if let camera = asset.camera {

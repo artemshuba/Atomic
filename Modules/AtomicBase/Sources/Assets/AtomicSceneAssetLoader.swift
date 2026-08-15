@@ -112,7 +112,8 @@ public final class AtomicSceneAssetLoader: AssetLoader {
                 context: context,
                 proceduralMeshes: proceduralMeshes,
                 proceduralCache: &proceduralCache,
-                issues: issues
+                issues: issues,
+                seed: RecipeSeedContext(rootSeed: 0).child(entry.seedComponent(index: index))
             )
             nodes.append(node)
         }
@@ -257,7 +258,8 @@ private struct SceneAssetFile: Decodable {
                 path: "nodes[\(index)]",
                 baseURL: baseURL,
                 proceduralCache: &proceduralCache,
-                issues: &issues
+                issues: &issues,
+                seed: RecipeSeedContext(rootSeed: 0).child(entry.seedComponent(index: index))
             )
             sceneNodes.append(node)
         }
@@ -1236,6 +1238,8 @@ struct SceneNodeFile: Decodable {
     private var procedural: ProceduralMeshSource?
     private var recipe: SceneRecipeReferenceFile?
     private var repeatSource: SceneRepeatFile?
+    private var choice: SceneChoiceFile?
+    private var scatter: SceneScatterFile?
     private var material: SceneMaterialFile?
     private var camera: SceneNodeCameraFile?
     private var light: SceneNodeLightFile?
@@ -1249,6 +1253,7 @@ struct SceneNodeFile: Decodable {
     private enum CodingKeys: String, CodingKey {
         case name, visible, selectable, mesh, primitive, procedural, recipe, material
         case camera, light, position, rotation, scale, components, children
+        case choice, scatter
         case repeatSource = "repeat"
     }
 
@@ -1262,6 +1267,8 @@ struct SceneNodeFile: Decodable {
         procedural = try container.decodeIfPresent(ProceduralMeshSource.self, forKey: .procedural)
         recipe = try container.decodeIfPresent(SceneRecipeReferenceFile.self, forKey: .recipe)
         repeatSource = try container.decodeIfPresent(SceneRepeatFile.self, forKey: .repeatSource)
+        choice = try container.decodeIfPresent(SceneChoiceFile.self, forKey: .choice)
+        scatter = try container.decodeIfPresent(SceneScatterFile.self, forKey: .scatter)
         material = try container.decodeIfPresent(SceneMaterialFile.self, forKey: .material)
         camera = try container.decodeIfPresent(SceneNodeCameraFile.self, forKey: .camera)
         light = try container.decodeIfPresent(SceneNodeLightFile.self, forKey: .light)
@@ -1319,7 +1326,8 @@ struct SceneNodeFile: Decodable {
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
         issues: SceneAssetIssueCollector,
-        bindings: RecipeParameterBindings = .empty
+        bindings: RecipeParameterBindings = .empty,
+        seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) async throws -> SceneNodeAsset {
         let meshAsset = try await makeOptionalMeshAsset(
             path: path,
@@ -1331,9 +1339,26 @@ struct SceneNodeFile: Decodable {
             bindings: bindings
         )
 
-        // A recipe expands *before* the authored children so the recipe's content is the base and
-        // anything authored on the placing node reads as an addition on top of it.
+        // A choice resolves before the authored children for the same reason a recipe expansion
+        // does: what the seed placed is the base, and anything authored on the node reads as an
+        // addition on top of it.
         var childNodes: [SceneNodeAsset] = []
+        if let choice, let option = choice.pick(seed: seed) {
+            for (index, node) in option.nodes.enumerated() {
+                var picked = try await node.makeNode(
+                    path: "\(path).choice[\(index)]",
+                    baseURL: baseURL,
+                    context: context,
+                    proceduralMeshes: proceduralMeshes,
+                    proceduralCache: &proceduralCache,
+                    issues: issues,
+                    bindings: bindings,
+                    seed: seed.child("choice").child(node.seedComponent(index: index))
+                )
+                picked.isGeneratedContent = true
+                childNodes.append(picked)
+            }
+        }
         if let recipe {
             childNodes = await recipe.expand(
                 path: "\(path).recipe",
@@ -1345,11 +1370,12 @@ struct SceneNodeFile: Decodable {
                 issues: issues
             )
         }
-        // A repeat lays its authored children out `count` times. Copy 0 IS the authored subtree, so
-        // what the document declares stays editable and serializable; copies 1... are generated
-        // beside it.
+        // A repeat lays its authored children out `count` times, and a scatter spreads them over a
+        // region. Both keep instance 0 AS the authored subtree, so what the document declares stays
+        // editable and serializable; the rest are generated beside it.
         let plan = repeatSource?.makeDescriptor(bindings: bindings).plan()
-        let copies = plan?.count ?? 1
+        let scatterPlacements = scatter?.makeDescriptor(bindings: bindings).placements(seed: seed.child("scatter")) ?? []
+        let copies = max(plan?.count ?? 1, scatterPlacements.count + 1)
         childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0) * copies)
         for copy in 0..<copies {
             let copyBindings = repeatBindings(bindings, copy: copy, count: copies)
@@ -1361,10 +1387,23 @@ struct SceneNodeFile: Decodable {
                     proceduralMeshes: proceduralMeshes,
                     proceduralCache: &proceduralCache,
                     issues: issues,
-                    bindings: copyBindings
+                    bindings: copyBindings,
+                    // Each copy gets its own seed branch, so a scatter or a choice *inside* a
+                    // repeated subtree varies per copy instead of resolving identically N times.
+                    seed: copies > 1
+                        ? seed.child(child.seedComponent(index: index)).child("#\(copy)")
+                        : seed.child(child.seedComponent(index: index))
                 )
-                if let plan, copy > 0 {
-                    node.position = node.position + plan.step * Float(copy)
+                if copy > 0 {
+                    if let plan, copy < plan.count {
+                        node.position = node.position + plan.step * Float(copy)
+                    }
+                    if copy - 1 < scatterPlacements.count {
+                        let placement = scatterPlacements[copy - 1]
+                        node.position = node.position + placement.position
+                        node.rotation = Vector3(node.rotation.x, node.rotation.y + placement.yaw, node.rotation.z)
+                        node.scale = node.scale * placement.scale
+                    }
                     node.isGeneratedContent = true
                 }
                 childNodes.append(node)
@@ -1395,6 +1434,7 @@ struct SceneNodeFile: Decodable {
             materialAssetReference: meshAsset == nil ? nil : material?.asset,
             recipeAssetReference: recipe?.asset,
             recipeParameterOverrides: recipe?.parameters ?? [:],
+            recipeSeed: recipe?.seed ?? 0,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
@@ -1403,8 +1443,18 @@ struct SceneNodeFile: Decodable {
             // and writing the placement's resolved numbers back would destroy the binding on the
             // next save.
             proceduralSource: meshAsset == nil ? nil : proceduralSource?.source,
-            repeatSource: repeatSource?.raw
+            repeatSource: repeatSource?.raw,
+            choiceSource: choice?.raw,
+            scatterSource: scatter?.raw
         )
+    }
+
+    /// This node's stable identity for seeding: its name when it has one, its index otherwise.
+    ///
+    /// A name survives inserting a sibling above the node, so naming the parts of an asset is also
+    /// what pins their variation.
+    func seedComponent(index: Int) -> String {
+        name.map { $0.isEmpty ? "[\(index)]" : $0 } ?? "[\(index)]"
     }
 
     /// Bindings for one copy of a run: the enclosing ones plus `$index`/`$total`/`$seed`/`$fraction`.
@@ -1520,7 +1570,8 @@ struct SceneNodeFile: Decodable {
         path: String,
         baseURL: URL,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
-        issues: inout [SceneAssetIssue]
+        issues: inout [SceneAssetIssue],
+        seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) throws -> SceneNodeAsset {
         let meshAsset = try makeSelfContainedOptionalMeshAsset(
             path: path,
@@ -1541,20 +1592,48 @@ struct SceneNodeFile: Decodable {
             ))
         }
 
+        // The same structural resolution the registry-backed path performs, from the same seed
+        // context, so a document loads to identical content whichever path materialized it.
         var childNodes: [SceneNodeAsset] = []
+        if let choice, let option = choice.pick(seed: seed) {
+            for (index, node) in option.nodes.enumerated() {
+                var picked = try node.makeSelfContainedNode(
+                    path: "\(path).choice[\(index)]",
+                    baseURL: baseURL,
+                    proceduralCache: &proceduralCache,
+                    issues: &issues,
+                    seed: seed.child("choice").child(node.seedComponent(index: index))
+                )
+                picked.isGeneratedContent = true
+                childNodes.append(picked)
+            }
+        }
+
         let plan = repeatSource?.makeDescriptor(bindings: .empty).plan()
-        let copies = plan?.count ?? 1
-        childNodes.reserveCapacity((children?.count ?? 0) * copies)
+        let scatterPlacements = scatter?.makeDescriptor(bindings: .empty).placements(seed: seed.child("scatter")) ?? []
+        let copies = max(plan?.count ?? 1, scatterPlacements.count + 1)
+        childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0) * copies)
         for copy in 0..<copies {
             for (index, child) in (children ?? []).enumerated() {
                 var node = try child.makeSelfContainedNode(
                     path: copies > 1 ? "\(path).children[\(index)]#\(copy)" : "\(path).children[\(index)]",
                     baseURL: baseURL,
                     proceduralCache: &proceduralCache,
-                    issues: &issues
+                    issues: &issues,
+                    seed: copies > 1
+                        ? seed.child(child.seedComponent(index: index)).child("#\(copy)")
+                        : seed.child(child.seedComponent(index: index))
                 )
-                if let plan, copy > 0 {
-                    node.position = node.position + plan.step * Float(copy)
+                if copy > 0 {
+                    if let plan, copy < plan.count {
+                        node.position = node.position + plan.step * Float(copy)
+                    }
+                    if copy - 1 < scatterPlacements.count {
+                        let placement = scatterPlacements[copy - 1]
+                        node.position = node.position + placement.position
+                        node.rotation = Vector3(node.rotation.x, node.rotation.y + placement.yaw, node.rotation.z)
+                        node.scale = node.scale * placement.scale
+                    }
                     node.isGeneratedContent = true
                 }
                 childNodes.append(node)
@@ -1579,12 +1658,15 @@ struct SceneNodeFile: Decodable {
             materialAssetReference: meshAsset == nil ? nil : material?.asset,
             recipeAssetReference: recipe?.asset,
             recipeParameterOverrides: recipe?.parameters ?? [:],
+            recipeSeed: recipe?.seed ?? 0,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
             components: components,
             children: childNodes,
             proceduralSource: meshAsset == nil ? nil : proceduralSource?.source,
-            repeatSource: repeatSource?.raw
+            repeatSource: repeatSource?.raw,
+            choiceSource: choice?.raw,
+            scatterSource: scatter?.raw
         )
     }
 

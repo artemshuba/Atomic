@@ -48,17 +48,18 @@ enum AssetRecipeExpansionChain {
 
 /// The `recipe` node source in an `.ascene`/`.arecipe` node: the document to expand in place.
 ///
-/// `seed` is not decoded yet — it belongs to the seed slice. Unknown keys are ignored by
-/// `JSONDecoder`, so a document written by a newer editor still loads here with its expansion intact
-/// rather than failing.
+/// Unknown keys are ignored by `JSONDecoder`, so a document written by a newer editor still loads
+/// here with its expansion intact rather than failing.
 struct SceneRecipeReferenceFile: Decodable {
     /// Document-relative path of the `.arecipe` to expand.
     let asset: String
     /// Parameter overrides for this placement; declared defaults fill the rest.
     let parameters: [String: Float]
+    /// This placement's seed: the one number that makes two placements of the same asset differ.
+    let seed: Int
 
     private enum CodingKeys: String, CodingKey {
-        case asset, parameters
+        case asset, parameters, seed
     }
 
     // Written out rather than synthesized: a synthesized `Decodable` ignores property defaults, so
@@ -67,6 +68,7 @@ struct SceneRecipeReferenceFile: Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         asset = try container.decode(String.self, forKey: .asset)
         parameters = try container.decodeIfPresent([String: Float].self, forKey: .parameters) ?? [:]
+        seed = try container.decodeIfPresent(Int.self, forKey: .seed) ?? 0
     }
 
     /// Expands the referenced recipe into the placing node's children.
@@ -123,6 +125,7 @@ struct SceneRecipeReferenceFile: Decodable {
                 try file.validateVersion(path: path)
                 expanded = try await file.makeNodes(
                     path: path,
+                    seed: RecipeSeedContext(rootSeed: seed),
                     // References inside the payload resolve against the payload's own directory:
                     // the package root for a package (recipe.ascene sits there, alongside Meshes/), and
                     // the containing folder for a bare recipe. One expression covers both.
@@ -362,6 +365,7 @@ public enum AtomicAssetRecipeLoader {
         at url: URL,
         context: AssetLoadingContext,
         parameters: [String: Float] = [:],
+        seed: Int = 0,
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn(),
         referenceContainmentRootURL: URL? = nil
     ) async throws -> Content {
@@ -374,6 +378,7 @@ public enum AtomicAssetRecipeLoader {
             let nodes = try await AssetRecipeExpansionChain.withRecipe(at: url) {
                 try await file.makeNodes(
                     path: url.lastPathComponent,
+                    seed: RecipeSeedContext(rootSeed: seed),
                     baseURL: documentURL.deletingLastPathComponent(),
                     context: context,
                     proceduralMeshes: proceduralMeshes,
@@ -439,6 +444,7 @@ struct AssetRecipeFile: Decodable {
     @MainActor
     func makeNodes(
         path: String,
+        seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0),
         baseURL: URL,
         context: AssetLoadingContext,
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
@@ -456,7 +462,8 @@ struct AssetRecipeFile: Decodable {
                 proceduralMeshes: proceduralMeshes,
                 proceduralCache: &proceduralCache,
                 issues: issues,
-                bindings: bindings
+                bindings: bindings,
+                seed: seed.child(node.seedComponent(index: index))
             ))
         }
         return result

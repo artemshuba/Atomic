@@ -1000,6 +1000,8 @@ public struct SceneNodeAsset: Sendable {
     /// Parameter overrides the placement applied, when this node is a recipe instance. Empty
     /// otherwise; the recipe's declared defaults cover everything not listed here.
     public var recipeParameterOverrides: [String: Float] = [:]
+    /// Seed this placement expanded its recipe with. `0` when it asked for no variant.
+    public var recipeSeed: Int = 0
     /// Whether this node was produced by expanding a `recipe` reference rather than authored in the
     /// document being loaded.
     ///
@@ -1024,6 +1026,11 @@ public struct SceneNodeAsset: Sendable {
     /// Provenance, like ``proceduralSource``: this node's generated children are copies of its
     /// authored ones, so a host that re-serializes writes the repeat back and skips the copies.
     public var repeatSource: JSONValue?
+    /// The `choice` field exactly as authored, or `nil` for an ordinary node. Its picked option is
+    /// generated content; a host writes this back and lets the seed pick again.
+    public var choiceSource: JSONValue?
+    /// The `scatter` field exactly as authored, or `nil` for an ordinary node.
+    public var scatterSource: JSONValue?
     /// The `procedural`/`primitive` source this node's ``mesh`` was generated from, exactly as
     /// authored, or `nil` when the geometry came from a mesh file or an import.
     ///
@@ -1046,13 +1053,16 @@ public struct SceneNodeAsset: Sendable {
         materialAssetReference: String? = nil,
         recipeAssetReference: String? = nil,
         recipeParameterOverrides: [String: Float] = [:],
+        recipeSeed: Int = 0,
         isGeneratedContent: Bool = false,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
         children: [SceneNodeAsset] = [],
         proceduralSource: ProceduralMeshSource? = nil,
-        repeatSource: JSONValue? = nil
+        repeatSource: JSONValue? = nil,
+        choiceSource: JSONValue? = nil,
+        scatterSource: JSONValue? = nil
     ) {
         self.name = name
         self.isVisible = isVisible
@@ -1065,6 +1075,7 @@ public struct SceneNodeAsset: Sendable {
         self.materialAssetReference = materialAssetReference
         self.recipeAssetReference = recipeAssetReference
         self.recipeParameterOverrides = recipeParameterOverrides
+        self.recipeSeed = recipeSeed
         self.isGeneratedContent = isGeneratedContent
         self.camera = camera
         self.light = light
@@ -1072,6 +1083,8 @@ public struct SceneNodeAsset: Sendable {
         self.children = children
         self.proceduralSource = proceduralSource
         self.repeatSource = repeatSource
+        self.choiceSource = choiceSource
+        self.scatterSource = scatterSource
     }
 }
 
