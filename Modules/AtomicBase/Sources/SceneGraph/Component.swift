@@ -190,6 +190,10 @@ public class MeshComponent: Component {
     /// culls geometry that is in fact still visible, and Hi-Z can occlude it against the wrong
     /// silhouette. Declare the maximum displacement here and the bounds cover it.
     ///
+    /// Changing this value refreshes warm spatial-index, snapshot and Hi-Z bounds without changing
+    /// mesh content identity or requiring a GPU mesh upload. Hosts must keep the declared reach
+    /// conservative when updating custom vertex-shader displacement parameters.
+    ///
     /// Units match the mesh's object space and are applied before the node transform, so a scaled node
     /// scales the padding with the geometry. Negative values are clamped to zero. Default `0`.
     ///

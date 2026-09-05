@@ -30,6 +30,36 @@ final class ShaderMaterialVertexStageTests: XCTestCase {
         return try device.makeLibrary(source: source, options: nil)
     }
 
+    func testWarmPaddingMutationRestoresDisplacedPixels() async throws {
+        for indexed in [false, true] {
+            let renderer = try MetalRenderer()
+            renderer.useSpatialIndex = indexed
+            let library = try makeHostLibrary(renderer.device)
+            try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+                shaderID: "atomic.test.vertex.padding", fragmentFunctionName: "f_test_flat",
+                vertexFunctionName: "v_test_push", library: library))
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(.zero, colorEncoding: .linear)))
+            let camera = scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero, fov: 60)
+            let material = ShaderMaterial(shaderID: "atomic.test.vertex.padding",
+                parameters: ShaderMaterialParameters([SIMD4<Float>(-20, 0, 0, 0)]),
+                fallbackSurface: SurfaceProperties(baseColor: Vector3(1, 0, 0)), rasterBlendMode: .opaque)
+            let node = scene.addMesh(name: "Displaced into view", mesh: Primitives.cube(),
+                                     material: material, position: Vector3(20, 0, 0))
+            let component = try XCTUnwrap(node.getComponent(MeshComponent.self))
+            for padding: Float in [0, 20, 0] {
+                component.boundsPadding = padding
+                let rendered = await renderer.renderImage(scene: scene, camera: camera,
+                    size: CGSize(width: 64, height: 64), options: RenderImageOptions(includesPostProcessing: false))
+                let image = try XCTUnwrap(rendered)
+                let center = (32 * 64 + 32) * 4
+                XCTAssertLessThan(image.rgba8Pixels[center], 10)
+                if padding > 0 { XCTAssertGreaterThan(image.rgba8Pixels[center + 1], 240) }
+                else { XCTAssertLessThan(image.rgba8Pixels[center + 1], 10) }
+            }
+        }
+    }
+
     func testHostVertexFunctionRegisters() throws {
         let renderer = try MetalRenderer()
         let library = try makeHostLibrary(renderer.device)

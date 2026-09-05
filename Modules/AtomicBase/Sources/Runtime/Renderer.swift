@@ -2919,7 +2919,7 @@ public struct RendererStats: Equatable, Sendable {
     /// this can be far larger than ``lightCount`` without anything being dropped.
     public var pathTracerEmissiveTriangleCount: Int = 0
     /// Spatial-index (``SceneRenderIndex``) entries re-snapshotted this frame because their transform
-    /// or stable-ID mesh generation advanced. A scene with N movers/deformers in an M-entry world
+    /// or stable-ID mesh generation or bounds padding changed. A scene with N changed entries in an M-entry world
     /// drives this to ≈N, not M; a static/camera-only frame stays at `0`. Only the spatial-index collect
     /// path populates it.
     public var indexEntriesUpdatedCount: Int = 0
@@ -2928,7 +2928,7 @@ public struct RendererStats: Equatable, Sendable {
     /// transform-only or static frame stays at `0`. A non-zero value while only objects *move* means
     /// the incremental update path regressed to full rebuilds.
     public var indexRebuildCount: Int = 0
-    /// Incremental BVH refits this frame (`0` or `1`): a transform-only delta updated the broad-phase
+    /// Incremental BVH refits this frame (`0` or `1`): a transform, mesh or padding delta updated the broad-phase
     /// bounds in place instead of rebuilding the tree. Mutually exclusive with a same-frame rebuild
     /// unless a refit tripped the quality fallback.
     public var indexRefitCount: Int = 0

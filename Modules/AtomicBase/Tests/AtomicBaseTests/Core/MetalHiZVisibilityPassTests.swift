@@ -71,6 +71,49 @@ final class MetalHiZVisibilityPassTests: XCTestCase {
 
     // MARK: - Tests
 
+    func testPaddingMutationUpdatesSnapshotCandidatesAndRejectsPreviousOcclusion() throws {
+        let harness = try makeHarness()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 10), lookAt: .zero, fov: 60, far: 100)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let node = scene.addMesh(name: "Padded", mesh: Primitives.cube(), material: BasicMaterial())
+        let component = try XCTUnwrap(node.getComponent(MeshComponent.self))
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        let matrix = camera.projectionMatrix * camera.viewMatrix
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: matrix, width: 256, height: 256)
+        func capture() -> RenderFrameSnapshot {
+            RenderFrameSnapshot(submission: collector.collect(scene: scene, camera: camera), camera: camera,
+                                target: RenderFrameTargetSnapshot(width: 256, height: 256))
+        }
+        func candidate(_ snapshot: RenderFrameSnapshot) throws -> GPUVisibilityCandidate {
+            var candidates: [GPUVisibilityCandidate] = []
+            MetalHiZVisibilityPass.fillCandidates(snapshot: snapshot, projector: projector,
+                                                  width: 256, height: 256, into: &candidates)
+            return try XCTUnwrap(candidates.first)
+        }
+        let old = capture()
+        let oldCandidate = try candidate(old)
+        component.boundsPadding = 0.5
+        let current = capture()
+        let newCandidate = try candidate(current)
+        let oldSignature = MetalHiZVisibilityCullingGate.makeSignature(snapshot: old, viewProjectionMatrix: matrix)
+        let newSignature = MetalHiZVisibilityCullingGate.makeSignature(snapshot: current, viewProjectionMatrix: matrix)
+        XCTAssertFalse(MetalHiZVisibilityCullingGate.canConsumePreviousFrame(
+            isEnabled: true, previousSignature: oldSignature, currentSignature: newSignature))
+        let expected = try XCTUnwrap(projector.projectBounds(
+            AxisAlignedBoundingBox(min: Vector3(-1, -1, -1), max: Vector3(1, 1, 1))))
+        XCTAssertEqual(newCandidate.minX, expected.minX, accuracy: 0.001)
+        XCTAssertEqual(newCandidate.maxX, expected.maxX, accuracy: 0.001)
+        XCTAssertEqual(newCandidate.nearestDepth, expected.nearestDepth, accuracy: 0.000001)
+        let wallDepth = (oldCandidate.nearestDepth + expected.nearestDepth) * 0.5
+        let classified = try classify(harness, width: 256, height: 256,
+                                      depths: Array(repeating: wallDepth, count: 256 * 256),
+                                      candidates: [oldCandidate, newCandidate])
+        XCTAssertEqual(classified.results[0].state, GPUVisibilityResult.stateOccluded)
+        XCTAssertEqual(classified.results[1].state, GPUVisibilityResult.stateVisible)
+    }
+
     func testNoOccluderControlClassifiesEverythingVisible() throws {
         let harness = try makeHarness()
         // Pyramid cleared to far (1.0): nothing can occlude → zero false positives.

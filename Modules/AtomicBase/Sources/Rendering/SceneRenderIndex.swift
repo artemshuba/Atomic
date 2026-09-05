@@ -5,11 +5,11 @@ import simd
 
 /// A persistent, camera-independent snapshot of a scene's renderable meshes plus a BVH over their
 /// world bounds. It is rebuilt only when the scene's *content* changes — ``Node/contentRevision``
-/// (structure / visibility / components). When only transforms or stable-ID mesh geometry changed,
+/// (structure / visibility / components). When transforms, stable-ID mesh geometry or padding change,
 /// it is **incrementally updated** rather than rebuilt: only the affected entries are re-snapshotted,
 /// and the BVH is refit bottom-up from their new bounds. A static scene viewed by a moving camera
 /// reuses it every frame with no work at all; a scene with N moving or deforming renderables in M
-/// total costs per-frame index work proportional to N, not M.
+/// total refreshes N entries after scanning M transform/version records.
 ///
 /// Design (host engine request `005-raster-dynamic-bvh-refit`): FR shape 3
 /// (per-entry transform versioning) selects the moved entries, and FR shape 1 (BVH refit) updates the
@@ -20,7 +20,7 @@ import simd
 /// component) always full-rebuild.
 ///
 /// Entries are snapshotted (mesh, matrices, bounds, material, flags). Transform and stable-ID geometry
-/// mutations refresh the snapshot in place; structural/policy mutations bump
+/// and bounds-padding mutations refresh the snapshot in place; structural/policy mutations bump
 /// ``SceneRevisionClock/contentRevision`` and force a rebuild.
 @MainActor
 final class SceneRenderIndex {
@@ -37,6 +37,8 @@ final class SceneRenderIndex {
         var worldMatrix: Matrix4x4
         var normalMatrix: simd_float3x3
         var worldBounds: AxisAlignedBoundingBox?
+        /// Object-space displacement reach captured independently of the mesh generation.
+        var boundsPadding: Float
         let castsShadows: Bool
         let contributesToPathTracing: Bool
         let renderLayer: MeshRenderLayer
@@ -49,7 +51,7 @@ final class SceneRenderIndex {
     /// proportional to what moved (FR acceptance 1). Reset at the start of each collect via
     /// ``resetUpdateStats()``.
     struct UpdateStats: Equatable {
-        /// Entries re-snapshotted because their transform or stable-ID mesh generation advanced.
+        /// Entries re-snapshotted because their transform, stable-ID mesh generation or padding changed.
         var entriesUpdated = 0
         /// Full `rebuild(scene:...)` calls this update (0 or 1).
         var rebuildCount = 0
@@ -59,7 +61,7 @@ final class SceneRenderIndex {
 
     private(set) var updateStats = UpdateStats()
 
-    /// Indices into ``entries`` whose transform or stable-ID geometry changed during the most recent
+    /// Indices into ``entries`` whose transform, stable-ID geometry or padding changed during the most recent
     /// incremental update, in ascending order. Reset by ``resetUpdateStats()`` each collect.
     ///
     /// Lets a consumer that caches per-entry derived data (the collector's emission cache) refresh
@@ -220,6 +222,7 @@ final class SceneRenderIndex {
                     worldMatrix: node.worldMatrix,
                     normalMatrix: node.worldNormalMatrix,
                     worldBounds: bounds,
+                    boundsPadding: component.boundsPadding,
                     castsShadows: component.castsShadows,
                     contributesToPathTracing: component.contributesToPathTracing,
                     renderLayer: component.renderLayer,
@@ -272,6 +275,9 @@ final class SceneRenderIndex {
         changedPayloadsScratch.removeAll(keepingCapacity: true)
         var updatedCount = 0
         var boundednessChanged = false
+        // Mesh generation and bounds-padding edits bump the scene's geometry revision. The
+        // per-entry mesh generation and padding must both be compared below; a scene revision
+        // is only permission to inspect, not proof that one entry's derived bounds are current.
         // A stable-ID mesh swap or an in-place geometry generation always bumps the scene's geometry
         // revision (`MeshComponent.mesh` didSet; a *different* mesh id bumps the content revision and
         // rebuilds instead). So when the geometry revision is unchanged, no entry's mesh can have
@@ -287,6 +293,9 @@ final class SceneRenderIndex {
             let version = node.worldTransformVersion
             let transformChanged = version != entries[entryIndex].transformVersion
             var geometryChanged = false
+            let currentPadding = mayHaveGeometryChange
+                ? entries[entryIndex].meshComponent.boundsPadding : entries[entryIndex].boundsPadding
+            let paddingChanged = mayHaveGeometryChange && currentPadding != entries[entryIndex].boundsPadding
             var currentMesh: Mesh?
             if mayHaveGeometryChange {
                 let mesh = entries[entryIndex].meshComponent.mesh
@@ -294,7 +303,7 @@ final class SceneRenderIndex {
                     || mesh.contentVersion != entries[entryIndex].mesh.contentVersion
                 currentMesh = mesh
             }
-            guard transformChanged || geometryChanged else { continue }
+            guard transformChanged || geometryChanged || paddingChanged else { continue }
 
             updatedCount += 1
             changedEntryIndices.append(entryIndex)
@@ -308,6 +317,7 @@ final class SceneRenderIndex {
                 entries[entryIndex].transformVersion = version
             }
             entries[entryIndex].worldBounds = entries[entryIndex].meshComponent.worldBounds
+            entries[entryIndex].boundsPadding = currentPadding
             let isBounded = entries[entryIndex].worldBounds != nil
 
             if wasBounded != isBounded {

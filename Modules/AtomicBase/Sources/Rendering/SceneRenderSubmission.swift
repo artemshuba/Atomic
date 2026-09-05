@@ -287,14 +287,14 @@ public struct SceneRenderSubmission {
     public var visitedNodeCount: Int
     /// Number of mesh items rejected by camera frustum culling.
     public var culledMeshCount: Int
-    /// Spatial-index entries re-snapshotted this collect because their transform advanced (a moved
-    /// renderable). `0` on a static frame or when the graph-walk path is used. Proves the incremental
-    /// index update does work proportional to what moved, not to total scene size.
+    /// Spatial-index entries re-snapshotted this collect after transform, mesh generation or padding
+    /// changes. `0` on a static frame or when the graph-walk path is used. Counts refreshed entries,
+    /// not all entries inspected by the incremental scan.
     public var indexEntriesUpdated: Int
     /// Full spatial-index rebuilds this collect (`0` or `1`): a content change or a refit-quality
     /// fallback. `0` on a transform-only or static frame once the index is warm.
     public var indexRebuildCount: Int
-    /// Incremental BVH refits this collect (`0` or `1`): a transform-only delta refit the broad phase
+    /// Incremental BVH refits this collect (`0` or `1`): a transform, mesh or padding delta refit the broad phase
     /// instead of rebuilding it.
     public var indexRefitCount: Int
     /// Total vertex count in the collected scene.
