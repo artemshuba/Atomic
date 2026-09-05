@@ -134,9 +134,11 @@ public enum AtomicAssetPackage {
         url.pathExtension.lowercased() == fileExtension
     }
 
-    /// Reads and validates a package's manifest.
+    /// Reads and validates a package's manifest. Within a contained load, the manifest itself
+    /// must resolve inside the active root before any bytes are read; symlink escapes throw.
     public static func readManifest(at packageURL: URL) throws -> Manifest {
-        let manifestURL = packageURL.appendingPathComponent(manifestName)
+        let manifestURL = try SceneAssetReferenceContainment.resolveURL(
+            reference: manifestName, baseURL: packageURL, path: "package.manifest")
         guard let data = try? Data(contentsOf: manifestURL) else {
             throw Error.unreadableManifest(manifestURL)
         }
@@ -168,7 +170,8 @@ public enum AtomicAssetPackage {
     /// Resolves `url` — a `.aasset` package — to the payload document to read for `kind`.
     ///
     /// A non-package URL is returned unchanged so callers that already hold a payload path (the
-    /// editor resolves references to it once) need no special case.
+    /// editor resolves references to it once) need no special case. For a package inside a contained
+    /// load, both manifest and payload are checked before reading and return canonical destinations.
     public static func payloadURL(for kind: Kind, at url: URL) throws -> URL {
         guard isPackage(url) else { return url }
 
@@ -176,7 +179,8 @@ public enum AtomicAssetPackage {
         guard manifest.type == kind.rawValue else {
             throw Error.kindMismatch(expected: kind.rawValue, found: manifest.type)
         }
-        let payloadURL = url.appendingPathComponent(payloadName(for: kind))
+        let payloadURL = try SceneAssetReferenceContainment.resolveURL(
+            reference: payloadName(for: kind), baseURL: url, path: "package.payload")
         guard FileManager.default.fileExists(atPath: payloadURL.path) else {
             throw Error.missingPayload(payloadURL)
         }

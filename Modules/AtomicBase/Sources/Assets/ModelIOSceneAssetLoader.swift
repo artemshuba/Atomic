@@ -6,6 +6,9 @@ import simd
 
 /// Errors thrown while importing ModelIO-backed scene files such as `.usdz` or `.obj`.
 public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Sendable {
+    /// ModelIO does not expose a pre-read dependency containment boundary. Import only trusted models
+    /// without a root, or convert in a separately sandboxed importer before loading native assets.
+    case referenceContainmentUnsupported(URL)
     case emptyAsset(URL)
     case noSupportedSceneContent(URL)
     case loadFailed(URL, reason: String)
@@ -19,6 +22,8 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
     /// Human-readable importer failure reason.
     public var errorDescription: String? {
         switch self {
+        case .referenceContainmentUnsupported(let url):
+            return "ModelIO cannot enforce reference containment for \(url.path). Convert trusted content to native Atomic assets before a contained load."
         case .emptyAsset(let url):
             return "ModelIO asset contains no top-level objects: \(url.path)"
         case .noSupportedSceneContent(let url):
@@ -58,9 +63,14 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads a ModelIO-supported model file into immutable scene asset data.
+    /// Loads a ModelIO-supported model file into immutable scene asset data. Throws
+    /// ``ModelIOSceneAssetLoaderError/referenceContainmentUnsupported(_:)`` before import when an
+    /// explicit or inherited root is set; ModelIO performs dependency I/O outside this loader.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        try .scene(loadSceneAsset(at: request.url))
+        guard try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL) == nil else {
+            throw ModelIOSceneAssetLoaderError.referenceContainmentUnsupported(request.url)
+        }
+        return try .scene(loadSceneAsset(at: request.url))
     }
 
     nonisolated func loadSceneAsset(at url: URL) throws -> SceneAsset {
@@ -517,11 +527,16 @@ public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unc
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Imports one URL-backed ModelIO scene into a background-safe scene-build product.
+    /// Imports one URL-backed ModelIO scene into a background-safe scene-build product. Explicit or
+    /// inherited containment roots fail before import because opaque ModelIO dependency I/O cannot
+    /// enforce this policy; convert trusted content to native assets for contained loading.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
+        guard try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL) == nil else {
+            throw ModelIOSceneAssetLoaderError.referenceContainmentUnsupported(request.url)
+        }
         reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
         reporter.report(SceneBuildProgress(phase: .importingAssets, message: "Importing ModelIO scene"))
         let sceneAsset = try ModelIOSceneAssetLoader(

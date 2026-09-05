@@ -18,19 +18,35 @@ public final class MaterialXMaterialAssetLoader: AssetLoader {
     public let supportedFileExtensions: Set<String>
 
     /// Creates a MaterialX material asset loader.
-    public init(supportedFileExtensions: Set<String> = ["mtlx"]) {
+    nonisolated public init(supportedFileExtensions: Set<String> = ["mtlx"]) {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
     /// Parses a MaterialX document into Atomic's material asset contract without going through an
-    /// ``AssetRegistry``. Texture paths are resolved relative to the `.mtlx` file's directory.
-    public func loadMaterialAsset(at url: URL) throws -> MaterialAsset {
+    /// ``AssetRegistry``. This value-only entry point is safe off the main actor; parser state is
+    /// local to the call. Texture paths resolve relative to the `.mtlx` file's directory.
+    /// Inherits a parent load's containment root when called from a scoped scene/material load.
+    nonisolated public func loadMaterialAsset(at url: URL) throws -> MaterialAsset {
+        try loadMaterialAsset(at: url, referenceContainmentRootURL: nil)
+    }
+
+    /// Parses a MaterialX document with an explicit dependency boundary. A nil root inherits the
+    /// current parent; an explicit root may only narrow it. Texture paths are canonicalized and
+    /// escaping references throw ``AtomicSceneAssetLoaderError/referenceOutsideContainmentRoot(path:reference:)``.
+    /// The host must keep the filesystem tree stable while loading and using file-backed assets.
+    nonisolated public func loadMaterialAsset(at url: URL, referenceContainmentRootURL: URL?) throws -> MaterialAsset {
+        try SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(referenceContainmentRootURL)) {
+            try loadWithEffectivePolicy(at: url)
+        }
+    }
+
+    nonisolated private func loadWithEffectivePolicy(at url: URL) throws -> MaterialAsset {
         let parser = MaterialXDocumentParser()
         guard let document = parser.parse(url: url) else {
             throw MaterialXMaterialAssetLoaderError.parsingFailed(url)
         }
 
-        guard let material = document.makeMaterialAsset(baseURL: url.deletingLastPathComponent()) else {
+        guard let material = try document.makeMaterialAsset(baseURL: url.deletingLastPathComponent()) else {
             throw MaterialXMaterialAssetLoaderError.noSupportedMaterial(url)
         }
 
@@ -39,7 +55,7 @@ public final class MaterialXMaterialAssetLoader: AssetLoader {
 
     /// Loads a MaterialX material document.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        try .material(loadMaterialAsset(at: request.url))
+        try .material(loadMaterialAsset(at: request.url, referenceContainmentRootURL: request.referenceContainmentRootURL))
     }
 }
 
@@ -49,50 +65,50 @@ private struct MaterialXDocument {
     var normalMaps: [String: String] = [:]
     var surfaceInputs: [String: [MaterialXSurfaceInput]] = [:]
 
-    func makeMaterialAsset(baseURL: URL) -> MaterialAsset? {
-        let baseColor = textureReference(
+    func makeMaterialAsset(baseURL: URL) throws -> MaterialAsset? {
+        let baseColor = try textureReference(
             surfaceInputNames: ["base_color"],
             fallbackTokens: ["basecolor", "base_color", "albedo", "diffuse"],
             baseURL: baseURL,
             colorEncoding: .sRGB
         )
-        let normal = textureReference(
+        let normal = try textureReference(
             surfaceInputNames: ["normal"],
             fallbackTokens: ["normal", "normalmap"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let roughness = textureReference(
+        let roughness = try textureReference(
             surfaceInputNames: ["specular_roughness", "roughness"],
             fallbackTokens: ["roughness"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let metallic = textureReference(
+        let metallic = try textureReference(
             surfaceInputNames: ["metalness", "metallic"],
             fallbackTokens: ["metalness", "metallic"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let ambientOcclusion = textureReference(
+        let ambientOcclusion = try textureReference(
             surfaceInputNames: ["ambient_occlusion", "occlusion"],
             fallbackTokens: ["ambientocclusion", "ambient_occlusion", "occlusion", "ao"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let occlusionRoughnessMetallic = textureReference(
+        let occlusionRoughnessMetallic = try textureReference(
             surfaceInputNames: ["occlusion_roughness_metallic", "orm", "metallic_roughness"],
             fallbackTokens: ["occlusionroughnessmetallic", "ambientocclusionroughnessmetallic", "orm", "metallicroughness"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let displacement = textureReference(
+        let displacement = try textureReference(
             surfaceInputNames: ["displacement", "height"],
             fallbackTokens: ["displacement", "height", "heightmap"],
             baseURL: baseURL,
             colorEncoding: .linear
         )
-        let emission = textureReference(
+        let emission = try textureReference(
             surfaceInputNames: ["emission_color", "emissive_color", "emission"],
             fallbackTokens: ["emission", "emissive", "emissioncolor", "emissivecolor"],
             baseURL: baseURL,
@@ -178,12 +194,12 @@ private struct MaterialXDocument {
         fallbackTokens: [String],
         baseURL: URL,
         colorEncoding: ColorEncoding
-    ) -> TextureReference? {
+    ) throws -> TextureReference? {
         for inputName in surfaceInputNames {
             for input in surfaceInputs[inputName] ?? [] {
                 if let image = imageNode(for: input) {
                     return TextureReference(
-                        url: baseURL.appendingPathComponent(image.file).standardizedFileURL,
+                        url: try SceneAssetReferenceContainment.resolveURL(reference: image.file, baseURL: baseURL, path: "material.image"),
                         colorEncoding: colorEncoding
                     )
                 }
@@ -192,7 +208,7 @@ private struct MaterialXDocument {
 
         if let image = imageMatching(tokens: fallbackTokens) {
             return TextureReference(
-                url: baseURL.appendingPathComponent(image.file).standardizedFileURL,
+                url: try SceneAssetReferenceContainment.resolveURL(reference: image.file, baseURL: baseURL, path: "material.image"),
                 colorEncoding: colorEncoding
             )
         }

@@ -437,8 +437,11 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         )
     }
 
-    /// - Parameter baseURL: directory the texture paths resolve against (the `.amaterial`
-    ///   file's own directory). Required for `type == "textured"`; ignored for basic.
+    /// Converts the document to a material descriptor. Texture references inherit the current
+    /// registry load's containment policy, including every optional map, and violations throw a
+    /// path-aware ``AtomicSceneAssetLoaderError``. Outside a scoped load this remains unrestricted.
+    /// - Parameter baseURL: the material document's directory for relative texture paths; absolute
+    ///   paths stand alone. Required for `type == "textured"`; ignored for basic.
     public func makeMaterialAsset(baseURL: URL? = nil) throws -> MaterialAsset {
         guard version == Self.currentVersion else {
             throw AtomicMaterialAssetDocumentError.unsupportedVersion(version)
@@ -457,19 +460,19 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 surface: makeSurfaceProperties()
             ))
         case "textured":
-            return .textured(TextureMaterialDescriptor(
-                diffuseTexture: textureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
-                specularTexture: textureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
-                normalTexture: textureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
-                roughnessTexture: textureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
-                metallicTexture: textureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
-                ambientOcclusionTexture: textureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+            return try .textured(TextureMaterialDescriptor(
+                diffuseTexture: textureReference(diffuseTexture, field: "diffuseTexture", baseURL: baseURL, colorEncoding: .sRGB),
+                specularTexture: textureReference(specularTexture, field: "specularTexture", baseURL: baseURL, colorEncoding: .linear),
+                normalTexture: textureReference(normalTexture, field: "normalTexture", baseURL: baseURL, colorEncoding: .linear),
+                roughnessTexture: textureReference(roughnessTexture, field: "roughnessTexture", baseURL: baseURL, colorEncoding: .linear),
+                metallicTexture: textureReference(metallicTexture, field: "metallicTexture", baseURL: baseURL, colorEncoding: .linear),
+                ambientOcclusionTexture: textureReference(ambientOcclusionTexture, field: "ambientOcclusionTexture", baseURL: baseURL, colorEncoding: .linear),
                 occlusionRoughnessMetallicTexture: textureReference(
-                    occlusionRoughnessMetallicTexture, baseURL: baseURL, colorEncoding: .linear
-                ),
-                emissionTexture: textureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
-                lightmapTexture: textureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
-                displacementTexture: textureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
+                    occlusionRoughnessMetallicTexture, field: "occlusionRoughnessMetallicTexture",
+                    baseURL: baseURL, colorEncoding: .linear),
+                emissionTexture: textureReference(emissionTexture, field: "emissionTexture", baseURL: baseURL, colorEncoding: .linear),
+                lightmapTexture: textureReference(lightmapTexture, field: "lightmapTexture", baseURL: baseURL, colorEncoding: .linear),
+                displacementTexture: textureReference(displacementTexture, field: "displacementTexture", baseURL: baseURL, colorEncoding: .linear),
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),
                 lightingEnabled: lightingEnabled,
@@ -487,10 +490,10 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         try makeMaterialAsset(baseURL: baseURL).makeMaterial()
     }
 
-    private func textureReference(_ path: String?, baseURL: URL?, colorEncoding: ColorEncoding) -> TextureReference? {
+    private func textureReference(_ path: String?, field: String, baseURL: URL?, colorEncoding: ColorEncoding) throws -> TextureReference? {
         guard let path, !path.isEmpty, let baseURL else { return nil }
         return TextureReference(
-            url: baseURL.appendingPathComponent(path).standardizedFileURL,
+            url: try SceneAssetReferenceContainment.resolveURL(reference: path, baseURL: baseURL, path: "material.\(field)"),
             colorEncoding: colorEncoding
         )
     }
@@ -569,16 +572,27 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads a material asset from an `.amaterial` file.
+    /// Loads a material asset and applies the effective request/parent containment root to every
+    /// texture map. Path violations propagate with their field and reference instead of decode errors.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
+            try loadWithEffectivePolicy(request)
+        }
+    }
+
+    private func loadWithEffectivePolicy(_ request: AssetLoadRequest) throws -> LoadedAsset {
+        let document: AtomicMaterialAssetDocument
         do {
             let data = try Data(contentsOf: request.url)
-            let document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
-            return try .material(document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()))
-        } catch let error as AtomicMaterialAssetDocumentError {
-            throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
+            document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
         } catch {
             throw AtomicMaterialAssetLoaderError.decodingFailed(request.url)
         }
+        do {
+            return try .material(document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()))
+        } catch let error as AtomicMaterialAssetDocumentError {
+            throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
+        }
+        // Dependency resolution errors (including filesystem errors with a path) propagate intact.
     }
 }

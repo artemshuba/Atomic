@@ -8,11 +8,14 @@ public struct AssetLoadRequest: Sendable {
     public var requestedKind: LoadedAsset.Kind?
     /// Cache behavior for this load.
     public var cachePolicy: AssetCachePolicy
-    /// Optional security boundary for references resolved *from* the loaded document. When set,
-    /// loaders that resolve relative references (currently the `.ascene`/`.hscene` scene loaders)
-    /// reject any mesh/material/texture/cubemap reference that resolves outside this directory,
-    /// so an untrusted document cannot reach arbitrary filesystem paths. `nil` preserves
-    /// unrestricted resolution.
+    /// Load-time filesystem boundary for dependencies resolved from the host-selected document.
+    /// Native scene/material and MaterialX references follow symlinks before checking ancestry and
+    /// return canonical paths. Nil inherits a parent load's root; without a parent it is unrestricted.
+    /// Nested explicit roots may narrow, never widen, the parent. Cache entries include this policy.
+    /// ModelIO rejects contained requests because it cannot guard its opaque dependency reads.
+    /// - Important: The host must keep the asset tree stable and reload/clear caches after filesystem
+    ///   changes. This is not an OS sandbox or revocation of previously returned assets. Custom loaders
+    ///   must enforce their own dependency I/O policy using the effective root passed in the request.
     public var referenceContainmentRootURL: URL?
 
     /// Creates an asset load request.
@@ -113,7 +116,8 @@ public enum AssetRegistryError: Error, Equatable {
 }
 
 /// A registry of ``AssetLoader``s with an in-memory cache. Routes each ``AssetLoadRequest`` to the
-/// first loader that can handle it and caches results keyed by URL + requested kind.
+/// first loader that can handle it and caches results by standardized source URL, requested kind and
+/// canonical effective containment root. A nested cache lookup cannot bypass its parent policy.
 @MainActor
 public final class AssetRegistry {
     private var loaders: [any AssetLoader] = []
@@ -152,7 +156,16 @@ public final class AssetRegistry {
 
     /// Resolves `request` from cache or a matching loader, validating the kind and caching the
     /// result. Throws ``AssetRegistryError`` if no loader matches or the kind is unexpected.
+    /// Resolves/inherits containment before cache lookup; loader and path-policy failures propagate.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        var effective = request
+        effective.referenceContainmentRootURL = try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)
+        return try await SceneAssetReferenceContainment.$rootURL.withValue(effective.referenceContainmentRootURL) {
+            try await loadWithEffectivePolicy(effective, context: context)
+        }
+    }
+
+    private func loadWithEffectivePolicy(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let cacheKey = AssetCacheKey(request: request)
         if request.cachePolicy == .useCached, let cachedAsset = cachedAssets[cacheKey] {
             return cachedAsset
@@ -174,9 +187,11 @@ public final class AssetRegistry {
 private struct AssetCacheKey: Hashable {
     var url: URL
     var requestedKind: LoadedAsset.Kind?
+    var containmentRoot: URL?
 
     init(request: AssetLoadRequest) {
         self.url = request.url.standardizedFileURL
         self.requestedKind = request.requestedKind
+        self.containmentRoot = request.referenceContainmentRootURL
     }
 }

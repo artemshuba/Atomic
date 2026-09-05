@@ -21,32 +21,6 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case referenceOutsideContainmentRoot(path: String, reference: String)
 }
 
-/// Task-scoped reference-containment policy for scene loads.
-///
-/// When a load request carries a `referenceContainmentRootURL`, the scene loaders bind it here for
-/// the duration of the load. Every URL resolved from a scene-file reference (meshes, materials,
-/// textures, environment cubemaps) must then stay inside that root, so an untrusted document
-/// cannot reach arbitrary filesystem paths via `../` or absolute references. A `nil` root
-/// preserves legacy unrestricted resolution.
-enum SceneAssetReferenceContainment {
-    @TaskLocal static var rootURL: URL?
-
-    /// Resolves `reference` against `baseURL` (absolute references stand alone) and enforces the
-    /// active containment root, if any.
-    static func resolveURL(reference: String, baseURL: URL, path: String) throws -> URL {
-        let resolved = URL(fileURLWithPath: reference, relativeTo: baseURL).standardizedFileURL
-        guard let root = rootURL else { return resolved }
-        let rootPath = root.standardizedFileURL.path
-        guard resolved.path == rootPath || resolved.path.hasPrefix(rootPath + "/") else {
-            throw AtomicSceneAssetLoaderError.referenceOutsideContainmentRoot(
-                path: path,
-                reference: reference
-            )
-        }
-        return resolved
-    }
-}
-
 /// Loads `.ascene` (and legacy `.hscene`) JSON scene documents into a ``SceneAsset``, resolving
 /// referenced meshes/materials/textures through the registry and degrading gracefully on bad
 /// references (recording ``SceneAssetIssue``s rather than failing the whole load).
@@ -66,9 +40,11 @@ public final class AtomicSceneAssetLoader: AssetLoader {
         self.proceduralMeshes = proceduralMeshes
     }
 
-    /// Loads one `.ascene`/`.hscene` document into immutable scene asset data.
+    /// Loads one `.ascene`/`.hscene` document into immutable scene asset data. References inherit
+    /// the effective request/parent root and follow symlinks before containment checks. External
+    /// material/mesh violations retain the existing issue/fallback behavior; inline violations throw.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        try await SceneAssetReferenceContainment.$rootURL.withValue(request.referenceContainmentRootURL) {
+        try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
             try await loadContained(request, context: context)
         }
     }
@@ -145,12 +121,14 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads one self-contained scene document into a background-safe scene-build product.
+    /// Loads one self-contained scene document into a background-safe scene-build product. Inline
+    /// and recipe references inherit the effective root and use the same canonical filesystem
+    /// boundary as legacy scene loading; unsupported external mesh/material products remain excluded.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
-        try SceneAssetReferenceContainment.$rootURL.withValue(request.referenceContainmentRootURL) {
+        try SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
             try loadContainedSceneBuildProduct(request, reporter: reporter)
         }
     }

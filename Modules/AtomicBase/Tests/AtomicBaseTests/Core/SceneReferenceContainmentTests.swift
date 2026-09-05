@@ -28,7 +28,8 @@ final class SceneReferenceContainmentTests: XCTestCase {
                 path: "meshes[0].mesh"
             )
         }
-        XCTAssertEqual(resolved.path, "/tmp/project/Generated/cube.amesh")
+        // Contained references now return physical paths; /tmp is a macOS alias for /private/tmp.
+        XCTAssertEqual(resolved.path, "/private/tmp/project/Generated/cube.amesh")
     }
 
     func testRejectsEscapeAboveRoot() {
