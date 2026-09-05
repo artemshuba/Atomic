@@ -269,6 +269,10 @@ final class RenderLoopTests: XCTestCase {
         renderLoop.tick(1.0 / 60.0)
         renderer.completePendingRender()
         XCTAssertEqual(frameRenderedCount, 1, "a coalesced tick must not count as a presented frame")
+        renderer.nextFrameOutcome = .failed(RenderFailure(stage: "GPU", message: "Injected failure"))
+        renderLoop.tick(1 / 60)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a failed GPU command must not notify frameRendered")
         renderer.nextFrameOutcome = .skipped
         renderLoop.tick(1.0 / 60.0)
         renderer.completePendingRender()

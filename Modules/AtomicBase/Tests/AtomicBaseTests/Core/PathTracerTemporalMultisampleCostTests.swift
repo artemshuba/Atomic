@@ -122,27 +122,44 @@ final class PathTracerTemporalMultisampleCostTests: XCTestCase {
         )
     }
 
-    /// The GPU-time store must publish the *sum* of a frame's command buffers. The path-traced preview
-    /// splits one frame across the trace buffer and the chrome buffer; recording only the final (chrome)
-    /// buffer is exactly how an 8×-sample trace reported a flat sub-millisecond GPU time to the host.
-    func testGPUFrameTimeSumsPartialCommandBufferSpans() {
+    /// Join real command spans per frame; a failed first or last command must leave the prior timing
+    /// untouched and must not contaminate a later successful frame's timing.
+    func testGPUFrameTimeSumsOnlyACompleteSuccessfulCommandGroup() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
         let store = MetalGPUFrameTimeStore()
-
-        // Frame 1: trace buffer (partial) completes first, chrome buffer (final) folds it in.
-        store.recordPartial(seconds: 0.015)
-        store.record(seconds: 0.0006, completedAt: 1)
-        XCTAssertEqual(store.lastFrameSeconds, 0.0156, accuracy: 1e-9,
-                       "the published frame time must include the trace buffer's span")
-
-        // Frame 2: the partial accumulator must not leak into a frame that recorded no partial.
-        store.record(seconds: 0.0005, completedAt: 2)
-        XCTAssertEqual(store.lastFrameSeconds, 0.0005, accuracy: 1e-9,
-                       "a partial is consumed by exactly one frame-final record")
-
-        // Negative spans (backends that cannot measure) clamp to zero in both lanes.
-        store.recordPartial(seconds: -1)
+        store.record(seconds: 42, completedAt: 1)
+        for failedStage in ["trace", "chrome", "none"] {
+            let commands = try ["trace", "chrome"].map { stage -> (MTLCommandBuffer, String) in
+                let command = try XCTUnwrap(queue.makeCommandBuffer())
+                let buffer = try XCTUnwrap(device.makeBuffer(length: 4096))
+                let encoder = try XCTUnwrap(command.makeBlitCommandEncoder())
+                encoder.fill(buffer: buffer, range: 0..<4096, value: 7)
+                encoder.endEncoding()
+                return (command, stage)
+            }
+            let policy = MetalCommandCompletionPolicy(failureOverride: { stage in
+                stage == failedStage ? RenderFailure(stage: stage, message: "Injected failure") : nil
+            })
+            let group = MetalCommandCompletionGroup(commands: commands, policy: policy, gpuFrameTime: store)
+            group.markEncodedFrame()
+            let done = expectation(description: "frame group \(failedStage)")
+            group.notify { cause in
+                XCTAssertEqual(cause?.stage, failedStage == "none" ? nil : failedStage)
+                done.fulfill()
+            }
+            for (command, _) in commands { command.commit() }
+            wait(for: [done], timeout: 10)
+            if failedStage == "none" {
+                let sum = commands.reduce(0.0) { $0 + max(0, $1.0.gpuEndTime - $1.0.gpuStartTime) }
+                XCTAssertEqual(store.lastFrameSeconds, sum, accuracy: 1e-9)
+            } else {
+                XCTAssertEqual(store.lastFrameSeconds, 42, "A failed frame cannot publish partial timing")
+                XCTAssertEqual(store.completedFramesPerSecond, 0, "A failed frame cannot advance cadence")
+            }
+        }
         store.record(seconds: -1, completedAt: 3)
-        XCTAssertEqual(store.lastFrameSeconds, 0, accuracy: 1e-9)
+        XCTAssertEqual(store.lastFrameSeconds, 0)
     }
 
     // MARK: - Harness

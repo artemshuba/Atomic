@@ -1292,13 +1292,13 @@ extension RendererSpecularAntialiasingSettings {
     }
 }
 
-/// High-level renderer path requested by a host. `pathTracer` is the public contract
-/// for a future progressive path-traced mode; renderers that do not support it must fall
-/// back to the realtime path without changing scene semantics.
 /// What one live `render(scene:cameraOverride:completion:)` call actually did.
 public enum RenderFrameOutcome: Sendable, Equatable {
-    /// A frame was encoded and its presentation queued (synchronously or via the render worker).
+    /// Presentation was queued and all GPU commands for the frame completed successfully.
+    /// This is not a physical-display scanout acknowledgment.
     case presented
+    /// Required encoding or GPU execution failed; the cause identifies the failed operation.
+    case failed(RenderFailure)
     /// The tick was absorbed without producing a frame: the worker was still encoding the previous
     /// frame (or the pacer coalesced the request). Nothing new reaches the display for this call.
     case coalesced
@@ -1306,6 +1306,7 @@ public enum RenderFrameOutcome: Sendable, Equatable {
     case skipped
 }
 
+/// High-level rendering path requested by a host; unsupported paths use the backend's documented fallback.
 public enum RendererMode: String, Codable, CaseIterable, Sendable, Equatable {
     case realtime
     case pathTracer
@@ -2431,6 +2432,8 @@ public enum RendererFrameStatus: Equatable, Sendable {
     /// A render pass failed while encoding: a required pipeline, intermediate texture, or command
     /// encoder was unavailable mid-frame.
     case failedRenderEncoding
+    /// At least one command buffer failed GPU execution; see the renderer failure diagnostic.
+    case failedGPUExecution
 }
 
 /// Per-frame transient GPU/CPU-backed renderer memory that is not part of the stable mesh or texture caches.
@@ -2522,7 +2525,10 @@ public struct RendererPassTiming: Equatable, Sendable {
 public struct RendererStats: Equatable, Sendable {
     /// Monotonic renderer frame index.
     public var frameIndex: UInt64
-    /// Outcome of the most recent render tick.
+    /// True while the row describes CPU submission whose GPU outcome is still pending.
+    /// `didRenderFrame` and `.rendered` describe encoded work until this becomes false.
+    public var gpuCompletionPending = false
+    /// Outcome of the most recent render tick; pending GPU execution is marked separately.
     public var frameStatus: RendererFrameStatus
     /// Whether the most recent tick produced and submitted a frame.
     public var didRenderFrame: Bool
@@ -3372,9 +3378,10 @@ public protocol Renderer: AnyObject {
     /// `.skipped` tick as a presented frame (the viewport FPS readout counted coalesced ticks and
     /// showed the display-link rate instead of the real frame rate).
     ///
-    /// Synchronous renderers call `completion` before returning. Off-main renderers may return
-    /// immediately and call `completion` later on the main actor once their worker has submitted the
-    /// frame and published `stats`.
+    /// Metal calls completion exactly once on the main actor after CPU bookkeeping and all frame
+    /// GPU commands complete. Skipped calls may complete synchronously. Encoding stats can be
+    /// available earlier with `gpuCompletionPending == true`; `.failed` never counts as presentation.
+    /// With concurrent submissions, `stats` may already describe a newer pending frame.
     func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void)
 
     /// Renders `scene` from `camera` to an offscreen RGBA8 image at `size`,
@@ -3471,17 +3478,20 @@ public final class PathTracerStillRender: Sendable {
     private let progressProvider: @Sendable () async -> PathTracerStillProgress
     private let accumulate: @Sendable () async -> Bool
     private let imageMaker: @Sendable () async -> RenderedImage?
+    private let failureProvider: @Sendable () async -> RenderFailure?
 
     /// Creates a handle from backend closures that hop to the render actor.
     public init(
         wantsMoreSamples: @escaping @Sendable () async -> Bool,
         progress: @escaping @Sendable () async -> PathTracerStillProgress,
         accumulateSample: @escaping @Sendable () async -> Bool,
+        failure: @escaping @Sendable () async -> RenderFailure? = { nil },
         makeImage: @escaping @Sendable () async -> RenderedImage?
     ) {
         self.wantsMore = wantsMoreSamples
         self.progressProvider = progress
         self.accumulate = accumulateSample
+        self.failureProvider = failure
         self.imageMaker = makeImage
     }
 
@@ -3489,11 +3499,13 @@ public final class PathTracerStillRender: Sendable {
     public var wantsMoreSamples: Bool { get async { await wantsMore() } }
     /// Progress after the most recent sample (`fraction` is `nil` for `.timeBudget` budgets).
     public var progress: PathTracerStillProgress { get async { await progressProvider() } }
-    /// Accumulates one sample. Returns `false` when the GPU submission failed — the render cannot
-    /// continue (``makeImage()`` may still return the accumulation up to the failure).
+    /// The terminal sample/readback/cancellation cause, or nil while the session remains valid.
+    public var failure: RenderFailure? { get async { await failureProvider() } }
+    /// Accumulates one sample. Returns false on failure or task cancellation. A failed Metal session
+    /// is terminal: it cannot continue or return its potentially damaged accumulation.
     public func accumulateSample() async -> Bool { await accumulate() }
     /// Reads back the current accumulation: a valid partial before the budget completes, the final
-    /// image after; `nil` before the first sample or on readback failure.
+    /// image after; nil before the first sample, after any failure, or on task cancellation.
     public func makeImage() async -> RenderedImage? { await imageMaker() }
 }
 

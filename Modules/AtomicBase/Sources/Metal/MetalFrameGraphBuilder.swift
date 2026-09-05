@@ -540,7 +540,7 @@ struct MetalFrameGraphBuilder {
                 targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
                 sampleCount: forwardSampleCount
             )
-            particlePass.encode(
+            let particlesEncoded = particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
                 frameUniforms: forwardFrameU,
                 cameraRight: rasterFrameSnapshot.camera.right,
@@ -553,6 +553,7 @@ struct MetalFrameGraphBuilder {
                 encoder: enc
             )
             enc.endEncoding()
+            if !particlesEncoded { context.pipelineFailure = .failedRenderEncoding }
         }
 
         // Hi-Z: build the max-depth pyramid from the opaque scene depth after the forward pass and

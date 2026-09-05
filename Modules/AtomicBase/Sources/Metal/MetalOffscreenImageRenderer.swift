@@ -43,9 +43,15 @@ final class MetalOffscreenImageRenderer {
         contentPixelFormat: MTLPixelFormat? = nil,
         downsampleDitherAmplitude: Float = 0,
         willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil,
+        completionPolicy: MetalCommandCompletionPolicy = .init(),
+        onFailure: (RenderFailure) -> Void = { _ in },
         encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
         encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
     ) -> RenderedImage? {
+        guard !Task.isCancelled else {
+            onFailure(RenderFailure(stage: "raster still cancellation", message: "Render task was cancelled."))
+            return nil
+        }
         let targetWidth = max(1, Int(size.width.rounded()))
         let targetHeight = max(1, Int(size.height.rounded()))
         let factor = options.supersampleFactor
@@ -153,6 +159,14 @@ final class MetalOffscreenImageRenderer {
 
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        if let failure = completionPolicy.failure(for: commandBuffer, stage: "raster still") {
+            onFailure(failure)
+            return nil
+        }
+        guard !Task.isCancelled else {
+            onFailure(RenderFailure(stage: "raster still cancellation", message: "Render task was cancelled."))
+            return nil
+        }
 
         // The whole still render — content pass, optional raster post, and downsample — is encoded on
         // this single command buffer; readback below is a CPU `getBytes` on a `.shared` texture, not a

@@ -72,7 +72,7 @@ final class MetalFramePacer {
     /// Waits for a free frames-in-flight slot and returns its index. Every `beginSlot()` must be paired
     /// with exactly one release: either ``abandonSlot(_:)`` (frame dropped before a committed command
     /// buffer) or the completion handler installed by
-    /// ``installSlotCompletionHandler(on:frameSlot:gpuFrameTime:)``.
+    /// ``installSlotCompletionHandler(on:frameSlot:)``.
     func beginSlot() -> Int {
         framesInFlight.beginFrame()
     }
@@ -82,16 +82,15 @@ final class MetalFramePacer {
         framesInFlight.signalFrameCompleted(slot: frameSlot)
     }
 
-    /// Installs the command-buffer completion handler that records GPU frame time and releases the
-    /// frame's slot. Every committed live-frame command buffer must carry this so the slot is returned.
+    /// Installs the command-buffer completion handler that releases the frame's slot.
+    /// Frame timing belongs to the group that validates all of its GPU commands. Every committed
+    /// live-frame command buffer must carry this handler so the slot is returned.
     func installSlotCompletionHandler(
         on commandBuffer: MTLCommandBuffer,
-        frameSlot: Int,
-        gpuFrameTime: MetalGPUFrameTimeStore
+        frameSlot: Int
     ) {
         let framesInFlight = self.framesInFlight
-        commandBuffer.addCompletedHandler { completedBuffer in
-            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
+        commandBuffer.addCompletedHandler { _ in
             framesInFlight.signalFrameCompleted(slot: frameSlot)
         }
     }
@@ -142,7 +141,9 @@ final class MetalFramePacer {
         let prune: () -> Void
         /// Finalizes + publishes stats for an async frame (called on the main-actor completion hop).
         let finalizeAsyncStats: () -> Void
-        /// Host completion callback.
+        /// Marks successful encoding before commit so the GPU result group may record frame timing.
+        let markEncodedFrame: () -> Void
+        /// Host CPU-completion callback; the renderer joins GPU completion before notifying its host.
         let completion: @MainActor () -> Void
     }
 
@@ -210,6 +211,7 @@ final class MetalFramePacer {
                         statsBox.stats.usedRenderGraph = true
                         statsBox.stats.didRenderFrame = true
                         statsBox.stats.frameStatus = .rendered
+                        request.markEncodedFrame()
                         cmd.present(presentable)
                         cmd.commit()
                     } else {
@@ -272,6 +274,7 @@ final class MetalFramePacer {
             statsBox.stats.usedRenderGraph = true
             statsBox.stats.didRenderFrame = true
             statsBox.stats.frameStatus = .rendered
+            request.markEncodedFrame()
             cmd.commit()
             return .submittedSynchronously
         }
@@ -286,6 +289,7 @@ final class MetalFramePacer {
         statsBox.stats.usedRenderGraph = true
         statsBox.stats.didRenderFrame = true
         statsBox.stats.frameStatus = .rendered
+        request.markEncodedFrame()
         cmd.present(drawable)
         cmd.commit()
         return .submittedSynchronously

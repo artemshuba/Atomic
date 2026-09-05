@@ -54,6 +54,11 @@ final class MetalPointShadowPass: @unchecked Sendable {
         self.sliceContent = [SliceContent?](repeating: nil, count: self.maxLights)
     }
 
+    /// A failed command cannot seed static-shadow reuse on the next successful frame.
+    func invalidateCachedContents() {
+        for index in sliceContent.indices { sliceContent[index] = nil }
+    }
+
     @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)

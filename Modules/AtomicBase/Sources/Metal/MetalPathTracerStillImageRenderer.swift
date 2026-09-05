@@ -105,6 +105,9 @@ final class PathTracerStillSession {
         case failed
     }
 
+    private(set) var failure: RenderFailure?
+    private let completionPolicy: MetalCommandCompletionPolicy
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let snapshot: SceneRenderSnapshot
@@ -147,7 +150,8 @@ final class PathTracerStillSession {
         qualitySettings: RendererPathTracerSettings,
         library: MTLLibrary,
         resourceCache: MetalResourceCache,
-        postProcess: PathTracerStillPostProcess? = nil
+        postProcess: PathTracerStillPostProcess? = nil,
+        completionPolicy: MetalCommandCompletionPolicy = .init()
     ) {
         let factor = max(1, min(supersampleFactor, 4))
         let renderWidth = max(1, targetWidth) * factor
@@ -181,6 +185,7 @@ final class PathTracerStillSession {
         self.resourceCache = resourceCache
         self.pass = pass
         self.postProcess = postProcess
+        self.completionPolicy = completionPolicy
 
         // Hardware MetalRT when the backend allows it and the device supports it; the acceleration
         // structure is built once (first submission) and reused for every sample. A hardware refusal
@@ -209,7 +214,7 @@ final class PathTracerStillSession {
 
     /// Whether the sampling budget still wants another sample (and the safety cap is not reached).
     var wantsMoreSamples: Bool {
-        guard stats.pathTracerSampleCount < Self.safetySampleCap else { return false }
+        guard failure == nil, stats.pathTracerSampleCount < Self.safetySampleCap else { return false }
         guard stats.pathTracerSampleCount >= 1 else { return true }
         // Convergence clock elapsed since the first sample landed, mirroring the live path's
         // `pathTracerConvergenceStartedAt` semantics for `.timeBudget`.
@@ -222,6 +227,17 @@ final class PathTracerStillSession {
 
     /// Accumulates one path-tracer sample into the shared texture (one command buffer, one GPU wait).
     func accumulateSample() -> SampleOutcome {
+        guard failure == nil else { return .failed }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
+            return .failed
+        }
+        var accumulated = false
+        defer {
+            if !accumulated, failure == nil {
+                reject(RenderFailure(stage: "path tracer still sample", message: "Required pipeline, resource or encoder was unavailable."))
+            }
+        }
         guard let commandBuffer = queue.makeCommandBuffer() else {
             return .failed
         }
@@ -264,16 +280,24 @@ final class PathTracerStillSession {
                 // retry on the compute kernel.
                 usesHardware = false
                 accelerationFrame = nil
-                return accumulateSample()
+                let outcome = accumulateSample()
+                accumulated = outcome == .accumulated
+                return outcome
             }
             return .failed
         }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed, commandBuffer.error == nil else {
+        if let cause = completionPolicy.failure(for: commandBuffer, stage: "path tracer still sample") {
+            reject(cause)
+            return .failed
+        }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return .failed
         }
         frame = rendered
+        accumulated = true
         if convergenceStartedAt == nil {
             convergenceStartedAt = CACurrentMediaTime()
         }
@@ -291,10 +315,19 @@ final class PathTracerStillSession {
     /// transform, giving a PT still the same beauty a raster still gets. Post off (the default) reads
     /// the tone-mapped accumulation straight back, byte-identical to a still without post processing.
     func makeImage() -> RenderedImage? {
-        guard let frame,
-              let commandBuffer = queue.makeCommandBuffer() else {
+        guard failure == nil else { return nil }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return nil
         }
+        guard let frame else { return nil }
+        var producedImage = false
+        defer {
+            if !producedImage, failure == nil {
+                reject(RenderFailure(stage: "path tracer still readback", message: "Required post-process or readback resource/encoder was unavailable."))
+            }
+        }
+        guard let commandBuffer = queue.makeCommandBuffer() else { return nil }
 
         let resolveTexture: MTLTexture
         if let postProcess {
@@ -329,10 +362,15 @@ final class PathTracerStillSession {
         guard let readbackBuffer = MetalPathTracerStillImageRenderer.makeReadbackBuffer(for: resolveTexture, device: device) else {
             return nil
         }
-        encodeReadback(from: resolveTexture, into: readbackBuffer, commandBuffer: commandBuffer)
+        guard encodeReadback(from: resolveTexture, into: readbackBuffer, commandBuffer: commandBuffer) else { return nil }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed, commandBuffer.error == nil else {
+        if let cause = completionPolicy.failure(for: commandBuffer, stage: "path tracer still readback") {
+            reject(cause)
+            return nil
+        }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return nil
         }
 
@@ -341,6 +379,7 @@ final class PathTracerStillSession {
             width: frame.width,
             height: frame.height
         )
+        producedImage = true
         guard factor > 1 else {
             return supersampled
         }
@@ -366,10 +405,19 @@ final class PathTracerStillSession {
         return postProcessTarget
     }
 
-    private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) {
+    private func reject(_ cause: RenderFailure) {
+        failure = cause
+        frame = nil
+        stats.pathTracerSampleCount = 0
+        pass.reset()
+        builder?.reset()
+        accelerationFrame = nil
+    }
+
+    private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) -> Bool {
         let bytesPerRow = texture.width * 4 * MemoryLayout<Half>.stride
-        let blitEncoder = commandBuffer.makeBlitCommandEncoder()
-        blitEncoder?.copy(
+        guard let blitEncoder = commandBuffer.makeBlitCommandEncoder() else { return false }
+        blitEncoder.copy(
             from: texture,
             sourceSlice: 0,
             sourceLevel: 0,
@@ -380,7 +428,8 @@ final class PathTracerStillSession {
             destinationBytesPerRow: bytesPerRow,
             destinationBytesPerImage: bytesPerRow * texture.height
         )
-        blitEncoder?.endEncoding()
+        blitEncoder.endEncoding()
+        return true
     }
 }
 

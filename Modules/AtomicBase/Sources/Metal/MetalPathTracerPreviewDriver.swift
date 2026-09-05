@@ -75,8 +75,8 @@ final class MetalPathTracerPreviewDriver {
     }
 
     /// Ray-traces `snapshot`, upscales, and blits the composited color into `targetTexture` using
-    /// `downsamplePipeline`. Updates the path-tracer stats. Returns `false` only if the blit encoder
-    /// could not be created (the caller then commits and bails, matching the prior inline behavior).
+    /// `downsamplePipeline`. Returns false when tracing produces no image or the final encoder is
+    /// unavailable; clearing the target alone is never a successful traced frame.
     func encode(
         snapshot: SceneRenderSnapshot,
         input: Input,
@@ -149,6 +149,7 @@ final class MetalPathTracerPreviewDriver {
             gpuPreviewFrame = computeFrame
         }
 
+        guard gpuPreviewFrame != nil else { return false }
         var sourceTexture: MTLTexture?
         var sourceWidth: Int
         var sourceHeight: Int
@@ -300,7 +301,8 @@ final class MetalPathTracerPreviewDriver {
     /// (grid, gizmos, selection) depth-tests against the same rasterized depth the raster path uses,
     /// instead of ray-hit-reconstructed depth (which z-fought the grid and wobbled per sample) — then
     /// draws the viewport grid over the already-blitted traced image. Returns the depth texture for
-    /// the caller's shared `encodeEditorChrome` composite; `nil` when the drawable size is degenerate.
+    /// the caller's shared `encodeEditorChrome` composite; nil for invalid size, a missing depth
+    /// pipeline/target, or failure to encode required depth/grid work.
     ///
     /// Kept separate from ``encode(...)`` (not folded into one call) so the headless test seam
     /// (`renderPathTracerPreviewImageForTesting`) keeps exercising image production without chrome.
@@ -318,32 +320,28 @@ final class MetalPathTracerPreviewDriver {
         commandBuffer cmd: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MTLTexture? {
-        let depthTexture = updateChromeDepthTexture(to: drawableSize)
-
-        if let depthTexture, let depthOnlyPipeline {
-            let depthDescriptor = MTLRenderPassDescriptor()
-            depthDescriptor.depthAttachment.texture = depthTexture
-            depthDescriptor.depthAttachment.loadAction = .clear
-            depthDescriptor.depthAttachment.storeAction = .store
-            depthDescriptor.depthAttachment.clearDepth = 1.0
-            if let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) {
-                forwardPass.encodeDepthPrepass(
-                    snapshot: chromeSnapshot,
-                    frameUniforms: &frameUniforms,
-                    pipeline: depthOnlyPipeline,
-                    viewportSize: drawableSize,
-                    encoder: depthEncoder,
-                    stats: &stats,
-                    frameSlot: frameSlot
-                )
-                depthEncoder.endEncoding()
-            }
-        }
+        guard let depthTexture = updateChromeDepthTexture(to: drawableSize),
+              let depthOnlyPipeline else { return nil }
+        let depthDescriptor = MTLRenderPassDescriptor()
+        depthDescriptor.depthAttachment.texture = depthTexture
+        depthDescriptor.depthAttachment.loadAction = .clear
+        depthDescriptor.depthAttachment.storeAction = .store
+        depthDescriptor.depthAttachment.clearDepth = 1.0
+        guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else { return nil }
+        forwardPass.encodeDepthPrepass(
+            snapshot: chromeSnapshot,
+            frameUniforms: &frameUniforms,
+            pipeline: depthOnlyPipeline,
+            viewportSize: drawableSize,
+            encoder: depthEncoder,
+            stats: &stats,
+            frameSlot: frameSlot
+        )
+        depthEncoder.endEncoding()
 
         // Only open the grid encoder when the grid will actually draw into it: this encoder loads and
         // stores both attachments, so a no-draw pass is pure overhead and ends without GPU work.
-        if let depthTexture,
-           forwardPass.viewportGridOverlayWouldDraw(settings: viewportGrid, frameUniforms: frameUniforms) {
+        if forwardPass.viewportGridOverlayWouldDraw(settings: viewportGrid, frameUniforms: frameUniforms) {
             let gridDescriptor = MTLRenderPassDescriptor()
             gridDescriptor.colorAttachments[0].texture = drawableTexture
             gridDescriptor.colorAttachments[0].loadAction = .load
@@ -366,7 +364,7 @@ final class MetalPathTracerPreviewDriver {
                     encoder: gridEncoder
                 )
                 gridEncoder.endEncoding()
-            }
+            } else { return nil }
         }
 
         return depthTexture

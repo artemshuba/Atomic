@@ -69,6 +69,9 @@ final class MetalParticlePass: @unchecked Sendable {
 
     /// Encodes every batch into `encoder`. Call inside the forward render encoder after opaque
     /// geometry; `colorFormat`/`depthFormat`/`sampleCount` must match that encoder's attachments.
+    /// Returns false for pipeline or buffer allocation failure. Documented particle budget drops
+    /// remain a successful, explicitly counted degradation.
+    @discardableResult
     func encode(
         batches: [ParticleBatchSnapshot],
         frameUniforms: GPUFrameUniforms,
@@ -80,8 +83,9 @@ final class MetalParticlePass: @unchecked Sendable {
         resourceCache: MetalResourceCache,
         stats: inout RendererStats,
         encoder: MTLRenderCommandEncoder
-    ) {
-        guard !batches.isEmpty else { return }
+    ) -> Bool {
+        guard !batches.isEmpty else { return true }
+        var encodedAllBatches = true
 
         var frame = frameUniforms
         encoder.setCullMode(.none)
@@ -111,6 +115,7 @@ final class MetalParticlePass: @unchecked Sendable {
                 sampleCount: sampleCount,
                 additive: batch.blendMode == .additive
             ) else {
+                encodedAllBatches = false
                 continue
             }
 
@@ -124,6 +129,7 @@ final class MetalParticlePass: @unchecked Sendable {
                 length: instanceByteCount,
                 options: []
             ) else {
+                encodedAllBatches = false
                 continue
             }
 
@@ -168,6 +174,7 @@ final class MetalParticlePass: @unchecked Sendable {
 
         stats.particleBatchCount += drawnBatchCount
         stats.particleDroppedInstanceCount += droppedInstanceCount
+        return encodedAllBatches
     }
 
     private static func makeGPUInstance(_ instance: ParticleInstance) -> GPUParticleInstance {

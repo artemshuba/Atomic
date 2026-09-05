@@ -408,6 +408,13 @@ public final class MetalRenderer: @MainActor Renderer {
         set { statsRecorder.publish(newValue) }
     }
     private let statsRecorder = MetalFrameStatsRecorder()
+    /// Most recent rejected render/export cause. A successful completed operation clears it.
+    /// Reading this never waits for the GPU; completion outcomes carry their own immutable cause.
+    public private(set) var lastRenderFailure: RenderFailure?
+    var commandCompletionPolicy = MetalCommandCompletionPolicy()
+    #if DEBUG
+    var debugFrameEncodingFailure: RendererFrameStatus?
+    #endif
     private var resourceEpoch = UUID()
     private var isTornDown = false
     /// Internal deterministic A/B and emergency fallback switch. Captured into each immutable raster
@@ -1086,6 +1093,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.pathTracerWidth = 0
         stats.pathTracerHeight = 0
         stats.pathTracerSampleCount = 0
+        stats.gpuCompletionPending = false
         pathTracerConvergenceStartedAt = nil
     }
 
@@ -1515,18 +1523,22 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-    /// Renders one synchronous live frame for `scene` using its active camera, if any.
+    /// Encodes and submits one live frame synchronously on the CPU, without waiting for GPU
+    /// completion. Uses the active camera; inspect `stats.gpuCompletionPending` for pending execution.
     public func render(scene: Scene) {
         render(scene: scene, cameraOverride: nil)
     }
 
-    /// Renders one synchronous live frame for `scene` using an optional camera override.
+    /// Encodes and submits one live frame synchronously on the CPU with an optional camera override.
+    /// GPU completion remains asynchronous; use the completion overload for its validated outcome.
     public func render(scene: Scene, cameraOverride: Node?) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: false) { _ in }
     }
 
-    /// Renders one live frame and calls `completion` after presentation work is queued, reporting
-    /// whether this call actually produced a frame (see ``RenderFrameOutcome``).
+    /// Calls completion exactly once on MainActor after CPU bookkeeping and every submitted frame
+    /// command completes. Presentation requires successful GPU execution; skips and failures never
+    /// report `.presented`. A reset/teardown invalidates old publication and returns `.skipped`.
+    /// No live GPU wait blocks MainActor; `stats` may describe a newer pending submission.
     public func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void) {
         renderFrame(scene: scene, cameraOverride: cameraOverride, allowsAsyncWorkerSubmission: true, completion: completion)
     }
@@ -1559,9 +1571,12 @@ public final class MetalRenderer: @MainActor Renderer {
         scene: Scene,
         cameraOverride: Node?,
         allowsAsyncWorkerSubmission: Bool,
+        isAccumulatedStillFrame: Bool = false,
         completion: @MainActor @escaping (RenderFrameOutcome) -> Void
     ) {
-        guard !isTornDown else { completion(.skipped); return }
+        guard !isTornDown, accumulatedStillTarget == nil || isAccumulatedStillFrame else {
+            completion(.skipped); return
+        }
         let frameResourceEpoch = resourceEpoch
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         if !usesAsyncWorkerSubmission && renderWorker.hasAsyncFrameInFlight {
@@ -1577,13 +1592,17 @@ public final class MetalRenderer: @MainActor Renderer {
         // What this call did, reported to `completion` for every path that finishes synchronously
         // (worker-submitted frames report `.presented` from the worker completion instead). Every
         // early exit below downgrades this before returning.
-        var frameOutcome = RenderFrameOutcome.presented
+        var frameOutcome: RenderFrameOutcome?
+        var gpuCompletion: MetalCommandCompletionGroup?
         defer {
+            frameStats.gpuCompletionPending = gpuCompletion != nil
             statsRecording.finish(&frameStats) { [self] frameStats, previousStats in
                 finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
             }
             if !statsRecording.finishedAsynchronously {
-                completion(frameOutcome)
+                completeLiveFrame(status: frameStats.frameStatus, override: frameOutcome,
+                    frameIndex: frameStats.frameIndex, epoch: frameResourceEpoch,
+                    gpuCompletion: gpuCompletion, completion: completion)
             }
         }
 
@@ -1698,7 +1717,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 previousStats: previousStats,
                 frameStart: frameStart,
                 stats: &frameStats,
-                completion: { completion(self.resourceEpoch == frameResourceEpoch ? .presented : .skipped) }
+                gpuCompletion: &gpuCompletion,
+                completion: { status, index, group in
+                    self.completeLiveFrame(status: status, frameIndex: index, epoch: frameResourceEpoch,
+                        gpuCompletion: group, completion: completion)
+                }
             )
             if scheduledAsynchronously {
                 statsRecording.deferToAsyncCompletion()
@@ -1778,7 +1801,8 @@ public final class MetalRenderer: @MainActor Renderer {
         let gpuFrameTime = self.gpuFrameTime
         framePacer.installSlotCompletionHandler(
             on: cmd,
-            frameSlot: frameSlot,
+            frameSlot: frameSlot)
+        gpuCompletion = MetalCommandCompletionGroup(commands: [(cmd, "live raster")], policy: commandCompletionPolicy,
             gpuFrameTime: gpuFrameTime)
         // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
         // identity matches the previous live frame, compares material values/revisions, and
@@ -2349,6 +2373,10 @@ public final class MetalRenderer: @MainActor Renderer {
         // present/commit-on-worker. The renderer supplies only the frame-specific hooks (buffer upload,
         // drawable acquisition, cache prune, async stats finalize) as closures; the pacer commits `cmd`
         // exactly once.
+        #if DEBUG
+        let injectedEncodingFailure = debugFrameEncodingFailure
+        #endif
+        let rasterGPUCompletion = gpuCompletion
         let submitRequest = MetalFramePacer.SubmitRequest(
             commandBuffer: cmd,
             drawable: acquiresDrawableOnWorker ? nil : acquiredDrawable,
@@ -2373,6 +2401,9 @@ public final class MetalRenderer: @MainActor Renderer {
             },
             runGraph: {
                 defer { self.resourceCache.finishDynamicTexturePreparation() }
+                #if DEBUG
+                if let failure = injectedEncodingFailure { context.pipelineFailure = failure; return }
+                #endif
                 compiledGraph.execute()
             },
             prune: {
@@ -2381,11 +2412,16 @@ public final class MetalRenderer: @MainActor Renderer {
             },
             finalizeAsyncStats: {
                 guard self.resourceEpoch == frameResourceEpoch else { return }
+                statsBox.stats.gpuCompletionPending = true
                 statsRecording.finishFromAsyncCompletion(&statsBox.stats) { [self] frameStats, previousStats in
                     finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
                 }
             },
-            completion: { completion(self.resourceEpoch == frameResourceEpoch ? .presented : .skipped) }
+            markEncodedFrame: { rasterGPUCompletion?.markEncodedFrame() },
+            completion: {
+                self.completeLiveFrame(status: statsBox.stats.frameStatus, frameIndex: statsBox.stats.frameIndex,
+                    epoch: frameResourceEpoch, gpuCompletion: rasterGPUCompletion, completion: completion)
+            }
         )
         switch framePacer.submit(submitRequest, renderWorker: renderWorker) {
         case .submittedSynchronously:
@@ -2400,6 +2436,47 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+
+    private func invalidateFailedRender(_ failure: RenderFailure) {
+        clearResourceCache()
+        invalidateTemporalAAHistory()
+        pointShadowPass.invalidateCachedContents()
+        lastRenderFailure = failure
+    }
+
+    private func completeLiveFrame(
+        status: RendererFrameStatus,
+        override: RenderFrameOutcome? = nil,
+        frameIndex: UInt64,
+        epoch: UUID,
+        gpuCompletion: MetalCommandCompletionGroup?,
+        completion: @MainActor @escaping (RenderFrameOutcome) -> Void
+    ) {
+        let finish: @MainActor @Sendable (RenderFailure?) -> Void = { [self] gpuFailure in
+            guard resourceEpoch == epoch else { completion(.skipped); return }
+            let encodingFailure: RenderFailure?
+            switch status {
+            case .failedRenderEncoding, .failedRenderGraphCompile, .failedTransientAllocation:
+                encodingFailure = RenderFailure(stage: "frame encoding", message: String(describing: status))
+            default: encodingFailure = nil
+            }
+            if let failure = gpuFailure ?? encodingFailure {
+                // Drain CPU encoding before replacing any failed history/cache. Subsequent commands
+                // retain old resources, but their old-epoch callbacks cannot publish them as success.
+                invalidateFailedRender(failure)
+                stats.gpuCompletionPending = false
+                stats.didRenderFrame = false
+                stats.frameStatus = gpuFailure == nil ? status : .failedGPUExecution
+                completion(.failed(failure))
+                return
+            }
+            if stats.frameIndex == frameIndex { stats.gpuCompletionPending = false }
+            let outcome = override ?? (status == .rendered ? .presented : .skipped)
+            if outcome == .presented { lastRenderFailure = nil }
+            completion(outcome)
+        }
+        if let gpuCompletion { gpuCompletion.notify(finish) } else { finish(nil) }
+    }
 
     /// Assembles and compiles the realtime-raster colour frame graph for one live frame.
     ///
@@ -2684,18 +2761,19 @@ public final class MetalRenderer: @MainActor Renderer {
         depthTexture: MTLTexture?,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
-    ) {
+    ) -> Bool {
         // Depth-aware compositing needs the prelude depth; if it is unavailable (degenerate drawable)
         // the whole preview frame is already degenerate, so skip rather than draw depth-untested.
-        guard !batches.isEmpty, let depthTexture else { return }
+        guard !batches.isEmpty else { return true }
+        guard let depthTexture else { return false }
         guard let encoder = makeDrawableLoadRenderCommandEncoder(
             drawableTexture: drawableTexture,
             depthTexture: depthTexture,
             commandBuffer: commandBuffer
         ) else {
-            return
+            return false
         }
-        particlePass.encode(
+        let encoded = particlePass.encode(
             batches: batches,
             frameUniforms: frameUniforms,
             cameraRight: cameraRight,
@@ -2708,6 +2786,7 @@ public final class MetalRenderer: @MainActor Renderer {
             encoder: encoder
         )
         encoder.endEncoding()
+        return encoded
     }
 
     /// Live path-tracer preview frame. Returns `true` when the frame was scheduled asynchronously on
@@ -2721,7 +2800,8 @@ public final class MetalRenderer: @MainActor Renderer {
         previousStats: RendererStats,
         frameStart: CFTimeInterval,
         stats: inout RendererStats,
-        completion: @MainActor @escaping () -> Void
+        gpuCompletion: inout MetalCommandCompletionGroup?,
+        completion: @MainActor @escaping (RendererFrameStatus, UInt64, MetalCommandCompletionGroup) -> Void
     ) -> Bool {
         let frameResourceEpoch = resourceEpoch
         guard let view, let downsamplePipeline else {
@@ -2754,16 +2834,11 @@ public final class MetalRenderer: @MainActor Renderer {
         // the last one committed, so the slot is released only after the full frame's GPU work completes.
         framePacer.installSlotCompletionHandler(
             on: cmd,
-            frameSlot: frameSlot,
-            gpuFrameTime: gpuFrameTime)
-        // The trace buffer's GPU span joins the frame total as a partial: without it, the published GPU
-        // time covered only the chrome composite (~sub-millisecond) while the actual trace — which scales
-        // linearly with `temporalSamplesPerFrame` — went unreported, so hosts read "GPU nearly free" next
-        // to a CPU number that was really the pacer waiting out the unreported GPU work.
-        let ptGPUFrameTime = gpuFrameTime
-        ptCommandBuffer.addCompletedHandler { completedBuffer in
-            ptGPUFrameTime.recordPartial(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
-        }
+            frameSlot: frameSlot)
+        let completionGroup = MetalCommandCompletionGroup(
+            commands: [(ptCommandBuffer, "path tracer image"), (cmd, "path tracer chrome")],
+            policy: commandCompletionPolicy, gpuFrameTime: gpuFrameTime)
+        gpuCompletion = completionGroup
 
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
@@ -2866,7 +2941,13 @@ public final class MetalRenderer: @MainActor Renderer {
         var encodingFailed = false
         // Path-traced image into its own command buffer, committed before chrome so the drawable writes
         // stay GPU-ordered (PT image first, chrome composited over it).
+        #if DEBUG
+        let injectedEncodingFailure = debugFrameEncodingFailure
+        #endif
         let encodePathTracedImage = { [self] in
+            #if DEBUG
+            if injectedEncodingFailure != nil { encodingFailed = true; return }
+            #endif
             let encoded = pathTracerPreviewDriver.encode(
                 snapshot: snapshot,
                 input: previewInput,
@@ -2896,7 +2977,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // PT-specific chrome depth prelude (depth-only pre-pass + viewport grid) — owned by the
             // driver; see `MetalPathTracerPreviewDriver.encodeChromeDepthPrelude`. Returns the depth
             // texture the shared chrome composite depth-tests against.
-            let previewDepthTexture = pathTracerPreviewDriver.encodeChromeDepthPrelude(
+            guard let previewDepthTexture = pathTracerPreviewDriver.encodeChromeDepthPrelude(
                 chromeSnapshot: rasterChromeSnapshot,
                 frameUniforms: &chromeFrameUniforms,
                 viewportGrid: viewportGrid,
@@ -2906,13 +2987,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameSlot: frameSlot,
                 commandBuffer: cmd,
                 stats: &ptStats
-            )
+            ) else { encodingFailed = true; return }
             // Particle batches composite over the traced image in this same chrome command buffer,
             // depth-tested against the prelude's rasterized primary-hit depth — so particles occlude
             // and are occluded correctly against scene geometry. They never touch the PT image or its
             // accumulation (that lives in the already-committed `ptCommandBuffer`), so an animating
             // burst cannot reset progressive accumulation.
-            encodePathTracerParticleComposite(
+            guard encodePathTracerParticleComposite(
                 batches: rasterChromeSnapshot.particleBatches,
                 frameUniforms: chromeFrameUniforms,
                 cameraRight: snapshot.camera.right,
@@ -2921,7 +3002,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 depthTexture: previewDepthTexture,
                 commandBuffer: cmd,
                 stats: &ptStats
-            )
+            ) else { encodingFailed = true; return }
             // Selection outline + wire + viewport overlays via the shared chrome stage the raster path
             // uses; resource prep already ran on the caller thread (`encodeEditorChrome` composites but
             // does not upload chrome resources).
@@ -2945,6 +3026,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 for: framePlan,
                 {
                     encodePreviewFrame()
+                    // Mark before either command commits; only the complete successful pair counts.
+                    if !encodingFailed { completionGroup.markEncodedFrame() }
                     // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
                     ptCommandBuffer.commit()
                     // Present + commit directly from the worker (legal from any thread): presentation
@@ -2961,7 +3044,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     }
                 },
                 completion: { [self] in
-                    guard resourceEpoch == frameResourceEpoch else { completion(); return }
+                    guard resourceEpoch == frameResourceEpoch else {
+                        completion(ptStats.frameStatus, ptStats.frameIndex, completionGroup); return
+                    }
                     if !encodingFailed {
                         pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &ptStats)
                     }
@@ -2969,8 +3054,9 @@ public final class MetalRenderer: @MainActor Renderer {
                     // to this completion, so it publishes explicitly (the recorder token stays with the
                     // synchronous raster path).
                     finalizeFrameStats(&ptStats, previousStats: previousStats, frameStart: frameStart)
+                    ptStats.gpuCompletionPending = true
                     statsRecorder.publish(ptStats)
-                    completion()
+                    completion(ptStats.frameStatus, ptStats.frameIndex, completionGroup)
                 }
             )
             guard didSchedule else {
@@ -2989,6 +3075,7 @@ public final class MetalRenderer: @MainActor Renderer {
             encodePreviewFrame()
         }
         stats = ptStats
+        if !encodingFailed { completionGroup.markEncodedFrame() }
         // Commit the PT-image buffer first so its drawable writes precede the chrome buffer's.
         ptCommandBuffer.commit()
         if encodingFailed {
@@ -3014,7 +3101,8 @@ public final class MetalRenderer: @MainActor Renderer {
         )
     }
 
-    /// Renders a still image from `scene` using `cameraNode` and explicit still-render options.
+    /// Renders a still image after successful GPU completion. Returns nil on preparation/encoding,
+    /// GPU failure or task cancellation; `lastRenderFailure` describes a rejected Metal export.
     public func renderImage(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
         if renderMode == .pathTracer {
             return await renderPathTracerImage(
@@ -3048,7 +3136,8 @@ public final class MetalRenderer: @MainActor Renderer {
     ///     settle window (~32); more frames refine further at linear cost. Clamped to `>= 1`.
     /// - Returns: the final frame as an RGBA8 image, or `nil` when the renderer is in path-tracer
     ///   mode, resources are not ready, or an async live frame is currently in flight (drive stills
-    ///   from a renderer that is not concurrently presenting).
+    ///   from a renderer that is not concurrently presenting). Any failed/skipped contributing frame,
+    ///   failed readback or task cancellation rejects the export and records `lastRenderFailure`.
     /// - Note: Intended for export/headless renderers. It temporarily resizes the renderer-owned
     ///   frame attachments to `size` and restores the view's drawable size afterwards.
     public func renderAccumulatedImage(
@@ -3057,7 +3146,19 @@ public final class MetalRenderer: @MainActor Renderer {
         size: CGSize,
         frames: Int
     ) async -> RenderedImage? {
-        guard renderMode == .realtime else { return nil }
+        lastRenderFailure = nil
+        var producedImage = false
+        defer {
+            if !producedImage, lastRenderFailure == nil {
+                lastRenderFailure = RenderFailure(stage: "accumulated preparation",
+                    message: "Required realtime mode, idle renderer, camera or render target was unavailable.")
+            }
+        }
+        guard !Task.isCancelled else {
+            lastRenderFailure = RenderFailure(stage: "accumulated still cancellation", message: "Render task was cancelled.")
+            return nil
+        }
+        guard accumulatedStillTarget == nil, renderMode == .realtime else { return nil }
         guard (try? loadCoreResourcesIfNeeded()) != nil, forwardPass.isReady else { return nil }
         guard !renderWorker.hasAsyncFrameInFlight else { return nil }
         guard let camera = cameraNode.getComponent(CameraComponent.self) else { return nil }
@@ -3091,8 +3192,24 @@ public final class MetalRenderer: @MainActor Renderer {
             }
         }
 
-        for _ in 0..<max(1, frames) {
-            renderFrame(scene: scene, cameraOverride: cameraNode, allowsAsyncWorkerSubmission: false) { _ in }
+        let exportEpoch = resourceEpoch
+        let allFramesSucceeded = await withCheckedContinuation { continuation in
+            var remaining = max(1, frames)
+            var succeeded = true
+            for _ in 0..<max(1, frames) {
+                renderFrame(scene: scene, cameraOverride: cameraNode, allowsAsyncWorkerSubmission: false,
+                            isAccumulatedStillFrame: true) { outcome in
+                    succeeded = succeeded && outcome == .presented
+                    remaining -= 1
+                    if remaining == 0 { continuation.resume(returning: succeeded) }
+                }
+            }
+        }
+        guard allFramesSucceeded, resourceEpoch == exportEpoch, !Task.isCancelled else {
+            if lastRenderFailure == nil {
+                lastRenderFailure = RenderFailure(stage: "accumulated still", message: "A contributing frame was skipped, reset or cancelled.")
+            }
+            return nil
         }
 
         // Read the final frame back through a shared copy. The queue is FIFO, so the blit fences all
@@ -3115,6 +3232,14 @@ public final class MetalRenderer: @MainActor Renderer {
             readbackBuffer.commit()
         }
 
+        if let failure = commandCompletionPolicy.failure(for: readbackBuffer, stage: "accumulated readback") {
+            invalidateFailedRender(failure)
+            return nil
+        }
+        guard resourceEpoch == exportEpoch, !Task.isCancelled else {
+            lastRenderFailure = RenderFailure(stage: "accumulated still", message: "Render was reset or cancelled before readback.")
+            return nil
+        }
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
         pixels.withUnsafeMutableBytes { buffer in
@@ -3133,6 +3258,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 index += 4
             }
         }
+        producedImage = true
+        lastRenderFailure = nil
         return RenderedImage(width: width, height: height, rgba8Pixels: pixels, gpuTimeSeconds: nil)
     }
 
@@ -3188,6 +3315,15 @@ public final class MetalRenderer: @MainActor Renderer {
         frameSlot: Int = MetalDrawUniformRing.offscreenFrameSlot,
         willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil
     ) -> RenderedImage? {
+
+        lastRenderFailure = nil
+        var producedImage = false
+        defer {
+            if renderViewSurface == nil, !producedImage, lastRenderFailure == nil {
+                lastRenderFailure = RenderFailure(stage: "raster preparation", message: "Required camera, pipeline, encoder or render target was unavailable.")
+            }
+        }
+        guard accumulatedStillTarget == nil else { return nil }
 
         // Finish admitted live CPU encoding before the synchronous offscreen path uses shared
         // preparation state or prunes generations. GPU work may overlap: its buffers are immutable.
@@ -3252,7 +3388,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let stillDownsampleDither = stillHDROrdering ? stillTargetDitherAmplitude : 0
         let stillCompositeDither = stillHDROrdering ? 0 : stillTargetDitherAmplitude
 
-        return offscreenImageRenderer.renderImage(
+        let image = offscreenImageRenderer.renderImage(
             size: size,
             options: options,
             colorPixelFormat: colorFormat,
@@ -3260,7 +3396,9 @@ public final class MetalRenderer: @MainActor Renderer {
             renderViewSurface: renderViewSurface,
             contentPixelFormat: stillHDROrdering ? stillContentFormat : nil,
             downsampleDitherAmplitude: stillDownsampleDither,
-            willSubmitRenderView: willSubmitRenderView
+            willSubmitRenderView: willSubmitRenderView,
+            completionPolicy: commandCompletionPolicy,
+            onFailure: { self.invalidateFailedRender($0) }
         ) { [self] commandBuffer, target in
             // Match the projection aspect to the output image, then restore so the
             // live viewport camera is unaffected.
@@ -3522,7 +3660,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 targetColorFormat: stillContentFormat,
                 sampleCount: 1
             )
-            particlePass.encode(
+            let particlesEncoded = particlePass.encode(
                 batches: rasterFrameSnapshot.particleBatches,
                 frameUniforms: frameU,
                 cameraRight: cameraNode.right,
@@ -3535,6 +3673,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 encoder: forwardEncoder
             )
             forwardEncoder.endEncoding()
+            guard particlesEncoded else { return false }
 
             if usesReducedResolution,
                let reducedColorTexture,
@@ -3706,6 +3845,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: commandBuffer
             )
         }
+        producedImage = image != nil
+        return image
     }
 
     /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer
@@ -3727,27 +3868,44 @@ public final class MetalRenderer: @MainActor Renderer {
             // the GPU still-image session is unavailable there is no fallback.
             return nil
         }
+        lastRenderFailure = nil
         while await still.wantsMoreSamples {
             guard await still.accumulateSample() else {
+                lastRenderFailure = await still.failure
                 return nil
             }
             if let onSampleProgress, await onSampleProgress(still.progress) == false {
                 // Caller cancelled between samples — yield the partial (current-accumulation) image.
-                return await still.makeImage()
+                break
             }
         }
-        return await still.makeImage()
+        let image = await still.makeImage()
+        lastRenderFailure = await still.failure
+        return image
     }
 
     /// Caller-driven progressive PT still (the primary form — see the `Renderer` protocol docs). The
     /// scene/camera are snapshotted here; the camera aspect is matched to the render target for the
-    /// snapshot and restored immediately (per-sample submissions read only the snapshot).
+    /// snapshot and restored immediately (per-sample submissions read only the snapshot). A failed
+    /// sample/readback makes the handle terminal; inspect its `failure` and create a new session.
     public func beginPathTracerStillRender(
         scene: Scene,
         camera cameraNode: Node,
         size: CGSize,
         options: RenderImageOptions
     ) async -> PathTracerStillRender? {
+        lastRenderFailure = nil
+        var createdSession = false
+        defer {
+            if !createdSession, lastRenderFailure == nil {
+                lastRenderFailure = RenderFailure(stage: "path tracer still preparation",
+                    message: "Required path-tracer mode, camera, pipeline or session resource was unavailable.")
+            }
+        }
+        guard !Task.isCancelled else {
+            lastRenderFailure = RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled.")
+            return nil
+        }
         guard renderMode == .pathTracer,
               let camera = cameraNode.getComponent(CameraComponent.self),
               let library = try? loadCoreResourcesIfNeeded() else {
@@ -3790,6 +3948,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let postProcess = makePathTracerStillPostProcess(
             includesPostProcessing: options.includesPostProcessing, library: library)
 
+        let completionPolicy = commandCompletionPolicy
         let session = await RenderActor.shared.run {
             PathTracerStillSession(
                 device: device,
@@ -3804,16 +3963,19 @@ public final class MetalRenderer: @MainActor Renderer {
                 qualitySettings: quality,
                 library: library,
                 resourceCache: cache,
-                postProcess: postProcess
+                postProcess: postProcess,
+                completionPolicy: completionPolicy
             )
         }
         guard let session else {
             return nil
         }
+        createdSession = true
         return PathTracerStillRender(
             wantsMoreSamples: { await session.wantsMoreSamples },
             progress: { await session.progress },
             accumulateSample: { await session.accumulateSample() == .accumulated },
+            failure: { await session.failure },
             makeImage: { await session.makeImage() }
         )
     }

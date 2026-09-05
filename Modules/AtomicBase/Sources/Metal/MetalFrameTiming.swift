@@ -25,23 +25,6 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
         return storedFramesPerSecond
     }
 
-    private var pendingPartialSeconds: Double = 0
-
-    /// Adds one command buffer's GPU span to the frame currently completing, ahead of the frame-final
-    /// ``record(seconds:completedAt:)``.
-    ///
-    /// A frame that splits its GPU work across several command buffers (the path-traced preview: the
-    /// heavy trace buffer, then the chrome buffer carrying the slot handler) must report the **sum** —
-    /// recording only the final buffer is how an 8×-sample trace reported a flat sub-millisecond GPU
-    /// time. Partials accumulate until the final record folds them in and clears
-    /// the accumulator. Buffers on one queue complete in commit order, so every partial for a frame
-    /// lands before that frame's final record.
-    func recordPartial(seconds: Double) {
-        lock.lock()
-        defer { lock.unlock() }
-        pendingPartialSeconds += max(seconds, 0)
-    }
-
     func record(seconds: Double) {
         record(seconds: seconds, completedAt: CACurrentMediaTime())
     }
@@ -49,10 +32,9 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
     func record(seconds: Double, completedAt timestamp: CFTimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        // Backends that cannot measure GPU time report zero or negative spans. A multi-buffer frame's
-        // parked partial spans join here so the published number covers the whole frame's GPU work.
-        storedSeconds = max(seconds, 0) + pendingPartialSeconds
-        pendingPartialSeconds = 0
+        // The completion group supplies the sum for one fully successful frame. No shared partial
+        // accumulator can carry a failed frame's GPU time into a later successful frame.
+        storedSeconds = max(seconds, 0)
         if let previousCompletionTime {
             let frameInterval = timestamp - previousCompletionTime
             if frameInterval > 0 {
