@@ -45,6 +45,9 @@ final class MetalResourceCache: @unchecked Sendable {
 
     let device: MTLDevice
     private let textureLoader: TextureLoader
+    /// Internal failure-injection seam, invoked synchronously under the cache lock. It must copy
+    /// the supplied bytes before returning, exactly like MTLDevice.makeBuffer(bytes:length:options:).
+    private let meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)?
     private let lock = NSLock()
 
     /// Published generations are immutable. Different contents of one logical asset may coexist in
@@ -83,8 +86,10 @@ final class MetalResourceCache: @unchecked Sendable {
     /// MTLTextures for the same stable logical reference.
     private var preparedDynamicTexturesByThread: [ObjectIdentifier: [TextureReference: MTLTexture]] = [:]
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice,
+         meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
         self.device = device
+        self.meshBufferAllocator = meshBufferAllocator
         self.textureLoader = TextureLoader(device: device)
     }
 
@@ -94,6 +99,8 @@ final class MetalResourceCache: @unchecked Sendable {
         return meshBufferCache.count
     }
 
+    /// Unique logical lengths owned by this cache. Excludes pending-only command references,
+    /// temporary CPU owners, readbacks and driver overhead; never a total GPU residency figure.
     var meshBufferMemoryByteCount: Int {
         lock.lock()
         defer { lock.unlock() }
@@ -653,6 +660,7 @@ final class MetalResourceCache: @unchecked Sendable {
         guard byteCount > 0 else { return nil }
         return values.withUnsafeBytes { bytes in
             guard let source = bytes.baseAddress else { return nil }
+            if let meshBufferAllocator { return meshBufferAllocator(source, byteCount) }
             return device.makeBuffer(bytes: source, length: byteCount, options: .storageModeShared)
         }
     }

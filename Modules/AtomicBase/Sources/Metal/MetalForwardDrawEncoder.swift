@@ -327,6 +327,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     ) where Items.Element == RasterRenderItemHot, Items.Index == Int {
         guard !items.isEmpty else { return }
         resolveMeshBufferSlots(for: items)
+        // This is an encoding memo, not scene residency. Encoded commands retain their readers;
+        // release CPU references on every exit, including an entirely excluded scalar pass.
+        defer { meshBufferSlots.removeAll(keepingCapacity: true) }
         guard let instanceFrame else {
             for item in items where excludedObjectIDs?.contains(item.visibilityObjectID) != true {
                 drawMesh(
