@@ -84,12 +84,13 @@ final class RenderFrameSnapshotTests: XCTestCase {
         let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
         let item = try XCTUnwrap(snapshot.visibleItems.first)
 
+        let capturedMeshGeneration = meshComponent.mesh.contentVersion
         material.color = Vector3(1, 0, 0)
         var mesh = meshComponent.mesh
         mesh.vertices[0].position = Vector3(9, 9, 9)
         meshComponent.mesh = mesh
 
-        XCTAssertEqual(item.mesh.contentVersion, 0)
+        XCTAssertEqual(item.mesh.contentVersion, capturedMeshGeneration)
         guard case .basic(let materialSnapshot) = item.material else {
             return XCTFail("Expected a basic material snapshot")
         }

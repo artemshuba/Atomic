@@ -8,9 +8,10 @@
 //
 
 import Foundation
+import os
 
 /// Geometry data: a vertex buffer with optional `UInt32` indices. Identified by a stable ``id``
-/// and monotonic content versions so the renderer can cache GPU buffers and detect in-place edits.
+/// and opaque content generations so the renderer can distinguish independently edited value copies.
 ///
 /// - Important: **Triangle winding is counter-clockwise = front-facing.** The renderer sets
 ///   `frontFacing = .counterClockwise` and materials default to ``MaterialCullMode/back``, so wind
@@ -20,7 +21,7 @@ import Foundation
 ///   outward-facing geometry, and ``MaterialCullMode`` to opt a genuinely two-sided surface out of
 ///   culling instead of fighting the winding.
 public struct Mesh {
-    /// Stable identity used as the GPU buffer cache key.
+    /// Logical asset identity. GPU resources additionally require the content generation.
     public let id: UUID
     /// Vertex data. Assigning a new array recomputes ``bounds`` and bumps ``contentVersion`` once.
     ///
@@ -42,7 +43,7 @@ public struct Mesh {
     /// must be wound **counter-clockwise as seen from outside** (see the winding note on ``Mesh``);
     /// clockwise triangles are back faces and are culled by the default ``MaterialCullMode/back``.
     ///
-    /// - Important: Like ``vertices``, this `didSet` fires on every assignment, including element-wise
+    /// - Important: Like ``vertices``, this setter runs on every assignment, including element-wise
     ///   writes. To edit many indices in one pass without bumping ``contentVersion`` per element, use
     ///   ``mutateIndices(_:)``.
     public var indices: [UInt32] {
@@ -54,15 +55,16 @@ public struct Mesh {
     }
     /// Object-space bounds enclosing the current vertices, or `nil` when empty.
     public private(set) var bounds: AxisAlignedBoundingBox?
-    /// Cache key component for GPU resources: `id` is stable mesh identity, while
-    /// `contentVersion` changes whenever vertices or indices are mutated in place.
-    public private(set) var contentVersion: UInt64 = 0
+    /// Process-local, collision-free identity of these vertex/index contents. Unchanged copies share
+    /// it; every construction or mutation receives a new generation. Compare for equality, never
+    /// assume zero-based counters or consecutive values. Generations are not persistent asset IDs.
+    public private(set) var contentVersion: UInt64
     /// Changes only when vertex data changes. Render backends use this to avoid rewriting an
     /// unchanged vertex buffer when only topology is edited.
-    public private(set) var vertexContentVersion: UInt64 = 0
+    public private(set) var vertexContentVersion: UInt64
     /// Changes only when the index array changes. Streaming meshes commonly deform every frame while
     /// retaining fixed topology; this lets a renderer keep their index buffers byte-for-byte intact.
-    public private(set) var topologyContentVersion: UInt64 = 0
+    public private(set) var topologyContentVersion: UInt64
 
     /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
     /// does not run the ``vertices`` setter's recompute/bump per element.
@@ -70,46 +72,63 @@ public struct Mesh {
     /// Backing storage for ``indices``; see ``storedVertices``.
     private var storedIndices: [UInt32]
 
-    /// Creates a mesh from vertices and optional `UInt32` indices.
-    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
-        self.id = id
-        self.storedVertices = vertices
-        self.storedIndices = indices
-        self.bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
+    private static let generationCounter = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    /// Synchronization protects only generation allocation, never geometry work. Exhaustion traps
+    /// before an identity can repeat, including across independent producers and value-copy branches.
+    static func nextContentGeneration() -> UInt64 {
+        generationCounter.withLock { value in
+            precondition(value < UInt64.max, "Mesh content generation space exhausted")
+            value += 1
+            return value
+        }
     }
 
-    /// Creates a mesh that presents an explicit vertex *generation* instead of counting mutations from
-    /// zero — the shape a sampled animation frame needs.
+    /// Creates independently owned geometry with fresh runtime generations, even when `id` matches
+    /// another mesh. Copy an existing value to retain its generation and share unchanged resources.
+    public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
+        let generation = Self.nextContentGeneration()
+        self.init(id: id, vertices: vertices, indices: indices,
+                  runtimeGeneration: generation, topologyGeneration: generation)
+    }
+
+    /// Source-compatible initializer for an authored vertex generation. The scalar is a producer
+    /// hint, not proof that arbitrary bytes from two producers are identical; runtime identity is
+    /// allocated independently. Use ``KeyframedMesh`` for stable repeated animation sampling, or
+    /// retain/copy the returned `Mesh` instead of reconstructing it each frame.
     ///
-    /// A resource such as ``KeyframedMesh`` produces a fresh `Mesh` value per frame while keeping one
-    /// `id`. Built through the ordinary initializer every frame would report ``contentVersion`` `0`, so
-    /// consumers keyed on `(id, contentVersion)` — the GPU mesh-buffer cache, the ray-tracing
-    /// bottom-level-structure cache — would see "unchanged" and keep showing frame 0. Passing the frame
-    /// index as `vertexGeneration` makes each frame distinct while ``topologyContentVersion`` stays `0`,
-    /// which is the signal that per-vertex correspondence survives the advance.
-    ///
-    /// - Important: Generations only need to *differ* between different contents; they are compared for
-    ///   equality, not ordering. Re-sampling the same frame legitimately reproduces the same generation.
+    /// - Important: `contentVersion` is no longer equal to `vertexGeneration`. Existing callers compile,
+    ///   but comparing generations with frame indices or assuming topology version zero is invalid.
     public init(id: UUID, vertices: [Vertex], indices: [UInt32] = [], vertexGeneration: UInt64) {
+        self.init(id: id, vertices: vertices, indices: indices)
+    }
+
+    /// Only immutable animation resources may replay previously allocated identities with their
+    /// original bytes. This initializer is deliberately not a public arbitrary-generation API.
+    init(id: UUID, vertices: [Vertex], indices: [UInt32],
+         runtimeGeneration: UInt64, topologyGeneration: UInt64) {
         self.id = id
         self.storedVertices = vertices
         self.storedIndices = indices
         self.bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
-        self.vertexContentVersion = vertexGeneration
-        self.contentVersion = vertexGeneration
+        self.contentVersion = runtimeGeneration
+        self.vertexContentVersion = runtimeGeneration
+        self.topologyContentVersion = topologyGeneration
     }
 
     /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
     private mutating func refreshAfterGeometryChange() {
         bounds = AxisAlignedBoundingBox.enclosing(vertices: storedVertices)
-        vertexContentVersion &+= 1
-        contentVersion &+= 1
+        let generation = Self.nextContentGeneration()
+        vertexContentVersion = generation
+        contentVersion = generation
     }
 
     /// Bumps the aggregate and topology-only versions after an index edit.
     private mutating func refreshAfterTopologyChange() {
-        topologyContentVersion &+= 1
-        contentVersion &+= 1
+        let generation = Self.nextContentGeneration()
+        topologyContentVersion = generation
+        contentVersion = generation
     }
 
     /// Edits the vertex array in one batch, recomputing ``bounds`` and bumping ``contentVersion``
@@ -118,13 +137,13 @@ public struct Mesh {
     /// Semantically identical to reading ``vertices``, replacing it with a fully rebuilt array, and
     /// assigning it back: the result is one bounds recompute, one content-version bump, and one GPU
     /// buffer invalidation. The closure receives the vertices as `inout`, so element-wise writes,
-    /// `append`, `removeAll`, etc. all avoid the per-assignment `didSet` on ``vertices``.
+    /// `append`, `removeAll`, etc. all avoid the per-assignment setter on ``vertices``.
     ///
     /// - Parameter body: A closure that mutates the vertex array in place. Its return value is
     ///   forwarded to the caller.
     /// - Returns: Whatever `body` returns.
     /// - Performance: Prefer this over a loop of `mesh.vertices[i] = …` writes: each such write
-    ///   triggers the ``vertices`` `didSet`, so an element-wise loop is O(n²) in bounds work and
+    ///   triggers the ``vertices`` setter, so an element-wise loop is O(n²) in bounds work and
     ///   re-uploads. This batch API keeps that work O(n).
     @discardableResult
     public mutating func mutateVertices<R>(_ body: (inout [Vertex]) throws -> R) rethrows -> R {
@@ -152,8 +171,9 @@ public struct Mesh {
     ) rethrows -> R {
         defer {
             bounds = conservativeBounds
-            vertexContentVersion &+= 1
-            contentVersion &+= 1
+            let generation = Self.nextContentGeneration()
+            vertexContentVersion = generation
+            contentVersion = generation
         }
         return try body(&storedVertices)
     }
@@ -163,7 +183,7 @@ public struct Mesh {
     ///
     /// Semantically identical to reading ``indices``, replacing it, and assigning it back: one
     /// content-version bump and one GPU buffer invalidation. The closure receives the indices as
-    /// `inout`, so element-wise writes avoid the per-assignment `didSet` on ``indices``.
+    /// `inout`, so element-wise writes avoid the per-assignment setter on ``indices``.
     ///
     /// - Parameter body: A closure that mutates the index array in place. Its return value is
     ///   forwarded to the caller.

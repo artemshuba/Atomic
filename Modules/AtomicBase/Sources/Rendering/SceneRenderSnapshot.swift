@@ -255,8 +255,8 @@ public struct RenderGeometrySnapshot: Sendable {
     public let meshID: UUID
     /// Mesh content version captured with the geometry. Bumps on any vertex or topology mutation.
     public let meshContentVersion: UInt64
-    /// Mesh *topology* version captured with the geometry — it bumps only when the index buffer or the
-    /// vertex count changes, never on a vertex-position edit.
+    /// Opaque index-content generation captured with the geometry. Vertex-position edits preserve it;
+    /// consumers additionally compare vertex count when deciding whether correspondence survives.
     ///
     /// The pair is what lets a consumer tell **animation** from a **cut**: a keyframed or deforming mesh
     /// advancing a frame bumps ``meshContentVersion`` while topology holds, so per-vertex correspondence

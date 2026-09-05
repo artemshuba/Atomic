@@ -82,7 +82,7 @@ final class RasterInstanceBatchPlannerTests: XCTestCase {
 
         assertTwoScalarRuns(plan)
         XCTAssertEqual(plan.runs.map(\.key.mesh.meshID), [versionZero.id, versionZero.id])
-        XCTAssertEqual(plan.runs.map(\.key.mesh.contentVersion), [0, 1])
+        XCTAssertEqual(plan.runs.map(\.key.mesh.contentVersion), [versionZero.contentVersion, versionOne.contentVersion])
     }
 
     @MainActor
@@ -159,7 +159,7 @@ final class RasterInstanceBatchPlannerTests: XCTestCase {
     }
 
     @MainActor
-    func testIndexedModeSplitsRunsEvenForSameMeshResourceKey() {
+    func testIndexedModeSplitsRunsWithOneLogicalAssetID() {
         let id = UUID(uuidString: "00000000-0000-0000-0000-000000000081")!
         let cube = Primitives.cube()
         let indexed = Mesh(id: id, vertices: cube.vertices, indices: cube.indices)
@@ -174,8 +174,8 @@ final class RasterInstanceBatchPlannerTests: XCTestCase {
 
         assertTwoScalarRuns(plan)
         XCTAssertEqual(plan.runs.map(\.key.mesh), [
-            RenderMeshResourceKey(meshID: id, contentVersion: 0),
-            RenderMeshResourceKey(meshID: id, contentVersion: 0)
+            RenderMeshResourceKey(meshID: id, contentVersion: indexed.contentVersion),
+            RenderMeshResourceKey(meshID: id, contentVersion: nonIndexed.contentVersion)
         ])
         XCTAssertEqual(plan.runs.map(\.key.geometryKind), [.indexed, .nonIndexed])
     }

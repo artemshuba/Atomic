@@ -680,15 +680,16 @@ public final class MetalRenderer: @MainActor Renderer {
     private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
     private var frameTiming = MetalFrameTiming()
-    // Geometry pruning follows scene identity/content and uploads. Texture pruning additionally
+    // Geometry pruning follows scene identity/content/geometry revisions and uploads. Texture pruning additionally
     // follows the current residency set, so in-place removal does not wait for a geometry edit.
     // Weak: a dead scene's reused heap address must not masquerade as "same scene".
     private weak var lastPrunedScene: Scene?
     private var lastPrunedSceneContentRevision: UInt64?
+    private var lastPrunedSceneGeometryRevision: UInt64?
     private var lastPrunedTextureReferences: Set<TextureReference> = []
     /// Last live-path raster frame snapshot, reused (item stores only) on a `collect` cache hit so a
     /// static viewport skips the per-item SoA rebuild. Geometry compatibility comes from the
-    /// collector; material values and texture content are checked separately on every capture.
+    /// retained collection identity; material values and texture content are checked separately.
     private var lastCapturedRasterFrameSnapshot: RenderFrameSnapshot?
     /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
     /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
@@ -1060,9 +1061,12 @@ public final class MetalRenderer: @MainActor Renderer {
         let geometryMayBeStale = stats.meshUploadCount > 0
             || lastPrunedScene !== scene
             || lastPrunedSceneContentRevision != contentRevision
+            || lastPrunedSceneGeometryRevision != scene.revisions.geometryRevision
         if geometryMayBeStale {
-            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs,
+                                             generations: submission.activeMeshResourceKeys)
+            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs,
+                                               generations: submission.activeMeshResourceKeys)
         }
         if geometryMayBeStale || stats.textureUploadCount > 0
             || lastPrunedTextureReferences != submission.activeTextureReferences {
@@ -1071,6 +1075,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         lastPrunedScene = scene
         lastPrunedSceneContentRevision = contentRevision
+        lastPrunedSceneGeometryRevision = scene.revisions.geometryRevision
     }
 
     private func finalizeFrameStats(
@@ -1729,9 +1734,9 @@ public final class MetalRenderer: @MainActor Renderer {
             on: cmd,
             frameSlot: frameSlot,
             gpuFrameTime: gpuFrameTime)
-        // A collector hit proves reusable mesh geometry, not a static complete frame. Snapshot
-        // capture compares unique material values/revisions and refreshes lights, particles and RT
-        // scalars even while geometry stores stay shared.
+        // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
+        // identity matches the previous live frame, compares material values/revisions, and
+        // refreshes lights, particles and RT scalars even while geometry stores stay shared.
         let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
         let snapshotStart = CACurrentMediaTime()
         let capturedRasterFrameSnapshot: RenderFrameSnapshot
@@ -3119,6 +3124,9 @@ public final class MetalRenderer: @MainActor Renderer {
         renderViewSurface: RenderViewSurface? = nil
     ) -> RenderedImage? {
 
+        // Finish admitted live CPU encoding before the synchronous offscreen path uses shared
+        // preparation state or prunes generations. GPU work may overlap: its buffers are immutable.
+        renderWorker.waitUntilIdleEncoding()
         lastOffscreenRasterStats = RendererStats()
 
         guard (try? loadCoreResourcesIfNeeded()) != nil,
@@ -3201,6 +3209,14 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
             var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            defer {
+                pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
+                if collectsDetailedStats {
+                    stats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
+                    stats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                }
+                lastOffscreenRasterStats = stats
+            }
             applyShadowTechniqueOverride(to: &submission)
             var frameSettings = forwardRenderSettingsSnapshot()
             if renderViewSurface != nil {
@@ -3574,7 +3590,6 @@ public final class MetalRenderer: @MainActor Renderer {
             ) else {
                 return false
             }
-            lastOffscreenRasterStats = stats
             return true
         } encodePostProcessing: { [self] commandBuffer, sourceTexture, targetTexture, depthTexture in
             var postSettings = forwardRenderSettingsSnapshot()

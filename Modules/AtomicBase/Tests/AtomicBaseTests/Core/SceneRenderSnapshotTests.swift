@@ -43,7 +43,8 @@ final class SceneRenderSnapshotTests: XCTestCase {
         meshComponent.mesh = mutatedMesh
 
         XCTAssertEqual(item.vertices[0].position, originalMesh.vertices[0].position)
-        XCTAssertEqual(item.meshContentVersion, 0)
+        XCTAssertEqual(item.meshContentVersion, originalMesh.contentVersion)
+        XCTAssertNotEqual(item.meshContentVersion, mutatedMesh.contentVersion)
         guard case .basic(let materialSnapshot) = item.material else {
             return XCTFail("Expected a basic material snapshot")
         }

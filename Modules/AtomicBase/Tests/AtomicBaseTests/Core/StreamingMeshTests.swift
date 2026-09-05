@@ -11,15 +11,17 @@ final class MeshGenerationVersionTests: XCTestCase {
 
         mesh.mutateVertices { $0[0].position.x += 0.25 }
 
-        XCTAssertEqual(mesh.contentVersion, initialContent &+ 1)
-        XCTAssertEqual(mesh.vertexContentVersion, initialVertices &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, initialContent)
+        XCTAssertNotEqual(mesh.vertexContentVersion, initialVertices)
         XCTAssertEqual(mesh.topologyContentVersion, initialTopology)
 
+        let changedVertexGeneration = mesh.vertexContentVersion
+        let changedContentGeneration = mesh.contentVersion
         mesh.mutateIndices { $0.reverse() }
 
-        XCTAssertEqual(mesh.contentVersion, initialContent &+ 2)
-        XCTAssertEqual(mesh.vertexContentVersion, initialVertices &+ 1)
-        XCTAssertEqual(mesh.topologyContentVersion, initialTopology &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, changedContentGeneration)
+        XCTAssertEqual(mesh.vertexContentVersion, changedVertexGeneration)
+        XCTAssertNotEqual(mesh.topologyContentVersion, initialTopology)
     }
 }
 
@@ -88,14 +90,13 @@ final class StreamingMeshIndexBufferTests: XCTestCase {
         var mesh = Primitives.cube(size: 1)
         var indexBuffers: [MTLBuffer] = []
 
-        // A dynamic mesh needs one safe allocation per in-flight slot. Each slot uploads its static
-        // topology once; subsequent vertex generations must leave those bytes untouched.
+        // All generations share immutable fixed-topology bytes, regardless of their frame slot.
         for slot in 0..<3 {
             mesh.mutateVertices { $0[0].position.x += 0.01 }
             let buffers = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: slot, stats: &stats))
             indexBuffers.append(try XCTUnwrap(buffers.indexBuffer))
         }
-        XCTAssertEqual(stats.meshIndexUploadCount, 3)
+        XCTAssertEqual(stats.meshIndexUploadCount, 1)
         let writesAfterWarmup = stats.meshIndexUploadCount
 
         for frame in 3..<15 {

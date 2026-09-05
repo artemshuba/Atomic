@@ -224,6 +224,10 @@ public struct RenderLight: Sendable, Equatable {
     }
 }
 
+/// Immutable identity token for one collector geometry build. Retaining the token in snapshots
+/// prevents identity reuse and distinguishes interleaved consumers of the same collector.
+final class CollectedGeometryIdentity: Sendable {}
+
 /// The per-frame result of ``SceneRenderCollector/collect(scene:camera:)``: a flat, renderer-ready
 /// snapshot of everything to draw plus scene statistics.
 ///
@@ -231,6 +235,7 @@ public struct RenderLight: Sendable, Equatable {
 ///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
 ///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
+    var geometryIdentity: CollectedGeometryIdentity? = nil
     /// Collector-owned unique bindings. `nil` for manually assembled submissions, which cannot
     /// prove material-store compatibility and therefore always take a fresh snapshot.
     var materialBindings: [(slot: UInt32, material: any Material)]? = nil
@@ -273,6 +278,8 @@ public struct SceneRenderSubmission {
     public var clipCapMaterial: ClipCapMaterial
     /// Mesh identifiers referenced by this submission, used to prune GPU caches.
     public var activeMeshIDs: Set<UUID>
+    /// Exact collector-owned generation residency; nil for manually assembled submissions.
+    var activeMeshResourceKeys: Set<RenderMeshResourceKey>? = nil
     /// Current material and particle texture residency, refreshed even on a geometry cache hit.
     /// Used to prune texture caches, including in-place removal of the last material reference.
     public var activeTextureReferences: Set<TextureReference>
@@ -355,6 +362,8 @@ public struct SceneRenderSubmission {
         lights.removeAll(keepingCapacity: true)
         particleBatches.removeAll(keepingCapacity: true)
         activeMeshIDs.removeAll(keepingCapacity: true)
+        if activeMeshResourceKeys == nil { activeMeshResourceKeys = [] }
+        else { activeMeshResourceKeys?.removeAll(keepingCapacity: true) }
         activeTextureReferences.removeAll(keepingCapacity: true)
         self.environment = environment
         self.ambientLight = ambientLight
@@ -421,7 +430,7 @@ public final class SceneRenderCollector {
     /// so same-material / same-mesh items still batch together without storing identities in the key.
     /// Slot 0 of `materialSortSlots` is reserved for "no material".
     private var materialSortSlots = [ObjectIdentifier: UInt32]()
-    private var meshSortSlots = [UUID: UInt32]()
+    private var meshSortSlots = [RenderMeshResourceKey: UInt32]()
     private var nextMaterialSortSlot: UInt32 = 1
     private var nextMeshSortSlot: UInt32 = 0
     private struct LightCandidate {
@@ -496,6 +505,7 @@ public final class SceneRenderCollector {
         var contributesToPathTracing: [Bool]
         /// Content-stable collect outputs, reproduced by assignment instead of per-entry work.
         var activeMeshIDs: Set<UUID>
+        var activeMeshResourceKeys: Set<RenderMeshResourceKey>
         var materials: [any Material]
         var sceneVertexCount: Int
         var sceneTriangleCount: Int
@@ -587,6 +597,7 @@ public final class SceneRenderCollector {
         lastCollectKey = cacheKey
         lastCollectedScene = scene
         lastCollectWasCacheHit = false
+        reusableSubmission.geometryIdentity = CollectedGeometryIdentity()
         lastCollectUsedEmissionCache = false
 
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
@@ -759,6 +770,7 @@ public final class SceneRenderCollector {
             castsShadowItem: [],
             contributesToPathTracing: [],
             activeMeshIDs: [],
+            activeMeshResourceKeys: [],
             materials: [],
             sceneVertexCount: 0,
             sceneTriangleCount: 0
@@ -773,6 +785,7 @@ public final class SceneRenderCollector {
             let mesh = entry.mesh
             let material = entry.material
             cache.activeMeshIDs.insert(mesh.id)
+            cache.activeMeshResourceKeys.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
             noteMaterial(material)
             cache.sceneVertexCount += mesh.vertices.count
             cache.sceneTriangleCount += triangleCount(for: mesh)
@@ -791,7 +804,7 @@ public final class SceneRenderCollector {
                 ignoresClipPlane: entry.meshComponent.ignoresClipPlane
             )
             item.materialIdentitySlot = materialIdentitySlot
-            item.meshIdentitySlot = meshSortSlot(for: mesh.id)
+            item.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
             item.isInstanceBatchEligible = true
             let key = makeRenderSortKey(
                 mesh: mesh,
@@ -892,6 +905,7 @@ public final class SceneRenderCollector {
         }
 
         submission.activeMeshIDs = cache.activeMeshIDs
+        submission.activeMeshResourceKeys = cache.activeMeshResourceKeys
         submission.sceneVertexCount = cache.sceneVertexCount
         submission.sceneTriangleCount = cache.sceneTriangleCount
         collectedMaterials = cache.materials
@@ -984,6 +998,7 @@ public final class SceneRenderCollector {
         submission: inout SceneRenderSubmission
     ) {
         submission.activeMeshIDs.insert(mesh.id)
+        submission.activeMeshResourceKeys?.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
         noteMaterial(material)
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
@@ -1004,7 +1019,7 @@ public final class SceneRenderCollector {
             ignoresClipPlane: ignoresClipPlane
         )
         renderItem.materialIdentitySlot = materialIdentitySlot
-        renderItem.meshIdentitySlot = meshSortSlot(for: mesh.id)
+        renderItem.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
         renderItem.isInstanceBatchEligible = true
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
@@ -1307,7 +1322,7 @@ public final class SceneRenderCollector {
             cullRank: cullRank(for: cullMode),
             materialKindRank: materialKindRank,
             materialSlot: materialIdentitySlot,
-            meshSlot: meshSortSlot(for: mesh.id),
+            meshSlot: meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)),
             traversalIndex: traversalIndex
         )
     }
@@ -1323,7 +1338,7 @@ public final class SceneRenderCollector {
         return slot
     }
 
-    private func meshSortSlot(for id: UUID) -> UInt32 {
+    private func meshSortSlot(for id: RenderMeshResourceKey) -> UInt32 {
         if let slot = meshSortSlots[id] { return slot }
         let slot = nextMeshSortSlot
         nextMeshSortSlot &+= 1

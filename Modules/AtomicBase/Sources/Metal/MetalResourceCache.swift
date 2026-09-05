@@ -47,20 +47,10 @@ final class MetalResourceCache: @unchecked Sendable {
     private let textureLoader: TextureLoader
     private let lock = NSLock()
 
-    /// One reusable allocation per live frame slot. A slot is returned by the frame pacer only after
-    /// its command buffer completes, so rewriting that slot cannot race a GPU read from an older frame.
-    /// Static meshes keep using `current` and therefore occupy only the first slot they touch.
-    private struct MeshBufferPool {
-        var current: GPUMeshBuffers
-        var buffersByFrameSlot: [Int: GPUMeshBuffers]
-
-        var memoryByteCount: Int {
-            buffersByFrameSlot.values.reduce(0) { $0 + $1.memoryByteCount }
-        }
-    }
-
-    private var meshBufferCache: [UUID: MeshBufferPool] = [:]
-    private var meshBufferCacheIndex = MeshBufferCacheIndex()
+    /// Published generations are immutable. Different contents of one logical asset may coexist in
+    /// one frame, so a last-generation-only map cannot serve frame-resource lookups correctly.
+    private var meshBufferCache: [RenderMeshResourceKey: GPUMeshBuffers] = [:]
+    private var latestMeshResourceKeys: [UUID: RenderMeshResourceKey] = [:]
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
     private enum DynamicTextureAllocationSlot: Hashable {
         case synchronous
@@ -101,13 +91,20 @@ final class MetalResourceCache: @unchecked Sendable {
     var meshBufferCacheCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return meshBufferCacheIndex.count
+        return meshBufferCache.count
     }
 
     var meshBufferMemoryByteCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return meshBufferCacheIndex.memoryByteCount
+        var allocations = Set<ObjectIdentifier>()
+        var bytes = 0
+        for buffers in meshBufferCache.values {
+            for buffer in [buffers.vertexBuffer, buffers.indexBuffer].compactMap({ $0 }) {
+                if allocations.insert(ObjectIdentifier(buffer)).inserted { bytes += buffer.length }
+            }
+        }
+        return bytes
     }
 
     var textureResourceCacheCount: Int {
@@ -141,7 +138,7 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         meshBufferCache.removeAll()
-        meshBufferCacheIndex.removeAll()
+        latestMeshResourceKeys.removeAll()
         textureResourceCache.removeAll()
         dynamicTextureResourceCache.removeAll()
         nextDynamicUploadToken = 0
@@ -510,34 +507,21 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     func buffers(for mesh: Mesh, frameSlot: Int = 0, stats: inout RendererStats) -> GPUMeshBuffers? {
+        let request = MetalMeshBufferUploadRequest(mesh: mesh)
         lock.lock()
         defer { lock.unlock() }
-        if let cached = meshBufferCache[mesh.id], cached.current.contentVersion == mesh.contentVersion {
+        if let cached = meshBufferCache[request.key] {
             stats.meshCacheHitCount += 1
-            return cached.current
+            return cached
         }
         stats.meshCacheMissCount += 1
-
-        let existing = meshBufferCache[mesh.id]?.buffersByFrameSlot[frameSlot]
-        guard let buffers = makeOrUpdateBuffers(
-            vertices: mesh.vertices,
-            indices: mesh.indices,
-            contentVersion: mesh.contentVersion,
-            vertexContentVersion: mesh.vertexContentVersion,
-            topologyContentVersion: mesh.topologyContentVersion,
-            reusing: existing,
-            stats: &stats
-        ) else { return nil }
-        updatePool(meshID: mesh.id, frameSlot: frameSlot, buffers: buffers)
-        stats.meshUploadCount += 1
-        return buffers
+        return uploadImmutableBuffers(for: request, stats: &stats)
     }
 
     func hasValidBuffers(for key: RenderMeshResourceKey) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let cached = meshBufferCache[key.meshID] else { return false }
-        return cached.current.contentVersion == key.contentVersion
+        return meshBufferCache[key] != nil
     }
 
     func uploadBuffers(
@@ -556,27 +540,27 @@ final class MetalResourceCache: @unchecked Sendable {
         stats: inout RendererStats
     ) -> GPUMeshBuffers? {
         lock.lock()
-        if let cached = meshBufferCache[request.key.meshID],
-           cached.current.contentVersion == request.key.contentVersion {
-            lock.unlock()
-            return cached.current
-        }
-        let existing = meshBufferCache[request.key.meshID]?.buffersByFrameSlot[frameSlot]
+        defer { lock.unlock() }
+        if let cached = meshBufferCache[request.key] { return cached }
+        return uploadImmutableBuffers(for: request, stats: &stats)
+    }
+
+    /// Caller holds the lock. Sharing an unchanged vertex/index allocation is safe because no
+    /// generation ever rewrites it. `frameSlot` remains accepted by callers but grants no write lease.
+    private func uploadImmutableBuffers(
+        for request: MetalMeshBufferUploadRequest,
+        stats: inout RendererStats
+    ) -> GPUMeshBuffers? {
+        let existing = latestMeshResourceKeys[request.key.meshID].flatMap { meshBufferCache[$0] }
         guard let buffers = makeOrUpdateBuffers(
-            vertices: request.vertices,
-            indices: request.indices,
+            vertices: request.vertices, indices: request.indices,
             contentVersion: request.key.contentVersion,
             vertexContentVersion: request.vertexContentVersion,
             topologyContentVersion: request.topologyContentVersion,
-            reusing: existing,
-            stats: &stats
-        ) else {
-            lock.unlock()
-            return nil
-        }
-        updatePool(meshID: request.key.meshID, frameSlot: frameSlot, buffers: buffers)
-        lock.unlock()
-
+            reusing: existing, stats: &stats
+        ) else { return nil }
+        meshBufferCache[request.key] = buffers
+        latestMeshResourceKeys[request.key.meshID] = request.key
         stats.meshUploadCount += 1
         return buffers
     }
@@ -584,34 +568,39 @@ final class MetalResourceCache: @unchecked Sendable {
     func cachedBuffers(for key: RenderMeshResourceKey, stats: inout RendererStats) -> GPUMeshBuffers? {
         lock.lock()
         defer { lock.unlock() }
-        guard let cached = meshBufferCache[key.meshID], cached.current.contentVersion == key.contentVersion else {
+        guard let cached = meshBufferCache[key] else {
             stats.meshCacheMissCount += 1
             return nil
         }
         stats.meshCacheHitCount += 1
-        return cached.current
+        return cached
     }
 
     func cachedBuffers(for key: RenderMeshResourceKey) -> GPUMeshBuffers? {
         lock.lock()
         defer { lock.unlock() }
-        guard let cached = meshBufferCache[key.meshID], cached.current.contentVersion == key.contentVersion else {
-            return nil
-        }
-        return cached.current
+        return meshBufferCache[key]
     }
 
-    func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>) {
+    /// Drops inactive generations from the cache. Already encoded command buffers retain their bound
+    /// allocations. Legacy callers without generation sets retain every generation of an active ID.
+    func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>,
+                              generations: Set<RenderMeshResourceKey>? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        let staleIDs = meshBufferCacheIndex.prune(retaining: activeMeshIDs)
-        for id in staleIDs {
-            meshBufferCache.removeValue(forKey: id)
+        meshBufferCache = meshBufferCache.filter { key, _ in
+            generations?.contains(key) ?? activeMeshIDs.contains(key.meshID)
+        }
+        latestMeshResourceKeys.removeAll(keepingCapacity: true)
+        for key in meshBufferCache.keys {
+            if key.contentVersion > (latestMeshResourceKeys[key.meshID]?.contentVersion ?? 0) {
+                latestMeshResourceKeys[key.meshID] = key
+            }
         }
     }
 
-    /// Rewrites a completed frame slot when its allocation still fits, growing only the buffers whose
-    /// capacity is insufficient. The caller holds `lock` for the entire operation.
+    /// Allocates changed data and shares only unchanged immutable allocations. The caller holds
+    /// `lock` for the entire operation; prior generations are never overwritten.
     private func makeOrUpdateBuffers(
         vertices: [Vertex],
         indices: [UInt32],
@@ -627,7 +616,7 @@ final class MetalResourceCache: @unchecked Sendable {
            existing.vertexCount == vertices.count {
             vertexBuffer = existing.vertexBuffer
         } else {
-            guard let updated = makeOrUpdateBuffer(values: vertices, reusing: existing?.vertexBuffer) else {
+            guard let updated = makeImmutableBuffer(values: vertices) else {
                 return nil
             }
             vertexBuffer = updated
@@ -641,7 +630,7 @@ final class MetalResourceCache: @unchecked Sendable {
                   let cached = existing.indexBuffer {
             indexBuffer = cached
         } else {
-            guard let updated = makeOrUpdateBuffer(values: indices, reusing: existing?.indexBuffer) else {
+            guard let updated = makeImmutableBuffer(values: indices) else {
                 return nil
             }
             indexBuffer = updated
@@ -659,27 +648,12 @@ final class MetalResourceCache: @unchecked Sendable {
         )
     }
 
-    private func makeOrUpdateBuffer<Element>(values: [Element], reusing existing: MTLBuffer?) -> MTLBuffer? {
+    private func makeImmutableBuffer<Element>(values: [Element]) -> MTLBuffer? {
         let byteCount = values.count * MemoryLayout<Element>.stride
         guard byteCount > 0 else { return nil }
-        if let existing, existing.length >= byteCount {
-            values.withUnsafeBytes { bytes in
-                guard let source = bytes.baseAddress else { return }
-                existing.contents().copyMemory(from: source, byteCount: byteCount)
-            }
-            return existing
-        }
         return values.withUnsafeBytes { bytes in
             guard let source = bytes.baseAddress else { return nil }
             return device.makeBuffer(bytes: source, length: byteCount, options: .storageModeShared)
         }
-    }
-
-    private func updatePool(meshID: UUID, frameSlot: Int, buffers: GPUMeshBuffers) {
-        var pool = meshBufferCache[meshID] ?? MeshBufferPool(current: buffers, buffersByFrameSlot: [:])
-        pool.current = buffers
-        pool.buffersByFrameSlot[frameSlot] = buffers
-        meshBufferCache[meshID] = pool
-        meshBufferCacheIndex.insert(meshID, memoryByteCount: pool.memoryByteCount)
     }
 }

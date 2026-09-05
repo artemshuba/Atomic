@@ -883,6 +883,7 @@ public struct RenderFrameSnapshot: Sendable {
     /// to have built `sceneItems` this frame.
     public let rayTracedSceneSnapshot: SceneRenderSnapshot?
 
+    private let geometryIdentity: CollectedGeometryIdentity?
     private let materialCaptures: [RasterMaterialSnapshot]
     private let materialContentKeys: Set<TextureReferenceContentKey>
     /// Test seam: static mesh stores were retained while dynamic frame values were recaptured.
@@ -927,10 +928,13 @@ public struct RenderFrameSnapshot: Sendable {
         // One memo across both stores: shadow casters are a subset of the same scene and reuse the
         // same materials, so a caster costs no extra material capture.
         var materialMemo = RasterMaterialSnapshotMemo()
+        self.geometryIdentity = submission.geometryIdentity
         self.materialCaptures = materialMemo.capture(
             bindings: submission.materialBindings ?? [], pinningWith: &texturePins)
         self.materialContentKeys = Set(texturePins.references.map(\.contentKey))
-        let canReuse = submission.materialBindings != nil
+        let canReuse = geometryIdentity != nil
+            && previous?.geometryIdentity === geometryIdentity
+            && submission.materialBindings != nil
             && previous?.materialCaptures == materialCaptures
             && previous?.materialContentKeys == materialContentKeys
         if canReuse, let previous {
@@ -981,8 +985,9 @@ public struct RenderFrameSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
-    /// Reuses only geometry-compatible item stores. The caller proves unchanged mesh membership,
-    /// transforms and view (collector geometry cache hit). Current unique materials and texture
+    /// Reuses only geometry-compatible item stores. The retained collection identity must match,
+    /// proving unchanged mesh membership, transforms and view even after interleaved collection.
+    /// A collector cache hit alone is insufficient. Current unique materials and texture
     /// content keys decide store compatibility here; lights, particles, camera and RT scalars always
     /// recapture. No live authoring reference crosses the snapshot boundary.
     @MainActor

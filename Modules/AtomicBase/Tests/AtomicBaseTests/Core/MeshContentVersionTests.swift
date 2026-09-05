@@ -38,7 +38,7 @@ final class MeshContentVersionTests: XCTestCase {
 
     // MARK: - Batch mutation API (M9)
 
-    func testMutateVerticesBumpsContentVersionExactlyOnce() {
+    func testMutateVerticesPublishesANewContentGeneration() {
         var mesh = Primitives.cube(size: 1)
         let initialVersion = mesh.contentVersion
 
@@ -48,15 +48,14 @@ final class MeshContentVersionTests: XCTestCase {
             }
         }
 
-        // One bump for the whole batch, not one per touched element — the O(n²) footgun the batch
-        // API exists to avoid. `cube` has 24 vertices; a per-element path would bump by 24.
-        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        // Generation values are opaque; the GPU batch-vs-element test below verifies one upload.
+        XCTAssertNotEqual(mesh.contentVersion, initialVersion)
     }
 
     func testMutateVerticesMatchesWholeArrayAssignmentBoundsAndVersion() {
         var batchMesh = Primitives.cube(size: 1)
         var assignMesh = Primitives.cube(size: 1)
-        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+        XCTAssertNotEqual(batchMesh.contentVersion, assignMesh.contentVersion)
 
         // Batch: scale every vertex by 2 in place.
         batchMesh.mutateVertices { vertices in
@@ -71,7 +70,7 @@ final class MeshContentVersionTests: XCTestCase {
             return scaled
         }
 
-        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+        XCTAssertNotEqual(batchMesh.contentVersion, assignMesh.contentVersion)
         XCTAssertEqual(batchMesh.bounds?.min, assignMesh.bounds?.min)
         XCTAssertEqual(batchMesh.bounds?.max, assignMesh.bounds?.max)
         // Bounds must reflect the new geometry (half-extent 1.0 after scaling cube(size: 1)).
@@ -87,7 +86,7 @@ final class MeshContentVersionTests: XCTestCase {
 
         mesh.mutateVertices { $0.append(farVertex) }
 
-        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, initialVersion)
         XCTAssertEqual(mesh.bounds?.max.x, 10.0)
     }
 
@@ -115,7 +114,7 @@ final class MeshContentVersionTests: XCTestCase {
         // Partial edits made before the throw are kept and bookkeeping still runs once.
         XCTAssertTrue(mesh.vertices.isEmpty)
         XCTAssertNil(mesh.bounds)
-        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, initialVersion)
     }
 
     func testMutateVerticesCanUseExplicitConservativeBounds() {
@@ -131,10 +130,10 @@ final class MeshContentVersionTests: XCTestCase {
         }
 
         XCTAssertEqual(mesh.bounds, supplied)
-        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, initialVersion)
     }
 
-    func testMutateIndicesBumpsContentVersionExactlyOnce() {
+    func testMutateIndicesPublishesANewContentGeneration() {
         var mesh = Primitives.cube(size: 1)
         let initialVersion = mesh.contentVersion
 
@@ -142,7 +141,7 @@ final class MeshContentVersionTests: XCTestCase {
             indices.reverse()
         }
 
-        XCTAssertEqual(mesh.contentVersion, initialVersion &+ 1)
+        XCTAssertNotEqual(mesh.contentVersion, initialVersion)
     }
 
     func testMutateIndicesMatchesWholeArrayAssignmentVersion() {
@@ -152,7 +151,7 @@ final class MeshContentVersionTests: XCTestCase {
         batchMesh.mutateIndices { $0.reverse() }
         assignMesh.indices = Array(assignMesh.indices.reversed())
 
-        XCTAssertEqual(batchMesh.contentVersion, assignMesh.contentVersion)
+        XCTAssertNotEqual(batchMesh.contentVersion, assignMesh.contentVersion)
         XCTAssertEqual(batchMesh.indices, assignMesh.indices)
     }
 }
@@ -220,41 +219,40 @@ final class MetalResourceCacheContentVersionTests: XCTestCase {
 
         let rebuiltBuffers = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
         XCTAssertEqual(stats.meshUploadCount, 2)
-        XCTAssertTrue(rebuiltBuffers.vertexBuffer === initialBuffers.vertexBuffer)
+        XCTAssertFalse(rebuiltBuffers.vertexBuffer === initialBuffers.vertexBuffer)
         XCTAssertTrue(rebuiltBuffers.indexBuffer === initialBuffers.indexBuffer)
         XCTAssertEqual(rebuiltBuffers.contentVersion, mesh.contentVersion)
 
-        // The rebuilt entry replaces the stale one instead of growing the cache.
+        // Both immutable generations coexist until the frame residency set retires the old one.
+        XCTAssertEqual(cache.meshBufferCacheCount, 2)
+        cache.pruneMeshBufferCache(retaining: [mesh.id], generations: [
+            RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        ])
         XCTAssertEqual(cache.meshBufferCacheCount, 1)
     }
 
-    func testStreamingMeshReusesEachFrameSlotAfterWarmup() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("No Metal device available")
-        }
-
+    func testStreamingGenerationsPreservePublishedBytesAndPruneInactiveEntries() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let cache = MetalResourceCache(device: device)
         var stats = RendererStats()
         var mesh = Primitives.cube(size: 1)
-        var warmedVertexBuffers: [MTLBuffer] = []
-        var warmedIndexBuffers: [MTLBuffer] = []
-
-        for frameSlot in 0..<3 {
-            mesh.mutateVertices { $0[0].position.x += Float(frameSlot + 1) * 0.01 }
-            let buffers = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: frameSlot, stats: &stats))
-            warmedVertexBuffers.append(buffers.vertexBuffer)
-            warmedIndexBuffers.append(try XCTUnwrap(buffers.indexBuffer))
-        }
-        let warmedMemory = cache.meshBufferMemoryByteCount
-
-        for frame in 3..<12 {
-            let frameSlot = frame % 3
+        let initial = try XCTUnwrap(cache.buffers(for: mesh, stats: &stats))
+        let originalPosition = initial.vertexBuffer.contents().load(as: Vertex.self).position
+        let settledBytes = cache.meshBufferMemoryByteCount
+        for frame in 0..<100 {
             mesh.mutateVertices { $0[0].position.x += 0.01 }
-            let buffers = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: frameSlot, stats: &stats))
-            XCTAssertTrue(buffers.vertexBuffer === warmedVertexBuffers[frameSlot])
-            XCTAssertTrue(buffers.indexBuffer === warmedIndexBuffers[frameSlot])
-            XCTAssertEqual(cache.meshBufferMemoryByteCount, warmedMemory)
+            let current = try XCTUnwrap(cache.buffers(for: mesh, frameSlot: frame % 3, stats: &stats))
+            XCTAssertFalse(current.vertexBuffer === initial.vertexBuffer)
+            XCTAssertTrue(current.indexBuffer === initial.indexBuffer)
+            XCTAssertEqual(initial.vertexBuffer.contents().load(as: Vertex.self).position, originalPosition)
+            XCTAssertEqual(current.vertexBuffer.contents().load(as: Vertex.self).position, mesh.vertices[0].position)
+            cache.pruneMeshBufferCache(retaining: [mesh.id], generations: [
+                RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+            ])
+            XCTAssertEqual(cache.meshBufferCacheCount, 1)
+            XCTAssertEqual(cache.meshBufferMemoryByteCount, settledBytes)
         }
+        XCTAssertEqual(stats.meshIndexUploadCount, 1)
     }
 
     func testStreamingMeshGrowsOnlyUndersizedAllocation() throws {

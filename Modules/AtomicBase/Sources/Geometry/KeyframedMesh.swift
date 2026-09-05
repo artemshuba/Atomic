@@ -11,8 +11,8 @@ import Foundation
 ///
 /// - the acceleration structure rebuilds **only this object's** bottom-level structure (its content
 ///   version bumped) and refreshes the top level; every other object's structure is untouched;
-/// - the GPU keeps **one** vertex buffer per mesh id, updated in place — N keyframes do not mean N
-///   resident buffers, only N CPU-side frames in this value;
+/// - GPU resources distinguish immutable frame generations; submitted frames retain their own bytes
+///   and inactive generations can be pruned after their last scene reference;
 /// - topology holds across frames, so per-vertex correspondence exists and temporal histories reproject
 ///   across the advance instead of resetting ("Renderer-Owned Animation
 ///   for Ray Tracing").
@@ -26,12 +26,20 @@ import Foundation
 /// meshComponent.mesh = walk.mesh(atNormalizedTime: phase)
 /// ```
 public struct KeyframedMesh: Sendable, Equatable {
-    /// Stable identity shared by every sampled frame. Renderer caches key on this.
+    /// Logical identity shared by every sampled frame; cache keys additionally include its generation.
     public let id: UUID
     /// Shared triangle indices; empty means non-indexed (sequential triples), as in ``Mesh``.
     public let indices: [UInt32]
     /// Per-frame vertex data. Every frame has the same vertex count.
     public let frames: [[Vertex]]
+
+    private let runtimeGenerations: [UInt64]
+    private let topologyGeneration: UInt64
+
+    /// Asset-value equality ignores process-local cache generations.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.frames == rhs.frames && lhs.indices == rhs.indices
+    }
 
     /// Creates a keyframed mesh, or returns `nil` when the frames do not share one topology.
     ///
@@ -51,6 +59,8 @@ public struct KeyframedMesh: Sendable, Equatable {
         self.id = id
         self.frames = frames
         self.indices = indices
+        self.topologyGeneration = Mesh.nextContentGeneration()
+        self.runtimeGenerations = frames.map { _ in Mesh.nextContentGeneration() }
     }
 
     /// Number of keyframes. Always at least 1.
@@ -65,14 +75,14 @@ public struct KeyframedMesh: Sendable, Equatable {
     ///   in-place geometry generation, not a content replacement.
     public func mesh(atFrame index: Int) -> Mesh {
         let wrapped = ((index % frameCount) + frameCount) % frameCount
-        // The frame index *is* the vertex generation: distinct frames are distinct content (so caches and
-        // the acceleration structure refresh), re-sampling a frame reproduces its generation (so holding
-        // the clock still is genuinely still), and the topology version stays 0 across all of them.
+        // The immutable resource owns these identities. Replaying a frame reuses its generation;
+        // independently constructed resources cannot alias even when their authored IDs match.
         return Mesh(
             id: id,
             vertices: frames[wrapped],
             indices: indices,
-            vertexGeneration: UInt64(wrapped)
+            runtimeGeneration: runtimeGenerations[wrapped],
+            topologyGeneration: topologyGeneration
         )
     }
 

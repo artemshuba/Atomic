@@ -2700,11 +2700,13 @@ public struct RendererStats: Equatable, Sendable {
     /// Mesh buffer uploads this frame.
     public var meshUploadCount: Int
     /// Index-buffer writes this frame. A fixed-topology streaming mesh uploads new vertices while
-    /// this stays at `0` after each frame slot has warmed.
+    /// this stays at `0` after the immutable topology allocation has warmed.
     public var meshIndexUploadCount: Int
-    /// Number of mesh buffers retained by the renderer cache.
+    /// Number of immutable mesh generations retained by the renderer cache; one logical asset may
+    /// have several simultaneously referenced generations.
     public var meshBufferCacheCount: Int
-    /// Bytes retained by mesh buffer cache.
+    /// Sum of unique vertex/index buffer lengths retained by the mesh cache. Shared topology is
+    /// counted once; driver overhead and allocations retained only by pending GPU work are excluded.
     public var meshBufferMemoryByteCount: Int
     /// Texture resource cache hits this frame.
     public var textureCacheHitCount: Int
