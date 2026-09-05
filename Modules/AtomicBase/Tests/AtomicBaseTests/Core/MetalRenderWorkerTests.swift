@@ -109,6 +109,10 @@ final class MetalRenderWorkerTests: XCTestCase {
         }
 
         XCTAssertFalse(encodedOnMainThread)
+        let absent: Int? = worker.encodeFrame(for: plan) { nil }
+        XCTAssertNil(absent, "A nil payload is a published result, not an unfinished job")
+        let nested = worker.encodeFrame(for: plan) { worker.encodeFrame(for: plan) { 42 } }
+        XCTAssertEqual(nested, 42, "Worker reentry must execute directly without waiting on itself")
     }
 
     @MainActor

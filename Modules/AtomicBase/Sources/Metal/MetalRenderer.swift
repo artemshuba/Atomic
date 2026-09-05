@@ -13,6 +13,8 @@ import QuartzCore
 /// Errors thrown while creating or configuring the Metal renderer.
 public enum MetalRendererError: Error {
     case deviceInitFailed
+    /// A terminally torn-down renderer cannot attach or create new render resources.
+    case rendererTornDown
     case functionNotFound(String)
     case invalidShaderMaterialDefinition(String)
     /// `setEnvironmentCubemap(_:sourceURL:)` was given a texture whose `textureType` is not `.typeCube`.
@@ -23,7 +25,9 @@ public enum MetalRendererError: Error {
 ///
 /// `MetalRenderer` owns the GPU device, render passes, resource caches, and realtime/still render
 /// entry points. Live view calls are main-actor isolated for AppKit/MetalKit compatibility; the
-/// completion-based realtime path may encode supported work on the render worker.
+/// completion-based realtime path may encode supported work on the render worker. Resource-changing
+/// host calls drain admitted CPU encoding before mutation; they do not wait for GPU completion.
+/// Reset invalidates pending publication, and teardown permanently closes rendering admission.
 @MainActor
 public final class MetalRenderer: @MainActor Renderer {
     /// Exact accumulated time written to `FrameUniforms.cameraPositionAndTime.w` for live shader frames.
@@ -40,12 +44,14 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Backend used by realistic/path-traced preview rendering.
     public var pathTracerBackend: RayTracingBackend
     private var pathTracerMaximumDimensionStorage: Int
-    /// Maximum output dimension used by progressive path-traced preview rendering.
+    /// Maximum output dimension used by progressive path-traced preview rendering. Changing it
+    /// drains admitted CPU encoding before replacing size-dependent textures; ignored after teardown.
     public var pathTracerMaximumDimension: Int {
         get { pathTracerMaximumDimensionStorage }
         set {
             let sanitizedDimension = max(32, newValue)
-            guard sanitizedDimension != pathTracerMaximumDimensionStorage else { return }
+            guard !isTornDown, sanitizedDimension != pathTracerMaximumDimensionStorage else { return }
+            renderWorker.waitUntilIdleEncoding()
             pathTracerMaximumDimensionStorage = sanitizedDimension
             pathTracerCoordinator.setMaximumDimension(sanitizedDimension)
         }
@@ -320,7 +326,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// site. `rgba16Float`/`rgba32Float` sources are accepted for HDR range.
     public var environmentTexture: MTLTexture? {
         get { environmentCoordinator.environmentTexture }
-        set { environmentCoordinator.setEnvironmentTexture(newValue, sourceURL: nil) }
+        set {
+            renderWorker.waitUntilIdleEncoding()
+            environmentCoordinator.setEnvironmentTexture(newValue, sourceURL: nil)
+        }
     }
     /// Portable environment asset currently selected by the host.
     public var environmentReference: RendererEnvironmentReference? {
@@ -329,7 +338,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Directory used to cache generated IBL textures for the current environment.
     public var environmentCacheDirectory: URL? {
         get { environmentCoordinator.cacheDirectory }
-        set { environmentCoordinator.cacheDirectory = newValue }
+        set {
+            renderWorker.waitUntilIdleEncoding()
+            environmentCoordinator.cacheDirectory = newValue
+        }
     }
     public var environmentIBLPreparationState: RendererEnvironmentIBLPreparationState {
         environmentCoordinator.preparationState
@@ -362,7 +374,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// The local-light shadow budgets (`maxPointShadowLights`/`maxSpotShadowLights`) are init-time:
     /// the cube/spot shadow arrays and slot-assignment state were allocated at the budgets the
     /// renderer was created with (`RenderConfiguration.shadowSettings`), so assignments here keep
-    /// those values (the setter normalizes the budget fields back to the active budgets).
+    /// those values (the setter normalizes the budget fields back to the active budgets). Map-size
+    /// changes drain admitted CPU encoding before reconfiguring shared shadow resources.
     public var shadowSettings: RendererShadowSettings {
         didSet {
             let previousMapSize = oldValue.mapSize
@@ -371,6 +384,9 @@ public final class MetalRenderer: @MainActor Renderer {
             sanitized.maxPointShadowLights = pointShadowPass.maxLights
             sanitized.maxSpotShadowLights = spotShadowPass.maxLights
             shadowSettings = sanitized
+            if shadowSettings.mapSize != previousMapSize || shadowSettings.spotShadowMapSize != previousSpotMapSize {
+                renderWorker.waitUntilIdleEncoding()
+            }
             if shadowSettings.mapSize != previousMapSize {
                 shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
             }
@@ -392,6 +408,8 @@ public final class MetalRenderer: @MainActor Renderer {
         set { statsRecorder.publish(newValue) }
     }
     private let statsRecorder = MetalFrameStatsRecorder()
+    private var resourceEpoch = UUID()
+    private var isTornDown = false
     /// Internal deterministic A/B and emergency fallback switch. Captured into each immutable raster
     /// frame snapshot before worker encoding; production defaults to the instanced path.
     var usesInstancedMeshDrawing = true
@@ -626,6 +644,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// they must not rewrite a live frame's slot; they wait for completion before returning, so a
     /// single extra slot is never rewritten while its own GPU work is in flight.
     private static let offscreenFrameSlot = maxFramesInFlight
+    private static let renderViewSlotCount = 3
+    private static let renderViewSlotOffset = offscreenFrameSlot + 1
+    private static let rasterFrameSlotCount = renderViewSlotOffset + renderViewSlotCount
+    private let renderViewSlots = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.renderViewSlotCount)
     /// Owns the frames-in-flight throttle, drawable-acquisition timing, and the live-frame submission
     /// policy. The synchronous offscreen path bypasses it.
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
@@ -770,15 +792,14 @@ public final class MetalRenderer: @MainActor Renderer {
         self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
-        // One slot per frame in flight, plus the dedicated slot for synchronous offscreen renders
-        // (`Self.offscreenFrameSlot`), which can encode while live frames are still executing.
+        // Disjoint live, synchronous-still and leased interactive-surface GPU reader domains.
         self.forwardPass = MetalForwardRenderPass(
             device: device,
             materialBinder: materialBinder,
             resourceCache: resourceCache,
-            frameSlotCount: Self.maxFramesInFlight + 1
+            frameSlotCount: Self.rasterFrameSlotCount
         )
-        self.shadowPass = MetalShadowPass(device: device)
+        self.shadowPass = MetalShadowPass(device: device, frameSlotCount: Self.rasterFrameSlotCount)
         // The local-light shadow budgets are init-time: the cube/spot arrays and the sticky
         // slot-assigner state are allocated at the configured size and stay fixed for the
         // renderer's lifetime (live `shadowSettings` assignments keep these budgets).
@@ -834,11 +855,14 @@ public final class MetalRenderer: @MainActor Renderer {
     /// `textureType` (see ``environmentTexture``). For an explicit, validated cube entry point use
     /// ``setEnvironmentCubemap(_:sourceURL:)``.
     public func setEnvironmentTexture(_ texture: MTLTexture?, sourceURL: URL?) {
+        renderWorker.waitUntilIdleEncoding()
         environmentCoordinator.setEnvironmentTexture(texture, sourceURL: sourceURL)
     }
 
-    /// Loads or clears an environment through the backend-neutral asset-reference contract.
+    /// Loads or clears an environment through the backend-neutral asset-reference contract, after
+    /// draining admitted CPU encoding before invalidating the shared IBL resources.
     public func setEnvironment(_ reference: RendererEnvironmentReference?) throws {
+        renderWorker.waitUntilIdleEncoding()
         try environmentCoordinator.setEnvironment(reference)
     }
 
@@ -866,7 +890,8 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Registers a Metal fragment function for ``ShaderMaterial`` instances with a matching shader ID.
     ///
-    /// Registration validates that the fragment function exists before any scene material can use it.
+    /// Registration drains admitted CPU encoding and validates the fragment function before any
+    /// scene material can use it. A torn-down renderer rejects registration.
     /// The material itself remains renderer-neutral data; if a shader ID is not registered, or if a
     /// non-raster render path consumes it, the renderer uses the material's fallback surface.
     ///
@@ -874,6 +899,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// - Throws: ``MetalRendererError/functionNotFound(_:)`` when the fragment function does not
     ///   exist, or ``MetalRendererError/invalidShaderMaterialDefinition(_:)`` for malformed IDs.
     public func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition) throws {
+        renderWorker.waitUntilIdleEncoding()
         let lib = try loadCoreResourcesIfNeeded()
         try forwardPass.registerShaderMaterial(definition, defaultLibrary: lib)
     }
@@ -881,13 +907,17 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Removes a registered shader-material definition and cached pipelines for ``shaderID``.
     ///
     /// Existing ``ShaderMaterial`` instances with this ID keep drawing through their fallback surface
-    /// until another definition is registered.
+    /// until another definition is registered. Drains admitted CPU encoding before changing pipelines.
     public func unregisterShaderMaterial(shaderID: String) {
+        renderWorker.waitUntilIdleEncoding()
         forwardPass.unregisterShaderMaterial(shaderID: shaderID)
     }
 
-    /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines.
+    /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines after draining
+    /// admitted CPU encoding. Throws `rendererTornDown` after terminal teardown.
     public func attachTo(view: MTKView) throws {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
+        renderWorker.waitUntilIdleEncoding()
         self.view = view
 
         configure(view: view)
@@ -903,6 +933,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// `attachTo` and from `renderImage` without an attached view.
     @discardableResult
     private func loadCoreResourcesIfNeeded() throws -> MTLLibrary {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
         if let library {
             return library
         }
@@ -964,7 +995,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// is picked up by `attachTo`). Backs ``rasterSampleCount``.
     private func setRasterSampleCount(_ requested: Int) {
         let clamped = Self.supportedRasterSampleCount(requested, device: device)
-        guard clamped != sampleCount else { return }
+        guard !isTornDown, clamped != sampleCount else { return }
 
         // A live async frame has already frozen its attachments/sample count, but several forward
         // sub-passes (sky, transparent, grid, light visual) resolve pipeline state from the shared
@@ -993,8 +1024,11 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
-    /// Notifies the renderer that the drawable size changed.
+    /// Notifies the renderer that the drawable size changed. Drains admitted CPU encoding before
+    /// replacing attachments; prior GPU readers retain their resources. Ignored after teardown.
     public func updateDrawableSize(to size: CGSize) {
+        guard !isTornDown else { return }
+        renderWorker.waitUntilIdleEncoding()
         selectionOutlinePass.updateDrawableSize(to: size)
         rasterTargets.updateResolvedDepthTexture(to: size)
         rasterTargets.updateForegroundDepthTexture(to: size)
@@ -1021,13 +1055,19 @@ public final class MetalRenderer: @MainActor Renderer {
     /// leaked GPU compute context) alive until the renderer itself deallocated, which was blocked while
     /// the document window's runtime chain outlived the close.
     public func teardown() {
+        guard !isTornDown else { return }
         clearResourceCache()
+        isTornDown = true
         pathTracerCoordinator.teardown()
         view = nil
     }
 
-    /// Clears cached GPU resources and resets transient render state.
+    /// Clears cached GPU resources and resets transient render state after admitted CPU encoding
+    /// finishes. Earlier callbacks still complete but cannot republish/prune the reset state. This
+    /// is not a GPU drain: submitted commands keep their retained resources until completion.
     public func clearResourceCache() {
+        renderWorker.waitUntilIdleEncoding()
+        resourceEpoch = UUID()
         resourceCache.clear()
         pathTracerCoordinator.reset()
         spatialUpscaler.reset()
@@ -1521,8 +1561,12 @@ public final class MetalRenderer: @MainActor Renderer {
         allowsAsyncWorkerSubmission: Bool,
         completion: @MainActor @escaping (RenderFrameOutcome) -> Void
     ) {
-        applySceneBackgroundEnvironment(scene.environment.background)
+        guard !isTornDown else { completion(.skipped); return }
+        let frameResourceEpoch = resourceEpoch
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
+        if !usesAsyncWorkerSubmission && renderWorker.hasAsyncFrameInFlight {
+            renderWorker.waitUntilIdleEncoding()
+        }
         let frameStart = CACurrentMediaTime()
         // The stats recorder owns the begin/skip/finalize/publish transitions. It
         // seeds this frame's row from the last published one (advancing the index, carrying fps) and
@@ -1569,6 +1613,8 @@ public final class MetalRenderer: @MainActor Renderer {
             frameOutcome = .coalesced
             return
         }
+
+        applySceneBackgroundEnvironment(scene.environment.background)
 
         // Advance shader time by real elapsed time so it is frame-rate independent.
         if let lastFrameTimestamp {
@@ -1652,7 +1698,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 previousStats: previousStats,
                 frameStart: frameStart,
                 stats: &frameStats,
-                completion: { completion(.presented) }
+                completion: { completion(self.resourceEpoch == frameResourceEpoch ? .presented : .skipped) }
             )
             if scheduledAsynchronously {
                 statsRecording.deferToAsyncCompletion()
@@ -2329,13 +2375,17 @@ public final class MetalRenderer: @MainActor Renderer {
                 defer { self.resourceCache.finishDynamicTexturePreparation() }
                 compiledGraph.execute()
             },
-            prune: { self.pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats) },
+            prune: {
+                guard self.resourceEpoch == frameResourceEpoch else { return }
+                self.pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &statsBox.stats)
+            },
             finalizeAsyncStats: {
+                guard self.resourceEpoch == frameResourceEpoch else { return }
                 statsRecording.finishFromAsyncCompletion(&statsBox.stats) { [self] frameStats, previousStats in
                     finalizeFrameStats(&frameStats, previousStats: previousStats, frameStart: frameStart)
                 }
             },
-            completion: { completion(.presented) }
+            completion: { completion(self.resourceEpoch == frameResourceEpoch ? .presented : .skipped) }
         )
         switch framePacer.submit(submitRequest, renderWorker: renderWorker) {
         case .submittedSynchronously:
@@ -2673,6 +2723,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats,
         completion: @MainActor @escaping () -> Void
     ) -> Bool {
+        let frameResourceEpoch = resourceEpoch
         guard let view, let downsamplePipeline else {
             stats.frameStatus = .skippedRendererNotReady
             return false
@@ -2910,6 +2961,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     }
                 },
                 completion: { [self] in
+                    guard resourceEpoch == frameResourceEpoch else { completion(); return }
                     if !encodingFailed {
                         pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &ptStats)
                     }
@@ -3085,6 +3137,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Allocates one persistent private color/depth pair for an interactive camera view.
+    /// Returns nil after terminal teardown or if the target cannot be allocated.
     public func makeRenderViewSurface(size: CGSize) -> RenderViewSurface? {
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let downsamplePipeline else {
@@ -3102,16 +3155,26 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Renders an interactive view through the raster path regardless of the main viewport's active
-    /// render mode. The surface path commits but never waits or reads pixels back to the CPU.
+    /// render mode. Drains admitted CPU encoding, then commits without a GPU wait or pixel readback.
+    /// Returns false without advancing revision when this surface is busy, all three shared surface
+    /// slots are in flight, teardown is terminal, or preparation fails. Retry busy requests later.
     @discardableResult
     public func renderView(scene: Scene, camera cameraNode: Node, to surface: RenderViewSurface) -> Bool {
+        guard !isTornDown, surface.canSubmitRender(), let slot = renderViewSlots.tryBeginFrame() else { return false }
+        var submitted = false
+        defer { if !submitted { renderViewSlots.signalFrameCompleted(slot: slot) } }
         let previousRevision = surface.revision
         _ = renderRasterOutput(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: surface.width, height: surface.height),
             options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false),
-            renderViewSurface: surface
+            renderViewSurface: surface,
+            frameSlot: Self.renderViewSlotOffset + slot,
+            willSubmitRenderView: { [renderViewSlots] command in
+                command.addCompletedHandler { _ in renderViewSlots.signalFrameCompleted(slot: slot) }
+                submitted = true
+            }
         )
         return surface.revision != previousRevision
     }
@@ -3121,7 +3184,9 @@ public final class MetalRenderer: @MainActor Renderer {
         camera cameraNode: Node,
         size: CGSize,
         options: RenderImageOptions,
-        renderViewSurface: RenderViewSurface? = nil
+        renderViewSurface: RenderViewSurface? = nil,
+        frameSlot: Int = MetalDrawUniformRing.offscreenFrameSlot,
+        willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil
     ) -> RenderedImage? {
 
         // Finish admitted live CPU encoding before the synchronous offscreen path uses shared
@@ -3194,7 +3259,8 @@ public final class MetalRenderer: @MainActor Renderer {
             downsamplePipeline: downsamplePipeline,
             renderViewSurface: renderViewSurface,
             contentPixelFormat: stillHDROrdering ? stillContentFormat : nil,
-            downsampleDitherAmplitude: stillDownsampleDither
+            downsampleDitherAmplitude: stillDownsampleDither,
+            willSubmitRenderView: willSubmitRenderView
         ) { [self] commandBuffer, target in
             // Match the projection aspect to the output image, then restore so the
             // live viewport camera is unaffected.
@@ -3220,11 +3286,8 @@ public final class MetalRenderer: @MainActor Renderer {
             applyShadowTechniqueOverride(to: &submission)
             var frameSettings = forwardRenderSettingsSnapshot()
             if renderViewSurface != nil {
-                // Render-view command buffers are intentionally committed without a CPU wait and
-                // multiple surfaces may therefore be outstanding together. The synchronous still
-                // path owns one dedicated instance-buffer slot safely because it waits for GPU
-                // completion; render views must keep copy-safe scalar `setVertexBytes` submission
-                // until they gain their own acquired/fenced offscreen-slot pool.
+                // Preserve the existing scalar render-view path. Its leased slot now isolates
+                // light/tile/depth/shadow resources; enabling instancing needs separate measurement.
                 frameSettings.usesInstancedMeshDrawing = false
             }
             if let toneMappingMode = options.toneMappingMode {
@@ -3332,7 +3395,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     stats: &stats
                 ))
             }
-            resourceCache.uploadBuffers(for: meshUploadRequests, stats: &stats)
+            resourceCache.uploadBuffers(for: meshUploadRequests, frameSlot: frameSlot, stats: &stats)
 
             let savedPointShadowCache = pointShadowPass.cacheStaticShadows
             defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }
@@ -3340,7 +3403,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame,
                 shadowStage: shadowStage,
-                frameSlot: MetalDrawUniformRing.offscreenFrameSlot,
+                frameSlot: frameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             )
@@ -3392,7 +3455,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 viewProjection: viewProjectionMatrix.metalSIMD,
                 width: target.renderWidth,
                 height: target.renderHeight,
-                frameSlot: Self.offscreenFrameSlot,
+                frameSlot: frameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             ) {
@@ -3442,7 +3505,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 options: forwardOptions,
                 encoder: forwardEncoder,
                 stats: &stats,
-                frameSlot: Self.offscreenFrameSlot,
+                frameSlot: frameSlot,
                 sampleCount: 1,
                 targetColorFormat: stillHDROrdering ? stillContentFormat : nil
             )
@@ -3498,7 +3561,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
                     encoder: reducedDepthEncoder,
                     stats: &stats,
-                    frameSlot: Self.offscreenFrameSlot
+                    frameSlot: frameSlot
                 )
                 reducedDepthEncoder.endEncoding()
 
@@ -3532,7 +3595,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     options: forwardOptions,
                     encoder: reducedEncoder,
                     stats: &stats,
-                    frameSlot: Self.offscreenFrameSlot,
+                    frameSlot: frameSlot,
                     layerMode: .reducedResolutionOnly,
                     sampleCount: 1,
                     targetColorFormat: reducedColorTexture.pixelFormat
@@ -3560,7 +3623,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 environment: forwardEnvironment,
                 shadows: forwardShadows,
                 options: forwardOptions,
-                frameSlot: Self.offscreenFrameSlot,
+                frameSlot: frameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats
             )
@@ -3583,7 +3646,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions,
                 precomputedTileBindings: nil,
-                frameSlot: Self.offscreenFrameSlot,
+                frameSlot: frameSlot,
                 commandBuffer: commandBuffer,
                 stats: &stats,
                 targetColorFormat: stillHDROrdering ? stillContentFormat : nil
@@ -4006,6 +4069,16 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     #if DEBUG
+    func debugSubmitOwnershipProbe(snapshot: RenderFrameSnapshot,
+                                   body: @escaping () -> Void,
+                                   completion: @escaping () -> Void) -> Bool {
+        let frame = renderWorker.beginFrame(.init(snapshot: snapshot, frameSlot: 0,
+            buildsHiZPyramid: false, usesHiZVisibilityCulling: false))
+        let plan = renderWorker.makeFramePlan(for: frame, capabilities: .init(postProcessReady: false,
+            hasRasterTransparentMainItems: false, hasWeightedOITPipeline: false, usesMSAA: false))
+        return renderWorker.submitFrameIfIdle(for: plan, body, completion: completion)
+    }
+
     /// Test seam: drives one no-op frame through the async render worker and reports whether
     /// ``wantsContinuousRendering`` is true at the exact moment the worker completion runs on the main
     /// thread — the same instant `RenderLoop.tick`'s completion evaluates it, while the worker still

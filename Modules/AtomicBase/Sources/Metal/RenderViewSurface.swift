@@ -27,7 +27,8 @@ public final class RenderViewSurface {
         releaseDynamicTextureResourceScope?(dynamicTextureResourceScopeID)
     }
 
-    /// Whether this surface currently owns the renderer's dedicated interactive offscreen slot.
+    /// Whether this surface has a pending render command. Each accepted command owns one of the
+    /// renderer's bounded surface slots until GPU completion, independently of the surface's lifetime.
     public var isRenderInFlight: Bool {
         guard let submittedCommandBuffer else { return false }
         switch submittedCommandBuffer.status {

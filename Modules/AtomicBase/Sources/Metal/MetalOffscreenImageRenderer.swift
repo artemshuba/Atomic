@@ -42,6 +42,7 @@ final class MetalOffscreenImageRenderer {
         renderViewSurface: RenderViewSurface? = nil,
         contentPixelFormat: MTLPixelFormat? = nil,
         downsampleDitherAmplitude: Float = 0,
+        willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil,
         encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
         encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
     ) -> RenderedImage? {
@@ -76,6 +77,9 @@ final class MetalOffscreenImageRenderer {
             )
             guard encodeContent(commandBuffer, target) else { return nil }
             commandBuffer.label = "Atomic Render View"
+            // Install the owner's completion fence only after encoding succeeded. A failure before
+            // this boundary leaves lease abandonment with the caller; this command always commits.
+            willSubmitRenderView?(commandBuffer)
             commandBuffer.commit()
             renderViewSurface.markRenderSubmitted(commandBuffer: commandBuffer)
             return nil

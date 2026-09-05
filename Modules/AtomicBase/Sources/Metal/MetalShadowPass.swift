@@ -31,9 +31,9 @@ final class MetalShadowPass: @unchecked Sendable {
     /// that the density step at a seam stays small (the shader also cross-fades across seams).
     private static let splitLambda: Float = 0.5
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, frameSlotCount: Int = MetalDrawUniformRing.defaultFrameSlotCount) {
         self.device = device
-        self.drawUniformRing = MetalDrawUniformRing(device: device)
+        self.drawUniformRing = MetalDrawUniformRing(device: device, frameSlotCount: frameSlotCount)
     }
 
     @MainActor

@@ -94,7 +94,10 @@ final class MetalRenderWorker: @unchecked Sendable {
             semaphore.wait()
             lock.lock()
             defer { lock.unlock() }
-            return result!
+            // perform() publishes under this lock before signaling the semaphore. A generic
+            // Optional result is stored as .some(nil), so nil remains a valid returned payload.
+            guard let result else { preconditionFailure("Worker signaled before publishing its result") }
+            return result
         }
     }
 

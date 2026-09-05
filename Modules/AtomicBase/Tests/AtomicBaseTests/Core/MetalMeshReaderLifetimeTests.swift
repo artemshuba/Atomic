@@ -250,7 +250,13 @@ final class MetalMeshReaderLifetimeTests: XCTestCase {
                     assertBytes(reads[index], vertices: expected[index], indices: mesh.indices.withUnsafeBytes { Data($0) })
                 }
             }
-            XCTAssertEqual(ledger.liveAllocationCount, 0, "No application-visible mesh allocation survives drained batch \(batch)")
+            // Metal may retire its internal command/resource wrappers asynchronously after the
+            // completion wait. Require eventual release, not destruction at this exact instant.
+            let deadline = Date(timeIntervalSinceNow: 2)
+            while ledger.liveAllocationCount != 0, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+            XCTAssertEqual(ledger.liveAllocationCount, 0, "No application-visible mesh allocation survives settled batch \(batch)")
         }
         XCTAssertEqual(stats.meshUploadCount, 96)
         XCTAssertEqual(stats.meshIndexUploadCount, 32)

@@ -32,6 +32,17 @@ final class MetalFramesInFlight: @unchecked Sendable {
 
     func beginFrame() -> Int {
         semaphore.wait()
+        return leaseAvailableSlot()
+    }
+
+    /// Nonblocking admission for interactive surfaces. A rejected request owns no lease and
+    /// must retry later; accepted slots have the same exactly-once release rule as beginFrame().
+    func tryBeginFrame() -> Int? {
+        guard semaphore.wait(timeout: .now()) == .success else { return nil }
+        return leaseAvailableSlot()
+    }
+
+    private func leaseAvailableSlot() -> Int {
         slotLock.lock()
         defer { slotLock.unlock() }
 

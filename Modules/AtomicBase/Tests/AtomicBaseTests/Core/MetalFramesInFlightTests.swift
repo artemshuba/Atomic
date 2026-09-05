@@ -2,6 +2,18 @@ import XCTest
 @testable import AtomicBase
 
 final class MetalFramesInFlightTests: XCTestCase {
+    func testNonblockingAdmissionCannotBorrowAnOutstandingSlot() {
+        let slots = MetalFramesInFlight(maxFramesInFlight: 2)
+        XCTAssertEqual(slots.tryBeginFrame(), 0)
+        XCTAssertEqual(slots.tryBeginFrame(), 1)
+        XCTAssertNil(slots.tryBeginFrame())
+        slots.signalFrameCompleted(slot: 1)
+        XCTAssertEqual(slots.tryBeginFrame(), 1)
+        XCTAssertNil(slots.tryBeginFrame())
+        slots.signalFrameCompleted(slot: 0)
+        slots.signalFrameCompleted(slot: 1)
+    }
+
     func testBeginFrameRotatesSlots() {
         let framesInFlight = MetalFramesInFlight(maxFramesInFlight: 3)
 
