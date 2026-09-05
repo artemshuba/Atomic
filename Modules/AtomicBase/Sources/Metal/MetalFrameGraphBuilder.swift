@@ -1,27 +1,9 @@
 import Metal
 import simd
 
-/// Compiles the realtime-raster colour pipeline into an executable `RenderGraph` for one live frame.
-///
-/// This is the R-plan step-3 extraction of the former inline render-graph "closure wall" from
-/// `MetalRenderer.renderFrame`. It takes the per-frame planning inputs the renderer prepared
-/// (``FrameGraphInputs``) plus the shared per-frame ``MetalFrameContext``, declares the colour
-/// pipeline's transients, adds each render-graph node through a named method (`addShadowsPass`,
-/// `addForwardPass`, `addHiZPasses`, `addVolumetricsPasses`, `addTransparentPass`,
-/// `addReducedResolutionPasses`, `addAmbientOcclusionPass`, `addPostPasses`, `addForegroundPass`,
-/// `addChromePasses`), compiles the graph, and resolves the pool-allocated transients back into the
-/// context. The result — ``CompiledFrameGraph`` — hands the caller (``MetalFramePacer``) an
-/// `execute` closure. GPU duration is captured at command-buffer completion, outside graph planning.
-///
-/// This move is behaviour-preserving: every node body is byte-for-byte the code that ran inline, and
-/// the graph's declared read/write edges (hence the compiled pass order) are unchanged. The one
-/// structural change the extraction enables is that the drawable-writing nodes read
-/// ``MetalFrameContext/drawableTexture`` instead of capturing a drawable directly, so the builder is
-/// drawable-agnostic and the pacer alone owns drawable acquisition (late-acquisition support).
-///
-/// - Important: `@MainActor`, single-frame. The builder captures live renderer/pass state through an
-///   `unowned` renderer reference; it must not outlive `renderFrame`. `build(context:)` mutates the
-///   `inout` context in place, exactly as the former inline closures mutated their captured locals.
+/// Builds a single-frame raster graph from frozen planning values and explicitly owned services.
+/// Node closures retain no mutable renderer or authoring submission. The render worker provides exclusive CPU
+/// encoding; the pacer owns late drawable binding and the completion policy publishes GPU results.
 @MainActor
 struct MetalFrameGraphBuilder {
     /// Per-frame planning inputs the renderer prepares before graph construction.
@@ -32,10 +14,7 @@ struct MetalFrameGraphBuilder {
     struct FrameGraphInputs {
         let commandBuffer: MTLCommandBuffer
         let renderPassDescriptor: MTLRenderPassDescriptor
-        let rasterFrameSnapshot: RenderFrameSnapshot
-        let submission: SceneRenderSubmission
-        let shadowFrame: MetalShadowFrame
-        let shadowStage: MetalRenderer.ShadowStagePlan
+        let content: RasterContentPlan
         let viewProjectionMatrix: Matrix4x4
         let vp: simd_float4x4
         let cameraPosition: Vector3
@@ -112,7 +91,7 @@ struct MetalFrameGraphBuilder {
         let execute: () -> Void
     }
 
-    unowned let renderer: MetalRenderer
+    let passes: RasterPassBundle
     let inputs: FrameGraphInputs
 
     // MARK: Build
@@ -122,10 +101,6 @@ struct MetalFrameGraphBuilder {
     /// Returns `nil` if the transient pool cannot satisfy the compiled plan or the graph fails to
     /// compile; in that case `statsBox.stats.frameStatus` / `context.pipelineFailure` carries the reason.
     func build(context: MetalFrameContext, statsBox: MetalFrameStatsBox) -> CompiledFrameGraph? {
-        // Slice 5 DI: source the renderer-owned passes from the injected bundle rather than `self`, so
-        // this body can move into MetalFrameGraphBuilder without reaching back into private renderer
-        // state. These locals shadow the members the node bodies below reference by bare name.
-        let passes = renderer.rasterPasses
         let forwardPass = passes.forwardPass
         let hiZPyramidPass = passes.hiZPyramidPass
         let hiZVisibilityPass = passes.hiZVisibilityPass
@@ -151,10 +126,8 @@ struct MetalFrameGraphBuilder {
         // relocated graph code stays byte-identical to its former inline form.
         let cmd = inputs.commandBuffer
         let rpd = inputs.renderPassDescriptor
-        let rasterFrameSnapshot = inputs.rasterFrameSnapshot
-        let submission = inputs.submission
-        let shadowFrame = inputs.shadowFrame
-        let shadowStage = inputs.shadowStage
+        let rasterFrameSnapshot = inputs.content.snapshot
+        let shadowFrame = inputs.content.shadowFrame
         let viewProjectionMatrix = inputs.viewProjectionMatrix
         let vp = inputs.vp
         let cameraPosition = inputs.cameraPosition
@@ -355,26 +328,13 @@ struct MetalFrameGraphBuilder {
         // (no `.rayTraced` light / unsupported device / master-off) keeps the shadow-map path, so the
         // default frame is byte-identical. The mask itself is traced by the `rtShadows` node below.
         let rtShadowMaskResource = graph.declareTransient("rtShadowMask")
-        graph.addPass("shadows", writes: [shadowMapsResource]) { [renderer] in
+        graph.addPass("shadows", writes: [shadowMapsResource]) {
             guard context.pipelineFailure == nil else { return }
-            renderer.encodeShadows(
-                snapshot: rasterFrameSnapshot,
-                shadowFrame: shadowFrame,
-                shadowStage: shadowStage,
-                frameSlot: frameSlot,
-                commandBuffer: cmd,
-                stats: &statsBox.stats
-            )
-            context.rtShadowPlan = renderer.planRayTracedShadows(
-                lights: rasterFrameSnapshot.lights,
-                settings: rasterFrameSnapshot.settings.shadowSettings
-            )
-            context.forwardEnvironment = renderer.forwardEnvironmentBindings()
-            context.forwardShadows = renderer.forwardShadowBindings(
-                for: shadowStage,
-                rtShadowLayers: context.rtShadowPlan.layerForLightIndex
-            )
-            context.forwardOptions = renderer.forwardRenderOptions(from: rasterFrameSnapshot.settings)
+            context.forwardShadows = passes.encodeShadows(plan: inputs.content,
+                frameSlot: frameSlot, commandBuffer: cmd, stats: &statsBox.stats)
+            context.rtShadowPlan = inputs.content.rayTracedShadows
+            context.forwardEnvironment = inputs.content.environment
+            context.forwardOptions = inputs.content.options
             context.frameUniforms = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
                 time: rasterFrameSnapshot.time,
@@ -421,11 +381,14 @@ struct MetalFrameGraphBuilder {
         // ordered before forward (writes the mask the forward node reads). Skipped entirely when the
         // plan is inactive. On a per-frame failure (no accel structure / depth) the frame safely keeps
         // the shadow-map path (mask layers stay -1, mask stays a placeholder).
-        graph.addPass("rtShadows", reads: [shadowMapsResource], writes: [rtShadowMaskResource]) { [renderer] in
+        graph.addPass("rtShadows", reads: [shadowMapsResource], writes: [rtShadowMaskResource]) {
             guard context.pipelineFailure == nil, context.rtShadowPlan.isActive else { return }
-            guard let result = renderer.encodeRayTracedShadowMask(
+            guard let result = passes.encodeRayTracedShadowMask(
                 plan: context.rtShadowPlan,
                 snapshot: rasterFrameSnapshot,
+                environment: context.forwardEnvironment,
+                shadows: context.forwardShadows,
+                options: context.forwardOptions,
                 viewProjection: vp,
                 width: graphWidth,
                 height: graphHeight,
@@ -480,7 +443,7 @@ struct MetalFrameGraphBuilder {
                 return
             }
             forwardPass.drawSkyIfNeeded(
-                sceneEnvironment: submission.environment,
+                sceneEnvironment: rasterFrameSnapshot.environment,
                 environment: context.forwardEnvironment,
                 frameUniforms: context.frameUniforms,
                 viewProjection: viewProjectionMatrix,
@@ -660,7 +623,7 @@ struct MetalFrameGraphBuilder {
            let refractionResource {
             let transparentWrites = [sceneColorResource, refractionResource]
                 + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
-            graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) { [renderer] in
+            graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) {
                 guard context.pipelineFailure == nil else { return }
                 guard let graphSceneColor = context.sceneColor,
                 let graphRefraction = context.refraction,
@@ -693,7 +656,7 @@ struct MetalFrameGraphBuilder {
                         depthTexture: postForwardDepth
                     )
                 } else {
-                    transparentDescriptor = renderer.makeDrawableLoadRenderPassDescriptor(
+                    transparentDescriptor = RasterPassBundle.makeDrawableLoadRenderPassDescriptor(
                         drawableTexture: graphSceneColor,
                         depthTexture: postForwardDepth
                     )
@@ -1004,10 +967,10 @@ struct MetalFrameGraphBuilder {
                 } else {
                     ssrReads = [sceneColorResource]
                 }
-                graph.addPass("ssr", reads: ssrReads, writes: [sceneColorResource]) { [renderer] in
+                graph.addPass("ssr", reads: ssrReads, writes: [sceneColorResource]) {
                     guard context.pipelineFailure == nil, let graphSceneColor = context.sceneColor else { return }
                     var ssrFrameUniforms = context.frameUniforms!
-                    renderer.encodeScreenSpaceReflections(
+                    passes.encodeScreenSpaceReflections(
                         snapshot: rasterFrameSnapshot,
                         frameUniforms: &ssrFrameUniforms,
                         colorTexture: graphSceneColor,
@@ -1270,13 +1233,13 @@ struct MetalFrameGraphBuilder {
         // visible on top. Not added at all for shading modes, so the default frame is unchanged.
         let debugBufferView = rasterFrameSnapshot.settings.debugViewMode
         if debugBufferView.isBufferVisualization {
-            graph.addPass("debugBufferView", reads: [worldColorCompleteResource], writes: [drawableResource]) { [renderer] in
+            graph.addPass("debugBufferView", reads: [worldColorCompleteResource], writes: [drawableResource]) {
                 guard context.pipelineFailure == nil, let drawableTexture = context.drawableTexture else { return }
                 let source: MTLTexture?
                 switch debugBufferView {
                 case .velocity: source = velocityPass.motionTexture
                 case .screenSpaceGI: source = ssgiPass.injectionTexture
-                case .screenSpaceReflections: source = renderer.screenSpaceReflectionDebugTexture
+                case .screenSpaceReflections: source = passes.screenSpaceReflectionPass.reflectionTexture
                 case .rayTracedShadowMask: source = context.forwardShadows.rtShadowMaskTexture
                 default: source = nil
                 }
@@ -1375,13 +1338,13 @@ struct MetalFrameGraphBuilder {
         // Order chrome after the last drawable writer (foreground → upscale/post) for colour, and after
         // the chrome-depth prepass (render scale) for its depth attachment.
         let chromeReads = [chromeInputResource] + [chromeDepthResource].compactMap { $0 }
-        graph.addPass("editorChrome", reads: chromeReads, writes: [drawableResource]) { [renderer] in
+        graph.addPass("editorChrome", reads: chromeReads, writes: [drawableResource]) {
             guard context.pipelineFailure == nil else { return }
             guard let drawableTexture = context.drawableTexture else {
                 context.pipelineFailure = .failedRenderEncoding
                 return
             }
-            renderer.encodeEditorChrome(
+            passes.encodeEditorChrome(
                 snapshot: rasterFrameSnapshot,
                 frameUniforms: context.frameUniforms,
                 viewProjectionMatrix: viewProjectionMatrix,

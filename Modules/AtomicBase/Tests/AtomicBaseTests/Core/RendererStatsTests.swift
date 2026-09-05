@@ -698,19 +698,21 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(source.contains("updateShadowDiagnostics(submission:"))
         XCTAssertFalse(source.contains("shadowCasterGeneration(_ submission"))
 
-        guard let shadowStart = source.range(
+        let servicesURL = sourceURL.deletingLastPathComponent().appendingPathComponent("Renderer/RasterEncodingServices.swift")
+        let services = try String(contentsOf: servicesURL, encoding: .utf8)
+        guard let shadowStart = services.range(
             of: "func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
         ),
-              let chromeStart = source.range(
-                of: "/// Editor-chrome composition stage",
-                range: shadowStart.upperBound..<source.endIndex
+              let chromeStart = services.range(
+                of: "func encodeEditorChrome(",
+                range: shadowStart.upperBound..<services.endIndex
               ) else {
-            XCTFail("MetalRenderer shadow stage must keep its snapshot-taking helper visible to this guard")
+            XCTFail("Raster service shadow stage must keep its snapshot-taking helper visible to this guard")
             return
         }
 
-        let shadowStage = source[shadowStart.lowerBound..<chromeStart.lowerBound]
-        XCTAssertTrue(shadowStage.contains("shadowStage: ShadowStagePlan"))
+        let shadowStage = services[shadowStart.lowerBound..<chromeStart.lowerBound]
+        XCTAssertTrue(shadowStage.contains("shadowStage: RasterShadowStagePlan"))
         XCTAssertTrue(shadowStage.contains("let shadowSettings = shadowStage.settings"))
         XCTAssertFalse(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes("))
         XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights"))
@@ -731,18 +733,20 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let chromeStart = source.range(
+        let servicesURL = sourceURL.deletingLastPathComponent().appendingPathComponent("Renderer/RasterEncodingServices.swift")
+        let services = try String(contentsOf: servicesURL, encoding: .utf8)
+        guard let chromeStart = services.range(
             of: "func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
-              let previewStart = source.range(
-                of: "private func renderPathTracerPreview(",
-                range: chromeStart.upperBound..<source.endIndex
+              let previewStart = services.range(
+                of: "nonisolated static func makeDrawableLoadRenderCommandEncoder(",
+                range: chromeStart.upperBound..<services.endIndex
               ) else {
-            XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")
+            XCTFail("Raster service editor chrome helper must keep its snapshot-taking helper visible to this guard")
             return
         }
 
-        let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
+        let chromeStage = services[chromeStart.lowerBound..<previewStart.lowerBound]
         XCTAssertTrue(source.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: rasterFrameSnapshot.settings.objectOutlines,"))
         XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
         XCTAssertFalse(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources("))

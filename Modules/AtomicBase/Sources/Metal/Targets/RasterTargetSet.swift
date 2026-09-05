@@ -9,8 +9,9 @@ import Metal
 /// is bound late by the caller. `MetalRenderer` keeps the exact public/internal read sites via
 /// sanitizing-free forwarders (`renderer.forwardDepthTexture` → `rasterTargets.forwardDepthTexture`).
 ///
-/// `@MainActor` because allocation runs during frame preparation on the main actor, before the worker
-/// handoff; the worker only reads the already-allocated textures through the frame snapshot/descriptor.
+/// Most targets allocate on MainActor during preparation. RT-shadow scratch may allocate in the
+/// admitted worker encoding interval, which excludes host mutation/other CPU encoders throughout that
+/// interval; committed GPU commands retain old textures and shared scratch writes follow queue order.
 @MainActor
 final class RasterTargetSet {
     private let device: MTLDevice
@@ -25,6 +26,24 @@ final class RasterTargetSet {
         self.device = device
         self.colorPixelFormat = colorPixelFormat
         self.sampleCount = sampleCount
+    }
+
+    /// Shared RT-shadow depth scratch; GPU command order and the exclusive CPU encoder govern reuse.
+    var rtShadowDepthTexture: MTLTexture?
+
+    func updateRTShadowDepthTexture(width: Int, height: Int) -> MTLTexture? {
+        if let existing = rtShadowDepthTexture, existing.width == width, existing.height == height {
+            return existing
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .private
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = "RT Shadow Depth Prepass"
+        rtShadowDepthTexture = texture
+        return texture
     }
 
     // MARK: - Cached attachments

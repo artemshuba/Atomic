@@ -1,15 +1,18 @@
 import Metal
 
-/// The renderer-owned raster passes + caches the frame-graph assembler needs, bundled for injection
-/// into ``MetalFrameGraphBuilder``.
-///
-/// This is the dependency-injection surface that lets the ~1225-line frame-graph node bodies move out
-/// of `MetalRenderer` **without de-privatizing each collaborator**: the renderer builds this bundle
-/// from its own private members (via the internal `rasterPasses` accessor) and hands it to the builder,
-/// which reads the passes through the bundle instead of reaching back into private renderer state.
-/// Optional members mirror the passes configured lazily (`nil` until `configure`).
+/// Explicit pass/cache owners captured before graph assembly. References are CPU-exclusive to
+/// the render worker, not independently thread-safe; scalar configuration is a per-frame frozen value.
 @MainActor
 struct RasterPassBundle {
+    let shadowPass: MetalShadowPass
+    let pointShadowPass: MetalPointShadowPass
+    let spotShadowPass: MetalSpotShadowPass
+    let selectionOutlinePass: MetalSelectionOutlinePass
+    let selectionWirePass: MetalSelectionWirePass
+    let viewportOverlayPass: MetalViewportOverlayPass
+    let screenSpaceReflectionPass: MetalScreenSpaceReflectionPass
+    let pathTracerCoordinator: MetalPathTracerCoordinator
+    let rtShadowPass: MetalRTShadowPass?
     let forwardPass: MetalForwardRenderPass
     let hiZPyramidPass: MetalHiZPyramidPass
     let hiZVisibilityPass: MetalHiZVisibilityPass
@@ -27,8 +30,7 @@ struct RasterPassBundle {
     let resourceCache: MetalResourceCache
     let graphTransientPool: MetalTransientTexturePool
 
-    // Per-frame renderer state the node bodies read (bundled so the mover needs no `renderer.` prefix
-    // on bare scalar/label-ambiguous uses; the renderer builds these from its own private members).
+    // Frozen configuration; no callback can re-read mutable host state.
     let sampleCount: Int
     let useGPULightTiling: Bool
     let configuration: RenderConfiguration

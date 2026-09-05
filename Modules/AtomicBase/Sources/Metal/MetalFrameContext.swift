@@ -99,7 +99,7 @@ final class MetalFrameContext {
     var ambientOcclusionDenoised: MTLTexture? = nil
     /// Ray-traced-shadow plan for this frame (which lights trace + mask-layer assignment), built by
     /// the shadows node and consumed by the `rtShadows` node. Inactive → the frame keeps shadow maps.
-    var rtShadowPlan: MetalRenderer.RTShadowPlan = .inactive
+    var rtShadowPlan: RasterRTShadowPlan = .inactive
 
     /// GPU-built per-tile light lists for the full-resolution grid, computed once in the forward node
     /// and reused by the transparent/foreground nodes. `nil` → CPU tiling.
