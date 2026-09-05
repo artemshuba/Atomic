@@ -26,15 +26,12 @@ struct RasterPassBundle {
     let rasterTargets: RasterTargetSet
     let resourceCache: MetalResourceCache
     let graphTransientPool: MetalTransientTexturePool
-    let passTimingSampler: MetalPassTimingSampler?
 
     // Per-frame renderer state the node bodies read (bundled so the mover needs no `renderer.` prefix
     // on bare scalar/label-ambiguous uses; the renderer builds these from its own private members).
     let sampleCount: Int
     let useGPULightTiling: Bool
-    let collectsPassTimings: Bool
     let configuration: RenderConfiguration
     let screenSpaceReflection: RendererScreenSpaceReflectionSettings
-    let gpuPassTiming: MetalGPUPassTimingStore
     let forwardDepthOnlyPipeline: MTLRenderPipelineState?
 }

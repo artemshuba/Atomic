@@ -2,8 +2,7 @@ import Darwin
 import Foundation
 @testable import AtomicBase
 
-/// Emits the machine-readable metrics the perf/memory regression gate compares (the plan v0.9
-/// item 8). Purely additive to the measurement harness: `ScaleBaselineTests` already renders each
+/// Emits machine-readable metrics and raw observations for the 1.0 perf/memory regression gate. Purely additive to the measurement harness: `ScaleBaselineTests` already renders each
 /// fixture at full scale and collects `RendererStats`; this writes those numbers to
 /// `$ATOMIC_PERF_JSON_DIR/<fixture>.json` when that variable is set, and no-ops otherwise. The
 /// comparison + tiered policy live outside the tests; this side only records.
@@ -21,11 +20,27 @@ enum PerfGateMetrics {
         return dir
     }
 
+    struct Observations: Encodable {
+        let viewportPixels: [Int]
+        let rasterSampleCount: Int
+        let rasterResolutionScale: Float
+        let warmupFrames: Int
+        let cpuWorkerEncodeMs: [Double]
+        let cpuActiveMs: [Double]
+        let cpuFrameMs: [Double]
+        let gpuMs: [Double]
+        let controlCpuFrameMs: [Double]
+        let controlGpuMs: [Double]
+    }
+
     struct FixtureMetrics: Encodable {
         let fixture: String
         let counters: [String: Int]
         let memory: [String: Int]
         let timing: [String: Double]
+        let observations: Observations
+        // Raw samples are written beside the metric files, not mixed into the numeric schema.
+        private enum CodingKeys: String, CodingKey { case fixture, counters, memory, timing }
     }
 
     /// Physical memory footprint of this process (the number Xcode's memory gauge shows), via
@@ -45,6 +60,7 @@ enum PerfGateMetrics {
     enum CaptureError: Error, Equatable {
         case footprintUnavailable(kern_return_t)
         case invalidFootprint
+        case timingUnavailable(String)
     }
 
     /// Separate validation permits deterministic failure tests without depending on kernel failures.
@@ -68,10 +84,21 @@ enum PerfGateMetrics {
         fixture: String,
         stats: RendererStats,
         cpuActiveMs: [Double],
+        cpuWorkerEncodeMs: [Double],
         cpuFrameMs: [Double],
         gpuMs: [Double],
-        deviceAllocatedBytes: Int
+        deviceAllocatedBytes: Int,
+        shadowMapLightCount: Int,
+        viewportSize: CGSize,
+        rasterResolutionScale: Float,
+        warmupFrames: Int,
+        controlCpuFrameMs: [Double] = [],
+        controlGpuMs: [Double] = []
     ) throws -> FixtureMetrics {
+        try validateTimingSamples(cpuWorkerEncodeMs, name: "cpuWorkerEncodeMs")
+        try validateTimingSamples(cpuActiveMs, name: "cpuActiveMs")
+        try validateTimingSamples(cpuFrameMs, name: "cpuFrameMs")
+        try validateTimingSamples(gpuMs, name: "gpuMs")
         let counters: [String: Int] = [
             "forwardMeshDrawCallCount": stats.forwardMeshDrawCallCount,
             "instancedDrawCallCount": stats.instancedDrawCallCount,
@@ -82,6 +109,7 @@ enum PerfGateMetrics {
             "instancingFallbackCount": stats.instancingFallbackCount,
             "culledMeshCount": stats.culledMeshCount,
             "lightCount": stats.lightCount,
+            "shadowMapLightCount": shadowMapLightCount,
             // The submitted-light count alone cannot prove a many-light fixture is being shaded: a light
             // can reach the renderer and still miss a dense tile's 64-entry list. Gate both so a future
             // budget change cannot look green while quietly losing light in tiles.
@@ -100,11 +128,22 @@ enum PerfGateMetrics {
             "processFootprintBytes": try processFootprintBytes(),
         ]
         let timing: [String: Double] = [
+            "cpuWorkerEncodeMsP95": percentile(cpuWorkerEncodeMs, 0.95),
             "cpuActiveMsP95": percentile(cpuActiveMs, 0.95),
             "cpuFrameMsP95": percentile(cpuFrameMs, 0.95),
             "gpuMsP95": percentile(gpuMs, 0.95),
         ]
-        return FixtureMetrics(fixture: fixture, counters: counters, memory: memory, timing: timing)
+        return FixtureMetrics(fixture: fixture, counters: counters, memory: memory, timing: timing,
+            observations: Observations(viewportPixels: [Int(viewportSize.width), Int(viewportSize.height)],
+                rasterSampleCount: stats.rasterSampleCount, rasterResolutionScale: rasterResolutionScale,
+                warmupFrames: warmupFrames, cpuWorkerEncodeMs: cpuWorkerEncodeMs, cpuActiveMs: cpuActiveMs, cpuFrameMs: cpuFrameMs, gpuMs: gpuMs,
+                controlCpuFrameMs: controlCpuFrameMs, controlGpuMs: controlGpuMs))
+    }
+
+    static func validateTimingSamples(_ samples: [Double], name: String) throws {
+        guard !samples.isEmpty, samples.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            throw CaptureError.timingUnavailable(name)
+        }
     }
 
     /// Writes `<fixture>.json` into `ATOMIC_PERF_JSON_DIR` when set. No-op otherwise, so leaving the
@@ -118,5 +157,9 @@ enum PerfGateMetrics {
         let data = try encoder.encode(metrics)
         let fileURL = url.appendingPathComponent("\(metrics.fixture).json")
         try data.write(to: fileURL, options: .atomic)
+        let sampleDirectory = url.appendingPathComponent("samples", isDirectory: true)
+        try FileManager.default.createDirectory(at: sampleDirectory, withIntermediateDirectories: true)
+        try encoder.encode(metrics.observations).write(
+            to: sampleDirectory.appendingPathComponent("\(metrics.fixture).json"), options: .atomic)
     }
 }

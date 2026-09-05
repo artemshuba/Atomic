@@ -16,8 +16,8 @@ import XCTest
 ///     `status == .rendered`, no crash. **No wall-clock timing is ever asserted** (I.1 acceptance).
 ///   - **`ATOMIC_PERF_REPORT=1`**: fixtures are built at full size, `collectsPassTimings` is enabled,
 ///     and average/max CPU frame time over settled frames plus `passTimingsMilliseconds` are printed
-///     for transcription into the baselines doc. Per-pass GPU timing is device-guarded and may
-///     legitimately be empty (`MetalPassTimingSampler`) — handled without failing.
+///     for transcription into the baselines doc. Per-pass GPU timing is device-guarded and is currently
+///     unavailable in Metal; empty means unavailable, not zero work.
 @MainActor
 final class ScaleBaselineTests: XCTestCase {
     private final class DrawDriver: NSObject, MTKViewDelegate {
@@ -26,6 +26,9 @@ final class ScaleBaselineTests: XCTestCase {
         func draw(in view: MTKView) { onDraw?() }
     }
 
+    // Longer regression probes; these still do not replace native-cadence/p99 or overnight acceptance.
+    private static let perfWarmupFrames = 300
+    private static let perfMeasuredFrames = 600
     private var window: NSWindow?
 
     private var perfReportEnabled: Bool {
@@ -42,16 +45,16 @@ final class ScaleBaselineTests: XCTestCase {
 
     // MARK: - Harness (mirrors LiveRenderPathSmokeTests)
 
-    private func makeHostedView(size: CGFloat = 512) throws -> MTKView {
+    private func makeHostedView(size: CGSize = CGSize(width: 512, height: 512)) throws -> MTKView {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
-        let rect = NSRect(x: 0, y: 0, width: size, height: size)
+        let rect = NSRect(x: 0, y: 0, width: size.width, height: size.height)
         let view = MTKView(frame: rect, device: device)
         view.isPaused = true
         view.enableSetNeedsDisplay = false
         view.autoResizeDrawable = false
-        view.drawableSize = CGSize(width: size, height: size)
+        view.drawableSize = CGSize(width: size.width, height: size.height)
         let host = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         host.contentView = view
         window = host
@@ -83,17 +86,21 @@ final class ScaleBaselineTests: XCTestCase {
     /// Builds `kind`, renders it through the live path, and — under `ATOMIC_PERF_REPORT` — reports
     /// CPU/GPU timing. Under a plain run, asserts only that it renders.
     private func runFixture(_ kind: StressSceneFactory.Kind) throws {
-        // Perf runs use full-size fixtures at 1440p-ish; CI uses reduced size at a small target so the
+        // Perf runs use full-size fixtures at 2560x1440; CI uses reduced size at a small target so the
         // whole suite stays cheap. The perf resolution is picked per the T1 gate (1440p raster).
         let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
-        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+        let viewSize = perfReportEnabled ? CGSize(width: 2560, height: 1440) : CGSize(width: 256, height: 256)
 
         let fixture = StressSceneFactory.make(kind, scale: scale)
         let scene = fixture.scene
         let info = fixture.info
 
         let view = try makeHostedView(size: viewSize)
-        let renderer = try MetalRenderer()
+        // Local shadow capacities are immutable after renderer construction.
+        let shadowSettings = kind == .lights512
+            ? RendererShadowSettings(maxPointShadowLights: 16) : RendererShadowSettings()
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(shadowSettings: shadowSettings))
+        if kind == .lights512 { XCTAssertEqual(renderer.shadowSettings.maxPointShadowLights, 16) }
         try renderer.attachTo(view: view)
         renderer.updateDrawableSize(to: view.drawableSize)
         renderer.collectsDetailedStats = true
@@ -104,9 +111,9 @@ final class ScaleBaselineTests: XCTestCase {
         view.delegate = driver
 
         // Warm-up: resource uploads, pipeline/IBL fallbacks, Hi-Z gate + shadow-cache settling. The
-        // full T1 A/B gives each side exactly 12 interleaved warm-ups in the same renderer session.
+        // full T1 A/B gives each side the same number of interleaved warm-ups in the same renderer session.
         let isGrid10k = kind == .grid10k
-        let warmupFrames = perfReportEnabled ? (isGrid10k ? 24 : 12) : 4
+        let warmupFrames = perfReportEnabled ? (isGrid10k ? Self.perfWarmupFrames * 2 : Self.perfWarmupFrames) : 4
         for index in 0..<warmupFrames {
             if perfReportEnabled && isGrid10k {
                 renderer.usesInstancedMeshDrawing = index.isMultiple(of: 2)
@@ -127,6 +134,12 @@ final class ScaleBaselineTests: XCTestCase {
             renderer.device.supportsTextureSampleCount(4) ? 4 : renderer.rasterSampleCount,
             "live fixture must exercise the renderer's deterministic default MSAA contract"
         )
+        if kind == .lights512 {
+            XCTAssertEqual(stats.lightCount, info.lights, "The many-light load must reach the renderer")
+            XCTAssertEqual(stats.droppedLightCount, 0)
+            XCTAssertEqual(renderer.shadowDiagnostics.pointShadowActiveCount, max(1, scale.count(16)))
+            XCTAssertEqual(renderer.shadowDiagnostics.spotShadowActiveCount, 0)
+        }
         if isGrid10k {
             assertGrid10kFixtureContract(info, scale: scale)
             assertGrid10kInstancedStats(stats, info: info)
@@ -147,9 +160,10 @@ final class ScaleBaselineTests: XCTestCase {
         }
 
         // Settled-frame measurement.
-        let measuredFrames = 30
+        let measuredFrames = Self.perfMeasuredFrames
         var cpuTimes: [Double] = []
         var cpuActiveTimes: [Double] = []
+        var cpuWorkerTimes: [Double] = []
         var gpuTimes: [Double] = []
         cpuTimes.reserveCapacity(measuredFrames)
         var lastPassTimings: [RendererPassTiming] = []
@@ -158,6 +172,7 @@ final class ScaleBaselineTests: XCTestCase {
             let frameStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
             cpuTimes.append(frameStats.cpuFrameTimeSeconds)
             cpuActiveTimes.append(frameStats.cpuActiveFrameTimeSeconds)
+            cpuWorkerTimes.append(frameStats.cpuWorkerEncodeTimeSeconds)
             if frameStats.gpuFrameTimeSeconds > 0 { gpuTimes.append(frameStats.gpuFrameTimeSeconds) }
             if !frameStats.passTimingsMilliseconds.isEmpty {
                 lastPassTimings = frameStats.passTimingsMilliseconds
@@ -167,14 +182,15 @@ final class ScaleBaselineTests: XCTestCase {
         let avgMs = cpuTimes.reduce(0, +) / Double(cpuTimes.count) * 1000
         let maxMs = (cpuTimes.max() ?? 0) * 1000
 
-        print("PERF fixture \(kind.rawValue) @\(Int(viewSize))x\(Int(viewSize)) "
+        print("PERF fixture \(kind.rawValue) @\(Int(viewSize.width))x\(Int(viewSize.height)) "
             + "[instances \(info.meshInstances), uniqueMeshes \(info.uniqueMeshes), "
-            + "uniqueMaterials \(info.uniqueMaterials), meshMaterialPairs \(info.meshMaterialCombinations), "
+            + "uniqueMaterials \(info.uniqueMaterials > 0 ? String(info.uniqueMaterials) : "unrecorded"), "
+            + "meshMaterialPairs \(info.meshMaterialCombinations > 0 ? String(info.meshMaterialCombinations) : "unrecorded"), "
             + "triangles \(info.triangles), lights \(info.lights), nodes \(info.nodes)]: "
             + "CPU avg \(String(format: "%.3f", avgMs)) ms, max \(String(format: "%.3f", maxMs)) ms "
             + "over \(cpuTimes.count) frames")
         if lastPassTimings.isEmpty {
-            print("PERF fixture \(kind.rawValue) GPU per-pass: (unavailable on this device)")
+            print("PERF fixture \(kind.rawValue) GPU per-pass: (unavailable: per-encoder attribution not implemented)")
         } else {
             let passes = lastPassTimings
                 .map { "\($0.name) \(String(format: "%.3f", $0.gpuMilliseconds)) ms" }
@@ -186,9 +202,14 @@ final class ScaleBaselineTests: XCTestCase {
             fixture: kind.rawValue,
             stats: lastStats,
             cpuActiveMs: cpuActiveTimes.map { $0 * 1000 },
+            cpuWorkerEncodeMs: cpuWorkerTimes.map { $0 * 1000 },
             cpuFrameMs: cpuTimes.map { $0 * 1000 },
             gpuMs: gpuTimes.map { $0 * 1000 },
-            deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+            deviceAllocatedBytes: renderer.device.currentAllocatedSize,
+                shadowMapLightCount: renderer.shadowDiagnostics.pointShadowActiveCount
+                    + renderer.shadowDiagnostics.spotShadowActiveCount,
+            viewportSize: view.drawableSize, rasterResolutionScale: renderer.rasterResolutionScale,
+            warmupFrames: Self.perfWarmupFrames))
     }
 
     private struct GridPerfSample {
@@ -219,9 +240,9 @@ final class ScaleBaselineTests: XCTestCase {
         view: MTKView,
         driver: DrawDriver,
         info: StressSceneFactory.FixtureInfo,
-        viewSize: CGFloat
+        viewSize: CGSize
     ) throws {
-        let measuredFramesPerSide = 30
+        let measuredFramesPerSide = Self.perfMeasuredFrames
         var instanced: [GridPerfSample] = []
         var scalar: [GridPerfSample] = []
         var lastInstancedStats: RendererStats?
@@ -262,7 +283,7 @@ final class ScaleBaselineTests: XCTestCase {
                 scalar.append(sample)
             }
         }
-        // Drain the one-frame-late GPU diagnostic for measured frame 60. The drain frame's own CPU
+        // Drain the one-frame-late GPU diagnostic for the final measured frame. The drain frame's own CPU
         // values are intentionally excluded from both A/B samples.
         renderer.usesInstancedMeshDrawing = true
         let drainStats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
@@ -310,10 +331,10 @@ final class ScaleBaselineTests: XCTestCase {
             ? (instancedGPU.average / scalarGPU.average - 1) * 100
             : 0
 
-        print("PERF fixture grid10k @\(Int(viewSize))x\(Int(viewSize)) "
+        print("PERF fixture grid10k @\(Int(viewSize.width))x\(Int(viewSize.height)) "
             + "[instances \(info.meshInstances), uniqueMeshes \(info.uniqueMeshes), "
             + "uniqueMaterials \(info.uniqueMaterials), meshMaterialPairs \(info.meshMaterialCombinations), "
-            + "triangles \(info.triangles)]: interleaved A/B, 12 warmup + 30 measured frames/side")
+            + "triangles \(info.triangles)]: interleaved A/B, \(Self.perfWarmupFrames) warmup + \(Self.perfMeasuredFrames) measured frames/side")
         print("PERF grid10k worker encode ms avg/median/p95: instanced "
             + "\(format(instancedWorker.average))/\(format(instancedWorker.median))/\(format(instancedWorker.p95)), "
             + "scalar \(format(scalarWorker.average))/\(format(scalarWorker.median))/\(format(scalarWorker.p95)), "
@@ -345,9 +366,15 @@ final class ScaleBaselineTests: XCTestCase {
                 fixture: "grid10k",
                 stats: lastInstancedStats,
                 cpuActiveMs: values(instanced, \.activeCPU),
+                cpuWorkerEncodeMs: values(instanced, \.workerEncode),
                 cpuFrameMs: values(instanced, \.totalCPU),
                 gpuMs: instancedGPUSeconds.map { $0 * 1000 },
-                deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+                deviceAllocatedBytes: renderer.device.currentAllocatedSize,
+                shadowMapLightCount: renderer.shadowDiagnostics.pointShadowActiveCount
+                    + renderer.shadowDiagnostics.spotShadowActiveCount,
+                viewportSize: view.drawableSize, rasterResolutionScale: renderer.rasterResolutionScale,
+                warmupFrames: Self.perfWarmupFrames,
+                controlCpuFrameMs: values(scalar, \.totalCPU), controlGpuMs: scalarGPUSeconds.map { $0 * 1000 }))
         }
     }
 
@@ -434,7 +461,7 @@ final class ScaleBaselineTests: XCTestCase {
     /// `ATOMIC_PERF_REPORT` it also reports CPU frame time for the baselines doc.
     private func runMoverFixture() throws {
         let scale: StressSceneFactory.Scale = perfReportEnabled ? .full : .ci
-        let viewSize: CGFloat = perfReportEnabled ? 1440 : 256
+        let viewSize = perfReportEnabled ? CGSize(width: 2560, height: 1440) : CGSize(width: 256, height: 256)
 
         let mover = StressSceneFactory.makeGrid10kMovers(scale: scale)
         let scene = mover.fixture.scene
@@ -462,7 +489,7 @@ final class ScaleBaselineTests: XCTestCase {
             }
         }
 
-        let warmupFrames = perfReportEnabled ? 12 : 4
+        let warmupFrames = perfReportEnabled ? Self.perfWarmupFrames : 4
         for _ in 0..<warmupFrames {
             advanceMovers()
             renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
@@ -487,9 +514,10 @@ final class ScaleBaselineTests: XCTestCase {
         // alternate the incremental update+refit path (A) against forced full-rebuild-per-frame (B, the
         // pre-optimization behavior) on the same running renderer, so the only difference is the index
         // update strategy under identical system load.
-        let measuredFrames = 40
+        let measuredFrames = Self.perfMeasuredFrames * 2
         var incrementalTimes: [Double] = []
         var incrementalActiveTimes: [Double] = []
+        var incrementalWorkerTimes: [Double] = []
         var incrementalGPUTimes: [Double] = []
         var rebuildTimes: [Double] = []
         var lastIncrementalStats: RendererStats?
@@ -500,6 +528,7 @@ final class ScaleBaselineTests: XCTestCase {
             if i % 2 == 0 {
                 incrementalTimes.append(frameStats.cpuFrameTimeSeconds)
                 incrementalActiveTimes.append(frameStats.cpuActiveFrameTimeSeconds)
+                incrementalWorkerTimes.append(frameStats.cpuWorkerEncodeTimeSeconds)
                 lastIncrementalStats = frameStats
             } else {
                 rebuildTimes.append(frameStats.cpuFrameTimeSeconds)
@@ -512,7 +541,7 @@ final class ScaleBaselineTests: XCTestCase {
         }
         renderer.incrementalIndexUpdatesEnabled = true
         func avg(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.reduce(0, +) / Double(v.count) * 1000 }
-        print("PERF fixture grid10kMovers @\(Int(viewSize))x\(Int(viewSize)) "
+        print("PERF fixture grid10kMovers @\(Int(viewSize.width))x\(Int(viewSize.height)) "
             + "[instances \(info.meshInstances), movers \(movers.count), triangles \(info.triangles)]: "
             + "A/B interleaved CPU frame time — incremental \(String(format: "%.3f", avg(incrementalTimes))) ms "
             + "vs full-rebuild \(String(format: "%.3f", avg(rebuildTimes))) ms "
@@ -523,9 +552,15 @@ final class ScaleBaselineTests: XCTestCase {
                 fixture: "grid10kMovers",
                 stats: lastIncrementalStats,
                 cpuActiveMs: incrementalActiveTimes.map { $0 * 1000 },
+                cpuWorkerEncodeMs: incrementalWorkerTimes.map { $0 * 1000 },
                 cpuFrameMs: incrementalTimes.map { $0 * 1000 },
                 gpuMs: incrementalGPUTimes.map { $0 * 1000 },
-                deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+                deviceAllocatedBytes: renderer.device.currentAllocatedSize,
+                shadowMapLightCount: renderer.shadowDiagnostics.pointShadowActiveCount
+                    + renderer.shadowDiagnostics.spotShadowActiveCount,
+                viewportSize: view.drawableSize, rasterResolutionScale: renderer.rasterResolutionScale,
+                warmupFrames: Self.perfWarmupFrames,
+                controlCpuFrameMs: rebuildTimes.map { $0 * 1000 }))
         }
     }
 

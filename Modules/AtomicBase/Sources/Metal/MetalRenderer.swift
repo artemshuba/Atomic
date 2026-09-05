@@ -381,10 +381,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     /// Whether expensive per-frame memory/cache diagnostics are collected.
     public var collectsDetailedStats = false
-    /// Whether per-pass GPU timing is sampled for realtime raster frames
-    /// (``RendererStats/passTimingsMilliseconds``). Assigning `true` only samples when the device
-    /// actually supports timestamp counter sampling (``passTimingSampler`` is non-`nil`); otherwise it
-    /// is a no-op and the buckets stay empty. Off (the default) is byte-identical to before this feature.
+    /// Requests a per-pass breakdown. Metal currently reports `[]`: timestamps between asynchronous
+    /// encoders cannot establish pass cost. The setting is retained for source compatibility; no
+    /// sampling buffers or profiling encoders are allocated. Whole-frame/RT-dispatch timing remains.
     public var collectsPassTimings = false
     /// Live frame statistics from the most recently published frame. Backed by
     /// ``MetalFrameStatsRecorder``, which owns the per-frame begin/skip/finalize/publish transitions.
@@ -698,13 +697,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// their per-frame field directly and are not diffed here.
     private var lastFeatureEdgeExtractionCount = 0
     private let gpuFrameTime = MetalGPUFrameTimeStore()
-    /// Parks the most recently completed realtime-raster frame's per-pass GPU timing buckets (one frame
-    /// late, resolved off-main in the completion handler); read into `stats` by `finalizeFrameStats`.
-    private let gpuPassTiming = MetalGPUPassTimingStore()
-    /// GPU-timestamp counter sampler for per-pass timing, or `nil` when the device does not support
-    /// counter sampling at a stage boundary. Created once at init; when `nil`, `collectsPassTimings` has
-    /// no effect and the pass-timing buckets stay empty.
-    private let passTimingSampler: MetalPassTimingSampler?
     /// Wall-clock (CACurrentMediaTime) when the current path-traced convergence produced its first
     /// sample. Used to pace `.timeBudget`; `nil` while no convergence is in flight.
     private var pathTracerConvergenceStartedAt: CFTimeInterval?
@@ -745,9 +737,6 @@ public final class MetalRenderer: @MainActor Renderer {
         self.rasterTargets = RasterTargetSet(
             device: device, colorPixelFormat: configuration.metalColorPixelFormat, sampleCount: self.sampleCount)
         self.rasterResolutionScaleStorage = max(0.5, min(1, configuration.rasterResolutionScale))
-        // Per-pass GPU timing: create the timestamp-counter sampler once (nil when unsupported). The
-        // opt-in flag defaults from the configuration; sampling still only happens when the sampler exists.
-        self.passTimingSampler = MetalPassTimingSampler.make(device: device)
         self.collectsPassTimings = configuration.collectsPassTimings
         let pathTracerMaximumDimension = max(32, configuration.pathTracerMaximumDimension)
         self.renderMode = configuration.renderMode
@@ -1104,11 +1093,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         frameTiming.updateCPUFrameTimeAggregate(for: &frameStats, previousStats: previousStats, at: frameEnd)
         frameStats.gpuFrameTimeSeconds = gpuFrameTime.lastFrameSeconds
-        // Per-pass GPU timing is resolved off-main in the completion handler and read back one frame late,
-        // like the whole-frame GPU time. Only surfaced while a host is opted in (so disabling collection
-        // stops publishing a stale breakdown, and a renderer that never opts in always reports `[]`);
-        // empty when unsupported.
-        frameStats.passTimingsMilliseconds = collectsPassTimings ? gpuPassTiming.lastFramePassTimings : []
+        frameStats.passTimingsMilliseconds = [] // Encoder-boundary attribution is currently unavailable.
         frameStats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
         frameStats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
         // Cache-effectiveness deltas for passes that expose cumulative totals (see `RendererStats`
@@ -2404,13 +2389,10 @@ public final class MetalRenderer: @MainActor Renderer {
             rasterTargets: rasterTargets,
             resourceCache: resourceCache,
             graphTransientPool: graphTransientPool,
-            passTimingSampler: passTimingSampler,
             sampleCount: sampleCount,
             useGPULightTiling: useGPULightTiling,
-            collectsPassTimings: collectsPassTimings,
             configuration: configuration,
             screenSpaceReflection: screenSpaceReflection,
-            gpuPassTiming: gpuPassTiming,
             forwardDepthOnlyPipeline: forwardDepthOnlyPipeline
         )
     }

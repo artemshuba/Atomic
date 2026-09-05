@@ -57,14 +57,12 @@ final class RayTracedShadowCostTests: XCTestCase {
 
     private struct Measurement {
         var gpuMs: Double
-        var rtShadowMs: Double
         var accelerationBuilds: Int
         var accelerationReuses: Int
         var topLevelRebuilds: Int
         var rayCount: Int = 0
         var traceMs: Double = 0
         var denoiseMs: Double = 0
-        var passTimings: [RendererPassTiming] = []
     }
 
     // MARK: - Probe
@@ -81,49 +79,35 @@ final class RayTracedShadowCostTests: XCTestCase {
             let moving = try measure(
                 device: device, rtLights: lights, samples: 2, denoise: true, moving: true)
             print(String(
-                format: "[RT SHADOW COST] %d RT light(s), moving         gpu %7.2f ms  (rtShadows %6.2f ms)"
+                format: "[RT SHADOW COST] %d RT light(s), moving         gpu %7.2f ms"
                     + "  accel build/reuse/tlas %d/%d/%d",
-                lights, moving.gpuMs, moving.rtShadowMs,
+                lights, moving.gpuMs,
                 moving.accelerationBuilds, moving.accelerationReuses, moving.topLevelRebuilds))
         }
 
         let staticScene = try measure(
             device: device, rtLights: 4, samples: 2, denoise: true, moving: false)
         print(String(
-            format: "[RT SHADOW COST] 4 RT lights, static scene    gpu %7.2f ms  (rtShadows %6.2f ms)"
+            format: "[RT SHADOW COST] 4 RT lights, static scene    gpu %7.2f ms"
                 + "  accel build/reuse/tlas %d/%d/%d",
-            staticScene.gpuMs, staticScene.rtShadowMs,
+            staticScene.gpuMs,
             staticScene.accelerationBuilds, staticScene.accelerationReuses, staticScene.topLevelRebuilds))
 
         for samples in [1, 4] {
             let swept = try measure(
                 device: device, rtLights: 4, samples: samples, denoise: true, moving: true)
             print(String(
-                format: "[RT SHADOW COST] 4 RT lights, %d sample(s)     gpu %7.2f ms  (rtShadows %6.2f ms)",
-                samples, swept.gpuMs, swept.rtShadowMs))
+                format: "[RT SHADOW COST] 4 RT lights, %d sample(s)     gpu %7.2f ms",
+                samples, swept.gpuMs))
         }
 
         let noDenoise = try measure(
             device: device, rtLights: 4, samples: 2, denoise: false, moving: true)
         print(String(
-            format: "[RT SHADOW COST] 4 RT lights, denoise off     gpu %7.2f ms  (rtShadows %6.2f ms)",
-            noDenoise.gpuMs, noDenoise.rtShadowMs))
+            format: "[RT SHADOW COST] 4 RT lights, denoise off     gpu %7.2f ms",
+            noDenoise.gpuMs))
 
-        // Where the frame's GPU time is actually attributed, so a bucket that under-reports its own
-        // pass is visible rather than inferred.
-        for (label, lights) in [("maps only", 0), ("4 RT lights", 4)] {
-            let breakdown = try measure(
-                device: device, rtLights: lights, samples: 2, denoise: true, moving: true)
-            print("[RT SHADOW COST] pass breakdown — \(label):")
-            for timing in breakdown.passTimings {
-                print(String(format: "[RT SHADOW COST]     %-16s %7.3f ms",
-                             (timing.name as NSString).utf8String!, timing.gpuMilliseconds))
-            }
-            print(String(format: "[RT SHADOW COST]     %-16s %7.3f ms (sum) vs %7.3f ms (frame)",
-                         ("TOTAL" as NSString).utf8String!,
-                         breakdown.passTimings.reduce(0) { $0 + $1.gpuMilliseconds },
-                         breakdown.gpuMs))
-        }
+        print("[RT SHADOW COST] per-pass attribution: unavailable; use the separately measured dispatch probe")
     }
 
     /// Cost per shadow ray is flat to two lights and then rises sharply.
@@ -137,8 +121,7 @@ final class RayTracedShadowCostTests: XCTestCase {
         var measurements: [Int: Measurement] = [:]
         for lights in [1, 2, 4] {
             let m = try measure(
-                device: device, rtLights: lights, samples: 2, denoise: true, moving: true,
-                capturingBreakdown: true)
+                device: device, rtLights: lights, samples: 2, denoise: true, moving: true)
             let mrays = Double(m.rayCount) / 1_000_000
             print(String(
                 format: "[RT SHADOW CLIFF] %d light(s)  trace %6.2f ms (%5.3f ms/Mray)  denoise %6.2f ms"
@@ -268,7 +251,6 @@ final class RayTracedShadowCostTests: XCTestCase {
         denoise: Bool,
         moving: Bool,
         frames: Int = 12,
-        capturingBreakdown: Bool = false,
         churn: MeshChurn = .none
     ) throws -> Measurement {
         let width = 1600
@@ -288,7 +270,7 @@ final class RayTracedShadowCostTests: XCTestCase {
 
         let fixture = makeShadowScene(rayTracedLights: rtLights)
 
-        // Warm-up: pipelines, caches, acceleration structures, and the pass-timing readback (published
+        // Warm-up: pipelines, caches, acceleration structures, and whole-frame timing (published
         // one frame late).
         for _ in 0..<4 {
             if moving { fixture.mover.rotation = Vector3(0, 0.1, 0) }
@@ -296,11 +278,9 @@ final class RayTracedShadowCostTests: XCTestCase {
         }
 
         var gpuTotal = 0.0
-        var rtShadowTotal = 0.0
         var builds = 0
         var reuses = 0
         var topLevel = 0
-        var lastTimings: [RendererPassTiming] = []
         var lastRayCount = 0
         var traceTotal = 0.0
         var denoiseTotal = 0.0
@@ -310,12 +290,9 @@ final class RayTracedShadowCostTests: XCTestCase {
             applyVisibilityChurn(churn, scene: fixture.scene, frame: frame)
             let stats = renderOneFrame(renderer: renderer, scene: fixture.scene, view: view, driver: driver)
             gpuTotal += stats.gpuFrameTimeSeconds * 1000
-            rtShadowTotal += stats.passTimingsMilliseconds
-                .first { $0.name == "rtShadows" }?.gpuMilliseconds ?? 0
             builds += stats.pathTracerBottomLevelBuildCount
             reuses += stats.pathTracerBottomLevelReuseCount
             topLevel += stats.pathTracerTopLevelOnlyRebuild ? 1 : 0
-            lastTimings = stats.passTimingsMilliseconds
             lastRayCount = stats.rayTracedShadowRayCount
             traceTotal += stats.rayTracedShadowTraceMilliseconds
             denoiseTotal += stats.rayTracedShadowDenoiseMilliseconds
@@ -323,14 +300,12 @@ final class RayTracedShadowCostTests: XCTestCase {
 
         return Measurement(
             gpuMs: gpuTotal / Double(frames),
-            rtShadowMs: rtShadowTotal / Double(frames),
             accelerationBuilds: builds,
             accelerationReuses: reuses,
             topLevelRebuilds: topLevel,
             rayCount: lastRayCount,
             traceMs: traceTotal / Double(frames),
-            denoiseMs: denoiseTotal / Double(frames),
-            passTimings: capturingBreakdown ? lastTimings : []
+            denoiseMs: denoiseTotal / Double(frames)
         )
     }
 

@@ -11,7 +11,7 @@ import simd
 /// `addReducedResolutionPasses`, `addAmbientOcclusionPass`, `addPostPasses`, `addForegroundPass`,
 /// `addChromePasses`), compiles the graph, and resolves the pool-allocated transients back into the
 /// context. The result — ``CompiledFrameGraph`` — hands the caller (``MetalFramePacer``) an
-/// `execute` closure plus the completion-handler wiring for GPU pass timing.
+/// `execute` closure. GPU duration is captured at command-buffer completion, outside graph planning.
 ///
 /// This move is behaviour-preserving: every node body is byte-for-byte the code that ran inline, and
 /// the graph's declared read/write edges (hence the compiled pass order) are unchanged. The one
@@ -142,13 +142,10 @@ struct MetalFrameGraphBuilder {
         let rasterTargets = passes.rasterTargets
         let resourceCache = passes.resourceCache
         let graphTransientPool = passes.graphTransientPool
-        let passTimingSampler = passes.passTimingSampler
         let sampleCount = passes.sampleCount
         let useGPULightTiling = passes.useGPULightTiling
-        let collectsPassTimings = passes.collectsPassTimings
         let configuration = passes.configuration
         let screenSpaceReflection = passes.screenSpaceReflection
-        let gpuPassTiming = passes.gpuPassTiming
         let forwardDepthOnlyPipeline = passes.forwardDepthOnlyPipeline
         // Alias the frame-planning inputs back to the local names the moved node bodies use, so the
         // relocated graph code stays byte-identical to its former inline form.
@@ -1432,48 +1429,11 @@ struct MetalFrameGraphBuilder {
                     revealageTexture: revealage
                 )
             }
-            // Per-pass GPU timing (opt-in, device-gated). Allocate one timestamp sample buffer sized to
-            // the executing pass count + 1 boundary; the graph's `boundary` hook stamps a timestamp
-            // before each pass and after the last, and records the executed pass names in order. The
-            // completion handler resolves the timestamps to per-pass milliseconds and parks them for the
-            // next frame's stats. When sampling is off/unsupported, `runGraph` is the plain execution
-            // loop (byte-identical) — no sample buffer, no blit encoders, no completion work.
-            let passTimingContext: MetalPassTimingSampler.PassTimingFrameContext? = {
-                guard collectsPassTimings,
-                      let sampler = passTimingSampler,
-                      let sampleBuffer = sampler.makeSampleBuffer(count: plan.order.count + 1),
-                      plan.order.count + 1 <= sampleBuffer.sampleCount else { return nil }
-                return MetalPassTimingSampler.PassTimingFrameContext(sampler: sampler, sampleBuffer: sampleBuffer)
-            }()
-            let runGraph: () -> Void = {
-                guard let ctx = passTimingContext else {
-                    graph.execute(plan)
-                    return
-                }
-                graph.execute(plan) { _, next in
-                    // A boundary is stamped before every pass and once after the last. `next` is the
-                    // pass about to run (nil at the trailing boundary); record it so bucket `i` maps to
-                    // the pass between sample `i` and `i + 1`.
-                    passTimingSampler?.sampleBoundary(
-                        into: cmd, sampleBuffer: ctx.sampleBuffer, index: ctx.sampleCount)
-                    if let next { ctx.passNames.append(next) }
-                    ctx.sampleCount += 1
-                }
+            // Standalone blit timestamps cannot attribute asynchronous pass execution. Execute the
+            // graph without profiling encoders; absent pass timings mean unavailable, not zero work.
+            return MetalFrameGraphBuilder.CompiledFrameGraph(graph: graph, plan: plan) {
+                graph.execute(plan)
             }
-            if let ctx = passTimingContext {
-                let store = gpuPassTiming
-                cmd.addCompletedHandler { completedBuffer in
-                    let frameGPUSeconds = completedBuffer.gpuEndTime - completedBuffer.gpuStartTime
-                    store.record(passTimings: ctx.sampler.resolve(
-                        sampleBuffer: ctx.sampleBuffer,
-                        sampleCount: ctx.sampleCount,
-                        frameGPUSeconds: frameGPUSeconds,
-                        passNames: ctx.passNames
-                    ))
-                }
-            }
-
-            return MetalFrameGraphBuilder.CompiledFrameGraph(graph: graph, plan: plan, execute: runGraph)
         } catch {
             MetalRenderer.logger.error("Render graph compile failed: \(error)")
             context.pipelineFailure = .failedRenderGraphCompile

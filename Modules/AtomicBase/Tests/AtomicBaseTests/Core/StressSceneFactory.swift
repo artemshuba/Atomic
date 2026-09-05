@@ -408,14 +408,16 @@ enum StressSceneFactory {
             background: .color(Vector3(0.01, 0.01, 0.02)),
             ambientLight: .color(Vector3(0.01, 0.01, 0.01))
         ))
-        _ = scene.addCamera(position: Vector3(0, 25, 60), lookAt: Vector3(0, 0, 0), fov: 60, far: 500)
+        // Include the entire receiver/light field, even at the square CI viewport. A culled light
+        // is not part of the promised 512 submitted-light workload.
+        _ = scene.addCamera(position: Vector3(0, 110, 160), lookAt: Vector3(0, 0, 0), fov: 75, far: 500)
 
         // A large lit floor plus scattered receiver boxes so the lights have surfaces to shade.
         let floor = BasicMaterial(color: Vector3(0.5, 0.5, 0.55))
         floor.roughness = 0.6
         scene.addMesh(
             name: "floor", mesh: Primitives.cube(size: 1), material: floor,
-            position: Vector3(0, -1, 0), scale: Vector3(120, 0.2, 120), castsShadows: false)
+            position: Vector3(0, -1, 0), scale: Vector3(120, 0.2, 120), castsShadows: true)
         let receiverCount = max(8, scale.count(200))
         for index in 0..<receiverCount {
             let material = BasicMaterial(color: Vector3(0.6, 0.6, 0.6))
@@ -426,13 +428,13 @@ enum StressSceneFactory {
                     randomFloat(in: -55...55, using: &rng),
                     randomFloat(in: 0...4, using: &rng),
                     randomFloat(in: -55...55, using: &rng)),
-                castsShadows: false)
+                castsShadows: true)
         }
 
         // Scatter point + spot lights over the floor; a handful shadowed (T3 gate: 16 shadowed).
         let shadowedBudget = max(1, scale.count(16))
         for index in 0..<lightCount {
-            let isSpot = index % 3 == 0
+            let isSpot = index >= shadowedBudget && index % 3 == 0
             scene.addLight(
                 type: isSpot ? .spot : .point,
                 color: Vector3(
@@ -450,8 +452,8 @@ enum StressSceneFactory {
         }
 
         let info = FixtureInfo(
-            meshInstances: receiverCount + 1, uniqueMeshes: 2,
-            triangles: 0, lights: lightCount, nodes: receiverCount + lightCount + 2)
+            meshInstances: receiverCount + 1, uniqueMeshes: receiverCount + 1,
+            triangles: (receiverCount + 1) * 12, lights: lightCount, nodes: receiverCount + lightCount + 2)
         return Fixture(scene: scene, info: info)
     }
 
