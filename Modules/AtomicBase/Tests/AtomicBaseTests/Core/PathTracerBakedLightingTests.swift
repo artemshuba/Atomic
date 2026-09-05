@@ -222,20 +222,26 @@ final class PathTracerBakedLightingTests: XCTestCase {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
         XCTAssertNil(commandBuffer.error)
-        return meanLuminance(of: frame.texture, device: device, queue: queue)
+        return try meanLuminance(of: frame.texture, device: device, queue: queue)
     }
 
-    private func meanLuminance(of texture: MTLTexture, device: MTLDevice, queue: MTLCommandQueue) -> Float {
+    private func meanLuminance(of texture: MTLTexture, device: MTLDevice, queue: MTLCommandQueue) throws -> Float {
         let componentCount = texture.width * texture.height * 4
-        var storage = [Float16](repeating: 0, count: componentCount)
-        storage.withUnsafeMutableBytes { raw in
-            texture.getBytes(
-                raw.baseAddress!,
-                bytesPerRow: texture.width * 4 * MemoryLayout<Float16>.stride,
-                from: MTLRegionMake2D(0, 0, texture.width, texture.height),
-                mipmapLevel: 0
-            )
-        }
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        // PT output is private GPU storage. Read it through an explicit completed blit.
+        let staging = try XCTUnwrap(device.makeBuffer(length: bytesPerRow * texture.height, options: .storageModeShared))
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(commandBuffer.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                  sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                  to: staging, destinationOffset: 0, destinationBytesPerRow: bytesPerRow,
+                  destinationBytesPerImage: bytesPerRow * texture.height)
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(commandBuffer.status, .completed)
+        XCTAssertNil(commandBuffer.error)
+        let storage = staging.contents().bindMemory(to: Float16.self, capacity: componentCount)
         var total: Float = 0
         for index in stride(from: 0, to: componentCount, by: 4) {
             let r = Float(storage[index])

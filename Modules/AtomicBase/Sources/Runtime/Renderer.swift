@@ -199,6 +199,9 @@ extension RendererFogSettings {
 /// The default is disabled and preserves current output. The first implementation is a lightweight
 /// single-scattering raymarch; the public contract is intentionally renderer-level so a later froxel
 /// or path-traced implementation can replace the internals without changing host code.
+/// Participating-medium settings shared by raster and path-traced primary rays. Changing a consumed
+/// transport parameter restarts progressive tracing and temporal histories. Raster-only resolution,
+/// jitter and upsample settings preserve path-tracer accumulation.
 public struct RendererVolumetricSettings: Equatable, Sendable {
     /// Whether the participating medium is evaluated.
     public var isEnabled: Bool
@@ -1478,6 +1481,9 @@ public enum PathTracerBakedLightingMode: Int, Sendable, Equatable, CaseIterable 
 }
 
 /// Quality knobs for the path-tracer preview path. Values are clamped on init.
+/// Path-tracing transport, sampling and presentation controls. Transport/sampling policy changes
+/// restart HDR accumulation and incompatible temporal histories. Display/filter changes preserve HDR
+/// samples while resetting display history; budgets and sample scheduling preserve compatible samples.
 public struct RendererPathTracerSettings: Equatable, Sendable {
     /// Maximum number of material texture bindings accepted by the preview atlas.
     public static let maximumMaterialTextureBindings = 4096

@@ -25,7 +25,8 @@ public struct SceneRenderSnapshot: Sendable {
     public let clipPlane: ClipPlane?
     /// Cap fill material captured for this snapshot, paired with ``clipPlane``.
     public let clipCapMaterial: ClipCapMaterial
-    /// Volumetric settings captured for this snapshot.
+    /// Sanitized volumetric settings. Their consumed transport vectors participate in progressive
+    /// accumulation and temporal-history identity; raster reconstruction controls do not.
     public let volumetric: RendererVolumetricSettings
     /// Number of nodes visited while collecting this snapshot.
     public let visitedNodeCount: Int

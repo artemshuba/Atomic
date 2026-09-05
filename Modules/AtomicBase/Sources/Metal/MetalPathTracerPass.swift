@@ -23,7 +23,7 @@ struct MetalPathTracerFrame {
     /// Halton index used for this frame's sub-pixel jitter — the renderer feeds the matching offset to the
     /// temporal scaler so MetalFX un-jitters correctly. Free-running in temporal mode.
     var jitterIndex: UInt32 = 0
-    /// True when this frame is a temporal discontinuity (scene/material/light/geometry change), so the
+    /// True when content, lens, sampling or presentation inputs invalidate display history, so the
     /// caller should reset the temporal upscaler history. Continuous camera motion does NOT set this —
     /// reprojection handles it — so temporal reuse is preserved while navigating.
     var resetHistory: Bool = false
@@ -39,17 +39,47 @@ struct GPUPathTracerAcceleration {
     var nodeCount: Int { nodes.count }
 }
 
+/// Preserve every sampling/transport setting by default; only known presentation and scheduling
+/// controls are normalized out. A future quality field therefore participates unless classified here.
+private struct MetalPathTracerSamplingKey: Equatable {
+    var settings: RendererPathTracerSettings
+
+    init(_ settings: RendererPathTracerSettings) {
+        var sampling = settings // already sanitized when published to the pass
+        sampling.denoiseStrength = 0
+        sampling.denoiser = .resolveFilter
+        sampling.upscalerMode = .native
+        sampling.samplingBudget = .convergeTo(samples: 256)
+        sampling.temporalSamplesPerFrame = 1
+        sampling.pathTracerDisplayTransform = nil
+        self.settings = sampling
+    }
+}
+
+/// Reconstruction/display histories reset when exposure or filtering changes. These settings do
+/// not invalidate the accumulated HDR radiance or radiance-domain ReSTIR reservoirs.
+private struct MetalPathTracerPresentationKey: Equatable {
+    var exposure: Float
+    var toneMapping: RendererToneMappingMode
+    var denoiser: RendererPathTracerDenoiser
+    var denoiseStrength: Float
+    var upscaler: RendererUpscalerMode
+}
+
 private struct MetalPathTracerAccumulationKey: Equatable {
     var frameKey: PathTracerFrameKey
     var width: Int
     var height: Int
     var backend: RayTracingBackend
+    var sampling: MetalPathTracerSamplingKey
 
-    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RayTracingBackend) {
+    init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RayTracingBackend,
+         settings: RendererPathTracerSettings) {
         self.frameKey = PathTracerFrameKey(snapshot: snapshot)
         self.width = width
         self.height = height
         self.backend = backend
+        self.sampling = MetalPathTracerSamplingKey(settings)
     }
 }
 
@@ -125,6 +155,7 @@ final class MetalPathTracerPass {
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
     private var accumulationKey: MetalPathTracerAccumulationKey?
+    private var presentationKey: MetalPathTracerPresentationKey?
     private var accumulationSampleCount: UInt32 = 0
     /// Monotonic per-render counter (never reset). In temporal mode it drives the jitter + RNG seed so they
     /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
@@ -259,22 +290,13 @@ final class MetalPathTracerPass {
 
         let didChangeTextureBindingLimit =
             sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
-        // Sampling parameters that change the rendered image must restart accumulation, otherwise stale
-        // samples (traced with the previous bounce / Russian-roulette settings) blend into the new ones.
-        // `denoiseStrength` (resolve filter), `upscalerMode` (presentation) and `samplingBudget` (only
-        // changes when accumulation stops) do not affect already-traced samples, so they don't reset.
-        let didChangeSampling =
-            sanitizedSettings.maxBounces != qualitySettings.maxBounces
-            || sanitizedSettings.russianRouletteStartBounce != qualitySettings.russianRouletteStartBounce
+        // Retain the prior accumulation key until render compares the new sampling identity.
+        // Erasing it here would hide the cut from reservoir/denoiser/upscaler history invalidation.
         qualitySettings = sanitizedSettings
         if didChangeTextureBindingLimit {
             triangleBufferKey = nil
             materialTextureAtlas.reset()
             materialTextureAtlasContentRevision = 0
-        }
-        if didChangeTextureBindingLimit || didChangeSampling {
-            accumulationKey = nil
-            accumulationSampleCount = 0
         }
     }
 
@@ -302,6 +324,7 @@ final class MetalPathTracerPass {
         roughnessTexture = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
+        presentationKey = nil
         accumulationSampleCount = 0
         invalidateGeometryCaches()
         geometryBuildMode = nil
@@ -336,6 +359,7 @@ final class MetalPathTracerPass {
         roughnessTexture = nil
         accumulationTextures = Array(repeating: nil, count: 2)
         accumulationKey = nil
+        presentationKey = nil
         accumulationSampleCount = 0
         reservoirBuffers = [nil, nil]
         reservoirAllocatedSize = (0, 0)
@@ -486,14 +510,20 @@ final class MetalPathTracerPass {
             snapshot: snapshot,
             width: size.width,
             height: size.height,
-            backend: backend
+            backend: backend,
+            settings: qualitySettings
         )
+        let nextPresentationKey = MetalPathTracerPresentationKey(
+            exposure: exposure, toneMapping: toneMappingMode, denoiser: qualitySettings.denoiser,
+            denoiseStrength: qualitySettings.denoiseStrength, upscaler: qualitySettings.upscalerMode)
+        let presentationChanged = presentationKey.map { $0 != nextPresentationKey } ?? false
         // Temporal history (ReSTIR reservoirs + MetalFX upscaler) must survive continuous camera motion
         // (reprojection handles it) but reset on a real discontinuity — a scene/geometry/material/light
-        // change. The accumulation key includes the camera, so compare everything *except* the camera.
+        // or lens change. The continuity comparison preserves camera pose/projection reprojection.
         let historyContentChanged = isContentDiscontinuity(previous: accumulationKey, next: nextAccumulationKey)
         resetAccumulationIfNeeded(nextAccumulationKey)
-        var historyDidReset = historyContentChanged
+        var transportHistoryDidReset = historyContentChanged
+        var historyDidReset = historyContentChanged || presentationChanged
         guard let accumulation = accumulationTexturePair(width: size.width, height: size.height) else {
             return nil
         }
@@ -516,16 +546,12 @@ final class MetalPathTracerPass {
         stats.pathTracerTextureAtlasIncrementalUpdateCount = materialTextureAtlas.incrementalUpdateCount
         stats.pathTracerTextureAtlasByteCount = materialTextureAtlas.memoryByteCount
         if materialTextureAtlasContentRevision != textureAtlasFrame.contentRevision {
-            materialTextureAtlasContentRevision = textureAtlasFrame.contentRevision
-            accumulationKey = nil
             accumulationSampleCount = 0
-            resetAccumulationIfNeeded(nextAccumulationKey)
+            transportHistoryDidReset = true
             historyDidReset = true // material-texture content changed -> a temporal discontinuity
         }
-        if historyDidReset {
-            reservoirHistoryValid = false // drop stale ReSTIR reservoirs across a content cut
-            denoiseHistoryValid = false   // and stale denoise history (temporal accumulation resets)
-        }
+        if transportHistoryDidReset { reservoirHistoryValid = false }
+        if historyDidReset { denoiseHistoryValid = false }
         updateLights(snapshot.lights)
         let emissiveListRebuilt = updateEmissiveLights(snapshot)
         stats.pathTracerEmissiveRebuildCount = emissiveListRebuilt ? 1 : 0
@@ -714,6 +740,12 @@ final class MetalPathTracerPass {
         // A multi-sample frame is a multi-jittered supersample (≈ centered), so report no net jitter to the
         // scaler; a single-sample frame reports its one Halton offset for MetalFX to un-jitter.
         let reportedJitterIndex: UInt32 = samplesPerFrame > 1 ? 0 : jitterSeedIndex
+        // Commit input identities only after all required encoders succeeded. A retry after an
+        // allocation/encoder failure must still observe the input cut. GPU completion is a separate
+        // renderer ownership/outcome concern.
+        accumulationKey = nextAccumulationKey
+        presentationKey = nextPresentationKey
+        materialTextureAtlasContentRevision = textureAtlasFrame.contentRevision
         return MetalPathTracerFrame(
             texture: output,
             attributesTexture: attributes,
@@ -747,20 +779,25 @@ final class MetalPathTracerPass {
 
     private func resetAccumulationIfNeeded(_ nextKey: MetalPathTracerAccumulationKey) {
         guard accumulationKey != nextKey else { return }
-        accumulationKey = nextKey
         accumulationSampleCount = 0
     }
 
     /// Whether `next` differs from `previous` in anything other than the camera — a scene / geometry /
-    /// material / light / environment / size / backend change that invalidates temporal history.
-    /// Camera-only changes (continuous navigation) return `false`, so reprojection-based temporal reuse
+    /// material / light / environment / volume / lens / sampling / size / backend change that invalidates temporal history.
+    /// Camera pose/projection changes (continuous navigation) return `false`, so reprojection-based temporal reuse
     /// (ReSTIR reservoirs + the MetalFX upscaler) is preserved while the camera moves.
     private func isContentDiscontinuity(
         previous: MetalPathTracerAccumulationKey?,
         next: MetalPathTracerAccumulationKey
     ) -> Bool {
         guard let previous else { return false }
-        if previous.width != next.width || previous.height != next.height || previous.backend != next.backend {
+        if previous.width != next.width || previous.height != next.height || previous.backend != next.backend
+            || previous.sampling != next.sampling {
+            return true
+        }
+        // Lens changes alter blur and cannot be recovered by rigid camera reprojection.
+        if previous.frameKey.camera.aperture != next.frameKey.camera.aperture
+            || previous.frameKey.camera.focusDistance != next.frameKey.camera.focusDistance {
             return true
         }
         // Compare the *continuity* view: camera motion, rigid object motion, keyframed/deforming mesh

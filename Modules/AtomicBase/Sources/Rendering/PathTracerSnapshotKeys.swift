@@ -169,7 +169,22 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
     }
 }
 
+/// Scene inputs consumed by progressive tracing. The pass uses the default linear display identity;
+/// resolve/display history is compared separately so exposure edits do not discard HDR samples.
 struct PathTracerFrameKey: Equatable, Sendable {
+    struct VolumetricTransport: Equatable, Sendable {
+        var params: SIMD4<Float>
+        var ambient: SIMD4<Float>
+        var options: SIMD4<Float>
+
+        init(_ settings: RendererVolumetricSettings) {
+            // Use the exact shared shader packing; raster reconstruction/jitter are not PT inputs.
+            params = settings.gpuParams
+            ambient = settings.gpuAmbient
+            options = settings.gpuOptions
+        }
+    }
+
     struct Camera: Equatable, Sendable {
         var position: Vector3
         var forward: Vector3
@@ -191,6 +206,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
     var lights: [RenderLight]
     var environment: SceneEnvironment
     var ambientLight: Vector3
+    var volumetric: VolumetricTransport
     var exposure: Float
     var toneMappingMode: RendererToneMappingMode
 
@@ -222,6 +238,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
         self.lights = snapshot.lights
         self.environment = snapshot.environment
         self.ambientLight = snapshot.ambientLight
+        self.volumetric = VolumetricTransport(snapshot.volumetric)
         self.exposure = exposure
         self.toneMappingMode = toneMappingMode
     }
