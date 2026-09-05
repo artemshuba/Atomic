@@ -29,8 +29,8 @@ enum PerfGateMetrics {
     }
 
     /// Physical memory footprint of this process (the number Xcode's memory gauge shows), via
-    /// `TASK_VM_INFO.phys_footprint`. Returns 0 if the kernel query fails.
-    static func processFootprintBytes() -> Int {
+    /// `TASK_VM_INFO.phys_footprint`. A failed query is unavailable, never a zero-byte improvement.
+    static func processFootprintBytes() throws -> Int {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -39,7 +39,19 @@ enum PerfGateMetrics {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
             }
         }
-        return result == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+        return try validatedFootprint(result: result, bytes: info.phys_footprint)
+    }
+
+    enum CaptureError: Error, Equatable {
+        case footprintUnavailable(kern_return_t)
+        case invalidFootprint
+    }
+
+    /// Separate validation permits deterministic failure tests without depending on kernel failures.
+    static func validatedFootprint(result: kern_return_t, bytes: UInt64) throws -> Int {
+        guard result == KERN_SUCCESS else { throw CaptureError.footprintUnavailable(result) }
+        guard let value = Int(exactly: bytes), value > 0 else { throw CaptureError.invalidFootprint }
+        return value
     }
 
     /// The p-th percentile (0...1) of `values` using the same nearest-rank rule as the baseline harness.
@@ -59,7 +71,7 @@ enum PerfGateMetrics {
         cpuFrameMs: [Double],
         gpuMs: [Double],
         deviceAllocatedBytes: Int
-    ) -> FixtureMetrics {
+    ) throws -> FixtureMetrics {
         let counters: [String: Int] = [
             "forwardMeshDrawCallCount": stats.forwardMeshDrawCallCount,
             "instancedDrawCallCount": stats.instancedDrawCallCount,
@@ -85,7 +97,7 @@ enum PerfGateMetrics {
         let memory: [String: Int] = [
             "rendererCacheBytes": stats.totalResourceMemoryByteCount,
             "deviceAllocatedBytes": deviceAllocatedBytes,
-            "processFootprintBytes": processFootprintBytes(),
+            "processFootprintBytes": try processFootprintBytes(),
         ]
         let timing: [String: Double] = [
             "cpuActiveMsP95": percentile(cpuActiveMs, 0.95),
