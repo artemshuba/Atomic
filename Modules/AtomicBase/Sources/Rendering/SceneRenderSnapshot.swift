@@ -85,6 +85,19 @@ public struct SceneRenderSnapshot: Sendable {
         capturesViewDependentSets: Bool = true
     ) {
         var texturePins = DynamicTextureFramePinRegistry()
+        self.init(submission: submission, camera: camera, volumetric: volumetric,
+                  capturesViewDependentSets: capturesViewDependentSets, pinningWith: &texturePins)
+    }
+
+    /// Shares the owning raster frame's texture revision choices with its hybrid RT capture.
+    @MainActor
+    init(
+        submission: SceneRenderSubmission,
+        camera: RenderCameraSnapshot,
+        volumetric: RendererVolumetricSettings,
+        capturesViewDependentSets: Bool,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
         var materialMemo = RenderMaterialSnapshotMemo()
         self.camera = camera
         self.items = submission.sceneItems.map {
@@ -96,6 +109,27 @@ public struct SceneRenderSnapshot: Sendable {
         self.shadowItems = capturesViewDependentSets ? submission.shadowItems.map {
             RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
         } : []
+        self.lights = submission.lights
+        self.environment = submission.environment
+        self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
+        self.volumetric = volumetric.sanitized()
+        self.visitedNodeCount = submission.visitedNodeCount
+        self.culledMeshCount = submission.culledMeshCount
+        self.sceneVertexCount = submission.sceneVertexCount
+        self.sceneTriangleCount = submission.sceneTriangleCount
+    }
+
+    /// Geometry/material compatibility was established by the owning raster snapshot. Refresh all
+    /// frame scalars while retaining immutable geometry arrays; never retain stale light/camera state.
+    @MainActor
+    init(reusingGeometryFrom previous: SceneRenderSnapshot, submission: SceneRenderSubmission,
+         camera: RenderCameraSnapshot, volumetric: RendererVolumetricSettings) {
+        self.camera = camera
+        self.items = previous.items
+        self.visibleItems = previous.visibleItems
+        self.shadowItems = previous.shadowItems
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight

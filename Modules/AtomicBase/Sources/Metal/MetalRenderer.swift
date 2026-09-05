@@ -680,15 +680,15 @@ public final class MetalRenderer: @MainActor Renderer {
     private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let pathTracerPreviewDriver: MetalPathTracerPreviewDriver
     private var frameTiming = MetalFrameTiming()
-    // Prune gating (M3): renderer caches are pruned only when they can actually contain stale
-    // entries — scene identity/content changed or something new was uploaded this frame — instead
-    // of filtering every cache every frame.
+    // Geometry pruning follows scene identity/content and uploads. Texture pruning additionally
+    // follows the current residency set, so in-place removal does not wait for a geometry edit.
     // Weak: a dead scene's reused heap address must not masquerade as "same scene".
     private weak var lastPrunedScene: Scene?
     private var lastPrunedSceneContentRevision: UInt64?
+    private var lastPrunedTextureReferences: Set<TextureReference> = []
     /// Last live-path raster frame snapshot, reused (item stores only) on a `collect` cache hit so a
-    /// static viewport skips the per-item SoA rebuild. Correctness rests on the collector's cache-hit
-    /// flag guaranteeing the submission is unchanged; a miss rebuilds from scratch.
+    /// static viewport skips the per-item SoA rebuild. Geometry compatibility comes from the
+    /// collector; material values and texture content are checked separately on every capture.
     private var lastCapturedRasterFrameSnapshot: RenderFrameSnapshot?
     /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
     /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
@@ -1048,30 +1048,27 @@ public final class MetalRenderer: @MainActor Renderer {
         pathTracerConvergenceStartedAt = nil
     }
 
-    /// Prunes renderer-owned GPU caches against the frame's active sets, but only when a stale
-    /// entry is actually possible: the rendered scene changed identity, its content revision moved,
-    /// or this frame uploaded new mesh/texture resources (cache growth implies a possible
-    /// replacement). Static frames skip the O(cache) filters entirely.
-    ///
-    /// Known residual: mutating a live `Material` object so it stops referencing a texture (without
-    /// a component/material swap or any new upload) leaves the old texture cached until the next
-    /// qualifying change. Material-as-data removes that hole.
+    /// Prunes geometry caches on structural changes/uploads, and texture caches when their current
+    /// residency set changes. In-place removal of a material texture needs no geometry revision or
+    /// replacement upload. Stored identities never retain a frame's pinned pixel bytes.
     private func pruneRendererCachesIfNeeded(
         scene: Scene,
         submission: SceneRenderSubmission,
         stats: inout RendererStats
     ) {
         let contentRevision = scene.revisions.contentRevision
-        let uploadedThisFrame = stats.meshUploadCount > 0 || stats.textureUploadCount > 0
-        guard uploadedThisFrame
+        let geometryMayBeStale = stats.meshUploadCount > 0
             || lastPrunedScene !== scene
-            || lastPrunedSceneContentRevision != contentRevision else {
-            return
+            || lastPrunedSceneContentRevision != contentRevision
+        if geometryMayBeStale {
+            resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
+            selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
         }
-
-        resourceCache.pruneMeshBufferCache(retaining: submission.activeMeshIDs)
-        resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
-        selectionWirePass.pruneBufferCache(retaining: submission.activeMeshIDs)
+        if geometryMayBeStale || stats.textureUploadCount > 0
+            || lastPrunedTextureReferences != submission.activeTextureReferences {
+            resourceCache.pruneTextureResourceCache(retaining: submission.activeTextureReferences, stats: &stats)
+            lastPrunedTextureReferences = Set(submission.activeTextureReferences.map(\.unpinnedIdentity))
+        }
         lastPrunedScene = scene
         lastPrunedSceneContentRevision = contentRevision
     }
@@ -1639,11 +1636,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.droppedLightCount = submission.droppedLightCount
         frameStats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
         frameStats.forwardLightRingWriteCount = forwardPass.takeLightRingWriteCount()
-        // A cache-hit frame re-ran no selection, so no slot changed hands — publishing the retained
-        // count would report churn that did not happen this frame.
-        frameStats.lightSelectionChangeCount = sceneRenderCollector.lastCollectWasCacheHit
-            ? 0
-            : submission.lightSelectionChangeCount
+        frameStats.lightSelectionChangeCount = submission.lightSelectionChangeCount
 
         if renderMode == .pathTracer {
             let scheduledAsynchronously = renderPathTracerPreview(
@@ -1736,13 +1729,9 @@ public final class MetalRenderer: @MainActor Renderer {
             on: cmd,
             frameSlot: frameSlot,
             gpuFrameTime: gpuFrameTime)
-        // Snapshot capture: on a collect cache hit the submission + camera are byte-identical to last
-        // frame, so reuse the previous snapshot's per-item SoA stores and refresh only
-        // settings/target/time. This includes the ray-traced scene capture, which is derived from the
-        // same submission and is by far the most expensive part of a ray-traced frame — it captures
-        // the whole pre-cull set plus the visible and caster sets. The reuse requires the previous
-        // frame to have captured the same *kind* of snapshot: turning ray tracing on (or off) must
-        // fall through to a full capture, since the previous one lacks (or carries) that data.
+        // A collector hit proves reusable mesh geometry, not a static complete frame. Snapshot
+        // capture compares unique material values/revisions and refreshes lights, particles and RT
+        // scalars even while geometry stores stay shared.
         let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
         let snapshotStart = CACurrentMediaTime()
         let capturedRasterFrameSnapshot: RenderFrameSnapshot
@@ -1751,6 +1740,8 @@ public final class MetalRenderer: @MainActor Renderer {
            capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
             capturedRasterFrameSnapshot = RenderFrameSnapshot(
                 reusingItemStoresFrom: previous,
+                submission: submission,
+                camera: camera,
                 settings: forwardRenderSettingsSnapshot(),
                 target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
                 time: Float(time)

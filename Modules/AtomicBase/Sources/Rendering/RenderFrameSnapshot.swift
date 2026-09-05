@@ -41,6 +41,28 @@ struct DynamicTextureFramePinRegistry {
 struct RasterMaterialSnapshotMemo {
     private var projections: [RasterMaterialProjection?] = []
 
+    /// Seed the memo once per unique authoring material, retaining values for reuse validation.
+    @MainActor
+    mutating func capture(
+        bindings: [(slot: UInt32, material: any Material)],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> [RasterMaterialSnapshot] {
+        var snapshots: [RasterMaterialSnapshot] = []
+        snapshots.reserveCapacity(bindings.count)
+        for binding in bindings {
+            let projection = RasterMaterialProjection(
+                RasterMaterialSnapshot(material: binding.material, pinningWith: &texturePins))
+            snapshots.append(projection.snapshot)
+            let slot = Int(binding.slot)
+            guard slot > 0 else { continue }
+            if slot >= projections.count {
+                projections.append(contentsOf: repeatElement(nil, count: slot - projections.count + 1))
+            }
+            projections[slot] = projection
+        }
+        return snapshots
+    }
+
     @MainActor
     mutating func projection(
         for item: RenderItem,
@@ -861,7 +883,14 @@ public struct RenderFrameSnapshot: Sendable {
     /// to have built `sceneItems` this frame.
     public let rayTracedSceneSnapshot: SceneRenderSnapshot?
 
-    /// Captures one render submission into a worker-safe frame snapshot.
+    private let materialCaptures: [RasterMaterialSnapshot]
+    private let materialContentKeys: Set<TextureReferenceContentKey>
+    /// Test seam: static mesh stores were retained while dynamic frame values were recaptured.
+    let reusedItemStores: Bool
+
+    /// Captures one render submission into a worker-safe frame snapshot. Materials, particles and
+    /// optional hybrid RT geometry share one immutable revision of each dynamic texture.
+    /// Live authoring edits after this capture do not change the submitted frame.
     /// `capturesRayTracedSceneSnapshot` additionally captures ``rayTracedSceneSnapshot`` for
     /// frames with an active hybrid RT-on-raster consumer (SSR fallback / ray-traced shadows).
     @MainActor
@@ -874,31 +903,60 @@ public struct RenderFrameSnapshot: Sendable {
         time: Float = 0,
         capturesRayTracedSceneSnapshot: Bool = false
     ) {
+        self.init(submission: submission, camera: camera, volumetric: volumetric, settings: settings,
+                  target: target, time: time, capturesRayTracedSceneSnapshot: capturesRayTracedSceneSnapshot,
+                  reusingGeometryFrom: nil)
+    }
+
+    @MainActor
+    private init(
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        settings: RenderFrameSettingsSnapshot? = nil,
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
+        time: Float = 0,
+        capturesRayTracedSceneSnapshot: Bool,
+        reusingGeometryFrom previous: RenderFrameSnapshot?
+    ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
-        // Only the pre-cull set is captured: this snapshot exists to feed the acceleration structure,
-        // and the raster path serves every view-dependent need from its own hot/cold stores.
-        self.rayTracedSceneSnapshot = capturesRayTracedSceneSnapshot
-            ? SceneRenderSnapshot(
-                submission: submission,
-                camera: self.camera,
-                volumetric: self.settings.volumetric,
-                capturesViewDependentSets: false)
-            : nil
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
         var texturePins = DynamicTextureFramePinRegistry()
         // One memo across both stores: shadow casters are a subset of the same scene and reuse the
         // same materials, so a caster costs no extra material capture.
         var materialMemo = RasterMaterialSnapshotMemo()
-        self.visibleItems = RasterRenderItemStore(
-            items: submission.renderItems,
-            pinningWith: &texturePins,
-            reusingMaterialsWith: &materialMemo)
-        self.shadowItems = RasterRenderItemStore(
-            items: submission.shadowItems,
-            pinningWith: &texturePins,
-            reusingMaterialsWith: &materialMemo)
+        self.materialCaptures = materialMemo.capture(
+            bindings: submission.materialBindings ?? [], pinningWith: &texturePins)
+        self.materialContentKeys = Set(texturePins.references.map(\.contentKey))
+        let canReuse = submission.materialBindings != nil
+            && previous?.materialCaptures == materialCaptures
+            && previous?.materialContentKeys == materialContentKeys
+        if canReuse, let previous {
+            self.visibleItems = previous.visibleItems
+            self.shadowItems = previous.shadowItems
+            self.reusedItemStores = true
+        } else {
+            self.visibleItems = RasterRenderItemStore(
+                items: submission.renderItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+            self.shadowItems = RasterRenderItemStore(
+                items: submission.shadowItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+            self.reusedItemStores = false
+        }
+        if capturesRayTracedSceneSnapshot {
+            if canReuse, let traced = previous?.rayTracedSceneSnapshot {
+                self.rayTracedSceneSnapshot = SceneRenderSnapshot(
+                    reusingGeometryFrom: traced, submission: submission, camera: self.camera,
+                    volumetric: self.settings.volumetric)
+            } else {
+                self.rayTracedSceneSnapshot = SceneRenderSnapshot(
+                    submission: submission, camera: self.camera, volumetric: self.settings.volumetric,
+                    capturesViewDependentSets: false, pinningWith: &texturePins)
+            }
+        } else {
+            self.rayTracedSceneSnapshot = nil
+        }
         self.particleBatches = submission.particleBatches.map { batch in
             var pinned = batch
             pinned.texture = texturePins.pin(batch.texture)
@@ -923,45 +981,22 @@ public struct RenderFrameSnapshot: Sendable {
         self.sceneTriangleCount = submission.sceneTriangleCount
     }
 
-    /// Reuses the expensive per-item stores of `previous` while refreshing only the cheap per-frame
-    /// scalars (`settings`, `target`, `time`, and the settings-derived `volumetric`).
-    ///
-    /// Valid **only** when this frame's submission and camera are byte-identical to `previous`'s —
-    /// i.e. `SceneRenderCollector.collect` returned a cache hit. The hot/cold SoA item stores,
-    /// texture pins, lights, environment, clip, and scene stats are then exactly what a full capture
-    /// would produce, so copying them (COW/ARC share, no O(N) rebuild) skips the ~9 ms item-store
-    /// construction on a static viewport. The caller must additionally guarantee `previous` carries
-    /// no ray-traced scene snapshot (that path re-derives from the submission and is left to the
-    /// full initializer).
+    /// Reuses only geometry-compatible item stores. The caller proves unchanged mesh membership,
+    /// transforms and view (collector geometry cache hit). Current unique materials and texture
+    /// content keys decide store compatibility here; lights, particles, camera and RT scalars always
+    /// recapture. No live authoring reference crosses the snapshot boundary.
+    @MainActor
     init(
         reusingItemStoresFrom previous: RenderFrameSnapshot,
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
         settings: RenderFrameSettingsSnapshot,
         target: RenderFrameTargetSnapshot,
         time: Float
     ) {
-        self.camera = previous.camera
-        self.settings = settings
-        // Carried forward, not dropped. This initializer runs only when the collect returned a
-        // byte-identical submission, so the ray-traced capture derived from it is identical too —
-        // and rebuilding it is the single most expensive thing a ray-traced frame does, because it
-        // captures the whole pre-cull set plus the visible and caster sets with their materials.
-        self.rayTracedSceneSnapshot = previous.rayTracedSceneSnapshot
-        self.target = target
-        self.time = time.isFinite ? max(0, time) : 0
-        self.visibleItems = previous.visibleItems
-        self.shadowItems = previous.shadowItems
-        self.particleBatches = previous.particleBatches
-        self.activeTextureReferences = previous.activeTextureReferences
-        self.lights = previous.lights
-        self.environment = previous.environment
-        self.ambientLight = previous.ambientLight
-        self.clipPlane = previous.clipPlane
-        self.clipCapMaterial = previous.clipCapMaterial
-        self.volumetric = settings.volumetric
-        self.visitedNodeCount = previous.visitedNodeCount
-        self.culledMeshCount = previous.culledMeshCount
-        self.sceneVertexCount = previous.sceneVertexCount
-        self.sceneTriangleCount = previous.sceneTriangleCount
+        self.init(submission: submission, camera: camera, settings: settings, target: target, time: time,
+                  capturesRayTracedSceneSnapshot: previous.rayTracedSceneSnapshot != nil,
+                  reusingGeometryFrom: previous)
     }
 
     /// Collects a scene and captures the resulting worker-safe frame snapshot.

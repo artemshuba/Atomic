@@ -156,9 +156,8 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
         XCTAssertFalse(collector.lastCollectWasCacheHit)
     }
 
-    /// The snapshot item-store reuse init copies every submission-derived field from the previous
-    /// snapshot (valid only on a collect hit, where they are identical) and swaps only the cheap
-    /// per-frame scalars. Guards the ~9 ms item-store skip on a static viewport.
+    /// With compatible geometry and unchanged materials, mesh stores remain value-identical while
+    /// frame scalars refresh. Dynamic mutation coverage lives in DynamicFrameCaptureContractTests.
     func testSnapshotReuseCopiesStoresAndRefreshesScalars() throws {
         let (scene, camera) = try makeSceneWithCamera()
         scene.addMesh(name: "B", mesh: Primitives.cube(), material: BasicMaterial(color: Vector3(0.3, 0.3, 0.3)), position: Vector3(0.5, 0, 0))
@@ -174,6 +173,7 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
         )
         let reused = RenderFrameSnapshot(
             reusingItemStoresFrom: full,
+            submission: submission, camera: camera,
             settings: RenderFrameSettingsSnapshot(exposure: 3.0),
             target: RenderFrameTargetSnapshot(width: 256, height: 256),
             time: 2.0
@@ -225,6 +225,7 @@ final class SceneRenderCollectorCacheTests: XCTestCase {
 
         let reused = RenderFrameSnapshot(
             reusingItemStoresFrom: full,
+            submission: submission, camera: camera,
             settings: RenderFrameSettingsSnapshot(exposure: 2.0),
             target: RenderFrameTargetSnapshot(width: 128, height: 128),
             time: 2.0

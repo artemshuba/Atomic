@@ -231,6 +231,10 @@ public struct RenderLight: Sendable, Equatable {
 ///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
 ///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
+    /// Collector-owned unique bindings. `nil` for manually assembled submissions, which cannot
+    /// prove material-store compatibility and therefore always take a fresh snapshot.
+    var materialBindings: [(slot: UInt32, material: any Material)]? = nil
+
     /// Mesh items before camera-frustum culling that contribute to non-raster scene geometry.
     /// Realtime raster paths normally use `renderItems`; ray/path tracing snapshots need this full
     /// set because secondary rays can hit geometry outside the current camera frustum. Foreground
@@ -269,7 +273,8 @@ public struct SceneRenderSubmission {
     public var clipCapMaterial: ClipCapMaterial
     /// Mesh identifiers referenced by this submission, used to prune GPU caches.
     public var activeMeshIDs: Set<UUID>
-    /// Texture references referenced by this submission, used to prune texture caches.
+    /// Current material and particle texture residency, refreshed even on a geometry cache hit.
+    /// Used to prune texture caches, including in-place removal of the last material reference.
     public var activeTextureReferences: Set<TextureReference>
     /// Number of nodes visited while collecting this submission.
     public var visitedNodeCount: Int
@@ -409,6 +414,9 @@ public final class SceneRenderCollector {
     /// once per unique material instead of once per mesh (many meshes typically share a material).
     private var collectedMaterialIDs = Set<ObjectIdentifier>()
     private var collectedMaterials: [any Material] = []
+    private var collectedMaterialCullModes: [MaterialCullMode] = []
+    private var lightSources: [(node: Node, component: LightComponent)] = []
+    private var particleSources: [any ParticleSource] = []
     /// Dense per-collect slots that pack into the render-state sort key (see ``RenderItemSortKey``),
     /// so same-material / same-mesh items still batch together without storing identities in the key.
     /// Slot 0 of `materialSortSlots` is reserved for "no material".
@@ -444,18 +452,9 @@ public final class SceneRenderCollector {
     /// slices; the two stability mechanisms deliberately share a constant.
     public static let lightSelectionTakeoverRatio: Float = 2
 
-    /// Everything `collect` reads that can change its output. When the key is unchanged frame to
-    /// frame, the graph walk + frustum cull + per-item build + render-state sort are pure waste (the
-    /// submission is byte-identical), so `collect` returns the previously built ``reusableSubmission``
-    /// untouched. Scene mutations (content/geometry/transform revisions), a camera move, an
-    /// environment/clip edit, or a collector-config change all shift the key and force a full rebuild.
-    ///
-    /// Correctness rests on the same content-revision authority the renderer already relies on for
-    /// cache pruning and the path-tracer material atlas: a material/mesh/light change must bump a
-    /// scene revision (the editor reassigns `MeshComponent.material`, which does). In-place mutation
-    /// of a material object with no revision bump is already an unsupported live-update path here, so
-    /// this cache does not weaken any existing guarantee. Not revision-tracked scene fields
-    /// (environment, clip plane/cap) and collector config are compared by value instead.
+    /// Geometry/membership/view compatibility only. Light values, particle batches, texture
+    /// residency and frozen material values have separate per-frame capture authority. In-place
+    /// material cull policy is compared per unique material because it affects cached ordering.
     private struct CollectCacheKey: Equatable {
         let contentRevision: UInt64
         let geometryRevision: UInt64
@@ -527,8 +526,8 @@ public final class SceneRenderCollector {
     /// hit; requiring `lastCollectedScene === scene` closes that (the weak ref nils on dealloc). Same
     /// guard the renderer's cache-prune uses.
     private weak var lastCollectedScene: Scene?
-    /// Diagnostic: whether the most recent ``collect`` returned the cached submission without
-    /// rebuilding. Test seam for the cache-hit/invalidation suite; not read on the render path.
+    /// Whether the most recent collect reused mesh membership/culling/order. Dynamic light,
+    /// particle and material state still refreshes; this is not complete-frame equality.
     public private(set) var lastCollectWasCacheHit = false
     /// Drops the collect cache so the next ``collect`` rebuilds unconditionally. Called on reset paths.
     public func invalidateCollectCache() {
@@ -537,6 +536,9 @@ public final class SceneRenderCollector {
         indexEmissionCache = nil
         indexEmissionCacheKey = nil
         indexEmissionCacheScene = nil
+        lightSources.removeAll(keepingCapacity: true)
+        particleSources.removeAll(keepingCapacity: true)
+        collectedMaterialCullModes.removeAll(keepingCapacity: true)
     }
 
     /// Creates a scene render collector.
@@ -553,10 +555,10 @@ public final class SceneRenderCollector {
     }
 
     /// Collects `scene` as seen through `camera` into a reusable submission. See
-    /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract.
+    /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract. Every call captures
+    /// current lights, particles and material residency, even when mesh geometry is cached.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
-        // Cache early-out: an unchanged scene + camera + config reproduces a byte-identical
-        // submission, so skip the whole walk/cull/build/sort and return last frame's buffer.
+        // Reuse mesh work independently of dynamic authoring values.
         let cacheKey = CollectCacheKey(
             contentRevision: scene.revisions.contentRevision,
             geometryRevision: scene.revisions.geometryRevision,
@@ -573,10 +575,15 @@ public final class SceneRenderCollector {
             clipPlane: scene.clipPlane,
             clipCapMaterial: scene.clipCapMaterial
         )
-        if lastCollectedScene === scene, let lastCollectKey, lastCollectKey == cacheKey {
+        let materialPolicyUnchanged = collectedMaterials.count == collectedMaterialCullModes.count
+            && zip(collectedMaterials, collectedMaterialCullModes).allSatisfy { pair in pair.0.cullMode == pair.1 }
+        if lastCollectedScene === scene, let lastCollectKey, lastCollectKey == cacheKey,
+           materialPolicyUnchanged {
             lastCollectWasCacheHit = true
+            refreshDynamicCapture(scene: scene, camera: camera)
             return reusableSubmission
         }
+        if !materialPolicyUnchanged { indexEmissionCacheKey = nil }
         lastCollectKey = cacheKey
         lastCollectedScene = scene
         lastCollectWasCacheHit = false
@@ -598,7 +605,8 @@ public final class SceneRenderCollector {
         meshSortSlots.removeAll(keepingCapacity: true)
         nextMaterialSortSlot = 1
         nextMeshSortSlot = 0
-        collectedLightCandidates.removeAll(keepingCapacity: true)
+        lightSources.removeAll(keepingCapacity: true)
+        particleSources.removeAll(keepingCapacity: true)
         meshCollectionIndex = 0
 
         if useSpatialIndex {
@@ -623,18 +631,8 @@ public final class SceneRenderCollector {
                 }
             }
             reusableSubmission.collectItemsSeconds = CFAbsoluteTimeGetCurrent() - itemsStart
-            for light in sceneRenderIndex.lightComponents {
-                collectLight(
-                    from: light.component,
-                    node: light.node,
-                    frustum: frustum,
-                    cameraPosition: cameraPosition,
-                    submission: &reusableSubmission
-                )
-            }
-            for source in sceneRenderIndex.particleSources {
-                collectParticleSource(source.component, submission: &reusableSubmission)
-            }
+            lightSources = sceneRenderIndex.lightComponents
+            particleSources.append(contentsOf: sceneRenderIndex.particleSources.map(\.component))
             reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count
                 + sceneRenderIndex.lightComponents.count
                 + sceneRenderIndex.particleSources.count
@@ -650,18 +648,12 @@ public final class SceneRenderCollector {
                 }
 
                 if let lightComponent = node.getComponent(LightComponent.self) {
-                    collectLight(
-                        from: lightComponent,
-                        node: node,
-                        frustum: frustum,
-                        cameraPosition: cameraPosition,
-                        submission: &reusableSubmission
-                    )
+                    lightSources.append((node, lightComponent))
                 }
 
                 for component in node.components {
                     if let source = component as? ParticleSource {
-                        collectParticleSource(source, submission: &reusableSubmission)
+                        particleSources.append(source)
                     }
                 }
 
@@ -669,18 +661,11 @@ public final class SceneRenderCollector {
             }
         }
 
-        selectCollectedLights(into: &reusableSubmission)
-
-        // Gather texture references once per unique material (deduped during traversal) instead of once
-        // per mesh. The active-texture set is identical; the cost becomes O(unique materials), not
-        // O(meshes), which matters as mesh count grows for any material count.
-        for material in collectedMaterials {
-            collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
+        collectedMaterialCullModes = collectedMaterials.map(\.cullMode)
+        reusableSubmission.materialBindings = collectedMaterials.map { material in
+            (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
         }
-        // An animated reference keeps its *whole* frame set alive. Retaining only the reference itself
-        // would let the cache prune every frame the animation is not currently showing, so cycling would
-        // re-upload each frame as it came back around — the churn the animated asset exists to avoid.
-        expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
+        refreshDynamicCapture(scene: scene, camera: camera)
 
         let sortStart = CFAbsoluteTimeGetCurrent()
         // The emission cache already walked the entries in sort order, so its output is sorted by
@@ -691,12 +676,33 @@ public final class SceneRenderCollector {
             sortRenderItems(&reusableSubmission.shadowItems)
         }
         reusableSubmission.collectSortSeconds = CFAbsoluteTimeGetCurrent() - sortStart
-        reusableSubmission.ambientLight = Vector3(
-            min(reusableSubmission.ambientLight.x, 1.0),
-            min(reusableSubmission.ambientLight.y, 1.0),
-            min(reusableSubmission.ambientLight.z, 1.0)
-        )
         return reusableSubmission
+    }
+
+    /// Dynamic values are captured from cached visible membership without walking mesh entries.
+    private func refreshDynamicCapture(scene: Scene, camera: CameraComponent) {
+        reusableSubmission.lights.removeAll(keepingCapacity: true)
+        reusableSubmission.particleBatches.removeAll(keepingCapacity: true)
+        reusableSubmission.activeTextureReferences.removeAll(keepingCapacity: true)
+        reusableSubmission.ambientLight = scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
+        reusableSubmission.lightSelectionChangeCount = 0
+        collectedLightCandidates.removeAll(keepingCapacity: true)
+        let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
+        let cameraPosition = camera.node?.worldPosition ?? .zero
+        for source in lightSources {
+            collectLight(from: source.component, node: source.node, frustum: frustum,
+                         cameraPosition: cameraPosition, submission: &reusableSubmission)
+        }
+        selectCollectedLights(into: &reusableSubmission)
+        for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
+        for material in collectedMaterials {
+            collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
+        }
+        expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
+        reusableSubmission.ambientLight = Vector3(
+            min(reusableSubmission.ambientLight.x, 1),
+            min(reusableSubmission.ambientLight.y, 1),
+            min(reusableSubmission.ambientLight.z, 1))
     }
 
     // MARK: - Index emission cache
