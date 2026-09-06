@@ -48,6 +48,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case textureMaps = "materials.texture_maps"
     case transparency = "materials.transparency"
     case viewportDiagnostics = "editor.viewport_diagnostics"
+    case viewportInputLifecycle = "editor.viewport_input_lifecycle"
     case volumetrics = "environment.volumetrics"
     case wireframe = "editor.wireframe"
 }

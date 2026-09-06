@@ -34,8 +34,13 @@ public final class ObjectFocusSelectionComponent: Component {
     public weak var node: Node?
     /// Root searched when ray-picking.
     public weak var sceneRoot: Node?
-    /// Camera controller used to focus on the selection.
-    public weak var cameraController: OrbitCameraControllerComponent?
+    /// Camera controller used to focus on the selection. Assigning a controller adopts its input
+    /// scope; the last scope stays retained when the weak controller is released or set to nil.
+    public weak var cameraController: OrbitCameraControllerComponent? {
+        didSet {
+            if let cameraController { input = cameraController.input }
+        }
+    }
 
     /// The currently selected node, or `nil`.
     public private(set) weak var selectedNode: Node?
@@ -79,11 +84,12 @@ public final class ObjectFocusSelectionComponent: Component {
     /// Called for every primary-click pick resolution, even when the picked node is already selected.
     public var onSelectionPick: ((Node?, PointerClick) -> Void)?
 
+    private var input: Input
     private var originalMaterial: (node: Node, material: (any Material)?)?
     private weak var boundsHighlightNode: Node?
     private var boundsHighlightMeshSize: Vector3?
 
-    /// Creates a click-to-select focus component.
+    /// Creates a click-to-select focus component consuming the camera controller’s input scope.
     public init(
         sceneRoot: Node,
         cameraController: OrbitCameraControllerComponent,
@@ -95,6 +101,7 @@ public final class ObjectFocusSelectionComponent: Component {
         focusesCameraOnSelection: Bool = true
     ) {
         self.sceneRoot = sceneRoot
+        self.input = cameraController.input
         self.cameraController = cameraController
         self.highlightColor = highlightColor
         self.materialHighlightMode = materialHighlightMode
@@ -107,7 +114,7 @@ public final class ObjectFocusSelectionComponent: Component {
     /// Per-frame: consumes a pending primary click to (re)select or clear; otherwise keeps the
     /// current selection's bounds highlight in sync.
     public func update(deltaTime: Float) {
-        guard let click = Input.shared.getPrimaryClick() else {
+        guard let click = input.getPrimaryClick() else {
             if selectedNode != nil {
                 refreshSelectionBounds(focusCamera: false)
             }

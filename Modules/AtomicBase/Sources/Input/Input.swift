@@ -124,12 +124,12 @@ public enum InputModifier: Sendable, Equatable, Hashable {
     case control
 }
 
-/// The process-wide, main-actor input state: current keys/mouse buttons/position plus transient
+/// Main-actor input state for one viewport: current keys/mouse buttons/position plus transient
 /// per-frame deltas (mouse move, scroll, click). Hosts feed events in; per-frame consumers read the
 /// transient values via the `get…` accessors, which clear them after reading.
 @MainActor
 public final class Input {
-    /// The shared input instance.
+    /// Legacy single-viewport default. Independent viewports must use separate ``Input`` instances.
     public static let shared = Input()
     
     private var keysPressed: Set<UInt16> = []
@@ -146,7 +146,12 @@ public final class Input {
     /// Whether the secondary mouse button is currently held.
     public private(set) var isRightMouseButtonPressed: Bool = false
     
-    private init() {}
+    /// Creates an independent viewport scope. Reuse it for the capture view and its consumers.
+    public init() {}
+
+    // A weak owner prevents an inactive capture from clearing a newer capture using the same scope.
+    weak var captureOwner: AnyObject?
+    private(set) var releaseGeneration: UInt64 = 0
     
     /// Whether the key with the given ``KeyCode`` is currently held.
     public func isKeyPressed(_ keyCode: UInt16) -> Bool {
@@ -247,10 +252,11 @@ public final class Input {
     }
 
     /// Releases everything: held keys, both mouse buttons, and all transient per-frame values.
-    /// Returns the shared input to a clean baseline — used when a programmatic driver ends or
+    /// Returns this input to a clean baseline — used when a programmatic driver ends or
     /// aborts (see ``VirtualInputSource/releaseAll()``) and to isolate input state between tests.
     /// Does not change ``mousePosition``/``viewportSize``, which are last-known-location, not input.
     func releaseAllInputs() {
+        releaseGeneration &+= 1
         keysPressed.removeAll(keepingCapacity: true)
         isLeftMouseButtonPressed = false
         isRightMouseButtonPressed = false

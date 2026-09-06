@@ -8,6 +8,8 @@ import AppKit
 /// as engine pointer events. Gesture callbacks return `Bool` — `true` means the gesture was handled
 /// (consumed), so the host can fall back to other behavior when it returns `false`.
 public struct InputCaptureView: View {
+    private let input: Input
+    private let onFocusLost: (() -> Void)?
     private let onInputEvent: (() -> Void)?
     private let onNavigationInput: (() -> Void)?
     private let onPointerMove: ((PointerHover) -> Bool)?
@@ -23,19 +25,9 @@ public struct InputCaptureView: View {
     private let canCopy: (() -> Bool)?
     private let canPaste: (() -> Bool)?
 
-    /// Creates an input-capture view. Each closure is optional; omit the gestures you don't need.
-    ///
-    /// - Parameter onKeyDown: Called on key-down with the platform `keyCode` (see ``KeyCode``) while
-    ///   the capture view is first responder. Return `true` to consume the key. Returning `false` or
-    ///   omitting the closure consumes normal keys after updating `Input.shared` so AppKit does not
-    ///   treat WASD-style camera controls as invalid text input; unhandled Command-modified events
-    ///   still forward to the responder chain for menu shortcuts. `Escape` is handled by
-    ///   `onCancelGesture` and is not delivered here.
-    /// - Parameters onCopyCommand/onPasteCommand: Wired to the responder-chain `copy:`/`paste:` actions
-    ///   so the host's standard Edit ▸ Copy / Paste menu items (and ⌘C / ⌘V) drive a viewport clipboard
-    ///   while the capture view is first responder — without stealing those shortcuts from text fields,
-    ///   which sit closer in the responder chain. `canCopy`/`canPaste` back the menu-item validation
-    ///   (enabled/greyed state).
+    /// Creates a capture view for the legacy single-viewport ``Input/shared`` scope.
+    /// The original callback order is preserved, including an unlabeled `onInputEvent` trailing closure.
+    /// Use the scoped initializer to receive focus-loss callbacks or isolate multiple viewports.
     public init(
         onInputEvent: (() -> Void)? = nil,
         onNavigationInput: (() -> Void)? = nil,
@@ -52,6 +44,51 @@ public struct InputCaptureView: View {
         canCopy: (() -> Bool)? = nil,
         canPaste: (() -> Bool)? = nil
     ) {
+        self.init(input: .shared, onInputEvent: onInputEvent, onNavigationInput: onNavigationInput,
+            onPointerMove: onPointerMove, onCancelGesture: onCancelGesture,
+            onSecondaryClick: onSecondaryClick, onPrimaryDrag: onPrimaryDrag,
+            onTrackpadPan: onTrackpadPan, onMagnify: onMagnify, onRotate: onRotate,
+            onKeyDown: onKeyDown, onCopyCommand: onCopyCommand, onPasteCommand: onPasteCommand,
+            canCopy: canCopy, canPaste: canPaste)
+    }
+
+    /// Creates a scoped input-capture view. Each closure is optional; omit unneeded gestures.
+    ///
+    /// - Parameter input: Reused scope paired with this viewport’s camera/selection; independent
+    ///   viewports need separate scopes. Pass `.shared` for a legacy single-viewport host.
+    /// - Parameter onFocusLost: Called after held/transient input is released on focus loss or detach.
+    ///   End host gestures here; this does not invoke the Escape/deselect callback.
+    /// - Parameter onKeyDown: Called on key-down with the platform `keyCode` (see ``KeyCode``) while
+    ///   the capture view is first responder. Return `true` to consume the key. Returning `false` or
+    ///   omitting the closure consumes normal keys after updating the supplied `Input` so AppKit does not
+    ///   treat WASD-style camera controls as invalid text input; unhandled Command-modified events
+    ///   still forward to the responder chain for menu shortcuts. `Escape` is handled by
+    ///   `onCancelGesture` and is not delivered here.
+    /// - Parameters onCopyCommand/onPasteCommand: Wired to the responder-chain `copy:`/`paste:` actions
+    ///   so the host's standard Edit ▸ Copy / Paste menu items (and ⌘C / ⌘V) drive a viewport clipboard
+    ///   while the capture view is first responder — without stealing those shortcuts from text fields,
+    ///   which sit closer in the responder chain. `canCopy`/`canPaste` back the menu-item validation
+    ///   (enabled/greyed state).
+    public init(
+        input: Input,
+        onFocusLost: (() -> Void)? = nil,
+        onInputEvent: (() -> Void)? = nil,
+        onNavigationInput: (() -> Void)? = nil,
+        onPointerMove: ((PointerHover) -> Bool)? = nil,
+        onCancelGesture: (() -> Bool)? = nil,
+        onSecondaryClick: ((PointerClick) -> Void)? = nil,
+        onPrimaryDrag: ((PointerDrag) -> Bool)? = nil,
+        onTrackpadPan: ((PointerDrag) -> Bool)? = nil,
+        onMagnify: ((PointerMagnification) -> Bool)? = nil,
+        onRotate: ((PointerRotation) -> Bool)? = nil,
+        onKeyDown: ((UInt16) -> Bool)? = nil,
+        onCopyCommand: (() -> Void)? = nil,
+        onPasteCommand: (() -> Void)? = nil,
+        canCopy: (() -> Bool)? = nil,
+        canPaste: (() -> Bool)? = nil
+    ) {
+        self.input = input
+        self.onFocusLost = onFocusLost
         self.onInputEvent = onInputEvent
         self.onNavigationInput = onNavigationInput
         self.onPointerMove = onPointerMove
@@ -71,6 +108,8 @@ public struct InputCaptureView: View {
     /// SwiftUI body that installs the platform input-capture view.
     public var body: some View {
         PlatformInputCaptureView(
+            input: input,
+            onFocusLost: onFocusLost,
             onInputEvent: onInputEvent,
             onNavigationInput: onNavigationInput,
             onPointerMove: onPointerMove,
@@ -91,6 +130,8 @@ public struct InputCaptureView: View {
 
 #if os(macOS)
 private struct PlatformInputCaptureView: NSViewRepresentable {
+    let input: Input
+    let onFocusLost: (() -> Void)?
     let onInputEvent: (() -> Void)?
     let onNavigationInput: (() -> Void)?
     let onPointerMove: ((PointerHover) -> Bool)?
@@ -108,6 +149,8 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         InputCaptureNSView(
+            input: input,
+            onFocusLost: onFocusLost,
             onInputEvent: onInputEvent,
             onNavigationInput: onNavigationInput,
             onPointerMove: onPointerMove,
@@ -126,6 +169,8 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? InputCaptureNSView)?.replaceInput(input)
+        (nsView as? InputCaptureNSView)?.onFocusLost = onFocusLost
         (nsView as? InputCaptureNSView)?.onInputEvent = onInputEvent
         (nsView as? InputCaptureNSView)?.onNavigationInput = onNavigationInput
         (nsView as? InputCaptureNSView)?.onPointerMove = onPointerMove
@@ -143,7 +188,10 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     }
 }
 
+// atomic-feature: editor.viewport_input_lifecycle
 final class InputCaptureNSView: NSView, NSMenuItemValidation {
+    private(set) var input: Input = .shared
+    var onFocusLost: (() -> Void)?
     private var leftMouseDownPoint: CGPoint?
     private var rightMouseDownPoint: CGPoint?
     private var lastPointerMovePoint: CGPoint?
@@ -153,7 +201,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     private var didDragRightMouse = false
     private var primaryDragIsCaptured = false
     var onInputEvent: (() -> Void)?
-    /// Fired when an event feeds the shared `Input` camera-navigation state (an uncaptured primary
+    /// Fired when an event feeds this scope’s `Input` camera-navigation state (an uncaptured primary
     /// drag, a secondary drag, or scroll) — the input the orbit camera consumes. Hosts that maintain
     /// a "look through camera" mode use this to hand control back to their navigable rig.
     var onNavigationInput: (() -> Void)?
@@ -173,6 +221,8 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     var canPaste: (() -> Bool)?
 
     init(
+        input: Input = .shared,
+        onFocusLost: (() -> Void)? = nil,
         onInputEvent: (() -> Void)?,
         onNavigationInput: (() -> Void)?,
         onPointerMove: ((PointerHover) -> Bool)?,
@@ -188,6 +238,8 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         canCopy: (() -> Bool)? = nil,
         canPaste: (() -> Bool)? = nil
     ) {
+        self.input = input
+        self.onFocusLost = onFocusLost
         self.onInputEvent = onInputEvent
         self.onNavigationInput = onNavigationInput
         self.onPointerMove = onPointerMove
@@ -212,8 +264,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
+        claimInput()
+        updateModifierKeys(with: event)
         notifyInputEvent()
-        Input.shared.setKeyPressed(event.keyCode, pressed: true)
+        input.setKeyPressed(event.keyCode, pressed: true)
         if event.keyCode == KeyCode.escape && !event.isARepeat {
             _ = onCancelGesture?()
             return
@@ -228,7 +282,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
 
     override func keyUp(with event: NSEvent) {
         notifyInputEvent()
-        Input.shared.setKeyPressed(event.keyCode, pressed: false)
+        input.setKeyPressed(event.keyCode, pressed: false)
     }
 
     // MARK: - Clipboard (responder chain)
@@ -257,6 +311,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     override func flagsChanged(with event: NSEvent) {
+        claimInput()
         notifyInputEvent()
         updateModifierKeys(with: event)
     }
@@ -266,15 +321,16 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard focusForNavigation() else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         leftMouseDownPoint = point
         lastLeftDragPoint = point
         didDragLeftMouse = false
-        Input.shared.resetTransientState()
+        input.resetTransientState()
         updatePointerPosition(point)
-        Input.shared.setLeftMouseButtonPressed(true)
+        input.setLeftMouseButtonPressed(true)
         let pointer = pointerPosition(from: point)
         primaryDragIsCaptured = onPrimaryDrag?(PointerDrag(
             position: pointer.position,
@@ -282,15 +338,15 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
             delta: .zero,
             phase: .began
         )) ?? false
-        window?.makeFirstResponder(self)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard leftMouseDownPoint != nil else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
-        Input.shared.setLeftMouseButtonPressed(false)
+        input.setLeftMouseButtonPressed(false)
         if primaryDragIsCaptured {
             let pointer = pointerPosition(from: point)
             let didHandleEnd = onPrimaryDrag?(PointerDrag(
@@ -300,7 +356,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
                 phase: .ended
             )) ?? false
             if !didDragLeftMouse && !didHandleEnd {
-                Input.shared.addPrimaryClick(
+                input.addPrimaryClick(
                     position: pointer.position,
                     viewportSize: pointer.viewportSize,
                     clickCount: event.clickCount
@@ -308,7 +364,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
             }
         } else if !didDragLeftMouse {
             let pointer = pointerPosition(from: point)
-            Input.shared.addPrimaryClick(
+            input.addPrimaryClick(
                 position: pointer.position,
                 viewportSize: pointer.viewportSize,
                 clickCount: event.clickCount
@@ -321,24 +377,25 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard focusForNavigation() else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         rightMouseDownPoint = point
         lastRightDragPoint = point
         didDragRightMouse = false
-        Input.shared.resetTransientState()
+        input.resetTransientState()
         updatePointerPosition(point)
-        Input.shared.setRightMouseButtonPressed(true)
-        window?.makeFirstResponder(self)
+        input.setRightMouseButtonPressed(true)
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard rightMouseDownPoint != nil else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
         updatePointerPosition(point)
-        Input.shared.setRightMouseButtonPressed(false)
+        input.setRightMouseButtonPressed(false)
         if !didDragRightMouse {
             let pointer = pointerPosition(from: point)
             onSecondaryClick?(PointerClick(
@@ -368,10 +425,11 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         modifierFlags: NSEvent.ModifierFlags,
         rawMouseDelta: Vector2? = nil
     ) -> Bool {
-        updateModifierKeys(with: modifierFlags)
-        updatePointerPosition(point)
-        if let rawMouseDelta {
-            Input.shared.setMouseDelta(rawMouseDelta)
+        if window == nil || window?.firstResponder === self {
+            claimInput()
+            updateModifierKeys(with: modifierFlags)
+            updatePointerPosition(point)
+            if let rawMouseDelta { input.setMouseDelta(rawMouseDelta) }
         }
         let pointer = pointerPosition(from: point)
         let delta = pointerDelta(from: lastPointerMovePoint, to: point)
@@ -385,7 +443,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true, leftMouseDownPoint != nil else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -408,13 +466,13 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
                 phase: .changed
             ))
         } else {
-            Input.shared.setMouseDelta(delta)
+            input.setMouseDelta(delta)
             onNavigationInput?()
         }
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true, rightMouseDownPoint != nil else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -427,12 +485,13 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         AtomicInputDiagnostics.log(
             "rightMouseDragged delta=(\(delta.x), \(delta.y)) eventDelta=(\(Float(event.deltaX)), \(Float(event.deltaY))) eventTime=\(event.timestamp)"
         )
-        Input.shared.setMouseDelta(delta)
+        input.setMouseDelta(delta)
         onNavigationInput?()
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        guard focusForNavigation() else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -443,7 +502,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         // legacy line-based wheels), so both axes map directly. Consumed here (no zoom).
         if event.modifierFlags.contains(.shift) {
             let pan = Vector2(Float(event.scrollingDeltaX), Float(event.scrollingDeltaY))
-            Input.shared.addShiftScrollPan(pan)
+            input.addShiftScrollPan(pan)
             if pan.x != 0 || pan.y != 0 { onNavigationInput?() }
             return
         }
@@ -464,14 +523,14 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
             if wasHandled { return }
         }
 
-        Input.shared.addScrollDelta(Float(event.scrollingDeltaY))
+        input.addScrollDelta(Float(event.scrollingDeltaY))
         if event.scrollingDeltaY != 0 {
             onNavigationInput?()
         }
     }
 
     override func magnify(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true, focusForNavigation() else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -491,7 +550,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     override func rotate(with event: NSEvent) {
-        guard window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true, focusForNavigation() else { return }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -510,15 +569,81 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         super.rotate(with: event)
     }
 
+    func replaceInput(_ newInput: Input) {
+        guard input !== newInput else { return }
+        releaseCapturedInput()
+        input = newInput
+        if window?.firstResponder === self { claimInput() }
+    }
+
+    private func focusForNavigation() -> Bool {
+        if let window, !window.makeFirstResponder(self) { return false }
+        claimInput()
+        return true
+    }
+
+    private func claimInput() {
+        guard input.captureOwner !== self else { return }
+        (input.captureOwner as? InputCaptureNSView)?.releaseCapturedInput()
+        input.captureOwner = self
+    }
+
+    private func releaseCapturedInput() {
+        let ownsInput = input.captureOwner === self
+        if ownsInput {
+            input.releaseAllInputs()
+            input.captureOwner = nil
+        }
+        leftMouseDownPoint = nil
+        rightMouseDownPoint = nil
+        lastPointerMovePoint = nil
+        lastLeftDragPoint = nil
+        lastRightDragPoint = nil
+        didDragLeftMouse = false
+        didDragRightMouse = false
+        primaryDragIsCaptured = false
+        if ownsInput { onFocusLost?() }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        claimInput()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        releaseCapturedInput()
+        return true
+    }
+
+    @objc private func focusWasLost(_ notification: Notification) {
+        releaseCapturedInput()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        NotificationCenter.default.removeObserver(self)
+        releaseCapturedInput()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.acceptsMouseMovedEvents = true
-        window?.makeFirstResponder(self)
+        guard let window else { return }
+        window.acceptsMouseMovedEvents = true
+        NotificationCenter.default.addObserver(self, selector: #selector(focusWasLost(_:)),
+            name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(focusWasLost(_:)),
+            name: NSApplication.didResignActiveNotification, object: NSApplication.shared)
+        // Preserve initial keyboard navigation without stealing an existing editor/text responder.
+        if window.firstResponder == nil || window.firstResponder === window {
+            window.makeFirstResponder(self)
+        }
     }
 
     private func updatePointerPosition(_ point: CGPoint) {
         let pointer = pointerPosition(from: point)
-        Input.shared.setMousePosition(pointer.position, viewportSize: pointer.viewportSize)
+        input.setMousePosition(pointer.position, viewportSize: pointer.viewportSize)
     }
 
     private func notifyInputEvent() {
@@ -530,10 +655,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     private func updateModifierKeys(with flags: NSEvent.ModifierFlags) {
-        Input.shared.setKeyPressed(KeyCode.shift, pressed: flags.contains(.shift))
-        Input.shared.setKeyPressed(KeyCode.command, pressed: flags.contains(.command))
-        Input.shared.setKeyPressed(KeyCode.option, pressed: flags.contains(.option))
-        Input.shared.setKeyPressed(KeyCode.control, pressed: flags.contains(.control))
+        input.setKeyPressed(KeyCode.shift, pressed: flags.contains(.shift))
+        input.setKeyPressed(KeyCode.command, pressed: flags.contains(.command))
+        input.setKeyPressed(KeyCode.option, pressed: flags.contains(.option))
+        input.setKeyPressed(KeyCode.control, pressed: flags.contains(.control))
     }
 
     private func modifiers(from flags: NSEvent.ModifierFlags) -> Set<InputModifier> {
@@ -580,7 +705,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
 }
 #else
 private struct PlatformInputCaptureView: View {
+    let input: Input
+    let onFocusLost: (() -> Void)?
     let onInputEvent: (() -> Void)?
+    let onNavigationInput: (() -> Void)?
     let onPointerMove: ((PointerHover) -> Bool)?
     let onCancelGesture: (() -> Bool)?
     let onSecondaryClick: ((PointerClick) -> Void)?
@@ -588,6 +716,11 @@ private struct PlatformInputCaptureView: View {
     let onTrackpadPan: ((PointerDrag) -> Bool)?
     let onMagnify: ((PointerMagnification) -> Bool)?
     let onRotate: ((PointerRotation) -> Bool)?
+    let onKeyDown: ((UInt16) -> Bool)?
+    let onCopyCommand: (() -> Void)?
+    let onPasteCommand: (() -> Void)?
+    let canCopy: (() -> Bool)?
+    let canPaste: (() -> Bool)?
 
     var body: some View {
         Color.clear

@@ -255,6 +255,9 @@ public struct OrbitCameraMotionSnapshot: Sendable, Equatable {
 public final class OrbitCameraControllerComponent: Component {
     /// Node this component is attached to.
     public weak var node: Node?
+    /// Input scope shared with this viewport’s capture and selection. One camera consumes its deltas.
+    public let input: Input
+    private var inputReleaseGeneration: UInt64
     /// The underlying orbit model this controller drives.
     public var rig: OrbitCameraRig
     /// Inertia/glide tuning applied after a drag ends.
@@ -290,7 +293,8 @@ public final class OrbitCameraControllerComponent: Component {
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
-    /// Creates an orbit camera controller from an existing rig.
+    /// Creates an orbit camera controller from an existing rig. Reuse the capture view’s `input`
+    /// scope; the default is the legacy shared scope.
     public init(
         rig: OrbitCameraRig,
         motionSettings: OrbitCameraMotionSettings = .native,
@@ -301,8 +305,11 @@ public final class OrbitCameraControllerComponent: Component {
         panMode: OrbitCameraPanMode = .screenPlane,
         shiftLeftPanMode: OrbitCameraPanMode? = nil,
         zoomToCursor: Bool = false,
-        focusAnimationDuration: Float = 0.3
+        focusAnimationDuration: Float = 0.3,
+        input: Input = .shared
     ) {
+        self.input = input
+        self.inputReleaseGeneration = input.releaseGeneration
         self.rig = rig
         self.motionSettings = motionSettings
         self.orbitRequiresLeftMouse = orbitRequiresLeftMouse
@@ -315,12 +322,13 @@ public final class OrbitCameraControllerComponent: Component {
         self.focusAnimationDuration = focusAnimationDuration
     }
 
-    /// Creates an orbit camera controller from a camera position and target.
+    /// Creates an orbit camera controller from a camera position and target, consuming `input`.
     public convenience init(
         cameraPosition: Vector3,
         target: Vector3,
         minDistance: Float = 0.5,
-        maxDistance: Float = 100
+        maxDistance: Float = 100,
+        input: Input = .shared
     ) {
         self.init(
             rig: OrbitCameraRig(
@@ -328,7 +336,8 @@ public final class OrbitCameraControllerComponent: Component {
                 target: target,
                 minDistance: minDistance,
                 maxDistance: maxDistance
-            )
+            ),
+            input: input
         )
     }
 
@@ -393,8 +402,13 @@ public final class OrbitCameraControllerComponent: Component {
 
     /// Per-frame update: reads input, applies orbit/pan/zoom + inertia + focus animation, and
     /// writes the resulting transform to the node. Called by the scene's update loop.
+    /// A lifecycle/virtual release of the input scope cancels momentum and focus animation before
+    /// new input is consumed, so returning to the viewport cannot resume an interrupted gesture.
     public func update(deltaTime: Float) {
-        let input = Input.shared
+        if inputReleaseGeneration != input.releaseGeneration {
+            resetMotion()
+            inputReleaseGeneration = input.releaseGeneration
+        }
         let mouseDelta = input.getMouseDelta()
         let scrollDelta = input.getScrollDelta()
         let simulationDeltaTime = normalizedDeltaTime(deltaTime)
@@ -758,8 +772,8 @@ public final class OrbitCameraControllerComponent: Component {
     /// is degenerate. Uses the same unprojection as click-picking, so zoom aligns with selection.
     private func cursorFocusPoint() -> Vector3? {
         guard let node, let camera = node.getComponent(CameraComponent.self) else { return nil }
-        let cursor = Input.shared.mousePosition
-        let viewport = Input.shared.viewportSize
+        let cursor = input.mousePosition
+        let viewport = input.viewportSize
         guard let ray = ScenePicker.makeRay(
             cameraNode: node,
             camera: camera,
