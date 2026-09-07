@@ -165,6 +165,7 @@ final class RenderOutcomeRegressionTests: XCTestCase {
     }
 
     func testLiveEncodingFailuresNeverPresentAndReleaseTheirSlots() throws {
+        #if DEBUG
         for mode in [RendererMode.realtime, .pathTracer] {
             let fixture = try liveFixture(mode: mode, asyncWorker: true)
             defer { fixture.driver.onDraw = nil; fixture.renderer.teardown(); fixture.window.contentView = nil }
@@ -177,6 +178,9 @@ final class RenderOutcomeRegressionTests: XCTestCase {
             fixture.renderer.debugFrameEncodingFailure = nil
             XCTAssertEqual(draw(fixture), .presented)
         }
+        #else
+        throw XCTSkip("Frame-encoding failure injection is available only in Debug")
+        #endif
     }
 
     func testPresentationCallbackWaitsForGPUAndResetCancelsPendingPublication() throws {

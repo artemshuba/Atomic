@@ -9,6 +9,8 @@ struct MetalRTAccelerationStructureFrame {
     var instanceGeometryIndices: [Int]
     var primitiveCount: Int
     var instanceCount: Int
+    /// Unique allocations used by this frame: AS allocated sizes and logical buffer lengths,
+    /// including build scratch. Excludes unsubmitted cached generations and external/GPU-only readers.
     var memoryByteCount: Int
 }
 
@@ -16,14 +18,15 @@ struct MetalRTAccelerationStructureFrame {
 /// proportional to the moved/deformed set plus the (cheap) top level, never the whole scene.
 ///
 /// Classification is inferred, needing no host API: a mesh whose `(meshID, meshContentVersion)` is
-/// already cached counts as `bottomLevelReused` (its geometry is unchanged, whether or not it moved);
+/// already cached (including an earlier instance in this frame) counts as `bottomLevelReused`: its
+/// geometry is unchanged, whether or not it moved;
 /// one whose version bumped or that is new counts as `bottomLevelBuilt` (deformed/added geometry). The
 /// top level is rebuilt whenever anything moved or the mesh set changed (`topLevelRebuilt`), and skipped
 /// entirely when the whole frame is reused (`didReuseCachedFrame`).
 struct MetalRTAccelerationStructureBuildStats: Equatable {
     /// Bottom-level structures built this frame (new or version-changed/deformed meshes).
     var bottomLevelBuilt: Int = 0
-    /// Bottom-level structures reused from cache this frame (unchanged geometry, moved or not).
+    /// Instance references reused from this/previous frame cache (unchanged geometry, moved or not).
     var bottomLevelReused: Int = 0
     /// Whether the top level was (re)built this frame. False only on a fully reused frame.
     var topLevelRebuilt: Bool = false
@@ -44,11 +47,10 @@ final class MetalRTAccelerationStructureBuilder {
         var memoryByteCount: Int
     }
 
-    /// A bottom-level structure cached by mesh identity, keyed on `meshContentVersion`. A moving object
+    /// A bottom-level structure cached by the full immutable mesh-generation key. A moving object
     /// (transform changes, geometry unchanged) reuses it — only the cheap TLAS rebuilds; a deforming or
     /// animated mesh (version bump) rebuilds its small BLAS. Retains the local-space buffers that back it.
     private struct CachedBLAS {
-        var version: UInt64
         var structure: any MTLAccelerationStructure
         var vertexBuffer: MTLBuffer
         var indexBuffer: MTLBuffer?
@@ -69,14 +71,16 @@ final class MetalRTAccelerationStructureBuilder {
     private var cachedGeometryKey: PathTracerGeometryKey?
     private var cachedFrame: MetalRTAccelerationStructureFrame?
     private var retainedResources: RetainedFrameResources?
-    /// Static-BLAS cache keyed by mesh id; persists across frames so a static world is built once.
+    /// Static-BLAS cache keyed by mesh id and content generation; several generations of one asset
+    /// can coexist, and a static world is built once.
     ///
     /// Entries are retained **across submitted-set changes**, not just across frames. A host that culls
     /// its world (PVS, portals, streaming, visibility toggles) submits a different item set every frame
     /// as the camera moves; rebuilding this map from only the current frame's items meant a mesh that
     /// left the set for one frame lost its structure and was rebuilt from scratch on return — a
     /// continuous, scene-sized rebuild on a world where nothing but the camera moved.
-    private var blasCache: [UUID: CachedBLAS] = [:]
+    private var blasCache: [RenderMeshResourceKey: CachedBLAS] = [:]
+    private var retainedUnsubmittedMemoryByteCount = 0
     /// Increments once per build so retained-but-unsubmitted entries can be aged out.
     private var buildGeneration: UInt64 = 0
 
@@ -94,8 +98,11 @@ final class MetalRTAccelerationStructureBuilder {
         device.supportsRaytracing
     }
 
+    /// Unique builder-owned residency, including unsubmitted cached generations. AS sizes and
+    /// logical buffer lengths are category accounting, not process footprint or allocator overhead.
+    /// External frames/command readers can retain allocations after this builder releases them.
     var memoryByteCount: Int {
-        cachedFrame?.memoryByteCount ?? 0
+        (cachedFrame?.memoryByteCount ?? 0) + retainedUnsubmittedMemoryByteCount
     }
 
     func reset() {
@@ -103,6 +110,7 @@ final class MetalRTAccelerationStructureBuilder {
         cachedFrame = nil
         retainedResources = nil
         blasCache.removeAll()
+        retainedUnsubmittedMemoryByteCount = 0
     }
 
     func makeFrame(
@@ -152,7 +160,7 @@ final class MetalRTAccelerationStructureBuilder {
         var instancePrimitiveOffsets: [UInt32] = []
         var instanceGeometryIndices: [Int] = []
         buildGeneration &+= 1
-        var newBLASCache: [UUID: CachedBLAS] = [:]
+        var newBLASCache: [RenderMeshResourceKey: CachedBLAS] = [:]
         var buildStats = MetalRTAccelerationStructureBuildStats()
         var primitiveCount = 0
         var memoryByteCount = 0
@@ -165,41 +173,46 @@ final class MetalRTAccelerationStructureBuilder {
         for (geometryIndex, item) in snapshot.items.enumerated() {
             guard item.triangleCount > 0 else { continue }
 
+            let key = RenderMeshResourceKey(meshID: item.meshID, contentVersion: item.meshContentVersion)
             let blas: any MTLAccelerationStructure
-            let blasMemory: Int
             let triangleCount: Int
-            if let cached = blasCache[item.meshID], cached.version == item.meshContentVersion {
-                blas = cached.structure
-                blasMemory = cached.structure.allocatedSize + cached.memoryByteCount
-                triangleCount = cached.triangleCount
-                var refreshed = cached
-                refreshed.lastUsedGeneration = buildGeneration
-                newBLASCache[item.meshID] = refreshed
+            if let current = newBLASCache[key] {
+                // A previous instance already resolved/built this immutable generation. The TLAS
+                // still gets a separate transform/primitive offset; the allocation is counted once.
+                blas = current.structure
+                triangleCount = current.triangleCount
                 buildStats.bottomLevelReused += 1
             } else {
-                guard let buffers = makeGeometryBuffers(from: item) else { continue }
-                guard let built = encodeBottomLevelAccelerationStructure(
-                    geometryBuffers: buffers,
-                    encoder: encoder,
-                    scratchBuffers: &scratchBuffers
-                ) else {
-                    encoder.endEncoding()
-                    reset()
-                    return result(frame: nil)
+                var entry: CachedBLAS
+                if let cached = blasCache[key] {
+                    entry = cached
+                    entry.lastUsedGeneration = buildGeneration
+                    buildStats.bottomLevelReused += 1
+                } else {
+                    guard let buffers = makeGeometryBuffers(from: item) else { continue }
+                    guard let built = encodeBottomLevelAccelerationStructure(
+                        geometryBuffers: buffers,
+                        encoder: encoder,
+                        scratchBuffers: &scratchBuffers
+                    ) else {
+                        encoder.endEncoding()
+                        reset()
+                        return result(frame: nil)
+                    }
+                    entry = CachedBLAS(
+                        structure: built,
+                        vertexBuffer: buffers.vertexBuffer,
+                        indexBuffer: buffers.indexBuffer,
+                        triangleCount: buffers.triangleCount,
+                        memoryByteCount: buffers.memoryByteCount,
+                        lastUsedGeneration: buildGeneration
+                    )
+                    buildStats.bottomLevelBuilt += 1
                 }
-                blas = built
-                blasMemory = built.allocatedSize + buffers.memoryByteCount
-                triangleCount = buffers.triangleCount
-                newBLASCache[item.meshID] = CachedBLAS(
-                    version: item.meshContentVersion,
-                    structure: built,
-                    vertexBuffer: buffers.vertexBuffer,
-                    indexBuffer: buffers.indexBuffer,
-                    triangleCount: buffers.triangleCount,
-                    memoryByteCount: buffers.memoryByteCount,
-                    lastUsedGeneration: buildGeneration
-                )
-                buildStats.bottomLevelBuilt += 1
+                newBLASCache[key] = entry
+                blas = entry.structure
+                triangleCount = entry.triangleCount
+                memoryByteCount += entry.structure.allocatedSize + entry.memoryByteCount
             }
 
             bottomLevelAccelerationStructures.append(blas)
@@ -207,7 +220,6 @@ final class MetalRTAccelerationStructureBuilder {
             instancePrimitiveOffsets.append(UInt32(clamping: primitiveStart))
             instanceGeometryIndices.append(geometryIndex)
             primitiveCount += triangleCount
-            memoryByteCount += blasMemory
             primitiveStart += triangleCount
         }
 
@@ -249,11 +261,13 @@ final class MetalRTAccelerationStructureBuilder {
             instanceCount: bottomLevelAccelerationStructures.count,
             memoryByteCount: memoryByteCount
         )
-        blasCache = Self.retainingUnsubmitted(
+        let retained = Self.retainingUnsubmitted(
             submitted: newBLASCache,
             previous: blasCache,
             byteBudget: Self.retainedUnsubmittedByteBudget
         )
+        blasCache = retained.entries
+        retainedUnsubmittedMemoryByteCount = retained.byteCount
         cachedGeometryKey = geometryKey
         cachedFrame = frame
         retainedResources = RetainedFrameResources(
@@ -270,12 +284,12 @@ final class MetalRTAccelerationStructureBuilder {
     /// `byteBudget` is exhausted, so culled geometry keeps its structure across the frames it is out of
     /// view while a host that streams new geometry indefinitely still releases the old.
     private static func retainingUnsubmitted(
-        submitted: [UUID: CachedBLAS],
-        previous: [UUID: CachedBLAS],
+        submitted: [RenderMeshResourceKey: CachedBLAS],
+        previous: [RenderMeshResourceKey: CachedBLAS],
         byteBudget: Int
-    ) -> [UUID: CachedBLAS] {
+    ) -> (entries: [RenderMeshResourceKey: CachedBLAS], byteCount: Int) {
         let unsubmitted = previous.filter { submitted[$0.key] == nil }
-        guard !unsubmitted.isEmpty else { return submitted }
+        guard !unsubmitted.isEmpty else { return (submitted, 0) }
 
         var merged = submitted
         var retainedBytes = 0
@@ -285,7 +299,7 @@ final class MetalRTAccelerationStructureBuilder {
             retainedBytes += bytes
             merged[meshID] = entry
         }
-        return merged
+        return (merged, retainedBytes)
     }
 
     private func makeGeometryBuffers(from item: RenderGeometrySnapshot) -> GeometryBuffers? {

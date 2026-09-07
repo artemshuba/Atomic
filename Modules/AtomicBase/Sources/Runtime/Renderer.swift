@@ -2452,7 +2452,9 @@ public struct RendererTransientMemoryStats: Equatable, Sendable {
     public var pathTracerAccumulationTextureByteCount: Int
     /// GPU path-tracer linear BVH triangle/node buffers.
     public var pathTracerAccelerationBufferByteCount: Int
-    /// Metal RT acceleration structures and their retained build buffers.
+    /// Unique builder-owned Metal RT structures and retained build/geometry buffers, including
+    /// unsubmitted cached mesh generations. Uses AS allocated sizes and logical buffer lengths;
+    /// external/GPU-only readers and device allocator overhead are outside this category.
     public var pathTracerMetalRTAccelerationStructureByteCount: Int
     /// GPU path-tracer light-list buffer.
     public var pathTracerLightBufferByteCount: Int
@@ -2846,16 +2848,18 @@ public struct RendererStats: Equatable, Sendable {
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
     /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
-    /// (Metal RT) backend — new meshes or meshes whose vertex content changed (deformed/animated). A
+    /// (Metal RT) backend — distinct immutable mesh generations, even when many instances share one.
+    /// New or deformed generations build once; coexisting generations of one mesh ID remain separate. A
     /// static world with only a moving camera or rigidly moving objects stays at `0` after warm-up:
     /// moving an object is a top-level instance-transform update, not a BLAS rebuild. A non-zero value
-    /// on a scene with no geometry edits means a mesh's `contentVersion` is churning and its (possibly
-    /// large) BLAS re-encodes every frame. Always `0` on the compute backend, which builds a single
+    /// on a scene with no geometry edits can indicate `contentVersion` churn or re-admission after
+    /// unsubmitted-cache eviction. Always `0` on the compute backend, which builds a single
     /// flat world-space BVH per changed frame and has no bottom-level partition (see the
     /// ENGINE_CONTRACTS "Path Tracer Static/Dynamic Geometry Partitioning" entry).
     public var pathTracerBottomLevelBuildCount: Int = 0
-    /// Path-tracer bottom-level structures reused from cache this frame on the hardware backend
-    /// (unchanged geometry, whether or not the object moved). With `built` this proves the partition:
+    /// Path-tracer instance references resolved from this/previous frame's BLAS cache on the hardware
+    /// backend (unchanged geometry, whether or not the object moved). A cold four-instance shared mesh
+    /// reports one build and three reuses. Whole-frame reuse reports zero builds/reuses. With `built`:
     /// per-frame BLAS cost is proportional to the deformed set, and rigid movers add only a top-level
     /// rebuild. `0` on the compute backend.
     public var pathTracerBottomLevelReuseCount: Int = 0

@@ -1824,6 +1824,59 @@ final class MetalPathTracerPassTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testSharedBLASGenerationsPreserveInstanceTransformsAndMaterialsInBothBackends() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, fov: 45)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let original = Primitives.cube(size: 0.7)
+        var deformed = original
+        deformed.mutateVertices { vertices in
+            for index in vertices.indices { vertices[index].position.y *= 1.25 }
+        }
+        let colors = [Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1), Vector3(1, 1, 0)]
+        for index in 0..<4 {
+            let material = BasicMaterial(color: .zero, colorEncoding: .linear)
+            material.emissionColor = colors[index]
+            material.emissionStrength = 1
+            scene.addMesh(name: "Shared generation \(index)", mesh: index.isMultiple(of: 2) ? original : deformed,
+                material: material, position: Vector3(index % 2 == 0 ? -0.8 : 0.8, index < 2 ? -0.8 : 0.8, 0),
+                rotation: Vector3(0, 0, Float(index) * 0.1))
+        }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        try XCTSkipUnless(device.supportsRaytracing, "Hardware ray tracing unavailable")
+        let library = try makeAtomicBaseLibrary(device: device)
+        let shared = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let hardware = try renderPreviewPixels(backend: .hardware, snapshot: shared, width: 64, height: 64,
+                                              device: device, library: library)
+        let compute = try renderPreviewPixels(backend: .compute, snapshot: shared, width: 64, height: 64,
+                                             device: device, library: library)
+        // The unshared reference forces one distinct BLAS allocation per instance.
+        // Same authored geometry/material/transform and pixel seeds must produce identical HW pixels.
+        for node in scene.root.children {
+            guard let component = node.getComponent(MeshComponent.self) else { continue }
+            component.mesh = Mesh(vertices: component.mesh.vertices, indices: component.mesh.indices)
+        }
+        let unshared = try renderPreviewPixels(backend: .hardware,
+            snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera), width: 64, height: 64,
+            device: device, library: library)
+        XCTAssertEqual(hardware, unshared)
+        // Different traversal backends can disagree at individual silhouette pixels. Keep an image
+        // mean comparison separate from the exact shared/unshared hardware regression above.
+        let meanDifference = zip(compute, hardware).reduce(Float(0)) { sum, pair in
+            sum + abs(pair.0.x - pair.1.x) + abs(pair.0.y - pair.1.y) + abs(pair.0.z - pair.1.z)
+        } / Float(hardware.count)
+        XCTAssertLessThan(meanDifference, 0.025)
+        // Parity alone could pass if both paths were blank: each distinct instance material must appear.
+        for color in colors {
+            let expected = SIMD3<Float>(color.x, color.y, color.z)
+            for image in [compute, hardware] {
+                let matches = image.filter { simd_length(SIMD3<Float>($0.x, $0.y, $0.z) - expected) < 0.1 }.count
+                XCTAssertGreaterThan(matches, 8, "Each placed instance must contribute its emissive color")
+            }
+        }
+    }
+
     private enum PreviewParityBackend {
         case compute
         case hardware
