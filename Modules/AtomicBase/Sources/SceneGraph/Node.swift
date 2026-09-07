@@ -11,6 +11,10 @@ import simd
 /// A transform node in the scene hierarchy. Holds a local transform (position/rotation/scale),
 /// parent/child links, and attached ``Component``s. World transforms are computed lazily from the
 /// parent chain and cached until the local transform or an ancestor changes.
+///
+/// Built-in graph lifecycle tests cover 256 descendant levels; deeper iterative transform/update
+/// probes are stress evidence, not a guarantee for custom components, importers or Editor views.
+/// Native file decoding has a separate bound in ``NativeSceneDecodingLimits``.
 @MainActor
 public final class Node {
     /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
@@ -121,8 +125,11 @@ public final class Node {
     /// under a scene root.
     func propagateRevisionClock(_ clock: SceneRevisionClock?) {
         revisionClock = clock
-        for child in children {
-            child.propagateRevisionClock(clock)
+        guard !children.isEmpty else { return }
+        var stack = Array(children.reversed())
+        while let node = stack.popLast() {
+            node.revisionClock = clock
+            stack.append(contentsOf: node.children.reversed())
         }
     }
 
@@ -152,17 +159,29 @@ public final class Node {
     
     /// The world (model-to-world) matrix, composed up the parent chain and cached until this node
     /// or an ancestor is marked dirty.
+    /// - Performance: A dirty ancestor chain is resolved iteratively. Clean reads and a dirty node
+    ///   with a clean parent use no traversal array; a cold deep chain uses O(depth) scratch space.
     public var worldMatrix: Matrix4x4 {
         if isWorldTransformDirty {
-            if let parent {
-                cachedWorldMatrix = parent.worldMatrix * modelMatrix
+            if let parent, parent.isWorldTransformDirty {
+                var chain: [Node] = [self]
+                var ancestor: Node? = parent
+                while let node = ancestor, node.isWorldTransformDirty {
+                    chain.append(node)
+                    ancestor = node.parent
+                }
+                for node in chain.reversed() { node.resolveWorldMatrixFromCleanParent() }
             } else {
-                cachedWorldMatrix = modelMatrix
+                resolveWorldMatrixFromCleanParent()
             }
-            cachedWorldNormalMatrix = cachedWorldMatrix.normalMatrix
-            isWorldTransformDirty = false
         }
         return cachedWorldMatrix
+    }
+
+    private func resolveWorldMatrixFromCleanParent() {
+        cachedWorldMatrix = parent.map { $0.cachedWorldMatrix * modelMatrix } ?? modelMatrix
+        cachedWorldNormalMatrix = cachedWorldMatrix.normalMatrix
+        isWorldTransformDirty = false
     }
 
     /// The 3×3 matrix for transforming normals into world space (inverse-transpose of the upper
@@ -325,8 +344,13 @@ public final class Node {
         for component in components where component.wantsFixedUpdate {
             component.update(deltaTime: deltaTime)
         }
-        for child in children {
-            child.updateDetachedSubtree(deltaTime: deltaTime)
+        guard !children.isEmpty else { return }
+        var stack = Array(children.reversed())
+        while let node = stack.popLast() {
+            for component in node.components where component.wantsFixedUpdate {
+                component.update(deltaTime: deltaTime)
+            }
+            stack.append(contentsOf: node.children.reversed())
         }
     }
 
@@ -389,13 +413,25 @@ public final class Node {
     }
 
     private func markWorldTransformDirty() {
+        guard invalidateWorldTransform(), !children.isEmpty else { return }
+        var stack = Array(children.reversed())
+        while let node = stack.popLast() {
+            if node.invalidateWorldTransform() {
+                stack.append(contentsOf: node.children.reversed())
+            }
+        }
+    }
+
+    /// Returns whether descendants need visiting. Already-dirty subtrees keep the same coalescing
+    /// and version semantics as the recursive walk, without consuming one call frame per ancestor.
+    private func invalidateWorldTransform() -> Bool {
         worldTransformVersion &+= 1
         if participatesInRenderIndex {
             Node.renderTransformRevision &+= 1
             revisionClock?.bumpRenderTransformRevision()
         }
 
-        // Early-out on the recursion only: if this node is already world-dirty, its whole subtree
+        // Early-out on descendant traversal only: if this node is already world-dirty, its whole subtree
         // is too (dirtying always recurses, and a node only becomes clean via a `worldMatrix`
         // read, which cleans ancestors — never descendants). Skipping the walk keeps repeated
         // transform writes O(1) instead of O(subtree) per assignment.
@@ -405,12 +441,9 @@ public final class Node {
         // index, Hi-Z signatures) read `worldMatrix` — which cleans the node — before sampling the
         // version, so no cache entry can be keyed to a version observed in a dirty state.
         if isWorldTransformDirty {
-            return
+            return false
         }
         isWorldTransformDirty = true
-
-        for child in children {
-            child.markWorldTransformDirty()
-        }
+        return true
     }
 }

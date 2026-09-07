@@ -160,6 +160,7 @@ public class Scene {
     /// Components that answered ``Component/wantsFixedUpdate`` `true`, in the depth-first order the
     /// recursive node walk visited them, so tick order is unchanged.
     private var fixedUpdateComponents: [any Component] = []
+    private var fixedUpdateTraversal: [Node] = []
     /// ``SceneRevisionClock/contentRevision`` the tick list was gathered at. Component attach/detach,
     /// node add/remove/reparent, and a root swap all bump it, which is exactly when the list can go
     /// stale — so the gather is amortized across every step in between.
@@ -173,19 +174,14 @@ public class Scene {
         let revision = revisions.contentRevision
         guard gatheredFixedUpdateRevision != revision else { return }
         fixedUpdateComponents.removeAll(keepingCapacity: true)
-        appendFixedUpdateComponents(of: root)
+        fixedUpdateTraversal.append(root)
+        while let node = fixedUpdateTraversal.popLast() {
+            for component in node.components where component.wantsFixedUpdate {
+                fixedUpdateComponents.append(component)
+            }
+            fixedUpdateTraversal.append(contentsOf: node.children.reversed())
+        }
         gatheredFixedUpdateRevision = revision
-    }
-
-    /// Depth-first, node's own components before its children — the order ``Node/update(deltaTime:)``
-    /// used, preserved so a component that depends on tick order sees no change.
-    private func appendFixedUpdateComponents(of node: Node) {
-        for component in node.components where component.wantsFixedUpdate {
-            fixedUpdateComponents.append(component)
-        }
-        for child in node.children {
-            appendFixedUpdateComponents(of: child)
-        }
     }
 
     /// Drops the gathered tick list so the next ``update(_:)`` re-gathers it.

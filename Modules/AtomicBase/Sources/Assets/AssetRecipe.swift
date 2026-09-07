@@ -124,7 +124,7 @@ struct SceneRecipeReferenceFile: Decodable, Sendable {
                 // A `.aasset` package resolves to its payload; a bare `.arecipe` is returned as-is.
                 let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
                 let file = try await NativeAssetPreparation.shared.run {
-                    try JSONDecoder().decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
+                    try NativeSceneJSON.decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
                 }
                 try file.validateVersion(path: path)
                 expanded = try await file.makeNodes(
@@ -143,6 +143,8 @@ struct SceneRecipeReferenceFile: Decodable, Sendable {
                 return true
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as NativeSceneDecodingError {
+                throw error
             } catch {
                 failure = String(describing: error)
                 return false
@@ -368,6 +370,8 @@ public enum AtomicAssetRecipeLoader {
     ///   issue) rather than followed. I/O and decoding share the serial native preparation queue;
     ///   traversal yields cooperatively. Cancellation throws without returning partial content.
     ///   A nil root inherits the parent policy; an explicit root may only narrow it.
+    ///   ``NativeSceneDecodingLimits`` applies across nested recipes: depth-limit errors abort the
+    ///   whole load rather than becoming missing-reference issues or returning truncated content.
     @MainActor
     public static func load(
         at url: URL,
@@ -383,7 +387,7 @@ public enum AtomicAssetRecipeLoader {
         ) {
             let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
             let file = try await NativeAssetPreparation.shared.run {
-                try JSONDecoder().decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
+                try NativeSceneJSON.decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
             }
             try file.validateVersion(path: url.lastPathComponent)
             let issues = SceneAssetIssueCollector()

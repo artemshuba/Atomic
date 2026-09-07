@@ -46,6 +46,8 @@ public final class AtomicSceneAssetLoader: AssetLoader {
     /// Native I/O and JSON decoding use a shared serial background preparation queue. Custom legacy
     /// generators/loaders keep main-actor isolation; traversal yields every 64 entries. Cancellation
     /// throws at preparation/traversal boundaries instead of becoming a missing-resource issue.
+    /// ``NativeSceneDecodingLimits`` bounds JSON nesting and expanded hierarchy depth; exceeding
+    /// either throws ``NativeSceneDecodingError`` before publishing an asset, including nested recipes.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
             try await loadContained(request, context: context)
@@ -54,7 +56,7 @@ public final class AtomicSceneAssetLoader: AssetLoader {
 
     private func loadContained(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         let file = try await NativeAssetPreparation.shared.run {
-            try JSONDecoder().decode(SceneAssetFile.self, from: Data(contentsOf: request.url))
+            try NativeSceneJSON.decode(SceneAssetFile.self, from: Data(contentsOf: request.url))
         }
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
@@ -128,6 +130,8 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
     /// Loads one self-contained scene document into a background-safe scene-build product. Inline
     /// and recipe references inherit the effective root and use the same canonical filesystem
     /// boundary as legacy scene loading; unsupported external mesh/material products remain excluded.
+    /// JSON nesting above ``NativeSceneDecodingLimits/maximumContainerDepth`` throws
+    /// ``NativeSceneDecodingError`` before recursive decoding.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
@@ -146,7 +150,7 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
         reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
         let data = try Data(contentsOf: request.url)
         reporter.report(SceneBuildProgress(phase: .decoding, message: request.url.lastPathComponent))
-        let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
+        let file = try NativeSceneJSON.decode(SceneAssetFile.self, from: data)
         try Task.checkCancellation()
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
@@ -167,6 +171,17 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
 final class SceneAssetIssueCollector {
     private(set) var issues: [SceneAssetIssue] = []
     private var preparationUnits = 0
+    private var activeNodeDepth = 0
+
+    func enterNode() throws {
+        guard activeNodeDepth < NativeSceneDecodingLimits.maximumExpandedNodeDepth else {
+            throw NativeSceneDecodingError.expandedHierarchyLimitExceeded(
+                maximumDepth: NativeSceneDecodingLimits.maximumExpandedNodeDepth)
+        }
+        activeNodeDepth += 1
+    }
+
+    func leaveNode() { activeNodeDepth -= 1 }
 
     func checkpoint() async throws {
         try Task.checkCancellation()
@@ -1326,6 +1341,8 @@ struct SceneNodeFile: Decodable, Sendable {
         bindings: RecipeParameterBindings = .empty,
         seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) async throws -> SceneNodeAsset {
+        try issues.enterNode()
+        defer { issues.leaveNode() }
         try await issues.checkpoint()
         let meshAsset = try await makeOptionalMeshAsset(
             path: path,
@@ -1566,6 +1583,66 @@ struct SceneNodeFile: Decodable, Sendable {
         }
     }
 
+    /// Explicit frames keep value preparation off the limited worker call stack. Child requests are
+    /// produced lazily, preserving depth-first issue/cache order without eagerly expanding repeats.
+    private final class SelfContainedFrame {
+        let source: SceneNodeFile
+        let path: String
+        let seed: RecipeSeedContext
+        let generated: Bool
+        let repeatOffset: Vector3?
+        let scatterPlacement: AssetScatterDescriptor.Placement?
+        var meshAsset: MeshAsset?
+        var prepared = false
+        var builtChildren: [SceneNodeAsset] = []
+        private let choices: [SceneNodeFile]
+        private let plan: AssetRepeatDescriptor.Plan?
+        private let placements: [AssetScatterDescriptor.Placement]
+        private let copies: Int
+        private var choiceIndex = 0
+        private var copyIndex = 0
+        private var childIndex = 0
+
+        init(source: SceneNodeFile, path: String, seed: RecipeSeedContext,
+             generated: Bool = false, repeatOffset: Vector3? = nil,
+             scatterPlacement: AssetScatterDescriptor.Placement? = nil) {
+            self.source = source
+            self.path = path
+            self.seed = seed
+            self.generated = generated
+            self.repeatOffset = repeatOffset
+            self.scatterPlacement = scatterPlacement
+            choices = source.choice?.pick(seed: seed)?.nodes ?? []
+            plan = source.repeatSource?.makeDescriptor(bindings: .empty).plan()
+            placements = source.scatter?.makeDescriptor(bindings: .empty).placements(seed: seed.child("scatter")) ?? []
+            copies = max(plan?.count ?? 1, placements.count + 1)
+        }
+
+        func nextChild() -> SelfContainedFrame? {
+            if choiceIndex < choices.count {
+                let index = choiceIndex
+                choiceIndex += 1
+                let child = choices[index]
+                return SelfContainedFrame(source: child, path: "\(path).choice[\(index)]",
+                    seed: seed.child("choice").child(child.seedComponent(index: index)), generated: true)
+            }
+            let children = source.children ?? []
+            guard !children.isEmpty, copyIndex < copies else { return nil }
+            let index = childIndex
+            let copy = copyIndex
+            childIndex += 1
+            if childIndex == children.count { childIndex = 0; copyIndex += 1 }
+            let child = children[index]
+            return SelfContainedFrame(source: child,
+                path: copies > 1 ? "\(path).children[\(index)]#\(copy)" : "\(path).children[\(index)]",
+                seed: copies > 1 ? seed.child(child.seedComponent(index: index)).child("#\(copy)")
+                    : seed.child(child.seedComponent(index: index)),
+                generated: copy > 0,
+                repeatOffset: plan.flatMap { copy > 0 && copy < $0.count ? $0.step * Float(copy) : nil },
+                scatterPlacement: copy > 0 && copy - 1 < placements.count ? placements[copy - 1] : nil)
+        }
+    }
+
     func makeSelfContainedNode(
         path: String,
         baseURL: URL,
@@ -1573,73 +1650,42 @@ struct SceneNodeFile: Decodable, Sendable {
         issues: inout [SceneAssetIssue],
         seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) throws -> SceneNodeAsset {
-        try Task.checkCancellation()
-        let meshAsset = try makeSelfContainedOptionalMeshAsset(
-            path: path,
-            proceduralCache: &proceduralCache,
-            issues: &issues
-        )
-
-        // A recipe reference is an external document, so this value-first path cannot expand it.
-        // Recording the issue flags the product for the AssetRegistry-backed fallback (which does
-        // expand it) — the same contract external mesh references use above.
-        if let recipe {
-            issues.append(SceneAssetIssue(
-                kind: .missingRecipeFile,
-                path: "\(path).recipe.asset",
-                ownerName: name,
-                referencedPath: recipe.asset,
-                underlyingErrorDescription: "Recipe references require AssetRegistry-backed loading"
-            ))
-        }
-
-        // The same structural resolution the registry-backed path performs, from the same seed
-        // context, so a document loads to identical content whichever path materialized it.
-        var childNodes: [SceneNodeAsset] = []
-        if let choice, let option = choice.pick(seed: seed) {
-            for (index, node) in option.nodes.enumerated() {
-                var picked = try node.makeSelfContainedNode(
-                    path: "\(path).choice[\(index)]",
-                    baseURL: baseURL,
-                    proceduralCache: &proceduralCache,
-                    issues: &issues,
-                    seed: seed.child("choice").child(node.seedComponent(index: index))
-                )
-                picked.isGeneratedContent = true
-                childNodes.append(picked)
-            }
-        }
-
-        let plan = repeatSource?.makeDescriptor(bindings: .empty).plan()
-        let scatterPlacements = scatter?.makeDescriptor(bindings: .empty).placements(seed: seed.child("scatter")) ?? []
-        let copies = max(plan?.count ?? 1, scatterPlacements.count + 1)
-        childNodes.reserveCapacity(childNodes.count + (children?.count ?? 0) * copies)
-        for copy in 0..<copies {
-            for (index, child) in (children ?? []).enumerated() {
-                var node = try child.makeSelfContainedNode(
-                    path: copies > 1 ? "\(path).children[\(index)]#\(copy)" : "\(path).children[\(index)]",
-                    baseURL: baseURL,
-                    proceduralCache: &proceduralCache,
-                    issues: &issues,
-                    seed: copies > 1
-                        ? seed.child(child.seedComponent(index: index)).child("#\(copy)")
-                        : seed.child(child.seedComponent(index: index))
-                )
-                if copy > 0 {
-                    if let plan, copy < plan.count {
-                        node.position = node.position + plan.step * Float(copy)
-                    }
-                    if copy - 1 < scatterPlacements.count {
-                        let placement = scatterPlacements[copy - 1]
-                        node.position = node.position + placement.position
-                        node.rotation = Vector3(node.rotation.x, node.rotation.y + placement.yaw, node.rotation.z)
-                        node.scale = node.scale * placement.scale
-                    }
-                    node.isGeneratedContent = true
+        var stack = [SelfContainedFrame(source: self, path: path, seed: seed)]
+        while let frame = stack.last {
+            try Task.checkCancellation()
+            if !frame.prepared {
+                frame.meshAsset = try frame.source.makeSelfContainedOptionalMeshAsset(
+                    path: frame.path, proceduralCache: &proceduralCache, issues: &issues)
+                if let recipe = frame.source.recipe {
+                    issues.append(SceneAssetIssue(kind: .missingRecipeFile,
+                        path: "\(frame.path).recipe.asset", ownerName: frame.source.name,
+                        referencedPath: recipe.asset,
+                        underlyingErrorDescription: "Recipe references require AssetRegistry-backed loading"))
                 }
-                childNodes.append(node)
+                frame.prepared = true
             }
+            if let child = frame.nextChild() {
+                stack.append(child)
+                continue
+            }
+            var node = try frame.source.finishSelfContainedNode(path: frame.path, baseURL: baseURL,
+                meshAsset: frame.meshAsset, childNodes: frame.builtChildren, issues: &issues)
+            if let offset = frame.repeatOffset { node.position = node.position + offset }
+            if let placement = frame.scatterPlacement {
+                node.position = node.position + placement.position
+                node.rotation = Vector3(node.rotation.x, node.rotation.y + placement.yaw, node.rotation.z)
+                node.scale = node.scale * placement.scale
+            }
+            if frame.generated { node.isGeneratedContent = true }
+            stack.removeLast()
+            guard let parent = stack.last else { return node }
+            parent.builtChildren.append(node)
         }
+        preconditionFailure("A self-contained node frame must produce its root")
+    }
+
+    private func finishSelfContainedNode(path: String, baseURL: URL, meshAsset: MeshAsset?,
+                                         childNodes: [SceneNodeAsset], issues: inout [SceneAssetIssue]) throws -> SceneNodeAsset {
         let materialAsset = try meshAsset == nil ? nil : material?.makeInlineMaterial(
             baseURL: baseURL,
             path: "\(path).material",

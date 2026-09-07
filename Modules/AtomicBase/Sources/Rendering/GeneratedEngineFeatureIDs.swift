@@ -34,6 +34,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case rasterResolutionScale = "environment.raster_resolution_scale"
     case realtimePathTracing = "path_tracing.realtime_preview"
     case renderGraph = "renderer.render_graph"
+    case runtimeHierarchyTiming = "runtime.hierarchy_timing"
     case sceneCollection = "renderer.scene_collection"
     case screenSpaceGI = "environment.screen_space_gi"
     case screenSpaceReflectionRayTracing = "environment.ssr_ray_tracing"
