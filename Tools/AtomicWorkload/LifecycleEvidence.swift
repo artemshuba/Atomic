@@ -16,22 +16,21 @@ enum LifecycleEvidence {
         let retainedTextureCacheEntries: Int
     }
 
-    private static func loadAndEdit(renderer: MetalRenderer, cycle: Int, profile: PlanetaryProfile, assets: PlanetaryAssets?) async throws -> Double {
+    private static func loadAndEdit(renderer: MetalRenderer, cycle: Int, makeFixture: () throws -> any WorkloadFixture) async throws -> Double {
         let started = CACurrentMediaTime()
-        let fixture = try PlanetaryFixture(renderer: renderer, profile: profile, assets: assets)
+        let fixture = try makeFixture()
         let construction = CACurrentMediaTime() - started
         let options = RenderImageOptions(includesPostProcessing: true, honorsReducedResolutionMaterials: true,
                                         collectStats: true, shaderTimeOverride: 0)
         guard await renderer.renderImage(scene: fixture.scene, camera: fixture.camera,
             size: CGSize(width: 2560, height: 1440), options: options) != nil else { throw CocoaError(.coderInvalidValue) }
-        fixture.update(measuredFrame: 2499, measuredFrames: 10_000, renderer: renderer, absoluteShiftOverride: cycle)
-        fixture.clouds.scale = Vector3(1.0001, 1.0001, 1.0001)
+        fixture.editForLifecycle(cycle: cycle, renderer: renderer)
         guard await renderer.renderImage(scene: fixture.scene, camera: fixture.camera,
             size: CGSize(width: 2560, height: 1440), options: options) != nil else { throw CocoaError(.coderInvalidValue) }
         return construction
     }
 
-    static func capture(renderer: MetalRenderer, output: URL, profile: PlanetaryProfile = .minimum, assets: PlanetaryAssets? = nil) async throws {
+    static func capture(renderer: MetalRenderer, output: URL, makeFixture: () throws -> any WorkloadFixture) async throws {
         let empty = Scene()
         let camera = empty.addCamera(position: .zero)
         var rows: [Row] = []
@@ -39,7 +38,7 @@ enum LifecycleEvidence {
         // Cycle zero settles the pipeline/driver caches and is the measured return baseline.
         for cycle in 0...100 {
             let started = CACurrentMediaTime()
-            let construction = try await loadAndEdit(renderer: renderer, cycle: cycle, profile: profile, assets: assets)
+            let construction = try await loadAndEdit(renderer: renderer, cycle: cycle, makeFixture: makeFixture)
             renderer.atmosphere.isEnabled = false
             renderer.clearResourceCache()
             guard await renderer.renderImage(scene: empty, camera: camera,

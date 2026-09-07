@@ -6,10 +6,11 @@ import CryptoKit
 /// permission or UI automation is needed to inspect shader output and coordinate continuity.
 @MainActor
 enum VisualEvidence {
-    static func capture(fixture: PlanetaryFixture, renderer: MetalRenderer, output: URL) async throws {
+    static func capture(fixture: any WorkloadFixture, renderer: MetalRenderer, output: URL) async throws {
         var images: [String: String] = [:]
-        for (name, phase, shift) in [("overview", 0, 0), ("focus", 2499, 0), ("focus-rebased", 2499, 100)] {
-            fixture.update(measuredFrame: phase, measuredFrames: 10_000, renderer: renderer, absoluteShiftOverride: shift)
+        for step in fixture.visualSteps {
+            let name = step.name
+            fixture.prepareVisual(step, renderer: renderer)
             guard let image = await renderer.renderImage(scene: fixture.scene, camera: fixture.camera,
                 size: CGSize(width: 1280, height: 720), options: RenderImageOptions(
                     includesPostProcessing: true, honorsReducedResolutionMaterials: true, shaderTimeOverride: 0)),
@@ -27,8 +28,10 @@ enum VisualEvidence {
             try png.write(to: url, options: .withoutOverwriting)
             images[name] = SHA256.hash(data: Data(image.rgba8Pixels)).map { String(format: "%02x", $0) }.joined()
         }
+        let pair = fixture.continuityPair
         let record: [String: Any] = ["source": "offscreen-companion; not native cadence", "pixelSHA256": images,
-            "focusRebaseByteIdentical": images["focus"] == images["focus-rebased"]]
+            "continuityPair": [pair.0, pair.1], "continuityByteIdentical": images[pair.0] == images[pair.1],
+            "focusRebaseByteIdentical": images["focus"] != nil && images["focus"] == images["focus-rebased"]]
         let data = try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: output.deletingPathExtension().appendingPathExtension("visuals.json"), options: .withoutOverwriting)
     }

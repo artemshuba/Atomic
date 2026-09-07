@@ -15,6 +15,16 @@ final class WorkloadOptionsTests: XCTestCase {
         XCTAssertTrue(options.offscreenOnly)
     }
 
+    func testDenseScenariosAndPointBudgetAreExplicit() throws {
+        let options = try WorkloadOptions(arguments: ["--output", "/tmp/unused.json", "--workload", "dense", "--scenario", "lights-512"])
+        XCTAssertEqual(options.workload, .dense)
+        XCTAssertEqual(options.denseScenario, .lights)
+        XCTAssertEqual(options.preferredFPS, 60)
+        XCTAssertEqual(options.configuration.shadowSettings.maxPointShadowLights, 16)
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--scenario", "parked"]))
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "dense", "--profile", "host-extended"]))
+    }
+
     func testMalformedOrAmbiguousArgumentsAreRejected() {
         for arguments in [[], ["--output"], ["--output", ""], ["--output", "/tmp/x", "--profile", "unknown"],
             ["--output", "/tmp/x", "--frames", "NaN"], ["--output", "/tmp/x", "--frames", "99"],

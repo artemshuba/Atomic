@@ -54,6 +54,13 @@ struct FrameStatsRow: Codable {
     var meshCacheCount = 0
     var textureCacheCount = 0
     var drawCalls = 0
+    var renderedInstances = 0
+    var forwardDraws = 0
+    var instancedDraws = 0
+    var lightCount = 0
+    var droppedLights = 0
+    var tileOverflow: Int?
+    var laggedCPUTileOverflow: Int?
     var sceneTriangles = 0
     var triangles = 0
     var width = 0
@@ -71,6 +78,15 @@ struct FrameStatsRow: Codable {
         meshCacheCount = stats.meshBufferCacheCount
         textureCacheCount = stats.textureResourceCacheCount
         drawCalls = stats.drawCallCount
+        renderedInstances = stats.drawnMeshInstanceCount
+        forwardDraws = stats.forwardMeshDrawCallCount
+        instancedDraws = stats.instancedDrawCallCount
+        lightCount = stats.lightCount
+        droppedLights = stats.droppedLightCount
+        // The renderer reads the CPU counter before encoding this frame; it is not indexed
+        // current-frame evidence. The GPU kernel currently exposes no overflow readback.
+        tileOverflow = nil
+        laggedCPUTileOverflow = stats.usedGPULightTiling ? nil : stats.forwardTileLightOverflowCount
         sceneTriangles = stats.sceneTriangleCount
         triangles = stats.drawnTriangleCount
         width = stats.rasterRenderWidth
