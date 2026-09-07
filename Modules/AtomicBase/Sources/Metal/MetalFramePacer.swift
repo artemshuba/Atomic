@@ -133,6 +133,8 @@ final class MetalFramePacer {
         /// accumulated-still path): there is no drawable to acquire and nothing to present, so the
         /// synchronous path commits the rendered frame directly. Only meaningful with `async == false`.
         var rendersOffscreenTarget = false
+        /// Optional immutable diagnostics captured before the worker is admitted.
+        var presentationObservation: MetalPresentationObservation? = nil
         /// Uploads pending mesh buffers (worker thread, before graph execution).
         let uploadBuffers: () -> Void
         /// Executes the compiled graph.
@@ -212,6 +214,7 @@ final class MetalFramePacer {
                         statsBox.stats.didRenderFrame = true
                         statsBox.stats.frameStatus = .rendered
                         request.markEncodedFrame()
+                        request.presentationObservation?.observe(presentable)
                         cmd.present(presentable)
                         cmd.commit()
                     } else {
@@ -290,6 +293,7 @@ final class MetalFramePacer {
         statsBox.stats.didRenderFrame = true
         statsBox.stats.frameStatus = .rendered
         request.markEncodedFrame()
+        request.presentationObservation?.observe(drawable)
         cmd.present(drawable)
         cmd.commit()
         return .submittedSynchronously

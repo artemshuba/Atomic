@@ -1,0 +1,239 @@
+import AppKit
+import AtomicBase
+import MetalKit
+
+/// A real-window capture tool, not an offscreen benchmark. No security settings or synthetic user
+/// input are used. A locked/occluded/unavailable display leaves explicit failed/incomplete evidence.
+@main
+@MainActor
+final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
+    private var window: NSWindow?
+    private var view: MTKView?
+    private var renderer: MetalRenderer?
+    private var fixture: PlanetaryFixture?
+    private var capture: PresentationCapture?
+    private var frames: [FrameRow] = []
+    private var statistics: [UInt64: FrameStatsRow] = [:]
+    private var statisticsOverflow = 0
+    private var memory: [MemoryRow] = []
+    private var timeout: Timer?
+    private var progressTimeout: Timer?
+    private var captureStartedAt: Double = 0
+    private var finishing = false
+    private var finished = false
+    private var output: URL!
+    private var measuredFrames = 10_000
+    private let warmupFrames = 300
+    private var admission = CaptureAdmission(warmupTarget: 300, measuredTarget: 10_000)
+    private var maximumFPS = 0
+    private var modeRefreshHz: Double = 0
+    private var settings: [String: Any] = [:]
+
+    static func main() {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--offscreen-output" {
+            let output = URL(fileURLWithPath: CommandLine.arguments[2])
+            Task { @MainActor in
+                do {
+                    guard !FileManager.default.fileExists(atPath: output.path) else { throw CocoaError(.fileWriteFileExists) }
+                    let renderer = try MetalRenderer()
+                    renderer.collectsDetailedStats = true
+                    do {
+                        let fixture = try PlanetaryFixture(renderer: renderer)
+                        try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output)
+                    }
+                    try await LifecycleEvidence.capture(renderer: renderer, output: output)
+                    renderer.teardown()
+                    let record = ["schema": "atomic.workload-companion@1", "workload": "planetary",
+                                  "termination": "companion-complete", "nativePresentation": "not captured"]
+                    try JSONEncoder().encode(record).write(to: output, options: .withoutOverwriting)
+                    print("companion-complete: \(output.path)")
+                    exit(0)
+                } catch { fputs("offscreen companion failed: \(error)\n", stderr); exit(2) }
+            }
+            RunLoop.main.run()
+            return
+        }
+        let delegate = WorkloadApp()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        guard args.count == 3 || args.count == 5, args[1] == "--output",
+              args.count == 3 || (args[3] == "--frames" && Int(args[4]) != nil) else {
+            fputs("usage: atomic-workload --output NEW.json [--frames 10000]\n", stderr)
+            exit(2)
+        }
+        output = URL(fileURLWithPath: args[2])
+        if args.count == 5 { measuredFrames = Int(args[4])! }
+        admission = CaptureAdmission(warmupTarget: warmupFrames, measuredTarget: measuredFrames)
+        guard (100...100_000).contains(measuredFrames),
+              !FileManager.default.fileExists(atPath: output.path) else {
+            fputs("refusing invalid frame count or existing output\n", stderr); exit(2)
+        }
+        do {
+            let renderer = try MetalRenderer()
+            self.renderer = renderer
+            renderer.collectsDetailedStats = true
+            renderer.rasterSampleCount = 4
+            let capture = PresentationCapture(limit: admission.tickLimit)
+            self.capture = capture
+            statistics.reserveCapacity(admission.tickLimit)
+            renderer.statisticsHandler = { [weak self] stats in
+                guard let self, !self.finished else { return }
+                guard self.statistics[stats.frameIndex] != nil || self.statistics.count < self.admission.tickLimit else {
+                    self.statisticsOverflow += 1
+                    return
+                }
+                self.statistics[stats.frameIndex] = FrameStatsRow(stats)
+            }
+            fixture = try PlanetaryFixture(renderer: renderer)
+            guard let screen = NSScreen.main else { finish(reason: "no-screen"); return }
+            maximumFPS = screen.maximumFramesPerSecond
+            if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               let mode = CGDisplayCopyDisplayMode(CGDirectDisplayID(id.uint32Value)) {
+                modeRefreshHz = mode.refreshRate
+            }
+            let size = NSSize(width: 2560 / screen.backingScaleFactor, height: 1440 / screen.backingScaleFactor)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false, screen: screen)
+            window.title = "Atomic R19 — native planetary capture"
+            window.isReleasedWhenClosed = false
+            let view = MTKView(frame: NSRect(origin: .zero, size: size), device: renderer.device)
+            view.autoResizeDrawable = false
+            view.drawableSize = CGSize(width: 2560, height: 1440)
+            view.preferredFramesPerSecond = 120
+            view.isPaused = true
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            view.delegate = self
+            window.contentView = view
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            self.window = window
+            self.view = view
+            settings = ["drawableWidth": Int(view.drawableSize.width), "drawableHeight": Int(view.drawableSize.height),
+                "sampleCount": view.sampleCount, "preferredFramesPerSecond": view.preferredFramesPerSecond,
+                "maximumFramesPerSecond": maximumFPS, "modeRefreshHz": modeRefreshHz,
+                "displaySyncEnabled": (view.layer as? CAMetalLayer)?.displaySyncEnabled ?? false,
+                "asyncWorker": renderer.usesAsyncRenderWorker,
+                "rasterResolutionScale": renderer.rasterResolutionScale,
+                "renderMode": renderer.renderMode.rawValue, "device": renderer.device.name,
+                "backingScaleFactor": screen.backingScaleFactor,
+                "configurationDescription": String(reflecting: RenderConfiguration()),
+                "overrides": ["atmosphere": true, "customCloudScale": 0.5, "detailedStats": true]]
+            frames.reserveCapacity(admission.tickLimit)
+            timeout = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.finish(reason: "capture-timeout") }
+            }
+            captureStartedAt = CACurrentMediaTime()
+            progressTimeout = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, !self.finishing else { return }
+                    let last = self.frames.last?.startTime ?? self.captureStartedAt
+                    if CACurrentMediaTime() - last > 15 { self.finish(reason: "native-frame-stall") }
+                }
+            }
+            view.isPaused = false
+        } catch {
+            finish(reason: "setup-failed: \(error)")
+        }
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        renderer?.updateDrawableSize(to: size)
+    }
+
+    func draw(in view: MTKView) {
+        guard !finishing, let renderer, let fixture, let capture else { return }
+        guard let tick = admission.admit() else {
+            finishing = true
+            view.isPaused = true
+            // Drain asynchronous GPU and presentation callbacks without blocking the main actor.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard let self else { return }
+                self.finish(reason: self.admission.isComplete ? "capture-complete" : "request-limit")
+            }
+            return
+        }
+        let start = CACurrentMediaTime()
+        fixture.update(measuredFrame: admission.measuredCompleted, measuredFrames: measuredFrames, renderer: renderer)
+        frames.append(FrameRow(tick: tick, startTime: start))
+        // Capture the host request identity at submission, including requests later coalesced.
+        // Renderer frame indices alone cannot identify a host tick which submitted no drawable.
+        renderer.presentationHandler = { sample in capture.append(sample, tick: tick) }
+        renderer.render(scene: fixture.scene, cameraOverride: fixture.camera) { [weak self] outcome in
+            guard let self, !self.finished else { return }
+            self.frames[tick].completionTime = CACurrentMediaTime()
+            switch outcome {
+            case .presented: self.frames[tick].outcome = "gpu-completed"
+            case .coalesced: self.frames[tick].outcome = "coalesced"
+            case .skipped: self.frames[tick].outcome = "skipped"
+            case .failed(let error): self.frames[tick].outcome = "failed: \(error)"
+            }
+            self.admission.complete(tick: tick, rendered: outcome == .presented)
+        }
+        frames[tick].submissionSeconds = CACurrentMediaTime() - start
+        if tick.isMultiple(of: 120) {
+            memory.append(MemoryRow(tick: tick, physicalFootprintBytes: MemoryRow.footprint(),
+                                    deviceAllocatedBytes: renderer.device.currentAllocatedSize))
+        }
+    }
+
+    private func finish(reason: String) {
+        guard !finished else { return }
+        finished = true
+        finishing = true
+        timeout?.invalidate()
+        progressTimeout?.invalidate()
+        view?.isPaused = true
+        renderer?.presentationHandler = nil
+        renderer?.statisticsHandler = nil
+        do {
+            let encodedFrames = try JSONSerialization.jsonObject(with: JSONEncoder().encode(frames))
+            let encodedMemory = try JSONSerialization.jsonObject(with: JSONEncoder().encode(memory))
+            let encodedStatistics = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+                statistics.values.sorted { $0.statsFrameIndex < $1.statsFrameIndex }))
+            let presentation = capture?.state.withLock { $0 } ?? PresentationCapture.State()
+            let encodedPresentation = try JSONSerialization.jsonObject(with: JSONEncoder().encode(presentation.rows))
+            let record: [String: Any] = ["schema": "atomic.native-workload@1", "workload": "planetary",
+                "termination": reason, "warmupFrames": warmupFrames, "measuredFrames": measuredFrames,
+                "measuredBeginTick": admission.measuredBeginTick.map { $0 as Any } ?? NSNull(),
+                "completedMeasuredFrames": admission.measuredCompleted,
+                "settings": settings, "frames": encodedFrames, "presentations": encodedPresentation,
+                "statistics": encodedStatistics, "statisticsOverflow": statisticsOverflow,
+                "presentationOverflow": presentation.overflow, "memory": encodedMemory,
+                "originShiftCount": fixture?.originShiftCount ?? 0,
+                "maximumRebaseErrorKM": fixture?.maximumRebaseError ?? 0,
+                "os": ProcessInfo.processInfo.operatingSystemVersionString,
+                "uniqueRendererGPUAccounting": "unavailable; deviceAllocatedBytes is a device-wide observation",
+                "allocationEvents": "unavailable; requires allocation trace",
+                "lifecycleCycles": 0]
+            let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+            try data.write(to: output, options: .withoutOverwriting)
+            print("\(reason): \(frames.count) ticks, \(presentation.rows.count) presentation callbacks; \(output.path)")
+        } catch {
+            fputs("capture write failed: \(error)\n", stderr)
+            exit(2)
+        }
+        Task { @MainActor in
+            if let renderer, let fixture {
+                do { try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output) }
+                catch { fputs("companion visual capture failed: \(error)\n", stderr) }
+            }
+            fixture = nil
+            if let renderer {
+                do { try await LifecycleEvidence.capture(renderer: renderer, output: output) }
+                catch { fputs("lifecycle capture failed: \(error)\n", stderr) }
+            }
+            renderer?.teardown()
+            window?.orderOut(nil)
+            NSApp.terminate(nil)
+        }
+    }
+}

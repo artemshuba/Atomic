@@ -35,6 +35,32 @@ public final class MetalRenderer: @MainActor Renderer {
     /// another monotonic clock shares its origin or bounded-gap policy.
     public var shaderTimeSeconds: Double { time }
 
+    /// Optional native presentation diagnostics. Nil (the default) installs no drawable handler.
+    /// The handler is captured per submission and invoked on Metal's callback thread, not the main
+    /// actor; keep it short and synchronize host-owned storage. Late samples may arrive after reset
+    /// or replacement of this property. Correlate by frame index and manage capture lifetime in the
+    /// host. GPU completion, missing drawables and coalesced calls remain separate frame outcomes.
+    /// Teardown clears this property and rejects later installation; already admitted drawable
+    /// callbacks may still hold their copied sink until Metal releases them.
+    public var presentationHandler: (@Sendable (RenderPresentationSample) -> Void)? {
+        get { presentationHandlerStorage }
+        set { if !isTornDown { presentationHandlerStorage = newValue } }
+    }
+    private var presentationHandlerStorage: (@Sendable (RenderPresentationSample) -> Void)?
+
+    /// Optional observation of each stats publication on the main actor. Polling ``stats`` from a
+    /// later GPU-completion callback can miss a row if a newer frame has already published. This
+    /// observer receives the published value directly; correlate it using ``RendererStats/frameIndex``.
+    /// A frame may publish more than once (for example pending/completed GPU status); coalesced
+    /// requests publish no row. GPU duration remains the separately documented lagged measurement.
+    /// Keep the callback short and read-only: do not render, reset or reconfigure from this callback.
+    /// Use weak ownership if the sink owns the renderer. Nil adds no observation work. Teardown
+    /// clears the observer and rejects later installation.
+    public var statisticsHandler: (@MainActor (RendererStats) -> Void)? {
+        get { statsRecorder.observer }
+        set { if !isTornDown { statsRecorder.observer = newValue } }
+    }
+
     static let logger = AtomicLog.logger("MetalRenderer")
 
     /// Whether main scene geometry should be rendered as wireframe.
@@ -1046,6 +1072,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// the document window's runtime chain outlived the close.
     public func teardown() {
         guard !isTornDown else { return }
+        presentationHandler = nil
+        statisticsHandler = nil
         clearResourceCache()
         isTornDown = true
         pathTracerCoordinator.teardown()
@@ -2154,6 +2182,9 @@ public final class MetalRenderer: @MainActor Renderer {
             framePlan: framePlan,
             async: usesAsyncWorkerSubmission,
             rendersOffscreenTarget: accumulatedStillTarget != nil,
+            presentationObservation: presentationHandler.map {
+                MetalPresentationObservation(frameIndex: statsBox.stats.frameIndex, handler: $0)
+            },
             uploadBuffers: {
                 self.resourceCache.uploadBuffers(
                     for: meshUploadRequests,
@@ -2471,6 +2502,9 @@ public final class MetalRenderer: @MainActor Renderer {
             policy: commandCompletionPolicy, gpuFrameTime: gpuFrameTime)
         gpuCompletion = completionGroup
 
+        let presentationObservation = presentationHandler.map {
+            MetalPresentationObservation(frameIndex: stats.frameIndex, handler: $0)
+        }
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
@@ -2671,6 +2705,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     } else {
                         ptStats.didRenderFrame = true
                         ptStats.frameStatus = .rendered
+                        presentationObservation?.observe(drawable)
                         cmd.present(drawable)
                         cmd.commit()
                     }
@@ -2718,6 +2753,7 @@ public final class MetalRenderer: @MainActor Renderer {
         pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
+        presentationObservation?.observe(drawable)
         cmd.present(drawable)
         cmd.commit()
         return false

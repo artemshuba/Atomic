@@ -20,6 +20,7 @@ import Foundation
 final class MetalFrameStatsRecorder {
     /// The last published stats row. Seeds the next frame and is the value hosts read.
     private(set) var stats = RendererStats()
+    var observer: (@MainActor (RendererStats) -> Void)?
 
     /// A single frame's stats lifecycle. Exactly one terminal transition is expected per frame:
     /// `finish` (synchronous publish), `skipPublish` (coalesced), or `deferToAsyncCompletion`
@@ -88,5 +89,6 @@ final class MetalFrameStatsRecorder {
     /// caller's `defer` finalizes.
     func publish(_ frameStats: RendererStats) {
         stats = frameStats
+        observer?(frameStats)
     }
 }

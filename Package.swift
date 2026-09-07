@@ -27,6 +27,10 @@ let package = Package(
         .executable(
             name: "atomic",
             targets: ["AtomicCLI"]
+        ),
+        .executable(
+            name: "atomic-workload",
+            targets: ["AtomicWorkload"]
         )
     ],
     targets: [
@@ -68,6 +72,16 @@ let package = Package(
             name: "AtomicCLI",
             dependencies: ["AtomicBase"],
             path: "Tools/AtomicCLI"
+        ),
+        .executableTarget(
+            name: "AtomicWorkload",
+            dependencies: ["AtomicBase"],
+            path: "Tools/AtomicWorkload"
+        ),
+        .testTarget(
+            name: "AtomicWorkloadTests",
+            dependencies: ["AtomicWorkload"],
+            path: "Tools/AtomicWorkloadTests"
         ),
         .testTarget(
             name: "AtomicBaseTests",
