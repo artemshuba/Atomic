@@ -4,6 +4,52 @@ import XCTest
 
 @MainActor
 final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
+    func testSharedBufferAllocationFailureRejectsWholeFrameAndRecovers() throws {
+        let device = try makeRaytracingDevice()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "First", mesh: Primitives.cube(), position: Vector3(-1, 0, 0))
+        scene.addMesh(name: "Second", mesh: Primitives.cube(), position: Vector3(1, 0, 0))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        XCTAssertEqual(snapshot.items.count, 2)
+
+        // Vertex/index buffers for both distinct meshes, followed by both instance-data buffers.
+        // Fail after an earlier BLAS was encoded as well as before the first one exists.
+        for failedAllocation in 1...6 {
+            var allocations = 0
+            var shouldFail = true
+            let builder = MetalRTAccelerationStructureBuilder(device: device) { bytes, count in
+                allocations += 1
+                if shouldFail && allocations == failedAllocation { return nil }
+                return device.makeBuffer(bytes: bytes, length: count, options: .storageModeShared)
+            }
+            let failedCommand = try makeCommandBuffer(device: device)
+            let failed = builder.makeFrameResult(snapshot: snapshot, commandBuffer: failedCommand)
+            XCTAssertNil(failed.frame, "Allocation \(failedAllocation) must not publish a partial frame")
+            XCTAssertFalse(failed.didReuseCachedFrame)
+            XCTAssertEqual(builder.memoryByteCount, 0)
+            failedCommand.commit()
+            failedCommand.waitUntilCompleted()
+            XCTAssertEqual(failedCommand.status, .completed)
+            XCTAssertNil(failedCommand.error)
+
+            shouldFail = false
+            let recoveryCommand = try makeCommandBuffer(device: device)
+            let recovered = builder.makeFrameResult(snapshot: snapshot, commandBuffer: recoveryCommand)
+            let frame = try XCTUnwrap(recovered.frame)
+            XCTAssertFalse(recovered.didReuseCachedFrame, "A failed attempt must not publish its cache key")
+            XCTAssertEqual(frame.instanceCount, 2)
+            XCTAssertEqual(frame.primitiveCount, 24)
+            XCTAssertEqual(frame.instanceGeometryIndices, [0, 1])
+            XCTAssertEqual(recovered.buildStats.bottomLevelBuilt, 2)
+            recoveryCommand.commit()
+            recoveryCommand.waitUntilCompleted()
+            XCTAssertEqual(recoveryCommand.status, .completed)
+            XCTAssertNil(recoveryCommand.error)
+        }
+    }
+
     func testSharedMeshBuildsOneBLASOnColdFrame() throws {
         let device = try makeRaytracingDevice()
         guard device.supportsRaytracing else { throw XCTSkip("Hardware ray tracing unavailable") }

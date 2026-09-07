@@ -68,6 +68,8 @@ final class MetalRTAccelerationStructureBuilder {
     }
 
     private let device: MTLDevice
+    /// Internal allocation seam for deterministic failure/recovery verification. Nil uses Metal.
+    private let sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)?
     private var cachedGeometryKey: PathTracerGeometryKey?
     private var cachedFrame: MetalRTAccelerationStructureFrame?
     private var retainedResources: RetainedFrameResources?
@@ -90,8 +92,9 @@ final class MetalRTAccelerationStructureBuilder {
     /// bound. Submitted geometry is never evicted regardless of this budget.
     static let retainedUnsubmittedByteBudget = 256 * 1024 * 1024
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
         self.device = device
+        self.sharedBufferAllocator = sharedBufferAllocator
     }
 
     var isSupported: Bool {
@@ -189,7 +192,13 @@ final class MetalRTAccelerationStructureBuilder {
                     entry.lastUsedGeneration = buildGeneration
                     buildStats.bottomLevelReused += 1
                 } else {
-                    guard let buffers = makeGeometryBuffers(from: item) else { continue }
+                    guard let buffers = makeGeometryBuffers(from: item) else {
+                        // A missing mesh would misrepresent the scene and cache that partial result
+                        // as complete. Let the caller fall back, then rebuild the whole next attempt.
+                        encoder.endEncoding()
+                        reset()
+                        return result(frame: nil)
+                    }
                     guard let built = encodeBottomLevelAccelerationStructure(
                         geometryBuffers: buffers,
                         encoder: encoder,
@@ -427,6 +436,7 @@ final class MetalRTAccelerationStructureBuilder {
         guard !values.isEmpty else { return nil }
         return values.withUnsafeBytes { bytes in
             guard let baseAddress = bytes.baseAddress else { return nil }
+            if let sharedBufferAllocator { return sharedBufferAllocator(baseAddress, bytes.count) }
             return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
         }
     }
