@@ -45,6 +45,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     }
 
     struct ShadowBindings {
+        /// Created with this frame's shadow bindings and shared by their value copies. Encoding is
+        /// exclusive to one encoder at a time; recreate bindings for each frame/slot acquisition, never cache them
+        /// across frames. Shadow assignments are part of the exact light upload key.
+        let lightUploads = MetalForwardLightUploadScope()
         var directionalDepthTexture: MTLTexture?
         var pointShadowCubeArray: MTLTexture?
         var pointShadowSlices: [Int]
@@ -662,9 +666,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // consumes ("previous setTriangleFillMode was unused", feature-sweep wireframe finding).
         let itemFillMode: MTLTriangleFillMode = options.isWireframeModeEnabled ? .lines : .fill
 
-        // Tile binning and the light upload run for every encode — they rewrite this frame slot's
-        // ring buffers, and `forwardTileOptions` has to reach the frame uniforms every layer block
-        // binds. Only the *encoder* binds are deferred, below.
+        // Tile options reach every layer's uniforms. The graph supplies precomputed per-grid
+        // bindings; light uploads below are shared across encoders of this frame.
         let tileBindings = precomputedTileBindings ?? updateForwardLightTilesCPU(
             layerMode: layerMode,
             lights: snapshot.lights,
@@ -674,19 +677,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         )
         frameUniforms.forwardTileOptions = tileBindings?.options ?? .zero
 
-        let shaderLights = snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights)
-        let gpuLights = shaderLights.isEmpty
-            ? [GPULight.empty]
-            : shaderLights.enumerated().map { index, light in
-                gpuLight(
-                    from: light,
-                    pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
-                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1,
-                    rtShadowLayer: shadows.rtShadowLayers.indices.contains(index) ? shadows.rtShadowLayers[index] : -1
-                )
-            }
         let lightBuffer = bindsFragmentResources
-            ? lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)
+            ? makeVolumetricLightBuffer(snapshot: snapshot, shadows: shadows, frameSlot: frameSlot, stats: &stats)
             : nil
 
         // Fragment-stage frame resources (environment/shadow/LTC textures, samplers, light + tile
@@ -1035,27 +1027,43 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         lightTiling.takeLightRingWriteCount() + reducedResolutionLightTiling.takeLightRingWriteCount()
     }
 
-    /// Packs the frame's forward lights with their shadow slice assignments and uploads them into
-    /// `frameSlot`'s light ring — byte-identical to what every forward encode of the same frame
-    /// uploads — so the deferred volumetric pass marches against the same light + shadow data the
-    /// inline path would see.
+    /// Returns the frame's immutable forward light buffer, shared by all shading and volumetric
+    /// encoders with equal light values and shadow assignments. Different versions get separate
+    /// storage; the first uses the acquired slot's persistent ring allocation.
     func makeVolumetricLightBuffer(
         snapshot: RenderFrameSnapshot,
         shadows: ShadowBindings,
         frameSlot: Int
     ) -> MTLBuffer? {
-        let shaderLights = snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights)
-        let gpuLights = shaderLights.isEmpty
-            ? [GPULight.empty]
-            : shaderLights.enumerated().map { index, light in
-                gpuLight(
-                    from: light,
-                    pointShadowSlice: shadows.pointShadowSlices.indices.contains(index) ? shadows.pointShadowSlices[index] : -1,
-                    spotShadowSlice: shadows.spotShadowSlices.indices.contains(index) ? shadows.spotShadowSlices[index] : -1,
-                    rtShadowLayer: shadows.rtShadowLayers.indices.contains(index) ? shadows.rtShadowLayers[index] : -1
-                )
-            }
-        return lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)
+        var stats = RendererStats()
+        return makeVolumetricLightBuffer(snapshot: snapshot, shadows: shadows, frameSlot: frameSlot, stats: &stats)
+    }
+
+    /// Publishes writes to the encoding frame's own stats, including its first frame and offscreen
+    /// frames. The diagnostic read-and-clear ring counter is not a previous-frame stats source.
+    func makeVolumetricLightBuffer(
+        snapshot: RenderFrameSnapshot,
+        shadows: ShadowBindings,
+        frameSlot: Int,
+        stats: inout RendererStats
+    ) -> MTLBuffer? {
+        let key = MetalForwardLightUploadScope.Key(pass: ObjectIdentifier(self), frameSlot: frameSlot,
+            lights: snapshot.lights.prefix(MetalRenderer.maxRasterForwardLights),
+            pointSlices: shadows.pointShadowSlices, spotSlices: shadows.spotShadowSlices,
+            rtLayers: shadows.rtShadowLayers, ltcTablesAvailable: ltcTablesAvailable)
+        return shadows.lightUploads.resolve(key: key) { reusesSlotBuffer in
+            let gpuLights = key.lights.isEmpty
+                ? [GPULight.empty]
+                : key.lights.enumerated().map { index, light in
+                    gpuLight(from: light,
+                        pointShadowSlice: key.pointSlices.indices.contains(index) ? key.pointSlices[index] : -1,
+                        spotShadowSlice: key.spotSlices.indices.contains(index) ? key.spotSlices[index] : -1,
+                        rtShadowLayer: key.rtLayers.indices.contains(index) ? key.rtLayers[index] : -1)
+                }
+            let buffer = lightTiling.uploadLights(gpuLights, frameSlot: frameSlot, reusesSlotBuffer: reusesSlotBuffer)
+            if buffer != nil { stats.forwardLightRingWriteCount += 1 }
+            return buffer
+        }
     }
 
     // MARK: - Viewport grid

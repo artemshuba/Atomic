@@ -481,18 +481,22 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffers[slot])
     }
 
-    /// Uploads the frame's GPU light array into `frameSlot`'s light buffer (CPU-written per frame,
-    /// so it rings across frames in flight like the tile buffers).
-    func uploadLights(_ lights: [GPULight], frameSlot: Int) -> MTLBuffer? {
-        lightRingWriteCount += 1
-        return uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+    /// Writes one unique light version. The first version uses the acquired frame slot; additional
+    /// versions in the same frame allocate independently so earlier encoded readers stay immutable.
+    func uploadLights(_ lights: [GPULight], frameSlot: Int, reusesSlotBuffer: Bool = true) -> MTLBuffer? {
+        let buffer: MTLBuffer?
+        if reusesSlotBuffer {
+            buffer = uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+        } else {
+            var fresh: MTLBuffer?
+            buffer = uploadForwardValues(lights, into: &fresh)
+        }
+        if buffer != nil { lightRingWriteCount += 1 }
+        return buffer
     }
 
-    /// Light-ring writes since the last read. Every forward encode of one frame writes the *same*
-    /// bytes (the packing comment on `uploadForwardLights` says so outright), so anything above one
-    /// write per frame is the redundant whole-snapshot traffic the plan is about.
-    /// Read-and-clear: the renderer takes it when it publishes frame stats, which is the only point
-    /// that knows where a frame ends.
+    /// Successful unique light writes since the last read, including exceptional additional versions.
+    /// Read-and-clear when the renderer publishes frame stats. Failed allocations do not count.
     func takeLightRingWriteCount() -> Int {
         defer { lightRingWriteCount = 0 }
         return lightRingWriteCount

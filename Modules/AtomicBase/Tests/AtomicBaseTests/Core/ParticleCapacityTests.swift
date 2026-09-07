@@ -108,6 +108,22 @@ final class ParticleCapacityTests: XCTestCase {
         return scene
     }
 
+    func testFirstFrameReportsItsOwnLightUpload() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let stats = renderFrame(renderer: renderer, scene: makeScene(sourceInstanceCounts: [1]),
+                                view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.forwardLightRingWriteCount, 1,
+                       "the first frame writes the empty-light placeholder; this is not last frame's counter")
+        XCTAssertEqual(stats.particleBufferAllocationCount, 1)
+    }
+
     /// A burst of ~2–4k instances across several sources renders fully within budget: the instance
     /// counter equals the sum, no instances are dropped, and one batch per source is drawn.
     func testWithinBudgetDrawsAllInstances() throws {
@@ -154,6 +170,8 @@ final class ParticleCapacityTests: XCTestCase {
         XCTAssertEqual(stats.particleInstanceCount, 8192)
         XCTAssertEqual(stats.particleDroppedInstanceCount, 0, "8192 instances fit exactly in the budget")
         XCTAssertEqual(stats.particleBatchCount, 16)
+        XCTAssertEqual(stats.particleBufferAllocationCount, 1)
+        XCTAssertEqual(stats.particleBufferUploadByteCount, 8192 * MemoryLayout<GPUParticleInstance>.stride)
     }
 
     /// Beyond the instance budget the clamp engages: exactly the budget draws, the overflow is
@@ -209,6 +227,7 @@ final class ParticleCapacityTests: XCTestCase {
         XCTAssertEqual(stats.particleDroppedInstanceCount, 0,
                        "whole-batch source drops are not counted as dropped instances")
 
+        #if !DEBUG
         if ProcessInfo.processInfo.environment["ATOMIC_PERF_REPORT"] == "1" {
             // Perf probe: full-budget burst, per-frame CPU ms (no wall-clock assert).
             let stressScene = makeScene(sourceInstanceCounts: Array(repeating: 512, count: 16))
@@ -220,5 +239,6 @@ final class ParticleCapacityTests: XCTestCase {
             let maxMs = (cpuTimes.max() ?? 0) * 1000
             print("PERF live raster 256x256 8192-instance/16-source particle burst: CPU avg \(String(format: "%.3f", avgMs)) ms, max \(String(format: "%.3f", maxMs)) ms over \(cpuTimes.count) frames")
         }
+        #endif
     }
 }

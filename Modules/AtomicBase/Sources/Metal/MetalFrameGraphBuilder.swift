@@ -582,7 +582,8 @@ struct MetalFrameGraphBuilder {
                       let lightBuffer = forwardPass.makeVolumetricLightBuffer(
                           snapshot: rasterFrameSnapshot,
                           shadows: context.forwardShadows,
-                          frameSlot: frameSlot
+                          frameSlot: frameSlot,
+                          stats: &statsBox.stats
                       ) else {
                     context.pipelineFailure = .failedRenderEncoding
                     return

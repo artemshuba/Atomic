@@ -2633,17 +2633,19 @@ public struct RendererStats: Equatable, Sendable {
     /// Sum of the three active CPU phases for a submitted live-raster frame. This excludes drawable/
     /// throttle waits, async queue latency, GPU execution, and callback latency.
     public var cpuActiveFrameTimeSeconds: Double = 0
-    // Measurement-only breakdown of ``cpuMainPreparationTimeSeconds`` into the three stages a
-    // transform-only scene change invalidates (the design notes P0.4: "attribute the
-    // delta with same-session A/B before choosing the implementation"). Deliberately internal: these
-    // are diagnostic stopwatches for the dynamic-scene attribution harness, not a host contract, and
-    // main preparation minus the three is the remaining plan/graph/attachment work.
+    // Measurement-only breakdown of main preparation for same-session attribution. These internal,
+    // opt-in stopwatches cover collection, capture, mesh preparation, content planning and graph build;
+    // their sum excludes remaining attachment/configuration work and is not presentation cadence.
     /// Main-actor time inside ``SceneRenderCollector/collect(scene:camera:)`` this frame.
     var cpuCollectTimeSeconds: Double = 0
     /// Main-actor time capturing (or reusing) the immutable raster frame snapshot this frame.
     var cpuSnapshotCaptureTimeSeconds: Double = 0
     /// Main-actor time in the per-item mesh-residency walk (visible + shadow meshes) this frame.
     var cpuMeshPrepareTimeSeconds: Double = 0
+    /// Detailed-stats-only live raster content/RT-light plan construction time.
+    var cpuRasterContentPlanTimeSeconds: Double = 0
+    /// Detailed-stats-only live graph construction, compilation and resource resolution time.
+    var cpuRasterGraphBuildTimeSeconds: Double = 0
     /// Portion of ``cpuCollectTimeSeconds`` spent building per-entry render items.
     var cpuCollectItemsTimeSeconds: Double = 0
     /// Portion of ``cpuCollectTimeSeconds`` spent in the render-state sort.
@@ -2790,16 +2792,21 @@ public struct RendererStats: Equatable, Sendable {
     /// `0` on the GPU tiling path, which clamps inside the culling kernel rather than here; treat a
     /// persistently non-zero value on the CPU path as "this scene wants clustered/z-binned culling".
     public var forwardTileLightOverflowCount: Int = 0
-    /// Times this frame wrote the forward light ring. Every forward encode of one frame packs and
-    /// uploads *byte-identical* light data, so the useful value is `1`: anything higher is redundant
-    /// whole-snapshot traffic that scales with both the light count and the number of encoders a
-    /// frame runs.
+    /// Successful unique forward light-buffer writes made while encoding this frame (including its
+    /// first frame). Equal light values and shadow assignments share one upload across shaded layers
+    /// and volumetrics. Normally `1` for a shaded frame, `0` when no encode requests a buffer; distinct
+    /// versions legitimately count separately and use separate storage. This is upload traffic, not
+    /// draw count or a previous-frame sample. The empty-light placeholder counts as one write.
     public var forwardLightRingWriteCount: Int = 0
     /// Number of particle/billboard instances actually drawn this frame (after any capacity clamp).
     public var particleInstanceCount: Int = 0
     /// Number of particle/billboard batches (GPU-instanced draws) submitted this frame, after the
     /// per-frame source-count clamp. One ``ParticleSource`` contributes one batch.
     public var particleBatchCount: Int = 0
+    /// Successful particle instance-buffer allocations across all particle encodes in this frame.
+    var particleBufferAllocationCount: Int = 0
+    /// Particle instance bytes written by the CPU, excluding buffer capacity and texture uploads.
+    var particleBufferUploadByteCount: Int = 0
     /// Number of particle instances dropped this frame because the documented per-frame instance
     /// budget (8192) was
     /// exceeded. `0` when the frame stayed within budget. Diagnostics only — a persistently non-zero

@@ -100,6 +100,15 @@ final class MetalParticlePass: @unchecked Sendable {
         var remainingInstanceBudget = Self.instanceBudgetPerFrame
         var drawnBatchCount = 0
         var droppedInstanceCount = 0
+        // One encode-owned allocation: later batches write disjoint ranges and cannot overwrite
+        // earlier GPU readers. A subsequent encode allocates independently, including offscreen work.
+        var capacity = 0
+        for batch in batches {
+            capacity += min(batch.instances.count, Self.instanceBudgetPerFrame - capacity)
+            if capacity == Self.instanceBudgetPerFrame { break }
+        }
+        var instanceBuffer: MTLBuffer?
+        var writtenInstanceCount = 0
 
         for batch in batches where !batch.instances.isEmpty {
             // Source-count clamp: drop whole batches past the budget. Their instances are considered
@@ -122,16 +131,22 @@ final class MetalParticlePass: @unchecked Sendable {
             // Clamp this batch to the remaining budget, dropping its tail if it overflows.
             let drawableCount = min(batch.instances.count, remainingInstanceBudget)
             droppedInstanceCount += batch.instances.count - drawableCount
-            var instances = batch.instances.prefix(drawableCount).map(Self.makeGPUInstance)
-            let instanceByteCount = instances.count * MemoryLayout<GPUParticleInstance>.stride
-            guard let instanceBuffer = device.makeBuffer(
-                bytes: &instances,
-                length: instanceByteCount,
-                options: []
-            ) else {
+            if instanceBuffer == nil {
+                instanceBuffer = device.makeBuffer(
+                    length: capacity * MemoryLayout<GPUParticleInstance>.stride, options: [])
+                if instanceBuffer != nil { stats.particleBufferAllocationCount += 1 }
+            }
+            guard let instanceBuffer else {
                 encodedAllBatches = false
                 continue
             }
+            let instanceOffset = writtenInstanceCount * MemoryLayout<GPUParticleInstance>.stride
+            let destination = instanceBuffer.contents().advanced(by: instanceOffset)
+                .bindMemory(to: GPUParticleInstance.self, capacity: drawableCount)
+            for index in 0..<drawableCount {
+                destination.advanced(by: index).initialize(to: Self.makeGPUInstance(batch.instances[index]))
+            }
+            stats.particleBufferUploadByteCount += drawableCount * MemoryLayout<GPUParticleInstance>.stride
 
             // `.square` is the placeholder-free fast path: a solid tinted quad that ignores any
             // texture/sprite sheet, so it never resolves or binds a texture. Every other shape keeps
@@ -152,7 +167,7 @@ final class MetalParticlePass: @unchecked Sendable {
 
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(batch.isDepthTested ? depthTestedState : depthAlwaysState)
-            encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
+            encoder.setVertexBuffer(instanceBuffer, offset: instanceOffset, index: 1)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<GPUParticleBatchUniforms>.stride, index: 3)
             // Textured batches (and non-square untextured shapes) bind the resolved texture or the 1×1
             // placeholder; `.square` batches sample nothing, so no texture is bound at all.
@@ -163,12 +178,13 @@ final class MetalParticlePass: @unchecked Sendable {
                 type: .triangle,
                 vertexStart: 0,
                 vertexCount: 6,
-                instanceCount: instances.count
+                instanceCount: drawableCount
             )
 
             stats.drawCallCount += 1
-            stats.particleInstanceCount += instances.count
-            remainingInstanceBudget -= instances.count
+            stats.particleInstanceCount += drawableCount
+            remainingInstanceBudget -= drawableCount
+            writtenInstanceCount += drawableCount
             drawnBatchCount += 1
         }
 

@@ -590,8 +590,10 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalForwardLightTiling.swift")
         let tiling = try String(contentsOf: tilingURL, encoding: .utf8)
         XCTAssertTrue(tiling.contains("private var forwardLightBuffers: [MTLBuffer?]"))
-        XCTAssertTrue(methodSource.contains("prefix(MetalRenderer.maxRasterForwardLights)"))
-        XCTAssertTrue(methodSource.contains("lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)"))
+        // Packing now lives in the frame-shared helper; the encoder still binds a real light buffer.
+        // ForwardLightUploadReuseTests cover actual write counts and immutable GPU readers.
+        XCTAssertTrue(source.contains("lights.prefix(MetalRenderer.maxRasterForwardLights)"))
+        XCTAssertTrue(methodSource.contains("makeVolumetricLightBuffer(snapshot: snapshot"))
         XCTAssertTrue(methodSource.contains("encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)"))
         XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
     }

@@ -1463,7 +1463,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // of the frame being presented — the same lights were selected from the same scene.
         frameStats.droppedLightCount = submission.droppedLightCount
         frameStats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
-        frameStats.forwardLightRingWriteCount = forwardPass.takeLightRingWriteCount()
+        // Drain cumulative diagnostics; individual encodes count writes into this frame's stats.
+        _ = forwardPass.takeLightRingWriteCount()
         frameStats.lightSelectionChangeCount = submission.lightSelectionChangeCount
 
         if renderMode == .pathTracer {
@@ -2026,9 +2027,13 @@ public final class MetalRenderer: @MainActor Renderer {
             frameViewProjectionMatrix = viewProjectionMatrix
         }
 
+        let contentPlanStart = collectsDetailedStats ? CACurrentMediaTime() : nil
         let contentPlan = RasterContentPlan(snapshot: rasterFrameSnapshot,
             shadowFrame: shadowFrame, shadowStage: shadowStage,
             supportsRayTracing: device.supportsRaytracing, environment: forwardEnvironmentBindings())
+        if let contentPlanStart {
+            statsBox.stats.cpuRasterContentPlanTimeSeconds = CACurrentMediaTime() - contentPlanStart
+        }
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
@@ -2064,7 +2069,12 @@ public final class MetalRenderer: @MainActor Renderer {
             ssgiActive: ssgiActive
         )
         let graphBuilder = MetalFrameGraphBuilder(passes: rasterPasses, inputs: graphInputs)
-        guard let compiledGraph = graphBuilder.build(context: context, statsBox: statsBox) else {
+        let graphBuildStart = collectsDetailedStats ? CACurrentMediaTime() : nil
+        let graphBuildResult = graphBuilder.build(context: context, statsBox: statsBox)
+        if let graphBuildStart {
+            statsBox.stats.cpuRasterGraphBuildTimeSeconds = CACurrentMediaTime() - graphBuildStart
+        }
+        guard let compiledGraph = graphBuildResult else {
             frameStats = statsBox.stats
             cmd.commit()
             return

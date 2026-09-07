@@ -66,6 +66,45 @@ final class ParticleRenderTests: XCTestCase {
         XCTAssertEqual(submission.particleBatches.first?.instances.first?.color, Vector3(0, 1, 0))
     }
 
+    /// Variable batch sizes must address disjoint ranges in the shared upload. One draw containing
+    /// the identical ordered instances is an independent pixel reference for the multi-draw path.
+    func testUnevenParticleBatchesMatchOneOrderedBatchExactly() async throws {
+        final class FrozenSource: Component, ParticleSource {
+            weak var node: Node?
+            let batch: ParticleBatchSnapshot
+            init(_ instances: [ParticleInstance]) {
+                batch = .init(instances: instances, blendMode: .alpha, shape: .square)
+            }
+            func captureParticleBatch() -> ParticleBatchSnapshot? { batch }
+        }
+        let groups = [3, 5, 2].enumerated().map { index, count in
+            Array(repeating: ParticleInstance(worldPosition: Vector3(Float(index) - 1, 0, 0),
+                size: 0.65, color: index == 0 ? Vector3(1, 0, 0)
+                    : index == 1 ? Vector3(0, 1, 0) : Vector3(0, 0, 1), alpha: 0.4), count: count)
+        }
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        func render(_ batches: [[ParticleInstance]]) async throws -> RenderedImage {
+            let scene = Scene(environment: .init(background: .color(.zero, colorEncoding: .linear)))
+            let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+            for instances in batches {
+                scene.addNode(name: "Frozen batch").addComponent(FrozenSource(instances))
+            }
+            let result = await renderer.renderImage(scene: scene, camera: camera,
+                size: CGSize(width: 128, height: 128), supersampleFactor: 1)
+            return try XCTUnwrap(result)
+        }
+        let separated = try await render(groups)
+        let reference = try await render([groups.flatMap { $0 }])
+        XCTAssertEqual(separated.rgba8Pixels, reference.rgba8Pixels)
+        let red = pixel(in: separated, x: 36, y: 64)
+        let green = pixel(in: separated, x: 64, y: 64)
+        let blue = pixel(in: separated, x: 92, y: 64)
+        XCTAssertGreaterThan(red.r, red.g + 50)
+        XCTAssertGreaterThan(green.g, green.b + 50)
+        XCTAssertGreaterThan(blue.b, blue.r + 50)
+    }
+
     // MARK: - Flipbook playback
 
     /// Flipbook playback advances and loops the sprite frame over time.
