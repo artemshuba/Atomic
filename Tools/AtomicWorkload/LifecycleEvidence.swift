@@ -16,9 +16,9 @@ enum LifecycleEvidence {
         let retainedTextureCacheEntries: Int
     }
 
-    private static func loadAndEdit(renderer: MetalRenderer, cycle: Int) async throws -> Double {
+    private static func loadAndEdit(renderer: MetalRenderer, cycle: Int, profile: PlanetaryProfile, assets: PlanetaryAssets?) async throws -> Double {
         let started = CACurrentMediaTime()
-        let fixture = try PlanetaryFixture(renderer: renderer)
+        let fixture = try PlanetaryFixture(renderer: renderer, profile: profile, assets: assets)
         let construction = CACurrentMediaTime() - started
         let options = RenderImageOptions(includesPostProcessing: true, honorsReducedResolutionMaterials: true,
                                         collectStats: true, shaderTimeOverride: 0)
@@ -31,7 +31,7 @@ enum LifecycleEvidence {
         return construction
     }
 
-    static func capture(renderer: MetalRenderer, output: URL) async throws {
+    static func capture(renderer: MetalRenderer, output: URL, profile: PlanetaryProfile = .minimum, assets: PlanetaryAssets? = nil) async throws {
         let empty = Scene()
         let camera = empty.addCamera(position: .zero)
         var rows: [Row] = []
@@ -39,7 +39,7 @@ enum LifecycleEvidence {
         // Cycle zero settles the pipeline/driver caches and is the measured return baseline.
         for cycle in 0...100 {
             let started = CACurrentMediaTime()
-            let construction = try await loadAndEdit(renderer: renderer, cycle: cycle)
+            let construction = try await loadAndEdit(renderer: renderer, cycle: cycle, profile: profile, assets: assets)
             renderer.atmosphere.isEnabled = false
             renderer.clearResourceCache()
             guard await renderer.renderImage(scene: empty, camera: camera,

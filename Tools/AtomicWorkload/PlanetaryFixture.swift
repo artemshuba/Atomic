@@ -1,4 +1,5 @@
 import AtomicBase
+import Foundation
 import Metal
 
 /// Engine-owned workload content, deliberately outside the reusable library. Distances are km.
@@ -8,19 +9,31 @@ final class PlanetaryFixture {
     let camera: Node
     let planet: Node
     let clouds: Node
+    let profile: PlanetaryProfile
+    private let assets: PlanetaryAssets?
+    private(set) var auxiliaryBodies: [(node: Node, offset: Vector3D)] = []
     private(set) var originShiftCount = 0
     private(set) var maximumRebaseError: Double = 0
     private var lastShift = 0
 
-    init(renderer: MetalRenderer) throws {
+    init(renderer: MetalRenderer, profile: PlanetaryProfile = .minimum, assets: PlanetaryAssets? = nil) throws {
+        self.profile = profile
+        self.assets = assets
+        if (profile == .hostExtended) != (assets != nil) { throw CocoaError(.coderValueNotFound) }
         scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky(
             zenithColor: .zero, horizonColor: .zero, groundColor: .zero,
             colorEncoding: .linear, sunDirection: Vector3(0, 0, 1),
             sunColor: Vector3(1, 1, 1), sunIntensity: 5))))
         camera = scene.addCamera(position: .zero, fov: 50, near: 0.1, far: 50_000)
         camera.getComponent(CameraComponent.self)?.aspect = 2560.0 / 1440.0
-        planet = scene.addMesh(name: "Planet", mesh: Primitives.cubeSphere(radius: 6_360, subdivisions: 64),
-                               material: BasicMaterial(color: Vector3(0.08, 0.25, 0.5)))
+        if let assets {
+            try PlanetarySurface.register(renderer: renderer)
+            planet = scene.addMesh(name: "Planet", mesh: Primitives.cubeSphere(radius: 6_360, subdivisions: profile.subdivisions),
+                                   material: PlanetarySurface.material(assets: assets))
+        } else {
+            planet = scene.addMesh(name: "Planet", mesh: Primitives.cubeSphere(radius: 6_360, subdivisions: profile.subdivisions),
+                                   material: BasicMaterial(color: Vector3(0.08, 0.25, 0.5)))
+        }
         scene.addLight(type: .directional, intensity: 3, rotation: Vector3(-0.3, 0.4, 0))
         let source = try ShaderMaterialSourceSupport.shaderMaterialHeader() + """
 
@@ -39,8 +52,43 @@ final class PlanetaryFixture {
                 rasterBlendMode: .alphaBlend,
                 reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)),
             castsShadows: false)
+        if let assets {
+            let prototype = Primitives.cubeSphere(radius: 500, subdivisions: 48)
+            for index in 0..<8 {
+                let angle = Double(index) * .pi / 4
+                let offset = Vector3D(cos(angle) * 11_000, sin(angle) * 8_000, -2_000)
+                let node = scene.addMesh(name: "Auxiliary \(index)", mesh: prototype,
+                    material: BasicMaterial(color: Vector3(0.35 + Float(index) * 0.04, 0.3, 0.25)))
+                auxiliaryBodies.append((node, offset))
+            }
+            scene.addMesh(name: "Backdrop", mesh: Primitives.cubeSphere(radius: 45_000, subdivisions: 24),
+                material: ShaderMaterial(shaderID: "atomic.workload.backdrop",
+                    textures: [.generated(assets.backdrop, colorEncoding: .linear)],
+                    fallbackSurface: SurfaceProperties(baseColor: .zero), rasterBlendMode: .opaque, cullMode: .none),
+                isSelectable: false, castsShadows: false)
+        }
         renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: AtmosphereProfile())
         update(measuredFrame: 0, measuredFrames: 10_000, renderer: renderer)
+    }
+
+    /// Cold evidence from the actual scene and bound source assets, outside the frame loop.
+    func contentDescriptor() throws -> [String: Any] {
+        guard let camera = camera.getComponent(CameraComponent.self) else { throw CocoaError(.coderValueNotFound) }
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        var textures: [String: Any] = [:]
+        if let assets {
+            for (name, asset, encoding) in [("albedo", assets.albedo, "sRGB"),
+                ("surface", assets.surface, "linear"), ("emission", assets.emission, "linear"),
+                ("backdrop", assets.backdrop, "linear")] {
+                textures[name] = ["width": asset.width, "height": asset.height,
+                    "pixelFormat": asset.pixelFormat.rawValue, "colorEncoding": encoding,
+                    "sourceBytes": asset.bytes.count, "sha256": assets.hashes[name] ?? ""]
+            }
+        }
+        return ["profile": profile.rawValue, "primarySubdivisions": profile.subdivisions,
+            "sceneTriangles": submission.sceneTriangleCount, "sceneItems": submission.sceneItems.count,
+            "uniqueMeshIDs": submission.activeMeshIDs.count,
+            "activeTextureReferences": submission.activeTextureReferences.count, "textures": textures]
     }
 
     func update(measuredFrame: Int, measuredFrames: Int, renderer: MetalRenderer, absoluteShiftOverride: Int? = nil) {
@@ -61,6 +109,9 @@ final class PlanetaryFixture {
             abs(Double(relative.x) + offset.x), abs(Double(relative.z) + offset.z))
         planet.position = relative
         clouds.position = relative
+        for body in auxiliaryBodies {
+            body.node.position = Vector3.cameraRelative(world: absoluteCenter + body.offset, origin: origin)
+        }
         camera.lookAt(target: relative)
         renderer.atmosphere.profile.planetCenter = relative
     }

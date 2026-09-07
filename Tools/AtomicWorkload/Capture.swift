@@ -54,6 +54,7 @@ struct FrameStatsRow: Codable {
     var meshCacheCount = 0
     var textureCacheCount = 0
     var drawCalls = 0
+    var sceneTriangles = 0
     var triangles = 0
     var width = 0
     var height = 0
@@ -70,6 +71,7 @@ struct FrameStatsRow: Codable {
         meshCacheCount = stats.meshBufferCacheCount
         textureCacheCount = stats.textureResourceCacheCount
         drawCalls = stats.drawCallCount
+        sceneTriangles = stats.sceneTriangleCount
         triangles = stats.drawnTriangleCount
         width = stats.rasterRenderWidth
         height = stats.rasterRenderHeight

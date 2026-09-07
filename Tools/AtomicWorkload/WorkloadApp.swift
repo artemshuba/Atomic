@@ -28,24 +28,36 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     private var maximumFPS = 0
     private var modeRefreshHz: Double = 0
     private var settings: [String: Any] = [:]
+    private var content: [String: Any] = [:]
+    private var options: WorkloadOptions!
+    private var assets: PlanetaryAssets?
 
     static func main() {
-        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--offscreen-output" {
-            let output = URL(fileURLWithPath: CommandLine.arguments[2])
+        let options: WorkloadOptions
+        do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
+        catch {
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--profile minimum|host-extended]\n", stderr)
+            exit(2)
+        }
+        if options.offscreenOnly {
+            let output = options.output
             Task { @MainActor in
                 do {
                     guard !FileManager.default.fileExists(atPath: output.path) else { throw CocoaError(.fileWriteFileExists) }
+                    let assets = await PlanetaryAssets.prepare(for: options.profile)
                     let renderer = try MetalRenderer()
                     renderer.collectsDetailedStats = true
+                    var content: [String: Any] = [:]
                     do {
-                        let fixture = try PlanetaryFixture(renderer: renderer)
+                        let fixture = try PlanetaryFixture(renderer: renderer, profile: options.profile, assets: assets)
+                        content = try fixture.contentDescriptor()
                         try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output)
                     }
-                    try await LifecycleEvidence.capture(renderer: renderer, output: output)
+                    try await LifecycleEvidence.capture(renderer: renderer, output: output, profile: options.profile, assets: assets)
                     renderer.teardown()
-                    let record = ["schema": "atomic.workload-companion@1", "workload": "planetary",
-                                  "termination": "companion-complete", "nativePresentation": "not captured"]
-                    try JSONEncoder().encode(record).write(to: output, options: .withoutOverwriting)
+                    let record: [String: Any] = ["schema": "atomic.workload-companion@1", "workload": "planetary",
+                                  "termination": "companion-complete", "nativePresentation": "not captured", "profile": options.profile.rawValue, "content": content]
+                    try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]).write(to: output, options: .withoutOverwriting)
                     print("companion-complete: \(output.path)")
                     exit(0)
                 } catch { fputs("offscreen companion failed: \(error)\n", stderr); exit(2) }
@@ -54,6 +66,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             return
         }
         let delegate = WorkloadApp()
+        delegate.options = options
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -61,20 +74,19 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let args = CommandLine.arguments
-        guard args.count == 3 || args.count == 5, args[1] == "--output",
-              args.count == 3 || (args[3] == "--frames" && Int(args[4]) != nil) else {
-            fputs("usage: atomic-workload --output NEW.json [--frames 10000]\n", stderr)
-            exit(2)
-        }
-        output = URL(fileURLWithPath: args[2])
-        if args.count == 5 { measuredFrames = Int(args[4])! }
+        Task { @MainActor in await startCapture() }
+    }
+
+    private func startCapture() async {
+        output = options.output
+        measuredFrames = options.frames
         admission = CaptureAdmission(warmupTarget: warmupFrames, measuredTarget: measuredFrames)
         guard (100...100_000).contains(measuredFrames),
               !FileManager.default.fileExists(atPath: output.path) else {
             fputs("refusing invalid frame count or existing output\n", stderr); exit(2)
         }
         do {
+            assets = await PlanetaryAssets.prepare(for: options.profile)
             let renderer = try MetalRenderer()
             self.renderer = renderer
             renderer.collectsDetailedStats = true
@@ -90,7 +102,8 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 }
                 self.statistics[stats.frameIndex] = FrameStatsRow(stats)
             }
-            fixture = try PlanetaryFixture(renderer: renderer)
+            fixture = try PlanetaryFixture(renderer: renderer, profile: options.profile, assets: assets)
+            content = try fixture!.contentDescriptor()
             guard let screen = NSScreen.main else { finish(reason: "no-screen"); return }
             maximumFPS = screen.maximumFramesPerSecond
             if let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
@@ -100,7 +113,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             let size = NSSize(width: 2560 / screen.backingScaleFactor, height: 1440 / screen.backingScaleFactor)
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false, screen: screen)
-            window.title = "Atomic R19 — native planetary capture"
+            window.title = "Atomic R19 — \(options.profile.rawValue)"
             window.isReleasedWhenClosed = false
             let view = MTKView(frame: NSRect(origin: .zero, size: size), device: renderer.device)
             view.autoResizeDrawable = false
@@ -202,6 +215,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             let presentation = capture?.state.withLock { $0 } ?? PresentationCapture.State()
             let encodedPresentation = try JSONSerialization.jsonObject(with: JSONEncoder().encode(presentation.rows))
             let record: [String: Any] = ["schema": "atomic.native-workload@1", "workload": "planetary",
+                "profile": options.profile.rawValue, "content": content,
                 "termination": reason, "warmupFrames": warmupFrames, "measuredFrames": measuredFrames,
                 "measuredBeginTick": admission.measuredBeginTick.map { $0 as Any } ?? NSNull(),
                 "completedMeasuredFrames": admission.measuredCompleted,
@@ -228,7 +242,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             }
             fixture = nil
             if let renderer {
-                do { try await LifecycleEvidence.capture(renderer: renderer, output: output) }
+                do { try await LifecycleEvidence.capture(renderer: renderer, output: output, profile: options.profile, assets: assets) }
                 catch { fputs("lifecycle capture failed: \(error)\n", stderr) }
             }
             renderer?.teardown()
