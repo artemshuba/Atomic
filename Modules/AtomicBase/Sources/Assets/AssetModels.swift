@@ -1,30 +1,97 @@
 import Foundation
+import Synchronization
 
-/// A `Sendable` value snapshot of mesh geometry, convertible to/from a runtime ``Mesh``. Used by
-/// loaders so geometry can cross actor boundaries before becoming a `@MainActor` `Mesh`.
+/// A `Sendable` value snapshot of mesh geometry, used by loaders before scene assembly.
+/// Unchanged copies preserve immutable runtime generations; independent construction and reloads
+/// remain distinct even when their logical ``id`` or bytes match. Editing either an asset or its
+/// materialized ``Mesh`` never changes an earlier value snapshot.
 public struct MeshAsset: Sendable {
-    /// Stable mesh identity carried into the runtime ``Mesh``.
-    public var id: UUID
-    /// Vertex buffer contents in engine vertex layout.
-    public var vertices: [Vertex]
-    /// Optional UInt32 triangle index buffer.
-    public var indices: [UInt32]
+    /// Stable logical mesh identity. Assignment gives this value fresh runtime generations;
+    /// a matching UUID alone never authorizes sharing GPU geometry.
+    public var id: UUID {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            vertexContentVersion = generation
+            topologyContentVersion = generation
+        }
+    }
+    /// Vertex contents. Every write invalidates vertex identity and cached bounds. Element-wise
+    /// edits do not scan the vertex array; the next ``makeMesh()`` computes bounds once.
+    public var vertices: [Vertex] {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            vertexContentVersion = generation
+            cachedBounds = MeshAssetBounds()
+        }
+    }
+    /// Optional UInt32 triangle indices. Writes invalidate topology identity while preserving
+    /// unchanged vertex identity and bounds. Earlier value copies keep their original contents.
+    public var indices: [UInt32] {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            topologyContentVersion = generation
+        }
+    }
 
-    /// Creates a mesh asset from vertex and optional index data.
+    private var contentVersion: UInt64
+    private var vertexContentVersion: UInt64
+    private var topologyContentVersion: UInt64
+    private var cachedBounds: MeshAssetBounds
+
+    /// Creates independent source geometry and prepares bounds once. Native loaders do this work
+    /// on their preparation worker, before main-actor scene assembly.
+    /// - Performance: O(vertices) bounds preparation; array storage is shared through Swift COW.
     public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
-        self.id = id
-        self.vertices = vertices
-        self.indices = indices
+        self.init(mesh: Mesh(id: id, vertices: vertices, indices: indices))
     }
 
-    /// Captures a live runtime mesh as value data.
+    /// Captures an existing immutable geometry generation, including its current conservative
+    /// bounds. Captured arrays remain value copies; subsequent edits detach their generation.
+    /// - Performance: O(1); no vertex scan or element copy.
     public init(mesh: Mesh) {
-        self.init(id: mesh.id, vertices: mesh.vertices, indices: mesh.indices)
+        id = mesh.id
+        vertices = mesh.vertices
+        indices = mesh.indices
+        contentVersion = mesh.contentVersion
+        vertexContentVersion = mesh.vertexContentVersion
+        topologyContentVersion = mesh.topologyContentVersion
+        cachedBounds = MeshAssetBounds(computed: mesh.bounds)
     }
 
-    /// Materializes this asset into a live runtime mesh.
+    /// Materializes a value sharing this exact prepared source, including geometry generations.
+    /// Unchanged source copies can reuse renderer buffers and acceleration structures. This is not
+    /// UUID-based deduplication, and the returned mesh remains independently editable.
+    /// - Performance: O(1) for unchanged geometry. After vertex edits, the first call computes bounds
+    /// in O(vertices); a synchronized memo shares that result with unchanged Sendable copies.
     public func makeMesh() -> Mesh {
-        Mesh(id: id, vertices: vertices, indices: indices)
+        Mesh(id: id, vertices: vertices, indices: indices, preparedBounds: cachedBounds.resolve(vertices),
+             contentVersion: contentVersion, vertexContentVersion: vertexContentVersion,
+             topologyContentVersion: topologyContentVersion)
+    }
+}
+
+/// A memo belongs to exactly one immutable vertex generation. Vertex writes replace it rather than
+/// mutating its meaning; index/identity writes can keep it because they do not change bounds.
+private final class MeshAssetBounds: Sendable {
+    private enum State: Sendable {
+        case uncomputed
+        case computed(AxisAlignedBoundingBox?)
+    }
+    private let state: Mutex<State>
+
+    init() { state = Mutex(.uncomputed) }
+    init(computed bounds: AxisAlignedBoundingBox?) { state = Mutex(.computed(bounds)) }
+
+    func resolve(_ vertices: [Vertex]) -> AxisAlignedBoundingBox? {
+        state.withLock { state in
+            if case .computed(let bounds) = state { return bounds }
+            let bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
+            state = .computed(bounds)
+            return bounds
+        }
     }
 }
 

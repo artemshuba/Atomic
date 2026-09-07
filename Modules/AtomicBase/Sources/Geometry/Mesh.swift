@@ -12,6 +12,7 @@ import os
 
 /// Geometry data: a vertex buffer with optional `UInt32` indices. Identified by a stable ``id``
 /// and opaque content generations so the renderer can distinguish independently edited value copies.
+/// All stored data is Sendable value state; sharing copies across actors does not share mutable geometry.
 ///
 /// - Important: **Triangle winding is counter-clockwise = front-facing.** The renderer sets
 ///   `frontFacing = .counterClockwise` and materials default to ``MaterialCullMode/back``, so wind
@@ -20,7 +21,7 @@ import os
 ///   which makes a closed solid render inside-out or disappear. See ``Primitives`` for reference
 ///   outward-facing geometry, and ``MaterialCullMode`` to opt a genuinely two-sided surface out of
 ///   culling instead of fighting the winding.
-public struct Mesh {
+public struct Mesh: Sendable {
     /// Logical asset identity. GPU resources additionally require the content generation.
     public let id: UUID
     /// Vertex data. Assigning a new array recomputes ``bounds`` and bumps ``contentVersion`` once.
@@ -56,7 +57,8 @@ public struct Mesh {
     /// Object-space bounds enclosing the current vertices, or `nil` when empty.
     public private(set) var bounds: AxisAlignedBoundingBox?
     /// Process-local, collision-free identity of these vertex/index contents. Unchanged copies share
-    /// it; every construction or mutation receives a new generation. Compare for equality, never
+    /// it; independent construction or mutation receives a new generation. Prepared ``MeshAsset``
+    /// values preserve their proven source generation when materialized. Compare for equality, never
     /// assume zero-based counters or consecutive values. Generations are not persistent asset IDs.
     public private(set) var contentVersion: UInt64
     /// Changes only when vertex data changes. Render backends use this to avoid rewriting an
@@ -114,6 +116,19 @@ public struct Mesh {
         self.contentVersion = runtimeGeneration
         self.vertexContentVersion = runtimeGeneration
         self.topologyContentVersion = topologyGeneration
+    }
+
+    /// Only MeshAsset may replay prepared source identity with its exact immutable bytes/bounds.
+    /// Public independent construction still allocates fresh generations; logical IDs are insufficient.
+    init(id: UUID, vertices: [Vertex], indices: [UInt32], preparedBounds: AxisAlignedBoundingBox?,
+         contentVersion: UInt64, vertexContentVersion: UInt64, topologyContentVersion: UInt64) {
+        self.id = id
+        storedVertices = vertices
+        storedIndices = indices
+        bounds = preparedBounds
+        self.contentVersion = contentVersion
+        self.vertexContentVersion = vertexContentVersion
+        self.topologyContentVersion = topologyContentVersion
     }
 
     /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
