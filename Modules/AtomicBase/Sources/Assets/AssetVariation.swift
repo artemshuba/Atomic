@@ -11,8 +11,8 @@ import Foundation
 /// The empty option is deliberately first-class — an option with no `nodes` places nothing. "Half the
 /// windows have shutters" is one choice with two options, not a probability field bolted onto every
 /// node.
-struct SceneChoiceFile: Decodable {
-    struct Option: Decodable {
+struct SceneChoiceFile: Decodable, Sendable {
+    struct Option: Decodable, Sendable {
         /// Relative likelihood. `0` switches an option off without deleting it, which is how an
         /// author auditions a variant.
         let weight: Float
@@ -153,7 +153,7 @@ public struct AssetScatterDescriptor: Sendable, Equatable {
 }
 
 /// The `scatter` field as written in a node.
-struct SceneScatterFile: Decodable {
+struct SceneScatterFile: Decodable, Sendable {
     /// The field exactly as authored, so a host can write it back unchanged.
     let raw: JSONValue
     private let count: RecipeValueComponent?

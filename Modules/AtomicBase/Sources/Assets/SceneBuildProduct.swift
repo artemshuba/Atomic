@@ -68,7 +68,8 @@ public typealias SceneBuildProgressHandler = @MainActor (_ progress: SceneBuildP
 /// ``Scene``/``Node`` commit still runs on the main actor, but responsive commits yield between
 /// batches so host UI can keep repainting while a large scene is installed.
 public struct SceneBuildCommitOptions: Sendable, Equatable {
-    /// Number of live objects to materialize before yielding to the main runloop.
+    /// Maximum live objects per batch. Responsive assembly also yields after approximately 4 ms,
+    /// checked between objects. `Int.max` disables both count- and time-based intermediate yields.
     public var batchSize: Int
 
     /// Creates commit options, clamping `batchSize` to at least one object per batch.
@@ -132,7 +133,10 @@ public extension Scene {
     /// This is still a `@MainActor` operation because live scene graph objects are main-actor
     /// isolated. The difference from ``commitSceneBuildProduct(_:parent:)`` is that the commit
     /// periodically yields after `options.batchSize` materialized objects and reports `.committing`
-    /// progress, so large scene loads do not monopolize the UI runloop until completion.
+    /// progress. Responsive batches also yield after approximately 4 ms, checked between objects;
+    /// one expensive object can exceed that target. `.immediate` disables intermediate yielding.
+    /// This in-place API completes assembly even if its task is cancelled. For cancellation with
+    /// private partial-scene disposal, use ``SceneRuntime/makeScene(from:commitOptions:configure:progress:)``.
     @discardableResult
     func commitSceneBuildProduct(
         _ product: SceneBuildProduct,

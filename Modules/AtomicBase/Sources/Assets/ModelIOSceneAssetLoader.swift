@@ -66,14 +66,20 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
     /// Loads a ModelIO-supported model file into immutable scene asset data. Throws
     /// ``ModelIOSceneAssetLoaderError/referenceContainmentUnsupported(_:)`` before import when an
     /// explicit or inherited root is set; ModelIO performs dependency I/O outside this loader.
+    /// Import uses the shared serial native preparation queue. Cancellation is cooperative at
+    /// boundaries; ModelIO's synchronous importer cannot be interrupted mid-call.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         guard try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL) == nil else {
             throw ModelIOSceneAssetLoaderError.referenceContainmentUnsupported(request.url)
         }
-        return try .scene(loadSceneAsset(at: request.url))
+        let extensions = supportedFileExtensions
+        return try await .scene(NativeAssetPreparation.shared.run {
+            try ModelIOSceneAssetLoader(supportedFileExtensions: extensions).loadSceneAsset(at: request.url)
+        })
     }
 
     nonisolated func loadSceneAsset(at url: URL) throws -> SceneAsset {
+        try Task.checkCancellation()
         let asset = try makeModelIOAsset(for: url)
         guard asset.count > 0 else {
             throw ModelIOSceneAssetLoaderError.emptyAsset(url)
@@ -88,6 +94,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         nodes.reserveCapacity(asset.count)
 
         for index in 0..<asset.count {
+            try Task.checkCancellation()
             let object = asset.object(at: index)
             if let node = try makeSceneNode(
                 from: object,
@@ -530,6 +537,8 @@ public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unc
     /// Imports one URL-backed ModelIO scene into a background-safe scene-build product. Explicit or
     /// inherited containment roots fail before import because opaque ModelIO dependency I/O cannot
     /// enforce this policy; convert trusted content to native assets for contained loading.
+    /// Import shares the bounded native preparation queue with legacy loads. Cancellation is checked
+    /// around the synchronous importer; it cannot be interrupted mid-call.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
@@ -539,9 +548,10 @@ public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unc
         }
         reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
         reporter.report(SceneBuildProgress(phase: .importingAssets, message: "Importing ModelIO scene"))
-        let sceneAsset = try ModelIOSceneAssetLoader(
-            supportedFileExtensions: supportedFileExtensions
-        ).loadSceneAsset(at: request.url)
+        let extensions = supportedFileExtensions
+        let sceneAsset = try await NativeAssetPreparation.shared.run {
+            try ModelIOSceneAssetLoader(supportedFileExtensions: extensions).loadSceneAsset(at: request.url)
+        }
         let totalUnits = sceneAsset.modelIOBuildUnitCount
         reporter.report(SceneBuildProgress(
             phase: .readyToCommit,

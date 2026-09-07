@@ -127,9 +127,7 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
     func testPackCostProbe() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["ATOMIC_PT_PACK_PERF"] == "1",
                           "Set ATOMIC_PT_PACK_PERF=1 for the Release packing benchmark")
-        #if DEBUG
-        throw XCTSkip("PT packing performance requires Release")
-        #endif
+        try requireReleasePackingProbe()
         let scene = try makeLargeScene(itemCount: 220)
         let snapshot = SceneRenderSnapshot.make(scene: scene.scene, camera: scene.camera)
         let references = MetalPathTracerPass.materialTextureReferences(from: snapshot)
@@ -203,6 +201,12 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
     /// material lane from scratch for that triangle. Deliberately written from the snapshot rather than
     /// by calling engine helpers, so it cannot drift with the code under test.
     @MainActor
+    private func requireReleasePackingProbe() throws {
+        #if DEBUG
+        throw XCTSkip("PT packing performance requires Release")
+        #endif
+    }
+
     private func referencePack(
         item: RenderGeometrySnapshot,
         into triangles: inout [GPUPathTracerTriangle],

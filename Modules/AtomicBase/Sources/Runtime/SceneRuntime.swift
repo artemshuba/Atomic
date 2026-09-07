@@ -19,6 +19,7 @@ public typealias SceneRuntimeBuilder = @MainActor (SceneRuntimeContext) throws -
 @MainActor
 public final class SceneRuntime {
     private let backend: any RenderBackend
+    var sceneInstallationID = UUID()
     /// Drives per-frame updates and rendering of the current scene.
     public let renderLoop: RenderLoop
     /// The renderer the loop submits frames to.
@@ -76,11 +77,12 @@ public final class SceneRuntime {
         SceneRuntimeContext(renderer: renderer, resources: resources)
     }
 
-    /// Makes `scene` the scene the loop updates and renders.
+    /// Makes `scene` the scene the loop updates and renders, superseding pending async installations.
     ///
     /// - Performance: This clears the renderer's GPU resource cache, so meshes and textures are
     ///   re-uploaded on the next frame. Swap scenes when needed, not every frame.
     public func setScene(_ scene: Scene) {
+        sceneInstallationID = UUID()
         renderLoop.setScene(scene)
     }
 

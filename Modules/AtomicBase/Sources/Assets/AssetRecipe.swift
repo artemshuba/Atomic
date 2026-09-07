@@ -50,7 +50,7 @@ enum AssetRecipeExpansionChain {
 ///
 /// Unknown keys are ignored by `JSONDecoder`, so a document written by a newer editor still loads
 /// here with its expansion intact rather than failing.
-struct SceneRecipeReferenceFile: Decodable {
+struct SceneRecipeReferenceFile: Decodable, Sendable {
     /// Document-relative path of the `.arecipe` to expand.
     let asset: String
     /// Parameter overrides for this placement; declared defaults fill the rest.
@@ -73,9 +73,10 @@ struct SceneRecipeReferenceFile: Decodable {
 
     /// Expands the referenced recipe into the placing node's children.
     ///
-    /// Never throws: an unreadable, unsupported or cyclic reference records a
+    /// An unreadable, unsupported or cyclic reference records a
     /// ``SceneAssetIssue/Kind/missingRecipeFile`` and expands to nothing, so one bad recipe degrades
     /// a single node instead of blanking the scene — the same contract external mesh references use.
+    /// Cancellation propagates without becoming a missing-recipe issue.
     @MainActor
     func expand(
         path: String,
@@ -85,7 +86,8 @@ struct SceneRecipeReferenceFile: Decodable {
         proceduralMeshes: ProceduralMeshGeneratorRegistry,
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
         issues: SceneAssetIssueCollector
-    ) async -> [SceneNodeAsset] {
+    ) async throws -> [SceneNodeAsset] {
+        try Task.checkCancellation()
         let url: URL
         do {
             url = try SceneAssetReferenceContainment.resolveURL(
@@ -117,11 +119,13 @@ struct SceneRecipeReferenceFile: Decodable {
         var expanded: [SceneNodeAsset] = []
         var failure: String?
 
-        let completed = await AssetRecipeExpansionChain.withRecipe(at: url) { () async -> Bool in
+        let completed = try await AssetRecipeExpansionChain.withRecipe(at: url) { () async throws -> Bool in
             do {
                 // A `.aasset` package resolves to its payload; a bare `.arecipe` is returned as-is.
                 let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
-                let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: documentURL))
+                let file = try await NativeAssetPreparation.shared.run {
+                    try JSONDecoder().decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
+                }
                 try file.validateVersion(path: path)
                 expanded = try await file.makeNodes(
                     path: path,
@@ -137,6 +141,8 @@ struct SceneRecipeReferenceFile: Decodable {
                     bindings: file.bindings(overrides: parameters)
                 )
                 return true
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failure = String(describing: error)
                 return false
@@ -359,7 +365,9 @@ public enum AtomicAssetRecipeLoader {
     ///   document from a newer format, or a decoding/IO error. Problems *inside* a valid recipe are
     ///   reported as issues rather than thrown, matching scene loading.
     /// - Important: Nested recipes are expanded, and a reference cycle is refused (reported as an
-    ///   issue) rather than followed.
+    ///   issue) rather than followed. I/O and decoding share the serial native preparation queue;
+    ///   traversal yields cooperatively. Cancellation throws without returning partial content.
+    ///   A nil root inherits the parent policy; an explicit root may only narrow it.
     @MainActor
     public static func load(
         at url: URL,
@@ -369,9 +377,14 @@ public enum AtomicAssetRecipeLoader {
         proceduralMeshes: ProceduralMeshGeneratorRegistry = .builtIn(),
         referenceContainmentRootURL: URL? = nil
     ) async throws -> Content {
-        try await SceneAssetReferenceContainment.$rootURL.withValue(referenceContainmentRootURL) {
+        try Task.checkCancellation()
+        return try await SceneAssetReferenceContainment.$rootURL.withValue(
+            try SceneAssetReferenceContainment.effectiveRoot(referenceContainmentRootURL)
+        ) {
             let documentURL = try AtomicAssetPackage.payloadURL(for: .recipe, at: url)
-            let file = try JSONDecoder().decode(AssetRecipeFile.self, from: try Data(contentsOf: documentURL))
+            let file = try await NativeAssetPreparation.shared.run {
+                try JSONDecoder().decode(AssetRecipeFile.self, from: Data(contentsOf: documentURL))
+            }
             try file.validateVersion(path: url.lastPathComponent)
             let issues = SceneAssetIssueCollector()
             var cache: [ProceduralMeshSource: MeshAsset] = [:]
@@ -396,7 +409,7 @@ public enum AtomicAssetRecipeLoader {
 ///
 /// Its `nodes` use the `.ascene` node grammar verbatim; the recipe adds only its own version. The
 /// parameter block is not part of it yet.
-struct AssetRecipeFile: Decodable {
+struct AssetRecipeFile: Decodable, Sendable {
     static let currentVersion = 1
 
     var version: Int?

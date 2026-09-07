@@ -122,6 +122,7 @@ public enum AssetRegistryError: Error, Equatable {
 public final class AssetRegistry {
     private var loaders: [any AssetLoader] = []
     private var cachedAssets: [AssetCacheKey: LoadedAsset] = [:]
+    private var pendingPublications: [AssetCacheKey: UUID] = [:]
 
     /// Creates a registry with optional initial loaders.
     public init(loaders: [any AssetLoader] = []) {
@@ -144,9 +145,11 @@ public final class AssetRegistry {
         cachedAssets.count
     }
 
-    /// Clears all cached loaded assets.
+    /// Clears all cached loaded assets and invalidates pending cache publications.
+    /// Existing callers may still receive their values; a late result cannot refill this cache.
     public func clearCache() {
         cachedAssets.removeAll()
+        pendingPublications.removeAll()
     }
 
     /// Returns the first registered loader that can handle `request`.
@@ -157,7 +160,10 @@ public final class AssetRegistry {
     /// Resolves `request` from cache or a matching loader, validating the kind and caching the
     /// result. Throws ``AssetRegistryError`` if no loader matches or the kind is unexpected.
     /// Resolves/inherits containment before cache lookup; loader and path-policy failures propagate.
+    /// Cancellation throws without caching, including after a noncooperative loader returns. Among
+    /// overlapping uncached/reload requests for one key, only the newest may publish into the cache.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try Task.checkCancellation()
         var effective = request
         effective.referenceContainmentRootURL = try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)
         return try await SceneAssetReferenceContainment.$rootURL.withValue(effective.referenceContainmentRootURL) {
@@ -166,6 +172,7 @@ public final class AssetRegistry {
     }
 
     private func loadWithEffectivePolicy(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try Task.checkCancellation()
         let cacheKey = AssetCacheKey(request: request)
         if request.cachePolicy == .useCached, let cachedAsset = cachedAssets[cacheKey] {
             return cachedAsset
@@ -175,11 +182,19 @@ public final class AssetRegistry {
             throw AssetRegistryError.noLoader(request.url)
         }
 
+        let publication = UUID()
+        pendingPublications[cacheKey] = publication
+        defer {
+            if pendingPublications[cacheKey] == publication { pendingPublications[cacheKey] = nil }
+        }
         let asset = try await loader.load(request, context: context)
+        try Task.checkCancellation()
         if let expected = request.requestedKind, expected != asset.kind {
             throw AssetRegistryError.loadedUnexpectedKind(expected: expected, actual: asset.kind)
         }
-        cachedAssets[cacheKey] = asset
+        if pendingPublications[cacheKey] == publication {
+            cachedAssets[cacheKey] = asset
+        }
         return asset
     }
 }

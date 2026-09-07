@@ -43,6 +43,9 @@ public final class AtomicSceneAssetLoader: AssetLoader {
     /// Loads one `.ascene`/`.hscene` document into immutable scene asset data. References inherit
     /// the effective request/parent root and follow symlinks before containment checks. External
     /// material/mesh violations retain the existing issue/fallback behavior; inline violations throw.
+    /// Native I/O and JSON decoding use a shared serial background preparation queue. Custom legacy
+    /// generators/loaders keep main-actor isolation; traversal yields every 64 entries. Cancellation
+    /// throws at preparation/traversal boundaries instead of becoming a missing-resource issue.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
         try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
             try await loadContained(request, context: context)
@@ -50,8 +53,9 @@ public final class AtomicSceneAssetLoader: AssetLoader {
     }
 
     private func loadContained(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        let data = try Data(contentsOf: request.url)
-        let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
+        let file = try await NativeAssetPreparation.shared.run {
+            try JSONDecoder().decode(SceneAssetFile.self, from: Data(contentsOf: request.url))
+        }
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
         let environment = try file.environment.makeEnvironment(path: "environment", baseURL: baseURL)
@@ -128,8 +132,10 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
-        try SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
-            try loadContainedSceneBuildProduct(request, reporter: reporter)
+        try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
+            try await NativeAssetPreparation.shared.run {
+                try self.loadContainedSceneBuildProduct(request, reporter: reporter)
+            }
         }
     }
 
@@ -141,6 +147,7 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
         let data = try Data(contentsOf: request.url)
         reporter.report(SceneBuildProgress(phase: .decoding, message: request.url.lastPathComponent))
         let file = try JSONDecoder().decode(SceneAssetFile.self, from: data)
+        try Task.checkCancellation()
         try file.validateVersion()
         let baseURL = request.url.deletingLastPathComponent()
         let sceneAsset = try file.makeSelfContainedSceneAsset(baseURL: baseURL)
@@ -159,13 +166,21 @@ public final class AtomicSceneBuildProductLoader: SceneBuildProductLoader, @unch
 @MainActor
 final class SceneAssetIssueCollector {
     private(set) var issues: [SceneAssetIssue] = []
+    private var preparationUnits = 0
+
+    func checkpoint() async throws {
+        try Task.checkCancellation()
+        preparationUnits += 1
+        if preparationUnits % 64 == 0 { await Task.yield() }
+        try Task.checkCancellation()
+    }
 
     func record(_ issue: SceneAssetIssue) {
         issues.append(issue)
     }
 }
 
-private struct SceneAssetFile: Decodable {
+private struct SceneAssetFile: Decodable, Sendable {
     static let currentVersion = 1
 
     var version: Int
@@ -254,7 +269,7 @@ private struct SceneAssetFile: Decodable {
     }
 }
 
-private struct SceneRenderSettingsFile: Decodable {
+private struct SceneRenderSettingsFile: Decodable, Sendable {
     var includesPostProcessing: Bool?
     var exposure: Float?
     var toneMapping: String?
@@ -353,7 +368,7 @@ private struct SceneRenderSettingsFile: Decodable {
     }
 }
 
-private struct RendererScreenSpaceReflectionSettingsFile: Decodable {
+private struct RendererScreenSpaceReflectionSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var intensity: Float?
     var maxRayDistance: Float?
@@ -385,7 +400,7 @@ private struct RendererScreenSpaceReflectionSettingsFile: Decodable {
     }
 }
 
-private struct RendererGlobalIlluminationSettingsFile: Decodable {
+private struct RendererGlobalIlluminationSettingsFile: Decodable, Sendable {
     var screenSpaceGI: RendererScreenSpaceGISettingsFile?
 
     func makeGlobalIllumination(
@@ -398,7 +413,7 @@ private struct RendererGlobalIlluminationSettingsFile: Decodable {
     }
 }
 
-private struct RendererScreenSpaceGISettingsFile: Decodable {
+private struct RendererScreenSpaceGISettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var intensity: Float?
     var radius: Float?
@@ -424,7 +439,7 @@ private struct RendererScreenSpaceGISettingsFile: Decodable {
     }
 }
 
-private struct RendererVolumetricSettingsFile: Decodable {
+private struct RendererVolumetricSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var scattering: Float?
     var absorption: Float?
@@ -481,7 +496,7 @@ private func makeRendererUpsampleFilter(
     }
 }
 
-private struct RendererFogSettingsFile: Decodable {
+private struct RendererFogSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var color: Vector3Value?
     var density: Float?
@@ -499,7 +514,7 @@ private struct RendererFogSettingsFile: Decodable {
     }
 }
 
-private struct RendererShadowSettingsFile: Decodable {
+private struct RendererShadowSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var mapSize: Int?
     var bias: Float?
@@ -534,7 +549,7 @@ private struct RendererShadowSettingsFile: Decodable {
     }
 }
 
-private struct RendererBloomSettingsFile: Decodable {
+private struct RendererBloomSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var threshold: Float?
     var intensity: Float?
@@ -567,7 +582,7 @@ private struct RendererBloomSettingsFile: Decodable {
     }
 }
 
-private struct RendererColorGradeSettingsFile: Decodable {
+private struct RendererColorGradeSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var tint: Vector3Value?
     var saturation: Float?
@@ -594,7 +609,7 @@ private struct RendererColorGradeSettingsFile: Decodable {
     }
 }
 
-private struct RendererAmbientOcclusionSettingsFile: Decodable {
+private struct RendererAmbientOcclusionSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var intensity: Float?
     var radius: Float?
@@ -679,7 +694,7 @@ private struct RendererAmbientOcclusionSettingsFile: Decodable {
     }
 }
 
-private struct SceneEnvironmentFile: Decodable {
+private struct SceneEnvironmentFile: Decodable, Sendable {
     var background: SceneBackgroundFile?
     var ambient: Vector3Value?
     var lighting: SceneEnvironmentLightingFile?
@@ -695,7 +710,7 @@ private struct SceneEnvironmentFile: Decodable {
     }
 }
 
-private struct SceneEnvironmentLightingFile: Decodable {
+private struct SceneEnvironmentLightingFile: Decodable, Sendable {
     var color: Vector3Value?
     var colorEncoding: String?
     var intensity: Float?
@@ -722,7 +737,7 @@ private struct SceneEnvironmentLightingFile: Decodable {
     }
 }
 
-private struct SceneImageBasedLightingFile: Decodable {
+private struct SceneImageBasedLightingFile: Decodable, Sendable {
     var diffuseColor: Vector3Value?
     var specularColor: Vector3Value?
     var colorEncoding: String?
@@ -753,7 +768,7 @@ private struct SceneImageBasedLightingFile: Decodable {
     }
 }
 
-private struct SceneBackgroundFile: Decodable {
+private struct SceneBackgroundFile: Decodable, Sendable {
     var type: String?
     var color: Vector3Value?
     var colorEncoding: String?
@@ -834,7 +849,7 @@ private struct SceneBackgroundFile: Decodable {
     }
 }
 
-private struct ProceduralSkyNoiseLayerFile: Decodable {
+private struct ProceduralSkyNoiseLayerFile: Decodable, Sendable {
     var isEnabled: Bool?
     var seed: UInt32?
     var color: Vector3Value?
@@ -874,7 +889,7 @@ private struct ProceduralSkyNoiseLayerFile: Decodable {
     }
 }
 
-private struct ProceduralSkyStarsFile: Decodable {
+private struct ProceduralSkyStarsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var seed: UInt32?
     var density: Float?
@@ -895,7 +910,7 @@ private struct ProceduralSkyStarsFile: Decodable {
     }
 }
 
-private struct SceneCameraFile: Decodable {
+private struct SceneCameraFile: Decodable, Sendable {
     var name: String?
     var position: Vector3Value
     var rotation: Vector3Value?
@@ -923,7 +938,7 @@ private struct SceneCameraFile: Decodable {
     }
 }
 
-private struct SceneLightFile: Decodable {
+private struct SceneLightFile: Decodable, Sendable {
     var name: String?
     var type: String?
     var color: Vector3Value?
@@ -985,7 +1000,7 @@ private func makeConeRadians(_ degrees: Float?, fallback: Float) -> Float {
     return degrees * .pi / 180
 }
 
-private struct SceneMeshFile: Decodable {
+private struct SceneMeshFile: Decodable, Sendable {
     var name: String?
     var mesh: String?
     var primitive: ProceduralMeshSource?
@@ -1004,6 +1019,7 @@ private struct SceneMeshFile: Decodable {
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
         issues: SceneAssetIssueCollector
     ) async throws -> SceneMeshAsset? {
+        try await issues.checkpoint()
         guard let meshAsset = try await makeMeshAsset(
             path: path,
             baseURL: baseURL,
@@ -1082,6 +1098,8 @@ private struct SceneMeshFile: Decodable {
                 }
 
                 return meshAsset
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // Legacy flat mesh entries degrade by skipping the entry (containment
                 // violations included); the issue keeps the bad reference visible to the host.
@@ -1122,6 +1140,7 @@ private struct SceneMeshFile: Decodable {
         proceduralCache: inout [ProceduralMeshSource: MeshAsset],
         issues: inout [SceneAssetIssue]
     ) throws -> SceneMeshAsset? {
+        try Task.checkCancellation()
         guard let meshAsset = try makeSelfContainedMeshAsset(
             path: path,
             proceduralCache: &proceduralCache,
@@ -1207,7 +1226,7 @@ private struct DynamicComponentKey: CodingKey {
 /// the procedural-asset recipe loader (`AssetRecipe.swift`) decodes the *same* node grammar — a
 /// recipe is a scene with parameters and a seed, so there must
 /// be exactly one node parser, not a second one that drifts.
-struct SceneNodeFile: Decodable {
+struct SceneNodeFile: Decodable, Sendable {
     private var name: String?
     private var visible: Bool?
     private var selectable: Bool?
@@ -1307,6 +1326,7 @@ struct SceneNodeFile: Decodable {
         bindings: RecipeParameterBindings = .empty,
         seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) async throws -> SceneNodeAsset {
+        try await issues.checkpoint()
         let meshAsset = try await makeOptionalMeshAsset(
             path: path,
             baseURL: baseURL,
@@ -1338,7 +1358,7 @@ struct SceneNodeFile: Decodable {
             }
         }
         if let recipe {
-            childNodes = await recipe.expand(
+            childNodes = try await recipe.expand(
                 path: "\(path).recipe",
                 ownerName: name,
                 baseURL: baseURL,
@@ -1506,6 +1526,8 @@ struct SceneNodeFile: Decodable {
                 }
 
                 return meshAsset
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // An unresolvable mesh-file reference (containment violations included)
                 // must not fail the whole scene: the node keeps its transform/children
@@ -1551,6 +1573,7 @@ struct SceneNodeFile: Decodable {
         issues: inout [SceneAssetIssue],
         seed: RecipeSeedContext = RecipeSeedContext(rootSeed: 0)
     ) throws -> SceneNodeAsset {
+        try Task.checkCancellation()
         let meshAsset = try makeSelfContainedOptionalMeshAsset(
             path: path,
             proceduralCache: &proceduralCache,
@@ -1691,7 +1714,7 @@ struct SceneNodeFile: Decodable {
     }
 }
 
-private struct SceneNodeCameraFile: Decodable {
+private struct SceneNodeCameraFile: Decodable, Sendable {
     var fov: Float?
     var near: Float?
     var far: Float?
@@ -1711,7 +1734,7 @@ private struct SceneNodeCameraFile: Decodable {
     }
 }
 
-private struct SceneNodeLightFile: Decodable {
+private struct SceneNodeLightFile: Decodable, Sendable {
     var type: String?
     var color: Vector3Value?
     var intensity: Float?
@@ -1827,7 +1850,7 @@ private func makeLightType(_ type: String?, path: String, name: String?) throws 
     }
 }
 
-private struct SceneMaterialFile: Decodable {
+private struct SceneMaterialFile: Decodable, Sendable {
     var asset: String?
     var type: String?
     var color: Vector3Value?
@@ -1895,6 +1918,8 @@ private struct SceneMaterialFile: Decodable {
                 }
 
                 return materialAsset
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // An unresolvable material reference must not fail the whole scene:
                 // degrade to a recognizable fallback material and report the issue.
@@ -2088,11 +2113,11 @@ private func makeBuiltInSelfContainedMeshAsset(from source: ProceduralMeshSource
 
 /// The legacy `cube`/`quad` payload. Every other built-in type reads its payload through its
 /// ``ProceduralPartSchema`` instead.
-private struct SelfContainedPrimitiveParameters: Decodable {
+private struct SelfContainedPrimitiveParameters: Decodable, Sendable {
     var size: Float?
 }
 
-private struct SceneMaterialTextureFactorsFile: Decodable {
+private struct SceneMaterialTextureFactorsFile: Decodable, Sendable {
     var roughness: Float?
     var metallic: Float?
     var ambientOcclusionStrength: Float?
@@ -2108,7 +2133,7 @@ private struct SceneMaterialTextureFactorsFile: Decodable {
     }
 }
 
-private struct SceneUVTransformFile: Decodable {
+private struct SceneUVTransformFile: Decodable, Sendable {
     var offset: Vector2Value?
     var scale: Vector2Value?
 
@@ -2125,7 +2150,7 @@ private struct SceneUVTransformFile: Decodable {
 ///
 /// Decoding accepts both forms everywhere so there is one node grammar rather than two; a reference
 /// simply has nothing to resolve against outside a recipe and falls back to its literal default.
-enum RecipeValueComponent: Decodable {
+enum RecipeValueComponent: Decodable, Sendable {
     case literal(Float)
     case reference(parameter: String, scale: Float, offset: Float, fallback: Float)
 
@@ -2193,7 +2218,7 @@ struct RecipeParameterBindings {
     }
 }
 
-private struct Vector3Value: Decodable {
+private struct Vector3Value: Decodable, Sendable {
     var components: [RecipeValueComponent]
 
     init(from decoder: Decoder) throws {
@@ -2221,7 +2246,7 @@ private struct Vector3Value: Decodable {
     }
 }
 
-private struct Vector2Value: Decodable {
+private struct Vector2Value: Decodable, Sendable {
     var values: [Float]
 
     init(from decoder: Decoder) throws {

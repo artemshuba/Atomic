@@ -25,13 +25,20 @@ public final class AtomicMeshAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads an Atomic mesh document (JSON or binary, detected by content).
+    /// Loads an Atomic mesh document (JSON or binary, detected by content) on the shared serial
+    /// native preparation queue. Cancellation is checked before and after synchronous decoding.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        let data = try Data(contentsOf: request.url)
+        try await .mesh(NativeAssetPreparation.shared.run {
+            try Self.decodeMesh(at: request.url)
+        })
+    }
+
+    private nonisolated static func decodeMesh(at url: URL) throws -> MeshAsset {
+        let data = try Data(contentsOf: url)
 
         if BinaryMeshContainer.hasBinaryMagic(data) {
             let decoded = try BinaryMeshContainer.decode(data)
-            return .mesh(MeshAsset(id: decoded.id, vertices: decoded.vertices, indices: decoded.indices))
+            return MeshAsset(id: decoded.id, vertices: decoded.vertices, indices: decoded.indices)
         }
 
         let file = try JSONDecoder().decode(MeshAssetFile.self, from: data)
@@ -44,10 +51,10 @@ public final class AtomicMeshAssetLoader: AssetLoader {
         // scenes can reference the same generated mesh file instead of writing
         // a new one per open/save cycle. Files without an id get a fresh one.
         let id = file.id.flatMap(UUID.init(uuidString:)) ?? UUID()
-        return .mesh(MeshAsset(id: id, vertices: vertices, indices: indices))
+        return MeshAsset(id: id, vertices: vertices, indices: indices)
     }
 
-    private func validate(indices: [UInt32], vertexCount: Int) throws {
+    private nonisolated static func validate(indices: [UInt32], vertexCount: Int) throws {
         for index in indices where Int(index) >= vertexCount {
             throw AtomicMeshAssetLoaderError.indexOutOfBounds(index: index, vertexCount: vertexCount)
         }

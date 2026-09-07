@@ -68,6 +68,7 @@ public enum SceneBuildProductLoaderRegistryError: Error, Equatable, Sendable {
 public actor SceneBuildProductLoaderRegistry {
     private var loaders: [any SceneBuildProductLoader]
     private var cachedProducts: [SceneBuildProductCacheKey: SceneBuildProduct] = [:]
+    private var pendingPublications: [SceneBuildProductCacheKey: UUID] = [:]
 
     /// Creates a registry with an optional ordered loader list.
     public init(loaders: [any SceneBuildProductLoader] = []) {
@@ -89,9 +90,11 @@ public actor SceneBuildProductLoaderRegistry {
         loaders.append(loader)
     }
 
-    /// Removes all cached scene-build products while preserving registered loaders.
+    /// Removes all cached products and invalidates pending cache publications, preserving loaders.
+    /// Existing callers may still receive their values; a late result cannot refill this cache.
     public func clearCache() {
         cachedProducts.removeAll()
+        pendingPublications.removeAll()
     }
 
     /// Returns the first registered loader that can handle `request`.
@@ -101,10 +104,13 @@ public actor SceneBuildProductLoaderRegistry {
 
     /// Loads one product through the matching loader, returning a cached product only for the same
     /// effective containment policy. Path-policy and loader failures propagate without caching.
+    /// Cancellation throws without caching, including after a noncooperative loader returns. Among
+    /// overlapping uncached/reload requests for one key, only the newest may publish into the cache.
     public func load(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
+        try Task.checkCancellation()
         var effective = request
         effective.referenceContainmentRootURL = try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)
         return try await SceneAssetReferenceContainment.$rootURL.withValue(effective.referenceContainmentRootURL) {
@@ -114,6 +120,7 @@ public actor SceneBuildProductLoaderRegistry {
 
     private func loadWithEffectivePolicy(_ request: SceneBuildProductLoadRequest,
                                          reporter: SceneBuildProgressReporter) async throws -> SceneBuildProduct {
+        try Task.checkCancellation()
         let cacheKey = SceneBuildProductCacheKey(request: request)
         if request.cachePolicy == .useCached, let cachedProduct = cachedProducts[cacheKey] {
             reporter.report(SceneBuildProgress(
@@ -127,11 +134,19 @@ public actor SceneBuildProductLoaderRegistry {
             throw SceneBuildProductLoaderRegistryError.noLoader(request.url)
         }
 
+        let publication = UUID()
+        pendingPublications[cacheKey] = publication
+        defer {
+            if pendingPublications[cacheKey] == publication { pendingPublications[cacheKey] = nil }
+        }
         var product = try await loader.loadSceneBuildProduct(request, reporter: reporter)
+        try Task.checkCancellation()
         if product.sourceURL == nil {
             product.sourceURL = request.url
         }
-        cachedProducts[cacheKey] = product
+        if pendingPublications[cacheKey] == publication {
+            cachedProducts[cacheKey] = product
+        }
         return product
     }
 }

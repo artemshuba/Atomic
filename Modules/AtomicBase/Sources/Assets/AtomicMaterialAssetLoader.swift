@@ -574,13 +574,17 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
 
     /// Loads a material asset and applies the effective request/parent containment root to every
     /// texture map. Path violations propagate with their field and reference instead of decode errors.
+    /// I/O, decoding and value construction use the shared serial native preparation queue, with
+    /// cancellation checks before and after the synchronous operation.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        try SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
-            try loadWithEffectivePolicy(request)
+        try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
+            try await .material(NativeAssetPreparation.shared.run {
+                try Self.loadWithEffectivePolicy(request)
+            })
         }
     }
 
-    private func loadWithEffectivePolicy(_ request: AssetLoadRequest) throws -> LoadedAsset {
+    private nonisolated static func loadWithEffectivePolicy(_ request: AssetLoadRequest) throws -> MaterialAsset {
         let document: AtomicMaterialAssetDocument
         do {
             let data = try Data(contentsOf: request.url)
@@ -589,7 +593,7 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
             throw AtomicMaterialAssetLoaderError.decodingFailed(request.url)
         }
         do {
-            return try .material(document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()))
+            return try document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent())
         } catch let error as AtomicMaterialAssetDocumentError {
             throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
         }

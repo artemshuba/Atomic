@@ -178,7 +178,7 @@ public enum RepeatBindingKeys {
 /// Its scalars accept the ordinary literal-or-reference form, so a run's length is an asset dial like
 /// any other value — which is what makes "the fence refits when `length` changes" work with no
 /// repeat-specific machinery.
-struct SceneRepeatFile: Decodable {
+struct SceneRepeatFile: Decodable, Sendable {
     /// The field exactly as authored, references and all.
     ///
     /// Carried so a host can write it back unchanged: the resolved numbers belong to one placement,

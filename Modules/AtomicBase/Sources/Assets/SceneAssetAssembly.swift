@@ -145,7 +145,9 @@ public extension Scene {
 
     /// Async variant of ``addSceneAsset(_:parent:)`` that materializes live scene objects in
     /// batches. It preserves the same final scene state as the synchronous overload, but yields to
-    /// the main runloop after each batch so large commits do not freeze host UI.
+    /// the main runloop after each batch so large commits do not freeze host UI. A batch also yields
+    /// after approximately 4 ms of work, checked between objects; one expensive object can exceed it.
+    /// The `.immediate` policy disables this time-based yielding.
     ///
     /// - Parameter onSubtreeRootAdded: Called exactly once for every independently attached subtree
     ///   root created by this assembly pass, including top-level cameras and lights that are omitted
@@ -160,18 +162,40 @@ public extension Scene {
         onSubtreeRootAdded: ((Node) -> Void)? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async -> [Node] {
+        await addSceneAsset(
+            asset, parent: parent, commitOptions: commitOptions, componentBuilders: componentBuilders,
+            deduplicateInlineMaterials: deduplicateInlineMaterials,
+            onSubtreeRootAdded: onSubtreeRootAdded, progress: progress, continuingWhile: { true }
+        )
+    }
+
+    /// Used only for unpublished runtime scenes; stopping may leave this private scene partial.
+    /// The public in-place assembly API retains its complete-assembly behavior.
+    @discardableResult
+    internal func addSceneAsset(
+        _ asset: SceneAsset,
+        parent: Node? = nil,
+        commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
+        deduplicateInlineMaterials: Bool = false,
+        onSubtreeRootAdded: ((Node) -> Void)? = nil,
+        progress: SceneBuildProgressHandler? = nil,
+        continuingWhile isCurrent: @escaping @MainActor () -> Bool
+    ) async -> [Node] {
         environment = asset.environment
         renderSettings = asset.renderSettings
         let materialCache = deduplicateInlineMaterials ? InlineMaterialInstanceCache() : nil
         let commitState = SceneAssetCommitState(
             options: commitOptions,
             totalUnitCount: asset.buildUnitCount,
-            progress: progress
+            progress: progress,
+            continuingWhile: isCurrent
         )
 
         var cameraNodes: [Node] = []
         cameraNodes.reserveCapacity(asset.cameras.count)
         for camera in asset.cameras {
+            guard commitState.isActive else { break }
             let node = addCamera(
                 name: camera.name,
                 position: camera.position,
@@ -188,13 +212,14 @@ public extension Scene {
             await commitState.didMaterializeUnit(message: "Committing cameras")
         }
 
-        if let activeIndex = asset.cameras.firstIndex(where: { $0.isActive }) {
+        if let activeIndex = asset.cameras.firstIndex(where: { $0.isActive }), activeIndex < cameraNodes.count {
             activeCamera = cameraNodes[activeIndex]
         } else if activeCamera == nil {
             activeCamera = cameraNodes.first
         }
 
         for light in asset.lights {
+            guard commitState.isActive else { break }
             let node = addLight(
                 name: light.name,
                 type: light.type,
@@ -226,6 +251,7 @@ public extension Scene {
         var nodes: [Node] = []
         nodes.reserveCapacity(asset.meshes.count + asset.nodes.count)
         for entry in asset.meshes {
+            guard commitState.isActive else { break }
             let node = addMesh(
                 name: entry.name,
                 mesh: entry.mesh.makeMesh(),
@@ -247,6 +273,7 @@ public extension Scene {
         }
 
         for entry in asset.nodes {
+            guard commitState.isActive else { break }
             let node = await addSceneNode(
                 entry,
                 parent: parent,
@@ -449,6 +476,7 @@ public extension Scene {
         await commitState.didMaterializeUnit(message: "Committing hierarchy")
 
         for child in asset.children {
+            guard commitState.isActive else { break }
             await addSceneNode(
                 child,
                 parent: node,
@@ -536,12 +564,17 @@ private final class SceneAssetCommitState {
     private var completedUnitCount = 0
     private var unitsSinceYield = 0
     private var lastReportedUnitCount = 0
+    private let isCurrent: @MainActor () -> Bool
+    private var batchStarted = ContinuousClock.now
+    var isActive: Bool { isCurrent() }
 
     init(
         options: SceneBuildCommitOptions,
         totalUnitCount: Int,
-        progress: SceneBuildProgressHandler?
+        progress: SceneBuildProgressHandler?,
+        continuingWhile isCurrent: @escaping @MainActor () -> Bool
     ) {
+        self.isCurrent = isCurrent
         self.options = options
         self.totalUnitCount = totalUnitCount
         self.progress = progress
@@ -551,16 +584,19 @@ private final class SceneAssetCommitState {
         completedUnitCount += 1
         unitsSinceYield += 1
         let shouldYield = unitsSinceYield >= options.batchSize
+            || (options.batchSize != Int.max && batchStarted.duration(to: .now) >= .milliseconds(4))
         if shouldYield || completedUnitCount == totalUnitCount {
             report(message: message)
             unitsSinceYield = 0
             if shouldYield {
                 await Task.yield()
+                batchStarted = .now
             }
         }
     }
 
     func finishIfNeeded() async {
+        guard isActive else { return }
         guard completedUnitCount == 0 || lastReportedUnitCount < completedUnitCount else { return }
         report(message: "Committing scene")
         await Task.yield()
