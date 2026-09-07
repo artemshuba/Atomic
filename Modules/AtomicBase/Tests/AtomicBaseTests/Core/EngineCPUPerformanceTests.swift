@@ -202,7 +202,8 @@ final class EngineCPUPerformanceTests: XCTestCase {
     }
 
     /// Paired sizes expose nonlinear changed-leaf deduplication without asserting a fragile time
-    /// ratio. This is the raster broad phase, distinct from the triangle acceleration structure.
+    /// ratio. This is the standalone diagnostic object tree, no longer maintained by raster collection;
+    /// it is distinct from the triangle acceleration structure.
     private func measureBroadPhaseRefit(gridSide: Int) {
         let boxes = (0..<(gridSide * gridSide)).map { index in
             let center = Vector3(Float(index % gridSide) * 2, Float(index / gridSide) * 2, 0)

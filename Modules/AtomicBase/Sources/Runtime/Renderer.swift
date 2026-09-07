@@ -2940,13 +2940,13 @@ public struct RendererStats: Equatable, Sendable {
     /// path populates it.
     public var indexEntriesUpdatedCount: Int = 0
     /// Full ``SceneRenderIndex`` rebuilds this frame (`0` or `1`). A warm index rebuilds only on a
-    /// *content* change (add/remove/visibility/component) or a rare refit-quality fallback; a
+    /// *content* change (add/remove/visibility/component); a
     /// transform-only or static frame stays at `0`. A non-zero value while only objects *move* means
     /// the incremental update path regressed to full rebuilds.
     public var indexRebuildCount: Int = 0
-    /// Incremental BVH refits this frame (`0` or `1`): a transform, mesh or padding delta updated the broad-phase
-    /// bounds in place instead of rebuilding the tree. Mutually exclusive with a same-frame rebuild
-    /// unless a refit tripped the quality fallback.
+    /// Compatibility counter for object-BVH refits. The flat scene index reports `0`: it refreshes
+    /// changed entry bounds directly and does not maintain an unused tree. This does not count the
+    /// separate path-tracing acceleration structures.
     public var indexRefitCount: Int = 0
 
     // MARK: Per-pass GPU timing (realtime raster)

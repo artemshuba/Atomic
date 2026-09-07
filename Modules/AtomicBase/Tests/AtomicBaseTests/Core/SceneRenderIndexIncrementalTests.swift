@@ -4,8 +4,7 @@
 //
 //  Covers the incremental transform-update path of `SceneRenderIndex`:
 //  a transform-only delta
-//  must update only the entries that moved and refit the BVH instead of rebuilding it, so per-frame
-//  index work is proportional to the number of movers, not total scene size.
+//  must refresh only changed entries after a flat change-detection scan, without tree maintenance.
 //
 
 import XCTest
@@ -43,25 +42,24 @@ final class SceneRenderIndexIncrementalTests: XCTestCase {
 
     // MARK: - Acceptance 1: work ∝ movers, not scene size
 
-    func testMovingFewEntriesUpdatesOnlyThoseEntriesAndRefitsInsteadOfRebuilding() {
+    func testMovingFewEntriesUpdatesOnlyThoseEntriesWithoutTreeMaintenance() {
         let (scene, meshes) = makeGrid(count: 400)
         let index = SceneRenderIndex()
         syncToScene(index, scene)               // initial build
         XCTAssertEqual(index.updateStats.rebuildCount, 1)
 
-        // Move 3 of 400 renderables. The update must touch exactly those 3 entries, refit (not
-        // rebuild) the BVH, and leave the other 397 entries untouched.
+        // Refresh 3 of 400 renderables and leave the other 397 cached snapshots unchanged.
         meshes[10].position = Vector3(0, 0, 5)
         meshes[100].position = Vector3(1, 0, 5)
         meshes[399].position = Vector3(-1, 0, 5)
         syncToScene(index, scene)
 
         XCTAssertEqual(index.updateStats.entriesUpdated, 3, "only the moved entries should be re-snapshotted")
-        XCTAssertEqual(index.updateStats.refitCount, 1, "a transform-only delta should refit the BVH")
+        XCTAssertEqual(index.updateStats.refitCount, 0, "no unused tree maintenance")
         XCTAssertEqual(index.updateStats.rebuildCount, 0, "a transform-only delta must not rebuild the whole index")
     }
 
-    func testUpdateCostIsProportionalToMoversNotSceneSize() {
+    func testRefreshedEntryCountTracksMoversAfterScanningScene() {
         // The same mover count in a small vs a large scene must produce the same `entriesUpdated`.
         for size in [100, 800] {
             let (scene, meshes) = makeGrid(count: size)
@@ -71,7 +69,7 @@ final class SceneRenderIndexIncrementalTests: XCTestCase {
             meshes[size / 2].position = Vector3(1, 1, 3)
             syncToScene(index, scene)
             XCTAssertEqual(index.updateStats.entriesUpdated, 2, "size \(size): work should track movers, not M")
-            XCTAssertEqual(index.updateStats.rebuildCount, 0, "size \(size): should refit, not rebuild")
+            XCTAssertEqual(index.updateStats.rebuildCount, 0, "size \(size): should refresh entries, not rebuild")
         }
     }
 
@@ -110,11 +108,10 @@ final class SceneRenderIndexIncrementalTests: XCTestCase {
         XCTAssertEqual(index.updateStats.refitCount, 0)
     }
 
-    // MARK: - Degradation fallback
+    // MARK: - Teleport stays incremental
 
-    func testExtremeDriftTripsRefitQualityRebuildFallback() {
-        // A cluster of nearby cubes plus one that teleports far away blows up the root bounds; the
-        // surface-area growth guard must fall back to a rebuild to keep cull quality.
+    func testExtremeDriftDoesNotRebuildFlatIndex() {
+        // A far teleport changes one entry; no unused tree-quality heuristic may rebuild the index.
         let scene = Scene()
         _ = scene.addCamera(position: Vector3(0, 0, 50), lookAt: .zero, fov: 90, far: 100_000)
         var meshes: [Node] = []
@@ -128,8 +125,10 @@ final class SceneRenderIndexIncrementalTests: XCTestCase {
 
         meshes[0].position = Vector3(50_000, 50_000, 50_000)   // teleport far
         syncToScene(index, scene)
-        XCTAssertEqual(index.updateStats.rebuildCount, 1, "pathological drift must fall back to a rebuild")
-        // The refit runs first (then trips the guard), so refitCount is 1 too — the point is the rebuild.
+        XCTAssertEqual(index.updateStats.rebuildCount, 0)
+        XCTAssertEqual(index.updateStats.refitCount, 0)
+        XCTAssertEqual(index.entries.first { $0.node === meshes[0] }?.worldBounds?.center,
+                       Vector3(50_000, 50_000, 50_000))
         XCTAssertEqual(index.updateStats.entriesUpdated, 1)
     }
 }

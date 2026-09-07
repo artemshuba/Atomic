@@ -67,7 +67,7 @@ final class StreamingMeshRenderIndexTests: XCTestCase {
         let updated = collector.collect(scene: scene, camera: camera)
         XCTAssertEqual(updated.indexRebuildCount, 0)
         XCTAssertEqual(updated.indexEntriesUpdated, 1)
-        XCTAssertEqual(updated.indexRefitCount, 1)
+        XCTAssertEqual(updated.indexRefitCount, 0)
         let item = try XCTUnwrap(updated.renderItems.first { $0.node === meshNode })
         XCTAssertEqual(item.mesh.id, stableID)
         XCTAssertEqual(item.mesh.contentVersion, component.mesh.contentVersion)

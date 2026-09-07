@@ -50,7 +50,7 @@ final class ConservativeBoundsRegressionTests: XCTestCase {
                                                                max: Vector3(0.75, 0.75, 0.75)))
         XCTAssertEqual(submission.indexEntriesUpdated, 1)
         XCTAssertEqual(submission.indexRebuildCount, 0)
-        XCTAssertEqual(submission.indexRefitCount, 1)
+        XCTAssertEqual(submission.indexRefitCount, 0)
         let old = try XCTUnwrap(before.visibleItems.first { $0.nodeName == "Displaced" })
         XCTAssertEqual(old.worldBounds, AxisAlignedBoundingBox(min: Vector3(-0.5, -0.5, -0.5),
                                                               max: Vector3(0.5, 0.5, 0.5)))

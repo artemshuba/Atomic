@@ -88,12 +88,14 @@ public struct BoundingVolumeHierarchy {
     /// `currentBounds` provides the *new* world bounds for every payload (indexed by the original build
     /// payload index); `changedPayloads` lists exactly which payloads moved. Each changed payload's
     /// owning leaf is recomputed from `currentBounds`, then the union is propagated up its ancestor
-    /// chain to the root. Cost is O(changed leaves × leaf size + touched interior nodes), i.e.
-    /// proportional to how many entries moved — not the whole tree.
+    /// chain to the root. This internal diagnostic helper has no production caller. Its linear
+    /// dirty-leaf searches cost O(changed payloads × changed leaves); ancestor propagation costs
+    /// O(changed leaves × tree height), plus leaf-bound reads. Do not adopt this path for realtime
+    /// collection without replacing duplicate searches/ancestor work and measuring the workload.
     ///
     /// - Important: This preserves the leaf partition chosen at build time. It stays *correct* (every
     ///   node still encloses its subtree) but can degrade *quality* as objects drift far from their
-    ///   original clusters; the caller decides when to rebuild instead (see ``SceneRenderIndex``).
+    ///   original clusters; the caller decides when to rebuild instead.
     /// - Parameters:
     ///   - changedPayloads: Payload indices whose bounds changed since the last build/refit.
     ///   - currentBounds: Closure returning the current world bounds for a payload index.

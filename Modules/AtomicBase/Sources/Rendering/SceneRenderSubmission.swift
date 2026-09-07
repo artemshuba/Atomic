@@ -291,11 +291,11 @@ public struct SceneRenderSubmission {
     /// changes. `0` on a static frame or when the graph-walk path is used. Counts refreshed entries,
     /// not all entries inspected by the incremental scan.
     public var indexEntriesUpdated: Int
-    /// Full spatial-index rebuilds this collect (`0` or `1`): a content change or a refit-quality
-    /// fallback. `0` on a transform-only or static frame once the index is warm.
+    /// Full flat-index rebuilds this collect (`0` or `1`) after a content change.
+    /// `0` on a transform-only or static frame once the index is warm.
     public var indexRebuildCount: Int
-    /// Incremental BVH refits this collect (`0` or `1`): a transform, mesh or padding delta refit the broad phase
-    /// instead of rebuilding it.
+    /// Compatibility counter for object-BVH refits. The persistent flat index performs none and
+    /// reports `0`; transform, mesh and padding deltas update entry bounds directly.
     public var indexRefitCount: Int
     /// Total vertex count in the collected scene.
     public var sceneVertexCount: Int
@@ -398,7 +398,7 @@ public final class SceneRenderCollector {
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
     /// Test/diagnostic switch forwarded to the persistent ``SceneRenderIndex``: when `false`, a
-    /// transform-only frame rebuilds the whole index instead of taking the incremental update+refit
+    /// transform-only frame rebuilds the whole index instead of taking the incremental entry-update
     /// path. Used only for the same-session A/B in `ScaleBaselineTests`; production stays `true`.
     var incrementalIndexUpdatesEnabled: Bool {
         get { sceneRenderIndex.incrementalUpdatesEnabled }

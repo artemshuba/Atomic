@@ -1005,8 +1005,7 @@ final class MetalPathTracerPass {
 
     /// Refit-vs-rebuild threshold for the software BVH: a refit that grew the root's surface area past
     /// this multiple of the built area means objects drifted far out of their build-time clusters and
-    /// traversal quality no longer justifies keeping the tree. Matches the raster broad phase's
-    /// ``SceneRenderIndex/refitAreaGrowthRebuildThreshold`` — a refit is *correct* at any degradation, so
+    /// traversal quality may no longer justify keeping the tree. A refit is *correct* at any degradation, so
     /// the threshold is deliberately loose and only trades a rare rebuild for traversal speed.
     static let refitAreaGrowthRebuildThreshold: Float = 4.0
 

@@ -3,7 +3,7 @@
 //  AtomicBaseTests
 //
 //  The
-//  incremental index-update + BVH-refit path must produce frustum-cull results *identical* to a full
+//  incremental flat-index update path must produce frustum-cull results *identical* to a full
 //  rebuild for moved occluders/occludees. This drives a scene of random movers over many frames and
 //  compares the incrementally-updated collector's visible set against a fresh-per-frame collector
 //  (which rebuilds the index from scratch each frame — the ground truth).
@@ -86,7 +86,7 @@ final class SceneRenderIndexCullEquivalenceTests: XCTestCase {
     }
 
     func testIncrementalMatchesGraphWalkAcrossMoverFrames() throws {
-        // Cross-check against the non-index graph walk too, so a refit bug can't hide behind a shared
+        // Cross-check against the non-index graph walk too, so an index bug can't hide behind a shared
         // index code path.
         var rng = RNG(state: 0xA11CE_9999)
         let scene = Scene()
