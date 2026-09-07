@@ -507,6 +507,10 @@ public final class SceneRenderCollector {
         var activeMeshIDs: Set<UUID>
         var activeMeshResourceKeys: Set<RenderMeshResourceKey>
         var materials: [any Material]
+        var materialBindings: [(slot: UInt32, material: any Material)]
+        /// Number of entries sharing each dense mesh slot. Generation replacement may preserve a
+        /// slot only when all members move together, without splitting or merging the partition.
+        var meshReferenceCounts: [Int]
         var sceneVertexCount: Int
         var sceneTriangleCount: Int
     }
@@ -517,8 +521,21 @@ public final class SceneRenderCollector {
     /// Default `true`.
     var usesIndexEmissionCache = true
 
+    /// Internal work accounting, reset for every collect including whole-collect cache hits.
+    private(set) var emissionItemsRebuilt = 0
+    private(set) var emissionSortCount = 0
+
+    private struct MeshGenerationReplacement {
+        let newKey: RenderMeshResourceKey
+        let slot: Int
+        var changedCount: Int
+    }
+    private var meshGenerationReplacements: [RenderMeshResourceKey: MeshGenerationReplacement] = [:]
+    private var replacementMeshKeys: Set<RenderMeshResourceKey> = []
+
     private var indexEmissionCache: IndexEmissionCache?
-    /// Scene + revisions + sort mode the emission cache was derived from. Any drift re-derives it.
+    /// Scene + revisions + sort mode captured by the cache. Geometry-only drift can update a stable
+    /// slot partition in place; content, policy, sort or partition changes re-derive it.
     private var indexEmissionCacheKey: (content: UInt64, geometry: UInt64, sortMode: RenderItemSortMode)?
     private weak var indexEmissionCacheScene: Scene?
     /// Scratch reused across frames: per-entry position among visible entries in entry order, or `-1`
@@ -568,6 +585,8 @@ public final class SceneRenderCollector {
     /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract. Every call captures
     /// current lights, particles and material residency, even when mesh geometry is cached.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
+        emissionItemsRebuilt = 0
+        emissionSortCount = 0
         // Reuse mesh work independently of dynamic authoring values.
         let cacheKey = CollectCacheKey(
             contentRevision: scene.revisions.contentRevision,
@@ -673,8 +692,10 @@ public final class SceneRenderCollector {
         }
 
         collectedMaterialCullModes = collectedMaterials.map(\.cullMode)
-        reusableSubmission.materialBindings = collectedMaterials.map { material in
-            (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
+        if !lastCollectUsedEmissionCache {
+            reusableSubmission.materialBindings = collectedMaterials.map { material in
+                (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
+            }
         }
         refreshDynamicCapture(scene: scene, camera: camera)
 
@@ -721,9 +742,9 @@ public final class SceneRenderCollector {
     /// Brings the emission cache up to date for this frame, or reports that this scene cannot use it.
     ///
     /// Returns `true` when ``emitFromIndexEmissionCache(frustum:submission:)`` may run: either the
-    /// cache was already valid for the scene's current content/geometry revisions (then only the
-    /// entries the index reported as moved are refreshed, cost proportional to what moved), or it was
-    /// re-derived from scratch (cost proportional to scene size, paid only on a content change).
+    /// cached entries can be refreshed without changing their dense slot partition, or the cache was
+    /// re-derived after content/policy/sort changes or a geometry split/merge. Refresh walks changed
+    /// entries; rebuilding captures all entries and may sort them.
     /// Returns `false` for scenes the cache cannot represent — currently any scene using
     /// level-of-detail, whose resolved mesh is a per-frame camera-relative choice.
     private func prepareIndexEmissionCache(scene: Scene) -> Bool {
@@ -733,17 +754,22 @@ public final class SceneRenderCollector {
         if indexEmissionCacheScene === scene,
            let key = indexEmissionCacheKey,
            key.content == content,
-           key.geometry == geometry,
            key.sortMode == renderItemSortMode,
            indexEmissionCache != nil {
-            refreshChangedEmissionItems()
-            return true
+            if key.geometry == geometry {
+                refreshChangedEmissionItems()
+                return true
+            }
+            if refreshChangedEmissionGeometry() {
+                indexEmissionCacheKey = (content: content, geometry: geometry, sortMode: renderItemSortMode)
+                return true
+            }
         }
         return rebuildIndexEmissionCache(scene: scene, content: content, geometry: geometry)
     }
 
     /// Re-derives every entry's cached item, sort slots, and emission order. O(entries log entries),
-    /// paid only when scene content or stable-ID geometry changed.
+    /// paid when content/policy changes or geometry splits/merges the dense mesh-slot partition.
     private func rebuildIndexEmissionCache(scene: Scene, content: UInt64, geometry: UInt64) -> Bool {
         let entries = sceneRenderIndex.entries
         // Level-of-detail resolves the mesh per frame against the camera, which moves the mesh slot and
@@ -755,6 +781,7 @@ public final class SceneRenderCollector {
             return false
         }
 
+        emissionItemsRebuilt = entries.count
         // Slots are assigned in entry order, exactly as the per-frame path assigns them, so the keys
         // (and therefore the emitted order) are identical to what the sort produced.
         materialSortSlots.removeAll(keepingCapacity: true)
@@ -772,6 +799,8 @@ public final class SceneRenderCollector {
             activeMeshIDs: [],
             activeMeshResourceKeys: [],
             materials: [],
+            materialBindings: [],
+            meshReferenceCounts: [],
             sceneVertexCount: 0,
             sceneTriangleCount: 0
         )
@@ -806,6 +835,11 @@ public final class SceneRenderCollector {
             item.materialIdentitySlot = materialIdentitySlot
             item.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
             item.isInstanceBatchEligible = true
+            let meshSlot = Int(item.meshIdentitySlot)
+            if meshSlot >= cache.meshReferenceCounts.count {
+                cache.meshReferenceCounts.append(contentsOf: repeatElement(0, count: meshSlot - cache.meshReferenceCounts.count + 1))
+            }
+            cache.meshReferenceCounts[meshSlot] += 1
             let key = makeRenderSortKey(
                 mesh: mesh,
                 materialKindRank: materialKey.kindRank,
@@ -822,18 +856,78 @@ public final class SceneRenderCollector {
         }
 
         cache.materials = collectedMaterials
+        cache.materialBindings = collectedMaterials.map { material in
+            (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
+        }
         switch renderItemSortMode {
         case .sceneTraversal:
             cache.order = Array(entries.indices)
         case .byRenderState:
             // Keys embed the entry index as their low-order tiebreak, so this is already the stable
             // order the per-frame sort produced.
+            emissionSortCount += 1
             cache.order = entries.indices.sorted { sortKeys[$0] < sortKeys[$1] }
         }
 
         indexEmissionCache = cache
         indexEmissionCacheKey = (content: content, geometry: geometry, sortMode: renderItemSortMode)
         indexEmissionCacheScene = scene
+        return true
+    }
+
+    /// Refreshes a geometry delta only when the dense first-seen slot partition is unchanged.
+    /// A complete generation replacement within each existing group preserves every item's sort
+    /// key. Splits, merges or replacements with an already-present key use the full rebuild path.
+    /// Validation finishes before any item/residency mutation; previous submissions stay immutable
+    /// through normal array/set COW. The update loop follows changed entries; retaining prior
+    /// submissions can additionally require copying shared collection storage.
+    private func refreshChangedEmissionGeometry() -> Bool {
+        let entries = sceneRenderIndex.entries
+        let changed = sceneRenderIndex.changedEntryIndices
+        guard var cache = indexEmissionCache, cache.items.count == entries.count else { return false }
+        indexEmissionCache = nil
+        defer { indexEmissionCache = cache }
+        meshGenerationReplacements.removeAll(keepingCapacity: true)
+        replacementMeshKeys.removeAll(keepingCapacity: true)
+
+        for entryIndex in changed {
+            guard entryIndex < cache.items.count else { return false }
+            let old = cache.items[entryIndex]
+            let mesh = entries[entryIndex].mesh
+            let oldKey = RenderMeshResourceKey(meshID: old.mesh.id, contentVersion: old.mesh.contentVersion)
+            let newKey = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+            guard oldKey != newKey else { continue }
+            guard old.mesh.id == mesh.id else { return false }
+            if var replacement = meshGenerationReplacements[oldKey] {
+                guard replacement.newKey == newKey else { return false }
+                replacement.changedCount += 1
+                meshGenerationReplacements[oldKey] = replacement
+            } else {
+                guard !cache.activeMeshResourceKeys.contains(newKey),
+                      replacementMeshKeys.insert(newKey).inserted else { return false }
+                meshGenerationReplacements[oldKey] = MeshGenerationReplacement(
+                    newKey: newKey, slot: Int(old.meshIdentitySlot), changedCount: 1)
+            }
+        }
+        for replacement in meshGenerationReplacements.values {
+            guard replacement.slot < cache.meshReferenceCounts.count,
+                  replacement.changedCount == cache.meshReferenceCounts[replacement.slot] else { return false }
+        }
+        for entryIndex in changed {
+            let entry = entries[entryIndex]
+            let oldMesh = cache.items[entryIndex].mesh
+            cache.sceneVertexCount += entry.mesh.vertices.count - oldMesh.vertices.count
+            cache.sceneTriangleCount += triangleCount(for: entry.mesh) - triangleCount(for: oldMesh)
+            cache.items[entryIndex].mesh = entry.mesh
+            cache.items[entryIndex].worldMatrix = entry.worldMatrix
+            cache.items[entryIndex].normalMatrix = entry.normalMatrix
+            cache.items[entryIndex].worldBounds = entry.worldBounds
+        }
+        // Hash iteration changes only set membership, never render or slot order.
+        for (oldKey, replacement) in meshGenerationReplacements {
+            cache.activeMeshResourceKeys.remove(oldKey)
+            cache.activeMeshResourceKeys.insert(replacement.newKey)
+        }
         return true
     }
 
@@ -909,6 +1003,7 @@ public final class SceneRenderCollector {
         submission.sceneVertexCount = cache.sceneVertexCount
         submission.sceneTriangleCount = cache.sceneTriangleCount
         collectedMaterials = cache.materials
+        submission.materialBindings = cache.materialBindings
     }
 
     /// Live path (graph walk): reads geometry data from the component/node getters.

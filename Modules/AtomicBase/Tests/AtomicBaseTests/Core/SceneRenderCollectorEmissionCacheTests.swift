@@ -49,6 +49,8 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
     private struct ItemFingerprint: Equatable, CustomStringConvertible {
         let node: ObjectIdentifier
         let meshID: UUID
+        let meshContentVersion: UInt64
+        let worldBounds: AxisAlignedBoundingBox?
         let worldMatrix: Matrix4x4
         let traversalIndex: Int
         let renderLayer: MeshRenderLayer
@@ -61,6 +63,8 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
         init(_ item: RenderItem) {
             node = ObjectIdentifier(item.node)
             meshID = item.mesh.id
+            meshContentVersion = item.mesh.contentVersion
+            worldBounds = item.worldBounds
             worldMatrix = item.worldMatrix
             traversalIndex = item.traversalIndex
             renderLayer = item.renderLayer
@@ -74,6 +78,8 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.node == rhs.node
                 && lhs.meshID == rhs.meshID
+                && lhs.meshContentVersion == rhs.meshContentVersion
+                && lhs.worldBounds == rhs.worldBounds
                 && lhs.worldMatrix.m == rhs.worldMatrix.m
                 && lhs.traversalIndex == rhs.traversalIndex
                 && lhs.renderLayer == rhs.renderLayer
@@ -92,6 +98,7 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
         let shadowItems: [ItemFingerprint]
         let sceneItems: [ItemFingerprint]
         let activeMeshIDs: Set<UUID>
+        let activeMeshResourceKeys: Set<RenderMeshResourceKey>?
         let culledMeshCount: Int
         let sceneVertexCount: Int
         let sceneTriangleCount: Int
@@ -102,6 +109,7 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
             shadowItems = submission.shadowItems.map(ItemFingerprint.init)
             sceneItems = submission.sceneItems.map(ItemFingerprint.init)
             activeMeshIDs = submission.activeMeshIDs
+            activeMeshResourceKeys = submission.activeMeshResourceKeys
             culledMeshCount = submission.culledMeshCount
             sceneVertexCount = submission.sceneVertexCount
             sceneTriangleCount = submission.sceneTriangleCount
@@ -252,4 +260,127 @@ final class SceneRenderCollectorEmissionCacheTests: XCTestCase {
         let (legacy, _) = fingerprint(scene: scene, camera: camera, usesEmissionCache: false)
         XCTAssertEqual(cached, legacy)
     }
+
+    func testWarmGenerationAndPaddingEditsDoNotRebuildEmissionItems() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 30), lookAt: .zero, far: 200)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = BasicMaterial()
+        let nodes = (0..<16).map { i in
+            scene.addMesh(name: "Unique \(i)", mesh: Primitives.cube(), material: material,
+                          position: Vector3(Float(i) - 8, 0, 0))
+        }
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        collector.collectsSceneItems = true
+        _ = collector.collect(scene: scene, camera: camera)
+        XCTAssertEqual(collector.emissionItemsRebuilt, 16)
+        let component = try XCTUnwrap(nodes[0].getComponent(MeshComponent.self))
+        for phase in 0..<2 {
+            if phase == 0 { component.boundsPadding = 2 }
+            else {
+                var mesh = component.mesh
+                mesh.mutateVertices { $0[0].position.x -= 1 }
+                component.mesh = mesh
+            }
+            let current = collector.collect(scene: scene, camera: camera)
+            let (reference, _) = fingerprint(scene: scene, camera: camera, usesEmissionCache: false, collectsSceneItems: true)
+            XCTAssertEqual(SubmissionFingerprint(current), reference)
+            XCTAssertEqual(collector.emissionItemsRebuilt, 0)
+            XCTAssertEqual(collector.emissionSortCount, 0)
+            XCTAssertEqual(current.sceneItems.first { $0.node === nodes[0] }?.mesh.contentVersion, component.mesh.contentVersion)
+            XCTAssertEqual(current.sceneItems.first { $0.node === nodes[0] }?.worldBounds, component.worldBounds)
+        }
+    }
+
+    func testWarmEmissionRetainsMaterialBindingSlotsForSnapshotMemo() throws {
+        let (scene, camera, nodes) = try makeMixedScene()
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        let initial = collector.collect(scene: scene, camera: camera)
+        let slots = try XCTUnwrap(initial.materialBindings).map(\.slot)
+        XCTAssertTrue(slots.allSatisfy { $0 > 0 })
+        nodes[0].position.z -= 1
+        let updated = collector.collect(scene: scene, camera: camera)
+        XCTAssertEqual(try XCTUnwrap(updated.materialBindings).map(\.slot), slots,
+                       "A cache hit must seed the frame memo under the slots carried by its items")
+    }
+
+
+    func testCompleteSharedGenerationAndTopologyReplacementPreservesFrozenCapture() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 30), lookAt: .zero, far: 200)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let material = BasicMaterial()
+        let original = Primitives.cube()
+        var changed = original
+        let nodes = (0..<4).map { i in
+            scene.addMesh(name: "Shared \(i)", mesh: original, material: material,
+                          position: Vector3(Float(i) * 2 - 3, 0, 0))
+        }
+        _ = scene.addMesh(name: "Other", mesh: Primitives.cube(), material: material, position: Vector3(0, 3, 0))
+        let collector = SceneRenderCollector()
+        collector.useSpatialIndex = true
+        collector.collectsSceneItems = true
+        let initial = collector.collect(scene: scene, camera: camera)
+        let oldKeys = initial.activeMeshResourceKeys
+        let frozen = SceneRenderSnapshot(submission: initial, camera: camera)
+        for phase in 0..<3 {
+            if phase == 0 { changed.mutateVertices { $0[0].position.x -= 2 } }
+            if phase == 1 { changed.vertices = []; changed.indices = [] }
+            if phase == 2 { changed.vertices = original.vertices; changed.indices = Array(original.indices.prefix(3)) }
+            for node in nodes { node.getComponent(MeshComponent.self)?.mesh = changed }
+            let current = collector.collect(scene: scene, camera: camera)
+            let (reference, _) = fingerprint(scene: scene, camera: camera, usesEmissionCache: false, collectsSceneItems: true)
+            XCTAssertEqual(SubmissionFingerprint(current), reference)
+            XCTAssertEqual(collector.emissionItemsRebuilt, 0)
+            XCTAssertEqual(collector.emissionSortCount, 0)
+            XCTAssertEqual(current.activeMeshResourceKeys?.count, 2)
+            XCTAssertTrue(current.activeMeshResourceKeys?.contains(RenderMeshResourceKey(meshID: changed.id, contentVersion: changed.contentVersion)) == true)
+            XCTAssertEqual(initial.activeMeshResourceKeys, oldKeys)
+            XCTAssertEqual(frozen.items.filter { $0.meshID == original.id }.map(\.meshContentVersion),
+                           Array(repeating: original.contentVersion, count: 4))
+            XCTAssertEqual(frozen.sceneTriangleCount, 60)
+        }
+    }
+
+    func testGenerationSplitMergeAndCullPolicyUseOrderedFullFallback() throws {
+        for sortMode in [RenderItemSortMode.sceneTraversal, .byRenderState] {
+            let scene = Scene()
+            let cameraNode = scene.addCamera(position: Vector3(0, 0, 30), lookAt: .zero, far: 200)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            let material = BasicMaterial()
+            let original = Primitives.cube()
+            var changed = original
+            changed.mutateVertices { $0[0].position.x -= 1 }
+            var merged = original
+            merged.mutateVertices { $0[0].position.y += 1 }
+            let nodes = (0..<6).map { i in
+                scene.addMesh(name: "Shared \(i)", mesh: original, material: material,
+                              position: Vector3(Float(i) * 2 - 5, 0, 0))
+            }
+            let collector = SceneRenderCollector(renderItemSortMode: sortMode)
+            collector.useSpatialIndex = true
+            collector.collectsSceneItems = true
+            _ = collector.collect(scene: scene, camera: camera)
+            for phase in 0..<5 {
+                switch phase {
+                case 0: nodes[0].getComponent(MeshComponent.self)?.mesh = changed // split
+                case 1: for node in nodes { node.getComponent(MeshComponent.self)?.mesh = changed } // merge into existing key
+                case 2: nodes[0].getComponent(MeshComponent.self)?.mesh = original // split again
+                case 3: for node in nodes { node.getComponent(MeshComponent.self)?.mesh = merged } // merge into a new key
+                default: material.cullMode = .none
+                }
+                let current = collector.collect(scene: scene, camera: camera)
+                let reference = SceneRenderCollector(renderItemSortMode: sortMode)
+                reference.useSpatialIndex = false
+                reference.collectsSceneItems = true
+                XCTAssertEqual(SubmissionFingerprint(current), SubmissionFingerprint(reference.collect(scene: scene, camera: camera)))
+                XCTAssertEqual(collector.emissionItemsRebuilt, 6)
+                XCTAssertEqual(collector.emissionSortCount, sortMode == .byRenderState ? 1 : 0)
+                XCTAssertEqual(current.activeMeshResourceKeys?.count, phase == 0 || phase == 2 ? 2 : 1)
+            }
+        }
+    }
+
 }
