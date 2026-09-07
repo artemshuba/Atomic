@@ -151,6 +151,10 @@ final class MetalPathTracerPass {
     private var diffuseAlbedoTexture: MTLTexture?
     private var specularAlbedoTexture: MTLTexture?
     private var roughnessTexture: MTLTexture?
+    /// Internal preparation work counters; separate from render/GPU duration and residency.
+    private(set) var preparedTriangleCount = 0
+    private(set) var publishedTriangleBytes = 0
+    var triangleBufferForTesting: MTLBuffer? { triangleBuffer }
     private var triangleBuffer: MTLBuffer?
     private var nodeBuffer: MTLBuffer?
     private var accumulationTextures: [MTLTexture?] = Array(repeating: nil, count: 2)
@@ -1074,9 +1078,11 @@ final class MetalPathTracerPass {
     /// Compute-backend lifecycle: build the world-space BVH on a topology change, refit it on a
     /// placement-only change, reuse it otherwise — then repack the triangle attribute array in the
     /// structure's leaf order when the material/placement key moved.
-    private func updateSoftwareAccelerationStructureIfNeeded(
+    func updateSoftwareAccelerationStructureIfNeeded(
         snapshot: SceneRenderSnapshot
     ) -> MetalPathTracerGeometryUpdateStats {
+        preparedTriangleCount = 0
+        publishedTriangleBytes = 0
         var updateStats = MetalPathTracerGeometryUpdateStats()
         let contentKey = PathTracerGeometryContentKey(snapshot: snapshot)
         let placementKey = PathTracerInstancePlacementKey(snapshot: snapshot)
@@ -1114,10 +1120,12 @@ final class MetalPathTracerPass {
             materialTextureBindingLimit: qualitySettings.materialTextureBindingLimit,
             motionDeltas: motionDeltas
         )
+        preparedTriangleCount = gpuAcceleration.triangles.count
         triangleCount = gpuAcceleration.triangleCount
         textureReferences = gpuAcceleration.textureReferences
         triangleBufferKey = triangleKey
         triangleBuffer = makeBuffer(from: gpuAcceleration.triangles.isEmpty ? [GPUPathTracerTriangle.empty] : gpuAcceleration.triangles)
+        publishedTriangleBytes = triangleBuffer?.length ?? 0
         return updateStats
     }
 
@@ -1156,10 +1164,12 @@ final class MetalPathTracerPass {
     /// - Parameter instanceGeometryIndices: The builder's instance order — authoritative, because its
     ///   `instancePrimitiveOffsets` are accumulated over exactly these items. Packing in the same order
     ///   is what makes the primitive map an identity.
-    private func updatePrimitiveOrderedTrianglesIfNeeded(
+    func updatePrimitiveOrderedTrianglesIfNeeded(
         snapshot: SceneRenderSnapshot,
         instanceGeometryIndices: [Int]
     ) {
+        preparedTriangleCount = 0
+        publishedTriangleBytes = 0
         let triangleKey = PathTracerAccelerationKey(snapshot: snapshot)
         guard triangleKey != triangleBufferKey
             || triangleBuffer == nil
@@ -1218,6 +1228,7 @@ final class MetalPathTracerPass {
             } else {
                 packedItemStates[instanceIndex] = state
             }
+            preparedTriangleCount += ranges[instanceIndex].count
             Self.packPrimitiveOrderedTriangles(
                 from: snapshot.items[geometryIndex],
                 into: &packedTriangles,
@@ -1232,6 +1243,7 @@ final class MetalPathTracerPass {
         triangleBufferKey = triangleKey
         packedInstanceGeometryIndices = instanceGeometryIndices
         triangleBuffer = makeBuffer(from: packedTriangles)
+        publishedTriangleBytes = triangleBuffer?.length ?? 0
     }
 
     /// Computes each item's per-object motion delta (`prevWorld * inverse(curWorld)`) from the tracked

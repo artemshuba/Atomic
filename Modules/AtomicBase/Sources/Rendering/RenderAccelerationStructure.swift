@@ -181,8 +181,9 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
 
     /// Builds the BVH from a scene snapshot.
     ///
-    /// - Performance: This walks every triangle in the snapshot and builds the tree (roughly
-    ///   O(n log n)). Build it once and reuse the structure across many rays/frames — pass caller-owned
+    /// - Performance: Balanced median splits use stable sorting at each level: O(n log² n) time
+    ///   and O(n) scratch/output storage. Full triangle payloads are not copied at each split.
+    ///   Build once and reuse across many rays/frames — pass caller-owned
     ///   scratch storage to ``intersect(_:tMin:tMax:scratch:)`` and rebuild only when the geometry changes.
     public init(snapshot: SceneRenderSnapshot, leafTriangleLimit: Int = 4) {
         var builder = RenderAccelerationStructureBuilder(leafTriangleLimit: leafTriangleLimit)
@@ -209,14 +210,15 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
     /// This is the *instances moved* half of the acceleration lifecycle: a frame in which object
     /// transforms (or material UV transforms) changed but no mesh was added, removed, or edited recomputes
     /// the baked triangle attributes and the bounds bottom-up instead of re-splitting the tree. Cost is
-    /// linear in triangles + nodes with no sorting, recursion, or reallocation, where a rebuild is
-    /// O(n log n) with per-level array copies.
+    /// linear in triangles + nodes with no sorting or recursion. It allocates a new triangle array
+    /// and copies the node array on mutation; a balanced rebuild uses O(n log² n) stable sorting.
     ///
     /// The refitted tree stays **correct** — every node still encloses its subtree, so traversal returns
     /// the same closest hit — but its split planes were chosen for the old placement, so traversal quality
     /// decays as objects drift away from their build-time clusters. Callers should compare
-    /// ``rootBounds`` surface area against the built structure's and rebuild past a threshold (the policy
-    /// ``SceneRenderIndex`` already applies to the raster broad phase).
+    /// ``rootBounds`` surface area against the built structure's and rebuild past a threshold, as the
+    /// compute path-tracer pass does. Root area is only a heuristic: internal overlap can worsen without
+    /// changing the root, so it does not establish a bound on traversal quality.
     ///
     /// - Parameter snapshot: The current frame's snapshot. It must have the same topology the structure
     ///   was built from — same item order, same mesh content — which the caller establishes by comparing
@@ -352,21 +354,33 @@ public struct RenderAccelerationStructure: Sendable, Equatable {
 
 private struct RenderAccelerationStructureBuilder {
     private let leafTriangleLimit: Int
-    private var orderedTriangles: [RenderTriangle] = []
     private var nodes: [RenderAccelerationNode] = []
+    // Heavy payloads stay in source order until final in-place permutation. Every recursive split uses
+    // same lightweight index storage; bounds/centroids are derived once, not inside comparisons.
+    private var sourceTriangles: [RenderTriangle] = []
+    private var triangleBounds: [AxisAlignedBoundingBox] = []
+    private var centroids: [Vector3] = []
+    private var order: [Int] = []
+    private var sortScratch: [Int] = []
 
     init(leafTriangleLimit: Int) {
         self.leafTriangleLimit = max(1, leafTriangleLimit)
     }
 
     mutating func build(snapshot: SceneRenderSnapshot) -> RenderAccelerationStructure {
-        let sourceTriangles = makeTriangles(from: snapshot)
+        sourceTriangles = makeTriangles(from: snapshot)
         guard !sourceTriangles.isEmpty else {
             return RenderAccelerationStructure(triangles: [], nodes: [], rootNodeIndex: nil)
         }
 
-        let root = buildNode(triangles: sourceTriangles)
-        return RenderAccelerationStructure(triangles: orderedTriangles, nodes: nodes, rootNodeIndex: root)
+        triangleBounds = sourceTriangles.map(\.bounds)
+        centroids = sourceTriangles.map(\.centroid)
+        order = Array(sourceTriangles.indices)
+        sortScratch = Array(repeating: 0, count: sourceTriangles.count)
+        nodes.reserveCapacity(sourceTriangles.count / leafTriangleLimit * 2 + 1)
+        let root = buildNode(range: sourceTriangles.indices)
+        permuteTrianglesIntoLeafOrder()
+        return RenderAccelerationStructure(triangles: sourceTriangles, nodes: nodes, rootNodeIndex: root)
     }
 
     private func makeTriangles(from snapshot: SceneRenderSnapshot) -> [RenderTriangle] {
@@ -441,41 +455,83 @@ private struct RenderAccelerationStructureBuilder {
         return triangles
     }
 
-    private mutating func buildNode(triangles: [RenderTriangle]) -> Int {
-        let bounds = AxisAlignedBoundingBox.enclosing(boxes: triangles.map(\.bounds))
-            ?? AxisAlignedBoundingBox(min: .zero, max: .zero)
+    private mutating func buildNode(range: Range<Int>) -> Int {
+        let first = order[range.lowerBound]
+        var bounds = triangleBounds[first]
+        var centroidBounds = AxisAlignedBoundingBox(min: centroids[first], max: centroids[first])
+        for position in range.dropFirst() {
+            let index = order[position]
+            bounds = bounds.union(triangleBounds[index])
+            let center = centroids[index]
+            centroidBounds = centroidBounds.union(AxisAlignedBoundingBox(min: center, max: center))
+        }
         let nodeIndex = nodes.count
         nodes.append(RenderAccelerationNode(bounds: bounds))
-
-        if triangles.count <= leafTriangleLimit {
-            let start = orderedTriangles.count
-            orderedTriangles.append(contentsOf: triangles)
-            nodes[nodeIndex] = RenderAccelerationNode(bounds: bounds, triangleStart: start, triangleCount: triangles.count)
+        if range.count <= leafTriangleLimit {
+            nodes[nodeIndex] = RenderAccelerationNode(
+                bounds: bounds, triangleStart: range.lowerBound, triangleCount: range.count)
             return nodeIndex
         }
-
-        let axis = splitAxis(for: triangles)
-        let sorted = triangles.sorted { lhs, rhs in
-            component(lhs.centroid, axis: axis) < component(rhs.centroid, axis: axis)
-        }
-        let midpoint = sorted.count / 2
-        let left = Array(sorted[..<midpoint])
-        let right = Array(sorted[midpoint...])
-
-        let leftIndex = buildNode(triangles: left)
-        let rightIndex = buildNode(triangles: right)
-        nodes[nodeIndex] = RenderAccelerationNode(bounds: bounds, leftChildIndex: leftIndex, rightChildIndex: rightIndex)
+        let extent = centroidBounds.max - centroidBounds.min
+        let axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2
+        stableSort(range: range, axis: axis)
+        let midpoint = range.lowerBound + range.count / 2
+        let left = buildNode(range: range.lowerBound..<midpoint)
+        let right = buildNode(range: midpoint..<range.upperBound)
+        nodes[nodeIndex] = RenderAccelerationNode(bounds: bounds, leftChildIndex: left, rightChildIndex: right)
         return nodeIndex
     }
 
-    private func splitAxis(for triangles: [RenderTriangle]) -> Int {
-        let bounds = AxisAlignedBoundingBox.enclosing(points: triangles.map(\.centroid))
-            ?? AxisAlignedBoundingBox(min: .zero, max: .zero)
-        let extent = bounds.max - bounds.min
-        if extent.x >= extent.y && extent.x >= extent.z { return 0 }
-        if extent.y >= extent.z { return 1 }
-        return 2
+    /// `order[destination]` names the original source slot. Follow each permutation cycle while
+    /// keeping one displaced payload alive, then mark its destinations as visited with identity
+    /// indices. The source array is build-owned, so publication needs no second full payload array.
+    private mutating func permuteTrianglesIntoLeafOrder() {
+        for start in order.indices where order[start] != start {
+            let displaced = sourceTriangles[start]
+            var destination = start
+            while order[destination] != start {
+                let source = order[destination]
+                sourceTriangles[destination] = sourceTriangles[source]
+                order[destination] = destination
+                destination = source
+            }
+            sourceTriangles[destination] = displaced
+            order[destination] = destination
+        }
     }
+
+    /// Bottom-up stable merge sorting over a slice of the shared index array. Equal-centroid values
+    /// take the left run first, preserving the old recursive stable-sort topology and hit tie order.
+    /// Scratch is allocated once for the entire build; no recursive slice owns a copied payload array.
+    private mutating func stableSort(range: Range<Int>, axis: Int) {
+        var width = 1
+        while width < range.count {
+            var lower = range.lowerBound
+            while lower < range.upperBound {
+                let middle = min(lower + width, range.upperBound)
+                let upper = min(middle + width, range.upperBound)
+                if middle < upper && component(centroids[order[middle]], axis: axis)
+                    < component(centroids[order[middle - 1]], axis: axis) {
+                    var left = lower
+                    var right = middle
+                    for destination in lower..<upper {
+                        if right < upper && (left == middle || component(centroids[order[right]], axis: axis)
+                            < component(centroids[order[left]], axis: axis)) {
+                            sortScratch[destination] = order[right]
+                            right += 1
+                        } else {
+                            sortScratch[destination] = order[left]
+                            left += 1
+                        }
+                    }
+                    for position in lower..<upper { order[position] = sortScratch[position] }
+                }
+                lower = upper
+            }
+            width *= 2
+        }
+    }
+
 }
 
 private extension RenderTriangle {
@@ -624,24 +680,7 @@ private extension AxisAlignedBoundingBox {
         }
     }
 
-    static func enclosing(boxes: [AxisAlignedBoundingBox]) -> AxisAlignedBoundingBox? {
-        guard let first = boxes.first else { return nil }
-        var minimum = first.min
-        var maximum = first.max
-        for box in boxes.dropFirst() {
-            minimum = Vector3(
-                Swift.min(minimum.x, box.min.x),
-                Swift.min(minimum.y, box.min.y),
-                Swift.min(minimum.z, box.min.z)
-            )
-            maximum = Vector3(
-                Swift.max(maximum.x, box.max.x),
-                Swift.max(maximum.y, box.max.y),
-                Swift.max(maximum.z, box.max.z)
-            )
-        }
-        return AxisAlignedBoundingBox(min: minimum, max: maximum)
-    }
+
 }
 
 private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {

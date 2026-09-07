@@ -13,7 +13,7 @@ import XCTest
 /// Run the probe in Release; a `-Onone` timing is not a signal:
 ///
 ///     DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
-///       swift test -c release --filter PathTracerTrianglePackCostTests
+///       ATOMIC_PT_PACK_PERF=1 swift test -c release --filter PathTracerTrianglePackCostTests
 final class PathTracerTrianglePackCostTests: XCTestCase {
 
     // MARK: - Equivalence (the hard gate)
@@ -125,6 +125,11 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
     /// guarantees are the equivalence tests above.
     @MainActor
     func testPackCostProbe() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ATOMIC_PT_PACK_PERF"] == "1",
+                          "Set ATOMIC_PT_PACK_PERF=1 for the Release packing benchmark")
+        #if DEBUG
+        throw XCTSkip("PT packing performance requires Release")
+        #endif
         let scene = try makeLargeScene(itemCount: 220)
         let snapshot = SceneRenderSnapshot.make(scene: scene.scene, camera: scene.camera)
         let references = MetalPathTracerPass.materialTextureReferences(from: snapshot)
