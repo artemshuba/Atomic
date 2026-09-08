@@ -48,6 +48,19 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     private var presentationHandlerStorage: (@Sendable (RenderPresentationSample) -> Void)?
 
+    /// Opt-in, frame-indexed GPU tile-overflow samples. Nil by default: ordinary frames install no
+    /// readback or capture storage. CPU-binned grids remain in ``RendererStats/forwardTileLightOverflowCount``.
+    /// Samples arrive on a Metal completion thread after GPU work and frame-slot release; keep the
+    /// callback short and marshal UI changes to the main actor. Missing callbacks remain unavailable.
+    /// Teardown clears/rejects installation; already admitted submissions may deliver their copied sink.
+    /// - Performance: Enabling this makes culling count intersections beyond the shading capacity,
+    ///   then reads one scalar per GPU tile at completion. Include that overhead in measured captures.
+    public var lightTilingHandler: (@Sendable (RenderLightTilingSample) -> Void)? {
+        get { lightTilingHandlerStorage }
+        set { if !isTornDown { lightTilingHandlerStorage = newValue } }
+    }
+    private var lightTilingHandlerStorage: (@Sendable (RenderLightTilingSample) -> Void)?
+
     /// Optional observation of each stats publication on the main actor. Polling ``stats`` from a
     /// later GPU-completion callback can miss a row if a newer frame has already published. This
     /// observer receives the published value directly; correlate it using ``RendererStats/frameIndex``.
@@ -1073,6 +1086,7 @@ public final class MetalRenderer: @MainActor Renderer {
     public func teardown() {
         guard !isTornDown else { return }
         presentationHandler = nil
+        lightTilingHandler = nil
         statisticsHandler = nil
         clearResourceCache()
         isTornDown = true
@@ -1585,9 +1599,20 @@ public final class MetalRenderer: @MainActor Renderer {
         // Every path past this point must commit `cmd` so the completion handler
         // releases the acquired frame slot.
         let gpuFrameTime = self.gpuFrameTime
-        framePacer.installSlotCompletionHandler(
-            on: cmd,
-            frameSlot: frameSlot)
+        let lightTilingObservation = lightTilingHandler.map {
+            MetalLightTilingObservation(frameIndex: frameStats.frameIndex, handler: $0)
+        }
+        let readTiling: (@Sendable (MTLCommandBuffer) -> Void)?
+        let publishTiling: (@Sendable () -> Void)?
+        if let lightTilingObservation {
+            readTiling = { command in lightTilingObservation.readCompleted(command) }
+            publishTiling = { lightTilingObservation.publish() }
+        } else {
+            readTiling = nil
+            publishTiling = nil
+        }
+        framePacer.installSlotCompletionHandler(on: cmd, frameSlot: frameSlot,
+            beforeSlotRelease: readTiling, afterSlotRelease: publishTiling)
         gpuCompletion = MetalCommandCompletionGroup(commands: [(cmd, "live raster")], policy: commandCompletionPolicy,
             gpuFrameTime: gpuFrameTime)
         // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
@@ -1853,6 +1878,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // HDR/post pipeline (`sceneColorActive`), so the drawable colour binding only takes effect when
         // the forward pass writes the drawable directly.
         let context = MetalFrameContext()
+        context.lightTilingObservation = lightTilingObservation
         func bindDrawableTexture(_ drawableTexture: MTLTexture) {
             if !usesRasterRenderScale {
                 if useMSAA, nativeForwardColor != nil {

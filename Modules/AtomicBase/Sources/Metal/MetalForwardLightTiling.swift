@@ -218,7 +218,8 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
         frameSlot: Int,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        overflowObservation: MetalLightTilingObservation? = nil
     ) -> Bindings? {
         guard let pipeline = forwardLightCullingPipeline else { return nil }
 
@@ -281,7 +282,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             return nil
         }
 
-        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), UInt32(maxLightsPerTile))
+        // Internal culling word: low 31 bits are capacity; the high bit enables overflow
+        // counting. Shading options below retain the ordinary capacity with no flag bits.
+        let capacityAndFlags = UInt32(maxLightsPerTile) | (overflowObservation == nil ? 0 : 0x8000_0000)
+        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), capacityAndFlags)
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(boundsBuffer, offset: 0, index: 0)
         encoder.setBytes(&params, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
@@ -293,6 +297,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: threadgroupWidth, height: 1, depth: 1)
         )
         encoder.endEncoding()
+        overflowObservation?.register(headers: headerBuffer, tileCount: tileCount)
 
         return Bindings(
             headerBuffer: headerBuffer,

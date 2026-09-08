@@ -41,6 +41,9 @@ final class MetalFrameStatsBox {
 ///   slice on the main-owned frame instance, exactly as the previous captured locals were mutated.
 @MainActor
 final class MetalFrameContext {
+    /// Optional completion-fenced GPU tile readback, owned by this submission only.
+    var lightTilingObservation: MetalLightTilingObservation?
+
     // MARK: Frame result state
 
     /// The first pipeline/encoding failure a pass hit this frame, or `nil` while the frame is healthy.

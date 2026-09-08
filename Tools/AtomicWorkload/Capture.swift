@@ -33,6 +33,40 @@ final class PresentationCapture: Sendable {
     }
 }
 
+struct LightTilingRow: Codable, Sendable {
+    let frameIndex: UInt64
+    let gpuGridCount: Int
+    let gpuTileCount: Int
+    let gpuOverflowCount: Int?
+    init(_ sample: RenderLightTilingSample) {
+        frameIndex = sample.frameIndex
+        gpuGridCount = sample.gpuGridCount
+        gpuTileCount = sample.gpuTileCount
+        gpuOverflowCount = sample.gpuOverflowCount
+    }
+}
+
+final class LightTilingCapture: Sendable {
+    struct State: Sendable {
+        var rows: [LightTilingRow] = []
+        var overflow = 0
+    }
+    private let limit: Int
+    let state: Mutex<State>
+    init(limit: Int) {
+        self.limit = limit
+        var initial = State()
+        initial.rows.reserveCapacity(limit)
+        state = Mutex(initial)
+    }
+    func append(_ sample: RenderLightTilingSample) {
+        state.withLock {
+            guard $0.rows.count < limit else { $0.overflow += 1; return }
+            $0.rows.append(LightTilingRow(sample))
+        }
+    }
+}
+
 struct FrameRow: Codable {
     let tick: Int
     let startTime: Double
@@ -60,6 +94,8 @@ struct FrameStatsRow: Codable {
     var lightCount = 0
     var droppedLights = 0
     var tileOverflow: Int?
+    var cpuTileOverflow = 0
+    var usedGPULightTiling = false
     var sceneTriangles = 0
     var triangles = 0
     var width = 0
@@ -82,8 +118,10 @@ struct FrameStatsRow: Codable {
         instancedDraws = stats.instancedDrawCallCount
         lightCount = stats.lightCount
         droppedLights = stats.droppedLightCount
-        // CPU overflow is published after this frame encodes. The GPU kernel still exposes
-        // no overflow readback, so its zero cannot certify that all tile lights fit.
+        cpuTileOverflow = stats.forwardTileLightOverflowCount
+        usedGPULightTiling = stats.usedGPULightTiling
+        // CPU overflow is published after this frame encodes. GPU totals arrive separately in
+        // completion-fenced LightTilingRows; this CPU field cannot certify their value.
         tileOverflow = stats.usedGPULightTiling ? nil : stats.forwardTileLightOverflowCount
         sceneTriangles = stats.sceneTriangleCount
         triangles = stats.drawnTriangleCount

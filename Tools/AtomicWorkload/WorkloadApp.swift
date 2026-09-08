@@ -12,6 +12,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     private var renderer: MetalRenderer?
     private var fixture: (any WorkloadFixture)?
     private var capture: PresentationCapture?
+    private var lightTilingCapture: LightTilingCapture?
     private var frames: [FrameRow] = []
     private var statistics: [UInt64: FrameStatsRow] = [:]
     private var statisticsOverflow = 0
@@ -95,6 +96,9 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             renderer.rasterSampleCount = 4
             let capture = PresentationCapture(limit: admission.tickLimit)
             self.capture = capture
+            let lightTilingCapture = LightTilingCapture(limit: admission.tickLimit)
+            self.lightTilingCapture = lightTilingCapture
+            renderer.lightTilingHandler = { lightTilingCapture.append($0) }
             statistics.reserveCapacity(admission.tickLimit)
             renderer.statisticsHandler = { [weak self] stats in
                 guard let self, !self.finished else { return }
@@ -208,6 +212,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         progressTimeout?.invalidate()
         view?.isPaused = true
         renderer?.presentationHandler = nil
+        renderer?.lightTilingHandler = nil
         renderer?.statisticsHandler = nil
         do {
             let encodedFrames = try JSONSerialization.jsonObject(with: JSONEncoder().encode(frames))
@@ -216,6 +221,8 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 statistics.values.sorted { $0.statsFrameIndex < $1.statsFrameIndex }))
             let presentation = capture?.state.withLock { $0 } ?? PresentationCapture.State()
             let encodedPresentation = try JSONSerialization.jsonObject(with: JSONEncoder().encode(presentation.rows))
+            let tiling = lightTilingCapture?.state.withLock { $0 } ?? LightTilingCapture.State()
+            let encodedTiling = try JSONSerialization.jsonObject(with: JSONEncoder().encode(tiling.rows))
             var record: [String: Any] = ["schema": "atomic.native-workload@1", "workload": options.workload.rawValue,
                 "profile": options.profileID, "content": content,
                 "termination": reason, "warmupFrames": warmupFrames, "measuredFrames": measuredFrames,
@@ -223,6 +230,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 "completedMeasuredFrames": admission.measuredCompleted,
                 "settings": settings, "frames": encodedFrames, "presentations": encodedPresentation,
                 "statistics": encodedStatistics, "statisticsOverflow": statisticsOverflow,
+                "lightTiling": encodedTiling, "lightTilingOverflow": tiling.overflow,
                 "presentationOverflow": presentation.overflow, "memory": encodedMemory,
                 "os": ProcessInfo.processInfo.operatingSystemVersionString,
                 "uniqueRendererGPUAccounting": "unavailable; deviceAllocatedBytes is a device-wide observation",

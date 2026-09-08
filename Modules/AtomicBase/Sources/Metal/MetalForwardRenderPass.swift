@@ -958,14 +958,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
         frameSlot: Int,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        overflowObservation: MetalLightTilingObservation? = nil
     ) -> ForwardLightTileBindings? {
         lightTiling.computeTilesGPU(
             lights: snapshot.lights,
             viewProjection: viewProjection,
             viewportSize: viewportSize,
             frameSlot: frameSlot,
-            commandBuffer: commandBuffer
+            commandBuffer: commandBuffer,
+            overflowObservation: overflowObservation
         )
     }
 
@@ -982,14 +984,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
         frameSlot: Int,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        overflowObservation: MetalLightTilingObservation? = nil
     ) -> ForwardLightTileBindings? {
         reducedResolutionLightTiling.computeTilesGPU(
             lights: snapshot.lights,
             viewProjection: viewProjection,
             viewportSize: viewportSize,
             frameSlot: frameSlot,
-            commandBuffer: commandBuffer
+            commandBuffer: commandBuffer,
+            overflowObservation: overflowObservation
         )
     }
 

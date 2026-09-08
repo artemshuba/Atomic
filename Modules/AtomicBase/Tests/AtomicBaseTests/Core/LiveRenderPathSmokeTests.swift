@@ -1,6 +1,7 @@
 import AppKit
 import MetalKit
 import XCTest
+import Synchronization
 @testable import AtomicBase
 
 /// Automated coverage for the *live* frame path — `MetalRenderer.render(scene:)` against a real
@@ -104,6 +105,46 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Static-scene settle contract (live raster path)
 
+    func testLiveGPUOverflowHasExactFrameIdentityAndTeardownOwnership() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        XCTAssertNil(renderer.lightTilingHandler)
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
+        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        let samples = Mutex<[RenderLightTilingSample]>([])
+        let denseDone = expectation(description: "dense GPU readback")
+        renderer.lightTilingHandler = { sample in
+            samples.withLock { $0.append(sample) }
+            denseDone.fulfill()
+        }
+        let dense = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        wait(for: [denseDone], timeout: 5)
+        XCTAssertTrue(dense.usedGPULightTiling)
+        XCTAssertEqual(samples.withLock { $0 }, [RenderLightTilingSample(frameIndex: dense.frameIndex,
+            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 96)])
+        for light in lights.dropFirst() { light.isVisible = false }
+        let sparseDone = expectation(description: "sparse GPU readback")
+        renderer.lightTilingHandler = { sample in
+            samples.withLock { $0.append(sample) }
+            sparseDone.fulfill()
+        }
+        let sparse = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        wait(for: [sparseDone], timeout: 5)
+        XCTAssertEqual(samples.withLock { $0.last }, RenderLightTilingSample(frameIndex: sparse.frameIndex,
+            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 0))
+        renderer.teardown()
+        XCTAssertNil(renderer.lightTilingHandler)
+        renderer.lightTilingHandler = { _ in XCTFail("torn-down renderer must reject installation") }
+        XCTAssertNil(renderer.lightTilingHandler)
+    }
+
     func testCPUOverflowBelongsToCurrentEncodingAndResetsOnGPUTransition() throws {
         let view = try makeHostedView(size: 128)
         let renderer = try MetalRenderer()
@@ -167,6 +208,28 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         shell.isVisible = false
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.forwardTileLightOverflowCount, 96, "unused reduced grid must contribute zero")
+        renderer.useGPULightTiling = true
+        shell.isVisible = true
+        let samples = Mutex<[RenderLightTilingSample]>([])
+        let twoGrids = expectation(description: "both GPU grids")
+        renderer.lightTilingHandler = { sample in
+            samples.withLock { $0.append(sample) }
+            twoGrids.fulfill()
+        }
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        wait(for: [twoGrids], timeout: 5)
+        XCTAssertEqual(samples.withLock { $0.last }, RenderLightTilingSample(frameIndex: stats.frameIndex,
+            gpuGridCount: 2, gpuTileCount: 20, gpuOverflowCount: 120))
+        shell.isVisible = false
+        let oneGrid = expectation(description: "only primary GPU grid")
+        renderer.lightTilingHandler = { sample in
+            samples.withLock { $0.append(sample) }
+            oneGrid.fulfill()
+        }
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        wait(for: [oneGrid], timeout: 5)
+        XCTAssertEqual(samples.withLock { $0.last }, RenderLightTilingSample(frameIndex: stats.frameIndex,
+            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 96))
     }
 
     func testOffscreenCPUOverflowCountsCurrentFrame() async throws {

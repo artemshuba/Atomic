@@ -84,14 +84,21 @@ final class MetalFramePacer {
 
     /// Installs the command-buffer completion handler that releases the frame's slot.
     /// Frame timing belongs to the group that validates all of its GPU commands. Every committed
-    /// live-frame command buffer must carry this handler so the slot is returned.
+    /// live-frame command buffer must carry this handler so the slot is returned. Optional readback
+    /// runs before slot release; scalar publication runs after release. Callbacks must remain short.
     func installSlotCompletionHandler(
         on commandBuffer: MTLCommandBuffer,
-        frameSlot: Int
+        frameSlot: Int,
+        beforeSlotRelease: (@Sendable (MTLCommandBuffer) -> Void)? = nil,
+        afterSlotRelease: (@Sendable () -> Void)? = nil
     ) {
         let framesInFlight = self.framesInFlight
-        commandBuffer.addCompletedHandler { _ in
+        commandBuffer.addCompletedHandler { command in
+            // Read leased buffers before the next frame can rewrite them; publish only scalar
+            // observations after returning the slot. Do not rely on inter-handler ordering.
+            beforeSlotRelease?(command)
             framesInFlight.signalFrameCompleted(slot: frameSlot)
+            afterSlotRelease?()
         }
     }
 

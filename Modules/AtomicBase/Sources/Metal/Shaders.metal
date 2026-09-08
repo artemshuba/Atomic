@@ -984,19 +984,21 @@ fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
 // profiling showed dominates raster CPU time on many-light scenes.
 //
 // Output is fixed-stride (tile * maxLightsPerTile), so the forward fragment shader reads
-// lightTileHeaders[tile] = (indexBase, count, 0, 0) and lightTileIndices[indexBase + slot] exactly as
+// lightTileHeaders[tile] = (indexBase, clampedCount, optionalOverflow, 0) and lightTileIndices[indexBase + slot] exactly as
 // it does for the CPU path — no fragment-shader change. Each tile owns disjoint output slots, so there
-// are no atomics and no races.
+// are no atomics and no races. Optional diagnostics continue counting beyond capacity without
+// changing the retained indices; header z is read only after GPU completion and before slot reuse.
 kernel void forwardLightCulling(
     constant uint4* lightTileBounds [[buffer(0)]],   // per light: (minTileX, minTileY, maxTileX, maxTileY); x = 0xFFFFFFFF means skip
-    constant uint4& params          [[buffer(1)]],   // (tileColumns, tileRows, lightCount, maxLightsPerTile)
-    device uint4* lightTileHeaders  [[buffer(2)]],   // per tile: (indexBase, count, 0, 0)
+    constant uint4& params          [[buffer(1)]],   // (columns, rows, lightCount, capacity | overflowDiagnosticBit31)
+    device uint4* lightTileHeaders  [[buffer(2)]],   // per tile: (indexBase, clampedCount, optionalOverflow, 0)
     device uint* lightTileIndices   [[buffer(3)]],   // fixed stride: tile * maxLightsPerTile + slot
     uint tileIndex                  [[thread_position_in_grid]]
 ) {
     uint columns = params.x;
     uint lightCount = params.z;
-    uint maxPerTile = params.w;
+    uint maxPerTile = params.w & 0x7FFFFFFFu;
+    bool countsOverflow = (params.w & 0x80000000u) != 0;
     uint tileCount = columns * params.y;
     if (tileIndex >= tileCount) {
         return;
@@ -1007,13 +1009,14 @@ kernel void forwardLightCulling(
     uint base = tileIndex * maxPerTile;
 
     uint count = 0;
-    for (uint light = 0; light < lightCount && count < maxPerTile; ++light) {
+    for (uint light = 0; light < lightCount && (countsOverflow || count < maxPerTile); ++light) {
         uint4 b = lightTileBounds[light];
         if (tileX >= b.x && tileX <= b.z && tileY >= b.y && tileY <= b.w) {
-            lightTileIndices[base + count] = light;
+            if (count < maxPerTile) { lightTileIndices[base + count] = light; }
             count += 1;
         }
     }
 
-    lightTileHeaders[tileIndex] = uint4(base, count, 0, 0);
+    uint clampedCount = min(count, maxPerTile);
+    lightTileHeaders[tileIndex] = uint4(base, clampedCount, countsOverflow ? count - clampedCount : 0, 0);
 }

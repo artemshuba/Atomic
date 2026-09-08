@@ -2793,8 +2793,9 @@ public struct RendererStats: Equatable, Sendable {
     /// offscreen raster stats. Both full/reduced grid counters reset at the encoding boundary;
     /// a grid unused by this frame contributes zero. This is not a previous-frame observation.
     ///
-    /// GPU-binned grids contribute zero here because their overflow is unavailable; mixed frames
-    /// count only CPU-binned grids. A zero value cannot certify that GPU tile lists did not overflow.
+    /// GPU-binned grids contribute zero here; mixed frames count only CPU-binned grids. Observe
+    /// ``MetalRenderer/lightTilingHandler`` for opt-in completed GPU counts, correlated by frame index.
+    /// A zero CPU value cannot certify that GPU tile lists did not overflow.
     /// A persistently non-zero CPU value indicates the scene exceeds the current per-tile capacity.
     public var forwardTileLightOverflowCount: Int = 0
     /// Successful unique forward light-buffer writes made while encoding this frame (including its

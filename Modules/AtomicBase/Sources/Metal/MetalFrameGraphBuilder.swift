@@ -418,7 +418,8 @@ struct MetalFrameGraphBuilder {
                     viewProjection: vp,
                     viewportSize: renderViewportSize,
                     frameSlot: frameSlot,
-                    commandBuffer: cmd
+                    commandBuffer: cmd,
+                    overflowObservation: context.lightTilingObservation
                 )
                 statsBox.stats.usedGPULightTiling = context.lightTiles != nil
             }
@@ -755,7 +756,8 @@ struct MetalFrameGraphBuilder {
                         viewProjection: vp,
                         viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
                         frameSlot: frameSlot,
-                        commandBuffer: cmd
+                        commandBuffer: cmd,
+                        overflowObservation: context.lightTilingObservation
                     )
                     : nil
                 let rpd = MTLRenderPassDescriptor()
