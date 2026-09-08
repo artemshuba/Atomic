@@ -1,9 +1,6 @@
 import AtomicBase
-import CoreGraphics
 import CryptoKit
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 /// File-backed room inputs, retained outside lifecycle timing. Captures always use 2048² maps;
 /// smaller maps are available to functional tests only. The generated files are capture evidence.
@@ -93,20 +90,7 @@ struct InteriorAssets: Sendable {
                 pixels[offset] = color.0; pixels[offset + 1] = color.1; pixels[offset + 2] = color.2
             }
         }
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
-              let image = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32,
-                bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
-            throw CocoaError(.coderInvalidValue)
-        }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-        return data as Data
+        return try FixturePNG.encode(pixels: pixels, size: size)
     }
 
     private static func roomDocument() -> [String: Any] {

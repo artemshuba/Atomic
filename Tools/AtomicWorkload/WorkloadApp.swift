@@ -37,7 +37,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         let options: WorkloadOptions
         do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
         catch {
-            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly|classic] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
             exit(2)
         }
         if options.offscreenOnly {

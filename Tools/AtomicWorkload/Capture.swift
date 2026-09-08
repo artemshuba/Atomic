@@ -93,6 +93,8 @@ struct FrameStatsRow: Codable {
     var instancedDraws = 0
     var shadowDraws = 0
     var shadowInstancedDraws = 0
+    var particleInstances = 0
+    var droppedParticles = 0
     var lightCount = 0
     var droppedLights = 0
     var tileOverflow: Int?
@@ -120,6 +122,8 @@ struct FrameStatsRow: Codable {
         instancedDraws = stats.instancedDrawCallCount
         shadowDraws = stats.shadowDrawCallCount
         shadowInstancedDraws = stats.shadowInstancedDrawCallCount
+        particleInstances = stats.particleInstanceCount
+        droppedParticles = stats.particleDroppedInstanceCount
         lightCount = stats.lightCount
         droppedLights = stats.droppedLightCount
         cpuTileOverflow = stats.forwardTileLightOverflowCount

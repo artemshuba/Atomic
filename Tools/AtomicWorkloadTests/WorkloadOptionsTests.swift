@@ -55,4 +55,15 @@ final class WorkloadOptionsTests: XCTestCase {
         XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "assembly", "--scenario", "parked"]))
         XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "dense", "--scenario", "unique"]))
     }
+
+    func testClassicScenariosUseBakedLightingWithoutShadows() throws {
+        for scenario in ClassicScenario.allCases {
+            let options = try WorkloadOptions(arguments: ["--output", "/tmp/unused.json", "--workload", "classic",
+                                                         "--scenario", scenario.rawValue])
+            XCTAssertEqual(options.classicScenario, scenario)
+            XCTAssertEqual(options.profileID, scenario.rawValue)
+            XCTAssertFalse(options.configuration.shadowSettings.isEnabled)
+        }
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "classic", "--scenario", "unique"]))
+    }
 }

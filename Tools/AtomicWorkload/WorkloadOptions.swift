@@ -1,11 +1,12 @@
 import Foundation
 import AtomicBase
 
-enum WorkloadKind: String { case planetary, dense, interior, assembly }
+enum WorkloadKind: String { case planetary, dense, interior, assembly, classic }
 
 struct WorkloadAssets {
     var planetary: PlanetaryAssets? = nil
     var interior: InteriorAssets? = nil
+    var classic: ClassicAssets? = nil
 }
 
 struct WorkloadOptions {
@@ -16,6 +17,7 @@ struct WorkloadOptions {
     let workload: WorkloadKind
     let denseScenario: DenseScenario
     let assemblyScenario: AssemblyScenario
+    let classicScenario: ClassicScenario
 
     var profileID: String {
         switch workload {
@@ -23,6 +25,7 @@ struct WorkloadOptions {
         case .dense: denseScenario.rawValue
         case .interior: "textured-room"
         case .assembly: assemblyScenario.rawValue
+        case .classic: classicScenario.rawValue
         }
     }
     var preferredFPS: Int { workload == .planetary ? 120 : 60 }
@@ -30,6 +33,7 @@ struct WorkloadOptions {
         var value = RenderConfiguration()
         if workload == .dense && denseScenario == .lights { value.shadowSettings.maxPointShadowLights = 16 }
         if workload == .assembly { value.shadowSettings.isEnabled = assemblyScenario.shadows }
+        if workload == .classic { value.shadowSettings.isEnabled = false }
         return value
     }
 
@@ -41,6 +45,9 @@ struct WorkloadOptions {
         case .interior:
             return WorkloadAssets(interior: try await InteriorAssets.prepare(
                 at: output.deletingPathExtension().appendingPathExtension("assets")))
+        case .classic:
+            return WorkloadAssets(classic: try await ClassicAssets.prepare(
+                at: output.deletingPathExtension().appendingPathExtension("assets")))
         }
     }
 
@@ -48,6 +55,9 @@ struct WorkloadOptions {
         switch workload {
         case .dense: return try DenseFixture(scenario: denseScenario, renderer: renderer)
         case .assembly: return AssemblyFixture(scenario: assemblyScenario)
+        case .classic:
+            guard let classic = assets.classic else { throw Invalid.arguments }
+            return try ClassicFixture(scenario: classicScenario, assets: classic)
         case .planetary: return try PlanetaryFixture(renderer: renderer, profile: profile, assets: assets.planetary)
         case .interior:
             guard let interior = assets.interior else { throw Invalid.arguments }
@@ -74,7 +84,8 @@ struct WorkloadOptions {
               let workload = WorkloadKind(rawValue: options["--workload"] ?? "planetary"),
               let scenario = DenseScenario(rawValue: workload == .dense ? options["--scenario"] ?? "parked" : "parked"),
               let assembly = AssemblyScenario(rawValue: workload == .assembly ? options["--scenario"] ?? "unique" : "unique"),
-              workload == .dense || workload == .assembly || options["--scenario"] == nil,
+              let classic = ClassicScenario(rawValue: workload == .classic ? options["--scenario"] ?? "parked" : "parked"),
+              workload == .dense || workload == .assembly || workload == .classic || options["--scenario"] == nil,
               workload == .planetary || options["--profile"] == nil else { throw Invalid.arguments }
         output = URL(fileURLWithPath: path)
         offscreenOnly = options["--offscreen-output"] != nil
@@ -83,5 +94,6 @@ struct WorkloadOptions {
         self.workload = workload
         denseScenario = scenario
         assemblyScenario = assembly
+        classicScenario = classic
     }
 }
