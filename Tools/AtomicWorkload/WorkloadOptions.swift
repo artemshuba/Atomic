@@ -1,7 +1,12 @@
 import Foundation
 import AtomicBase
 
-enum WorkloadKind: String { case planetary, dense }
+enum WorkloadKind: String { case planetary, dense, interior }
+
+struct WorkloadAssets {
+    var planetary: PlanetaryAssets? = nil
+    var interior: InteriorAssets? = nil
+}
 
 struct WorkloadOptions {
     let output: URL
@@ -11,7 +16,7 @@ struct WorkloadOptions {
     let workload: WorkloadKind
     let denseScenario: DenseScenario
 
-    var profileID: String { workload == .planetary ? profile.rawValue : denseScenario.rawValue }
+    var profileID: String { workload == .planetary ? profile.rawValue : workload == .dense ? denseScenario.rawValue : "textured-room" }
     var preferredFPS: Int { workload == .planetary ? 120 : 60 }
     var configuration: RenderConfiguration {
         var value = RenderConfiguration()
@@ -19,13 +24,25 @@ struct WorkloadOptions {
         return value
     }
 
-    func prepareAssets() async -> PlanetaryAssets? {
-        workload == .planetary ? await PlanetaryAssets.prepare(for: profile) : nil
+    @MainActor
+    func prepareAssets() async throws -> WorkloadAssets {
+        switch workload {
+        case .planetary: return WorkloadAssets(planetary: await PlanetaryAssets.prepare(for: profile))
+        case .dense: return WorkloadAssets()
+        case .interior:
+            return WorkloadAssets(interior: try await InteriorAssets.prepare(
+                at: output.deletingPathExtension().appendingPathExtension("assets")))
+        }
     }
 
-    @MainActor func makeFixture(renderer: MetalRenderer, assets: PlanetaryAssets?) throws -> any WorkloadFixture {
-        if workload == .dense { return try DenseFixture(scenario: denseScenario, renderer: renderer) }
-        return try PlanetaryFixture(renderer: renderer, profile: profile, assets: assets)
+    @MainActor func makeFixture(renderer: MetalRenderer, assets: WorkloadAssets) throws -> any WorkloadFixture {
+        switch workload {
+        case .dense: return try DenseFixture(scenario: denseScenario, renderer: renderer)
+        case .planetary: return try PlanetaryFixture(renderer: renderer, profile: profile, assets: assets.planetary)
+        case .interior:
+            guard let interior = assets.interior else { throw Invalid.arguments }
+            return try InteriorFixture(assets: interior)
+        }
     }
 
     enum Invalid: Error { case arguments }

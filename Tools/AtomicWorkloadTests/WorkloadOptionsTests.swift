@@ -25,6 +25,15 @@ final class WorkloadOptionsTests: XCTestCase {
         XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "dense", "--profile", "host-extended"]))
     }
 
+    func testInteriorUsesRegisteredRoomWithoutProfileOverrides() throws {
+        let options = try WorkloadOptions(arguments: ["--output", "/tmp/unused.json", "--workload", "interior"])
+        XCTAssertEqual(options.workload, .interior)
+        XCTAssertEqual(options.profileID, "textured-room")
+        XCTAssertEqual(options.preferredFPS, 60)
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "interior", "--scenario", "parked"]))
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "interior", "--profile", "minimum"]))
+    }
+
     func testMalformedOrAmbiguousArgumentsAreRejected() {
         for arguments in [[], ["--output"], ["--output", ""], ["--output", "/tmp/x", "--profile", "unknown"],
             ["--output", "/tmp/x", "--frames", "NaN"], ["--output", "/tmp/x", "--frames", "99"],

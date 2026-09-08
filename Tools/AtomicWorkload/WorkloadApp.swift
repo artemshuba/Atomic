@@ -31,13 +31,13 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     private var settings: [String: Any] = [:]
     private var content: [String: Any] = [:]
     private var options: WorkloadOptions!
-    private var assets: PlanetaryAssets?
+    private var assets = WorkloadAssets()
 
     static func main() {
         let options: WorkloadOptions
         do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
         catch {
-            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
             exit(2)
         }
         if options.offscreenOnly {
@@ -45,7 +45,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             Task { @MainActor in
                 do {
                     guard !FileManager.default.fileExists(atPath: output.path) else { throw CocoaError(.fileWriteFileExists) }
-                    let assets = await options.prepareAssets()
+                    let assets = try await options.prepareAssets()
                     let renderer = try MetalRenderer(configuration: options.configuration)
                     renderer.collectsDetailedStats = true
                     var content: [String: Any] = [:]
@@ -89,7 +89,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             fputs("refusing invalid frame count or existing output\n", stderr); exit(2)
         }
         do {
-            assets = await options.prepareAssets()
+            assets = try await options.prepareAssets()
             let renderer = try MetalRenderer(configuration: options.configuration)
             self.renderer = renderer
             renderer.collectsDetailedStats = true
