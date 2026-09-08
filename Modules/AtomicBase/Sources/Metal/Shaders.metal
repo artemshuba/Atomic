@@ -75,7 +75,13 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
     
     // construct a scale-invariant frame
-    float invmax = rsqrt(max(dot(T,T), dot(B,B)));
+    float magnitudeSquared = max(dot(T,T), dot(B,B));
+    // Missing/constant UVs provide no tangent directions. Do not turn zero derivatives into
+    // NaNs via 0 * rsqrt(0); height relief then keeps UVs/geometric normals unchanged.
+    if (!(magnitudeSquared > 0.0) || !isfinite(magnitudeSquared)) {
+        return float3x3(float3(0.0), float3(0.0), N);
+    }
+    float invmax = rsqrt(magnitudeSquared);
     return float3x3(T * invmax, B * invmax, N);
 }
 
@@ -534,7 +540,9 @@ static float4 shade_forward_main(VSOut in,
 
         // Calculate TBN matrix on the fly
         float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
-        N = normalize(TBN * mapNormal);
+        if (dot(TBN[0], TBN[0]) + dot(TBN[1], TBN[1]) > 0.0) {
+            N = normalize(TBN * mapNormal);
+        }
     } else if (hasDisplacement && displacementScale > 0.0) {
         N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
     }

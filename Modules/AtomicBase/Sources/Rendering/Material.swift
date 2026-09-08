@@ -2035,7 +2035,9 @@ public class TextureMaterial: Material {
     public var diffuseTexture: TextureReference?
     /// Specular texture, normally linear encoded.
     public var specularTexture: TextureReference?
-    /// Tangent-space normal map, linear encoded.
+    /// Tangent-space normal map, linear encoded. Realtime raster derives its tangent frame from
+    /// position/UV derivatives and supports mirrored UVs. Constant UVs with no finite tangent
+    /// directions retain the geometric normal; they cannot express mapped surface relief.
     public var normalTexture: TextureReference?
     /// Roughness map, linear encoded.
     public var roughnessTexture: TextureReference?

@@ -81,13 +81,20 @@ final class InteriorFixture: WorkloadFixture {
         let uniqueMaterials = Dictionary(materials.map { (ObjectIdentifier($0), $0) }, uniquingKeysWith: { first, _ in first })
         let fileHashData = try JSONSerialization.data(withJSONObject: assets.fileHashes, options: [.sortedKeys])
         let mirrored = materials.filter { $0.uvTransform.scale.x < 0 }.count
+        let textureLists = uniqueMaterials.values.map { material in
+            [material.diffuseTexture, material.specularTexture, material.normalTexture,
+             material.roughnessTexture, material.metallicTexture, material.ambientOcclusionTexture,
+             material.occlusionRoughnessMetallicTexture, material.emissionTexture,
+             material.lightmapTexture, material.displacementTexture].compactMap { $0?.fileURL }
+        }
         return ["profile": "textured-room", "roomMeters": [10, 10, 3], "wallThicknessMeters": 0.02,
             "cutaway": "front and ceiling open", "sceneItems": submission.sceneItems.count,
             "visibleItems": submission.renderItems.count, "sceneTriangles": submission.sceneTriangleCount,
             "visibleTriangles": submission.renderItems.reduce(0) { $0 + $1.mesh.indices.count / 3 },
             "materials": Set(nodes.compactMap(\.materialAssetReference)).count,
-            "runtimeMaterialInstances": uniqueMaterials.count, "textureFiles": 25, "textureWidth": assets.textureSize,
-            "textureHeight": assets.textureSize, "nativeTextureSlotsPerMaterial": 10,
+            "runtimeMaterialInstances": uniqueMaterials.count,
+            "textureFiles": Set(textureLists.flatMap { $0 }).count, "textureWidth": assets.textureSize,
+            "textureHeight": assets.textureSize, "nativeTextureSlotsPerMaterial": textureLists.map(\.count).min() ?? 0,
             "mirroredUVPlacements": mirrored, "glassPlacements": materials.filter { $0.transmission > 0 }.count,
             "submittedLights": submission.lights.count, "contentSHA256": SHA256.hash(data: fileHashData)
                 .map { String(format: "%02x", $0) }.joined(), "fileSHA256": assets.fileHashes]

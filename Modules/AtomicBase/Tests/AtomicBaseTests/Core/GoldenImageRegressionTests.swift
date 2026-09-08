@@ -27,6 +27,101 @@ import XCTest
 final class GoldenImageRegressionTests: XCTestCase {
     // MARK: - Cases
 
+    func testGoldenInteriorThinWallShadow() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, _) = makeThinWallRoom()
+        let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        try assertMatchesGolden(try XCTUnwrap(output), named: "interior_thin_wall_shadow")
+    }
+
+    func testThinWallCastsVisibleShadowWithoutChangingGeometry() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, wall) = makeThinWallRoom()
+        let shadowedValue = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        let shadowed = try XCTUnwrap(shadowedValue)
+        wall.getComponent(MeshComponent.self)?.castsShadows = false
+        let unshadowedValue = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        let unshadowed = try XCTUnwrap(unshadowedValue)
+        let darkening = zip(unshadowed.rgba8Pixels, shadowed.rgba8Pixels).reduce(0) { $0 + Int($1.0) - Int($1.1) }
+        XCTAssertGreaterThan(darkening, 10_000, "The 2 cm wall must visibly shadow the unchanged floor")
+    }
+
+    func testGoldenInteriorGlassAndEightLocalLights() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, _, _) = makeGlassRoom()
+        let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        try assertMatchesGolden(try XCTUnwrap(output), named: "interior_glass_eight_lights")
+    }
+
+    func testInteriorGlassRevealsBackgroundAndLocalLightsAreAdditive() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, glass, lights) = makeGlassRoom()
+        func render() async throws -> RenderedImage {
+            let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+                size: CGSize(width: 320, height: 240), frames: 3)
+            return try XCTUnwrap(output)
+        }
+        let transparent = try await render()
+        let material = try XCTUnwrap(glass.getComponent(MeshComponent.self)?.material as? BasicMaterial)
+        material.transmission = 0
+        let opaque = try await render()
+        glass.isVisible = false
+        let absent = try await render()
+        func difference(_ a: RenderedImage, _ b: RenderedImage) -> Int {
+            zip(a.rgba8Pixels, b.rgba8Pixels).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        }
+        XCTAssertLessThan(difference(transparent, absent), difference(opaque, absent),
+                          "Transmission must reveal the colored objects behind the divider")
+        for light in lights.dropFirst() { light.getComponent(LightComponent.self)?.intensity = 0 }
+        let oneLight = try await render()
+        let brightening = zip(absent.rgba8Pixels, oneLight.rgba8Pixels).reduce(0) { $0 + Int($1.0) - Int($1.1) }
+        XCTAssertGreaterThan(brightening, 10_000, "The other seven local lights must brighten visible surfaces")
+    }
+
+    private func makeThinWallRoom() -> (Scene, Node, Node) {
+        let scene = Scene(environment: .init(background: .color(Vector3(0.03, 0.03, 0.04)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(4, 4, 7), lookAt: Vector3(0, 0.7, 0), fov: 55)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
+                      material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)))
+        let wall = scene.addMesh(name: "2 cm wall", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.8, 0.7, 0.5), cullMode: .none),
+            position: Vector3(0, 1, 0), scale: Vector3(3, 2, 0.02))
+        scene.addLight(type: .point, intensity: 2, range: 25, castsShadows: true, position: Vector3(-2, 4, -2))
+        return (scene, camera, wall)
+    }
+
+    private func makeGlassRoom() -> (Scene, Node, Node, [Node]) {
+        let scene = Scene(environment: .init(background: .color(Vector3(0.03, 0.03, 0.04)),
+                                            ambientLight: .color(Vector3(0.02, 0.02, 0.02))))
+        let camera = scene.addCamera(position: Vector3(0, 3, 7), lookAt: Vector3(0, 1, 0), fov: 55)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8),
+                      material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)))
+        for index in 0..<3 {
+            scene.addMesh(name: "Behind glass \(index)", mesh: Primitives.sphere(radius: 0.55),
+                material: BasicMaterial(color: index == 0 ? Vector3(0.8, 0.1, 0.05) : index == 1
+                    ? Vector3(0.1, 0.7, 0.1) : Vector3(0.05, 0.15, 0.8)),
+                position: Vector3(Float(index - 1) * 1.25, 0.7, -0.8))
+        }
+        let glass = scene.addMesh(name: "Glass divider", mesh: Primitives.quad(size: 1),
+            material: BasicMaterial(color: Vector3(0.8, 0.9, 1), roughness: 0.08,
+                                    transmission: 0.9, ior: 1.45, thickness: 0.02, cullMode: .none),
+            position: Vector3(0, 1.2, 0.3), scale: Vector3(4.3, 2.4, 1), castsShadows: false)
+        var lights: [Node] = []
+        for index in 0..<8 {
+            lights.append(scene.addLight(type: .point, intensity: 0.4, range: 10,
+                position: Vector3(Float(index % 4) * 1.7 - 2.55, 3, index < 4 ? -2 : 2)))
+        }
+        return (scene, camera, glass, lights)
+    }
+
     func testGoldenKitchenSinkForward() async throws {
         let renderer = try makeRenderer()
         let (scene, camera) = makeKitchenSinkScene()
