@@ -992,12 +992,13 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
                     let material = try XCTUnwrap(scene.nodes.first?.material)
                     switch material {
                     case .basic(let descriptor):
+                        XCTAssertEqual(kind, "basic")
                         XCTAssertEqual(descriptor.colorEncoding, expected)
                         XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
                     case .textured(let descriptor):
+                        XCTAssertEqual(kind, "textured")
                         XCTAssertEqual(descriptor.colorEncoding, expected)
                         XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
-                    default: XCTFail("Expected the authored material family")
                     }
                 }
             }
