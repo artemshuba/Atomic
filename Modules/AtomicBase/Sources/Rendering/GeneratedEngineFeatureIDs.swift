@@ -36,6 +36,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case renderGraph = "renderer.render_graph"
     case runtimeHierarchyTiming = "runtime.hierarchy_timing"
     case sceneCollection = "renderer.scene_collection"
+    case scenePersistence = "editor.scene_persistence"
     case screenSpaceGI = "environment.screen_space_gi"
     case screenSpaceReflectionRayTracing = "environment.ssr_ray_tracing"
     case screenSpaceReflectionTemporal = "environment.ssr_temporal"
