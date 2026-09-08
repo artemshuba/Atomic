@@ -1900,13 +1900,14 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// than dropping silently.
     ///
     /// - Important: this budget buys *submitted* lights, not per-fragment cost. Fragment cost is bounded by
-    ///   the per-tile budget (64), so the number above is only reachable through the tiled forward path.
+    ///   the tile overlap count, up to 512; the full budget is reachable through the tiled forward path.
     ///   Three paths deliberately keep the historical 64: the untiled forward fallback, the volumetric
     ///   raymarch (which evaluates lights per step), and the path tracer. A scene between 64 and this
     ///   budget therefore looks different across those paths — the surplus is reported, never silent.
     ///   Raising them is measured work, not a constant bump.
-    /// - Note: a dense tile can still overflow its 64-light list. That surplus is reported separately in
-    ///   ``RendererStats/forwardTileLightOverflowCount``.
+    /// - Performance: A dense tile retains all overlapping submitted lights, so 512 coincident lights
+    ///   cost more per fragment than 64. GPU tile buffers grow with submission count and reuse their
+    ///   per-slot high-water storage. Refresh copied shader helper headers when adopting this behavior.
     ///
     /// - Important: Emissive *geometry* is not bounded by this budget. A scene lit by its own surfaces —
     ///   ceiling panels, signage, screens — feeds the path tracer's emissive triangle list and ReSTIR DI
@@ -2785,8 +2786,8 @@ public struct RendererStats: Equatable, Sendable {
     /// counted separately in ``forwardTileLightOverflowCount``.
     public var droppedLightCount: Int = 0
     /// Per-tile light-list slots the CPU forward binning could not fill this frame, summed over tiles: the
-    /// tile budget is 64 regardless of how many lights the frame submitted, so a dense cluster loses light
-    /// even when nothing was dropped at submission. One light overflowing three tiles counts three times —
+    /// normal tile capacity covers all 512 submitted lights, so supported scenes should report zero.
+    /// One light overflowing three tiles would count three times —
     /// the quantity is how much shading the frame lost, not how many distinct lights were involved.
     ///
     /// Published after current-frame CPU encoding, including the first frame and synchronous

@@ -31,9 +31,9 @@ using namespace metal;
 /// by the *per-tile* budget below, not by this number.
 constant uint maxForwardLights = 512;
 /// Lights one screen tile may list. The per-fragment loop bound on the tiled path, so it — not
-/// `maxForwardLights` — is what fragment cost scales with. Surplus lights in a dense tile are dropped by the
-/// binning pass, which reports the count (`RendererStats.forwardTileLightOverflowCount`).
-constant uint maxForwardLightsPerTile = 64;
+/// `maxForwardLights` — is what fragment cost scales with. Binning retains every overlapping submitted
+/// light, so the worst case reaches 512. Sparse tiles still iterate only their actual overlap count.
+constant uint maxForwardLightsPerTile = 512;
 /// Loop bound when no tile grid is bound (the untiled fallback iterates the submitted array directly, so it
 /// has no per-tile bound to protect it). Keeping this at the historical budget stops a high-light scene from
 /// silently costing 8× per fragment on a path that was never tiled; the surplus is reported the same way.

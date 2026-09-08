@@ -117,7 +117,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let scene = Scene()
         scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
         scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
-        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        let lights = (0..<512).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
         let samples = Mutex<[RenderLightTilingSample]>([])
         let denseDone = expectation(description: "dense GPU readback")
         renderer.lightTilingHandler = { sample in
@@ -128,7 +128,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         wait(for: [denseDone], timeout: 5)
         XCTAssertTrue(dense.usedGPULightTiling)
         XCTAssertEqual(samples.withLock { $0 }, [RenderLightTilingSample(frameIndex: dense.frameIndex,
-            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 96)])
+            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 0)])
         for light in lights.dropFirst() { light.isVisible = false }
         let sparseDone = expectation(description: "sparse GPU readback")
         renderer.lightTilingHandler = { sample in
@@ -157,23 +157,23 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let scene = Scene()
         scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
         scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
-        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        let lights = (0..<512).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
         var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertFalse(stats.usedGPULightTiling)
-        XCTAssertEqual(stats.lightCount, 70)
-        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96, "first frame must publish its own 16 * (70 - 64) drops")
+        XCTAssertEqual(stats.lightCount, 512)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "first frame must retain all 512 overlapping lights")
         for light in lights.dropFirst() { light.isVisible = false }
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.lightCount, 1)
         XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "previous dense frame must not leak into a sparse frame")
         for light in lights { light.isVisible = true }
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
-        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0)
         renderer.useGPULightTiling = true
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertTrue(stats.usedGPULightTiling)
-        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "CPU counter must reset; GPU overflow remains unavailable")
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "CPU counter must reset; GPU overflow uses its separate completion sample")
     }
 
     func testUnusedReducedGridDoesNotRetainPreviousFrameOverflow() throws {
@@ -201,13 +201,13 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             shaderID: "atomic.test.overflow.shell", parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 0.5)]),
             fallbackSurface: SurfaceProperties(transmission: 0.5), rasterBlendMode: .alphaBlend,
             reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)), castsShadows: false)
-        for _ in 0..<70 { scene.addLight(type: .directional, intensity: 0.01) }
+        for _ in 0..<512 { scene.addLight(type: .directional, intensity: 0.01) }
         var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
-        XCTAssertEqual(stats.forwardTileLightOverflowCount, 120, "16 full + 4 reduced tiles, each drops six slots")
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "full and reduced tiles retain all 512 overlapping lights")
         shell.isVisible = false
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
-        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96, "unused reduced grid must contribute zero")
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "unused reduced grid must contribute zero")
         renderer.useGPULightTiling = true
         shell.isVisible = true
         let samples = Mutex<[RenderLightTilingSample]>([])
@@ -219,7 +219,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         wait(for: [twoGrids], timeout: 5)
         XCTAssertEqual(samples.withLock { $0.last }, RenderLightTilingSample(frameIndex: stats.frameIndex,
-            gpuGridCount: 2, gpuTileCount: 20, gpuOverflowCount: 120))
+            gpuGridCount: 2, gpuTileCount: 20, gpuOverflowCount: 0))
         shell.isVisible = false
         let oneGrid = expectation(description: "only primary GPU grid")
         renderer.lightTilingHandler = { sample in
@@ -229,7 +229,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         wait(for: [oneGrid], timeout: 5)
         XCTAssertEqual(samples.withLock { $0.last }, RenderLightTilingSample(frameIndex: stats.frameIndex,
-            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 96))
+            gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 0))
     }
 
     func testOffscreenCPUOverflowCountsCurrentFrame() async throws {
@@ -238,11 +238,11 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         let scene = Scene()
         let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
         scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
-        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        let lights = (0..<512).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
         let image = await renderer.renderImage(scene: scene, camera: camera,
             size: CGSize(width: 128, height: 128), supersampleFactor: 1)
         XCTAssertNotNil(image)
-        XCTAssertEqual(renderer.lastOffscreenRasterStats.forwardTileLightOverflowCount, 96)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.forwardTileLightOverflowCount, 0)
         for light in lights.dropFirst() { light.isVisible = false }
         let sparse = await renderer.renderImage(scene: scene, camera: camera,
             size: CGSize(width: 128, height: 128), supersampleFactor: 1)

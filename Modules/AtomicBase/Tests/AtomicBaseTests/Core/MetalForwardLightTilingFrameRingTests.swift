@@ -31,7 +31,7 @@ final class MetalForwardLightTilingFrameRingTests: XCTestCase {
     private func makeHarness(frameSlotCount: Int, configuresGPUCulling: Bool = false) throws -> Harness {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let tiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
+        let tiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount, tileCapacityLimit: 64)
         if configuresGPUCulling {
             try tiling.configure(library: makeAtomicBaseLibrary(device: device))
         }
@@ -210,7 +210,9 @@ final class MetalForwardLightTilingFrameRingTests: XCTestCase {
             let overflow: Int?
         }
         let harness = try makeHarness(frameSlotCount: 1, configuresGPUCulling: true)
-        let reference = MetalForwardLightTiling(device: harness.device)
+        let reference = MetalForwardLightTiling(device: harness.device, tileCapacityLimit: 64)
+        let lossless = MetalForwardLightTiling(device: harness.device)
+        try lossless.configure(library: makeAtomicBaseLibrary(device: harness.device))
         // Exact pre-observation kernel from 0cb327b1; only the Metal standard header is prepended.
         let source = "#include <metal_stdlib>\nusing namespace metal;\n" + Self.referenceCullingKernel
         try reference.configure(library: harness.device.makeLibrary(source: source, options: nil))
@@ -228,16 +230,17 @@ final class MetalForwardLightTilingFrameRingTests: XCTestCase {
         var rows: [Row] = []
         for (pattern, input) in [("lights512", lights), ("directional512-worst", worst)] {
             for round in -8..<30 {
-                let modes = ["reference", "disabled", "enabled"]
-                for offset in 0..<3 {
-                    let mode = modes[(max(0, round) + offset) % 3]
+                let modes = ["reference", "disabled", "enabled", "lossless"]
+                // Reference/diagnostic modes keep the historical 64-entry host stride.
+                for offset in 0..<modes.count {
+                    let mode = modes[(max(0, round) + offset) % modes.count]
                     let started = CACurrentMediaTime()
-                    let observation: MetalLightTilingObservation? = mode == "enabled"
+                    let observation: MetalLightTilingObservation? = (mode == "enabled" || mode == "lossless")
                         ? MetalLightTilingObservation(frameIndex: UInt64(max(0, round))) { sample in
                             latest.withLock { $0 = sample.gpuOverflowCount }
                         } : nil
                     let command = try XCTUnwrap(harness.queue.makeCommandBuffer())
-                    let tiling = mode == "reference" ? reference : harness.tiling
+                    let tiling = mode == "reference" ? reference : (mode == "lossless" ? lossless : harness.tiling)
                     XCTAssertNotNil(tiling.computeTilesGPU(lights: input, viewProjection: vp,
                         viewportSize: CGSize(width: 2560, height: 1440), frameSlot: 0,
                         commandBuffer: command, overflowObservation: observation))
@@ -249,8 +252,9 @@ final class MetalForwardLightTilingFrameRingTests: XCTestCase {
                     let gpu = command.gpuEndTime - command.gpuStartTime
                     XCTAssertEqual(command.status, .completed)
                     XCTAssertGreaterThan(gpu, 0)
-                    let overflow = mode == "enabled" ? latest.withLock { $0 } : nil
+                    let overflow = (mode == "enabled" || mode == "lossless") ? latest.withLock { $0 } : nil
                     if mode == "enabled", pattern == "directional512-worst" { XCTAssertEqual(overflow, 1_612_800) }
+                    if mode == "lossless" { XCTAssertEqual(overflow, 0) }
                     if round >= 0 { rows.append(Row(pattern: pattern, mode: mode, round: round,
                         cpuAndGPUSeconds: elapsed, gpuSeconds: gpu, overflow: overflow)) }
                 }

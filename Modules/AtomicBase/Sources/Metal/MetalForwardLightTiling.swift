@@ -12,7 +12,9 @@ import simd
 /// one frame), and the buffers are per-frame-rewritten CPU-visible storage.
 final class MetalForwardLightTiling: @unchecked Sendable {
     private static let tileSizePixels = 32
-    private static let maxLightsPerTile = 64
+    /// The normal limit equals the submitted raster budget. Smaller internal limits exercise
+    /// overflow observation without making a lossy rendering option part of the public API.
+    private let tileCapacityLimit: Int
 
     private let device: MTLDevice
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
@@ -50,8 +52,9 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     ///   frames). Callers pass their acquired `MetalFramesInFlight` slot to `updateTiles` /
     ///   `computeTilesGPU` / `uploadLights` so a slot is only rewritten after the GPU work that reads
     ///   it has completed.
-    init(device: MTLDevice, frameSlotCount: Int = 1) {
+    init(device: MTLDevice, frameSlotCount: Int = 1, tileCapacityLimit: Int = 512) {
         self.device = device
+        self.tileCapacityLimit = min(max(tileCapacityLimit, 1), MetalRenderer.maxRasterForwardLights)
         self.frameSlotCount = max(1, frameSlotCount)
         self.forwardLightTileHeaderBuffers = Array(repeating: nil, count: self.frameSlotCount)
         self.forwardLightTileIndexBuffers = Array(repeating: nil, count: self.frameSlotCount)
@@ -104,7 +107,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     ) -> Bindings? {
         let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
-        let maxLightsPerTile = Self.maxLightsPerTile
+        let maxLightsPerTile = min(tileCapacityLimit, max(64, lights.count))
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
         // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
         // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
@@ -225,7 +228,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
 
         let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
-        let maxLightsPerTile = Self.maxLightsPerTile
+        let maxLightsPerTile = min(tileCapacityLimit, max(64, lights.count))
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
         // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
         // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
@@ -319,7 +322,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
         let tileIndex = tileY * columns + tileX
         let currentCount = forwardLightTileHeaders[tileIndex].y
-        guard currentCount < UInt32(Self.maxLightsPerTile) else {
+        guard currentCount < UInt32(tileCapacityLimit) else {
             tileLightOverflowCount += 1
             return
         }

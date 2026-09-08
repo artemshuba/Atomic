@@ -237,7 +237,7 @@ final class ShaderAlignmentTests: XCTestCase {
         // The submitted-light budget is large, but per-fragment cost is bounded by the per-tile list —
         // that pairing is the whole point, so pin both numbers together.
         XCTAssertTrue(source.contains("maxForwardLights = 512"))
-        XCTAssertTrue(source.contains("maxForwardLightsPerTile = 64"))
+        XCTAssertTrue(source.contains("maxForwardLightsPerTile = 512"))
         // The untiled fallback walks the submitted array directly, so it must stay clamped to its own
         // budget; without this the raised submitted budget would cost 8x per fragment wherever the tile
         // grid is absent.
