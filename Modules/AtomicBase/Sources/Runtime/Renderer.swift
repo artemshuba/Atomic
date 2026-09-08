@@ -2789,8 +2789,13 @@ public struct RendererStats: Equatable, Sendable {
     /// even when nothing was dropped at submission. One light overflowing three tiles counts three times —
     /// the quantity is how much shading the frame lost, not how many distinct lights were involved.
     ///
-    /// `0` on the GPU tiling path, which clamps inside the culling kernel rather than here; treat a
-    /// persistently non-zero value on the CPU path as "this scene wants clustered/z-binned culling".
+    /// Published after current-frame CPU encoding, including the first frame and synchronous
+    /// offscreen raster stats. Both full/reduced grid counters reset at the encoding boundary;
+    /// a grid unused by this frame contributes zero. This is not a previous-frame observation.
+    ///
+    /// GPU-binned grids contribute zero here because their overflow is unavailable; mixed frames
+    /// count only CPU-binned grids. A zero value cannot certify that GPU tile lists did not overflow.
+    /// A persistently non-zero CPU value indicates the scene exceeds the current per-tile capacity.
     public var forwardTileLightOverflowCount: Int = 0
     /// Successful unique forward light-buffer writes made while encoding this frame (including its
     /// first frame). Equal light values and shadow assignments share one upload across shaded layers

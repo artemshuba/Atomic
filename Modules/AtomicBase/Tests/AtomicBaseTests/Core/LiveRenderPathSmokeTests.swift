@@ -104,6 +104,89 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Static-scene settle contract (live raster path)
 
+    func testCPUOverflowBelongsToCurrentEncodingAndResetsOnGPUTransition() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.useGPULightTiling = false
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
+        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertFalse(stats.usedGPULightTiling)
+        XCTAssertEqual(stats.lightCount, 70)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96, "first frame must publish its own 16 * (70 - 64) drops")
+        for light in lights.dropFirst() { light.isVisible = false }
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.lightCount, 1)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "previous dense frame must not leak into a sparse frame")
+        for light in lights { light.isVisible = true }
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96)
+        renderer.useGPULightTiling = true
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(stats.usedGPULightTiling)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "CPU counter must reset; GPU overflow remains unavailable")
+    }
+
+    func testUnusedReducedGridDoesNotRetainPreviousFrameOverflow() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.useGPULightTiling = false
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let source = try ShaderMaterialABISource.header() + """
+        fragment float4 f_overflow_shell(ShaderMaterialVertex in [[stage_in]],
+                                        constant ShaderMaterialParameters& params [[buffer(5)]]) {
+            return params.vector0;
+        }
+        """
+        let library = try renderer.device.makeLibrary(source: source, options: nil)
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.overflow.shell", fragmentFunctionName: "f_overflow_shell", library: library))
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
+        let shell = scene.addMesh(name: "shell", mesh: Primitives.sphere(radius: 1.5), material: ShaderMaterial(
+            shaderID: "atomic.test.overflow.shell", parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 0.5)]),
+            fallbackSurface: SurfaceProperties(transmission: 0.5), rasterBlendMode: .alphaBlend,
+            reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)), castsShadows: false)
+        for _ in 0..<70 { scene.addLight(type: .directional, intensity: 0.01) }
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 120, "16 full + 4 reduced tiles, each drops six slots")
+        shell.isVisible = false
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.forwardTileLightOverflowCount, 96, "unused reduced grid must contribute zero")
+    }
+
+    func testOffscreenCPUOverflowCountsCurrentFrame() async throws {
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        let scene = Scene()
+        let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        scene.addMesh(name: "receiver", mesh: Primitives.cube(size: 1), material: BasicMaterial(), castsShadows: false)
+        let lights = (0..<70).map { _ in scene.addLight(type: .directional, intensity: 0.01) }
+        let image = await renderer.renderImage(scene: scene, camera: camera,
+            size: CGSize(width: 128, height: 128), supersampleFactor: 1)
+        XCTAssertNotNil(image)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.forwardTileLightOverflowCount, 96)
+        for light in lights.dropFirst() { light.isVisible = false }
+        let sparse = await renderer.renderImage(scene: scene, camera: camera,
+            size: CGSize(width: 128, height: 128), supersampleFactor: 1)
+        XCTAssertNotNil(sparse)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.forwardTileLightOverflowCount, 0)
+    }
+
     func testLiveFramePublishesHonestCPUPhaseBreakdown() throws {
         let view = try makeHostedView(size: 256)
         let renderer = try MetalRenderer()

@@ -1490,7 +1490,6 @@ public final class MetalRenderer: @MainActor Renderer {
         // Unlike the index counters above, a retained (cache-hit) submission's drop count is still true
         // of the frame being presented — the same lights were selected from the same scene.
         frameStats.droppedLightCount = submission.droppedLightCount
-        frameStats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
         // Drain cumulative diagnostics; individual encodes count writes into this frame's stats.
         _ = forwardPass.takeLightRingWriteCount()
         frameStats.lightSelectionChangeCount = submission.lightSelectionChangeCount
@@ -2199,7 +2198,13 @@ public final class MetalRenderer: @MainActor Renderer {
                 )
             },
             runGraph: {
-                defer { self.resourceCache.finishDynamicTexturePreparation() }
+                // Encoding ownership is acquired before this closure runs, on either the worker or
+                // main thread. Never read/reset mutable pass diagnostics during main preparation.
+                self.forwardPass.resetOverflowDiagnostics()
+                defer {
+                    statsBox.stats.forwardTileLightOverflowCount = self.forwardPass.lastTileLightOverflowCount
+                    self.resourceCache.finishDynamicTexturePreparation()
+                }
                 #if DEBUG
                 if let failure = injectedEncodingFailure { context.pipelineFailure = failure; return }
                 #endif
@@ -2997,6 +3002,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // preparation state or prunes generations. GPU work may overlap: its buffers are immutable.
         renderWorker.waitUntilIdleEncoding()
         lastOffscreenRasterStats = RendererStats()
+        forwardPass.resetOverflowDiagnostics()
 
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,
@@ -3087,6 +3093,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     stats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
                     stats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
                 }
+                stats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
                 lastOffscreenRasterStats = stats
             }
             applyShadowTechniqueOverride(to: &submission)

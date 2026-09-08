@@ -1014,6 +1014,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     typealias ForwardLightTileBindings = MetalForwardLightTiling.Bindings
 
+    /// Start frame-local diagnostics after acquiring exclusive CPU encoding ownership. Does not
+    /// touch tile/light buffers, which can still be read by older in-flight GPU commands.
+    func resetOverflowDiagnostics() {
+        lightTiling.resetOverflowDiagnostics()
+        reducedResolutionLightTiling.resetOverflowDiagnostics()
+    }
+
     /// Lights the last CPU tile binning could not fit into their tiles' lists, summed over both grids the
     /// pass can bin into. Read after encoding to publish ``RendererStats/forwardTileLightOverflowCount``;
     /// the GPU tiling path clamps inside its kernel and contributes nothing here.

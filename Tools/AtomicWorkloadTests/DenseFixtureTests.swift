@@ -92,15 +92,14 @@ final class DenseFixtureTests: XCTestCase {
         }
     }
 
-    func testUnattributedTileOverflowCannotMasqueradeAsMeasuredZero() {
+    func testGPUTileOverflowCannotMasqueradeAsMeasuredZero() {
         var stats = RendererStats()
         stats.forwardTileLightOverflowCount = 0
         stats.usedGPULightTiling = true
         XCTAssertNil(FrameStatsRow(stats).tileOverflow)
         stats.usedGPULightTiling = false
         stats.forwardTileLightOverflowCount = 7
-        XCTAssertNil(FrameStatsRow(stats).tileOverflow)
-        XCTAssertEqual(FrameStatsRow(stats).laggedCPUTileOverflow, 7)
+        XCTAssertEqual(FrameStatsRow(stats).tileOverflow, 7)
     }
 
     func testManyLightFixtureActuallySubmits512AndGrants16Shadows() async throws {

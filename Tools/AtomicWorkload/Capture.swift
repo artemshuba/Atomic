@@ -60,7 +60,6 @@ struct FrameStatsRow: Codable {
     var lightCount = 0
     var droppedLights = 0
     var tileOverflow: Int?
-    var laggedCPUTileOverflow: Int?
     var sceneTriangles = 0
     var triangles = 0
     var width = 0
@@ -83,10 +82,9 @@ struct FrameStatsRow: Codable {
         instancedDraws = stats.instancedDrawCallCount
         lightCount = stats.lightCount
         droppedLights = stats.droppedLightCount
-        // The renderer reads the CPU counter before encoding this frame; it is not indexed
-        // current-frame evidence. The GPU kernel currently exposes no overflow readback.
-        tileOverflow = nil
-        laggedCPUTileOverflow = stats.usedGPULightTiling ? nil : stats.forwardTileLightOverflowCount
+        // CPU overflow is published after this frame encodes. The GPU kernel still exposes
+        // no overflow readback, so its zero cannot certify that all tile lights fit.
+        tileOverflow = stats.usedGPULightTiling ? nil : stats.forwardTileLightOverflowCount
         sceneTriangles = stats.sceneTriangleCount
         triangles = stats.drawnTriangleCount
         width = stats.rasterRenderWidth

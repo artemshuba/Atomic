@@ -24,6 +24,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     /// visible: the per-tile list is the one place where raising the submitted-light budget can still lose
     /// light silently. GPU-tiled frames leave this at zero — the kernel owns the clamp there.
     private(set) var tileLightOverflowCount: Int = 0
+    /// Called only by the owner of current CPU encoding, before any grid in that frame is binned.
+    /// An unused grid must not keep the previous frame's overflow in aggregate diagnostics.
+    func resetOverflowDiagnostics() { tileLightOverflowCount = 0 }
+
     /// Number of independent per-frame buffer slots (see `init(device:frameSlotCount:)`).
     private let frameSlotCount: Int
     /// Per-slot light/tile buffers, ringed across frames in flight. These are rewritten every frame
