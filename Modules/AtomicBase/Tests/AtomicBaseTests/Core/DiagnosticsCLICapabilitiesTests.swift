@@ -39,6 +39,15 @@ final class DiagnosticsCLICapabilitiesTests: XCTestCase {
         }
     }
 
+    func testImplementedAttachedModeIsDiscoverable() {
+        for descriptor in DiagnosticsCLICapabilities.descriptors() {
+            XCTAssertTrue(descriptor.sourceModes.contains("attached"))
+            XCTAssertTrue(descriptor.options.contains("--connect auto|<socket>"))
+            XCTAssertTrue(descriptor.options.contains("--token <token>"))
+            XCTAssertTrue(descriptor.examples.contains { $0.argv.contains("--connect") && $0.argv.contains("auto") })
+        }
+    }
+
     func testManifestJSONIsDeterministic() throws {
         let a = try DiagnosticsCLICapabilities.manifestJSON()
         let b = try DiagnosticsCLICapabilities.manifestJSON()

@@ -91,6 +91,9 @@ public enum DiagnosticsCLICapabilities {
     public static let schema = "atomic.cli-capabilities"
 
     /// Descriptors for every command implemented in this checkout (deterministic order).
+    /// Attached examples require a running host with its diagnostics endpoint explicitly enabled;
+    /// `auto` reads local discovery, while an explicit socket also needs its authentication token.
+    /// Offline width/height options do not resize an attached host's viewport.
     public static func descriptors() -> [DiagnosticsCommandDescriptor] {
         [
             DiagnosticsCommandDescriptor(
@@ -99,11 +102,13 @@ public enum DiagnosticsCLICapabilities {
                 intentTags: ["scene.hierarchy", "scene.transforms", "scene.components", "authoring-to-render"],
                 avoidFor: ["compiler-error", "process-rss", "render-pass-scheduling"],
                 readOnly: true,
-                sourceModes: ["offline"],
+                sourceModes: ["offline", "attached"],
                 captureCost: "oneShot",
                 outputSchemas: ["atomic.world-inspection@1"],
-                options: ["--world authoring|render", "--detail ids|summary|standard|full", "--name <glob>", "--has <component>", "--limit N", "--compact"],
+                options: ["--connect auto|<socket>", "--token <token>", "--json", "--world authoring|render", "--detail ids|summary|standard|full", "--name <glob>", "--has <component>", "--limit N", "--compact"],
                 examples: [
+                    .init(argv: ["inspect-world", "--connect", "auto", "--world", "render"],
+                          answers: "Inspect the live scene of a host launched with its opt-in diagnostics endpoint"),
                     .init(argv: ["inspect-world", "Scene.ascene", "--world", "authoring", "--has", "camera"],
                           answers: "Which authoring nodes carry a camera, with transforms and bounds"),
                     .init(argv: ["inspect-world", "Scene.ascene", "--world", "render"],
@@ -112,15 +117,17 @@ public enum DiagnosticsCLICapabilities {
             ),
             DiagnosticsCommandDescriptor(
                 path: ["graph", "render"],
-                summary: "Compile one offscreen frame graph for a scene and inspect it",
+                summary: "Inspect a compiled offscreen graph or an opt-in attached host viewport graph",
                 intentTags: ["render.pass-scheduling", "render.pass-culling", "render.resource-lifetime", "render.resource-aliasing"],
                 avoidFor: ["compiler-error", "process-rss", "gameplay-state"],
                 readOnly: true,
-                sourceModes: ["offline"],
+                sourceModes: ["offline", "attached"],
                 captureCost: "oneShot",
                 outputSchemas: ["atomic.render-graph@1"],
-                options: ["--width N", "--height N", "--compact"],
+                options: ["--connect auto|<socket>", "--token <token>", "--json", "--width N", "--height N", "--compact"],
                 examples: [
+                    .init(argv: ["graph", "render", "--connect", "auto"],
+                          answers: "Inspect the viewport graph of a host launched with its opt-in diagnostics endpoint"),
                     .init(argv: ["graph", "render", "Scene.ascene", "--width", "1280", "--height", "720"],
                           answers: "Which passes were scheduled or culled, and how resources alias, for one compiled frame"),
                 ]

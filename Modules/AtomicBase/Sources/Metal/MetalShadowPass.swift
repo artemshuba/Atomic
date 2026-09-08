@@ -60,10 +60,6 @@ final class MetalShadowPass: @unchecked Sendable {
 
     /// Builds the cascaded shadow frame: splits the camera frustum (clamped to the scene) into
     /// cascades and fits a stabilized light frustum to each, reusing `DirectionalShadowFitting`.
-    /// Index of the directional light that casts the cascaded shadow: the first directional that
-    /// opts in via `castsShadows`, else the first directional at all. The fallback keeps existing
-    /// single-sun scenes (which never set the flag) working, while letting a scene with several
-    /// directional lights choose which one casts — consistent with how point/spot honor `castsShadows`.
     /// The directional light that owns the (single) cascaded shadow map this frame: the **strongest**
     /// shadow-casting directional by perceived power (`intensity × max color channel`), falling back
     /// to the first directional when none casts. Strongest-wins is deterministic and order-independent

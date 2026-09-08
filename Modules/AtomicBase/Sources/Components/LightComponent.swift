@@ -161,7 +161,7 @@ public class LightComponent: Component {
     /// and area lights). Default ``LightDistanceFalloff/smooth`` keeps the existing look; applies to
     /// realtime raster direct lighting, volumetric injection, and the path tracer alike.
     ///
-    /// - Note: Runtime-only for now — not serialized in `.ascene`; hosts assign it in code.
+    /// Native scenes and recipe light descriptors preserve this value; omitted fields default to smooth.
     public var distanceFalloff: LightDistanceFalloff
     /// Distance at which finite lights using ``LightIntensityUnit/lux`` match the authored lux value.
     public var luxAtDistance: Float {

@@ -18,7 +18,9 @@ import simd
 @MainActor
 public final class Node {
     /// Human-readable name, used for lookup, serialization, and the editor hierarchy.
-    public var name: String
+    /// A changed name invalidates this scene's content capture so cached raster and hybrid
+    /// diagnostic snapshots refresh. Mesh generations stay unchanged; earlier captures remain values.
+    public var name: String { didSet { if name != oldValue { Node.bumpContentRevision(for: self) } } }
     /// Whether this node and its descendants participate in rendering and picking.
     public var isVisible: Bool = true { didSet { if isVisible != oldValue { Node.bumpContentRevision(for: self) } } }
     /// Whether viewport picking and editor tools may select this node. Hierarchy selection can

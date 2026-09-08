@@ -12,6 +12,31 @@ final class DynamicFrameCaptureContractTests: XCTestCase {
         return (scene, try XCTUnwrap(cameraNode.getComponent(CameraComponent.self)), collector)
     }
 
+    func testWarmRenameRefreshesRasterAndHybridDiagnosticNames() throws {
+        let (scene, camera, collector) = try fixture(indexed: true)
+        let node = try XCTUnwrap(scene.root.children.first { $0.name == "Stable mesh" })
+        let first = RenderFrameSnapshot(submission: collector.collect(scene: scene, camera: camera),
+                                        camera: camera, capturesRayTracedSceneSnapshot: true)
+        let geometryRevision = scene.revisions.geometryRevision
+        node.name = "Renamed mesh"
+        let second = RenderFrameSnapshot(reusingItemStoresFrom: first,
+            submission: collector.collect(scene: scene, camera: camera), camera: camera,
+            settings: first.settings, target: first.target, time: 1)
+        XCTAssertEqual(second.visibleItems.first?.nodeName, "Renamed mesh")
+        XCTAssertEqual(second.shadowItems.first?.nodeName, "Renamed mesh")
+        XCTAssertEqual(second.rayTracedSceneSnapshot?.items.first?.nodeName, "Renamed mesh")
+        XCTAssertEqual(first.visibleItems.first?.nodeName, "Stable mesh")
+        XCTAssertEqual(first.rayTracedSceneSnapshot?.items.first?.nodeName, "Stable mesh")
+        XCTAssertEqual(scene.revisions.geometryRevision, geometryRevision)
+        let revision = scene.revisions.contentRevision
+        node.name = "Renamed mesh"
+        XCTAssertEqual(scene.revisions.contentRevision, revision, "Identical rename must not invalidate")
+        let third = RenderFrameSnapshot(reusingItemStoresFrom: second,
+            submission: collector.collect(scene: scene, camera: camera), camera: camera,
+            settings: first.settings, target: first.target, time: 2)
+        XCTAssertTrue(third.reusedItemStores)
+    }
+
     func testEveryLightValueSetterReachesWarmGraphAndIndexCaptures() throws {
         typealias Edit = (@MainActor (LightComponent) -> Void, @MainActor (RenderLight) -> Void)
         let edits: [Edit] = [
