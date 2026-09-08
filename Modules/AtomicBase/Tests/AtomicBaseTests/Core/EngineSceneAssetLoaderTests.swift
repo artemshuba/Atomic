@@ -971,6 +971,53 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
     }
     """
 
+    func testInlineMaterialColorEncodingInLegacyAndValueLoaders() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("colors.ascene")
+        let progress = AsyncStream<SceneBuildProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { progress.continuation.finish() }
+        for kind in ["basic", "textured"] {
+            for (field, expected) in [("", ColorEncoding.sRGB), (", \"colorEncoding\": \"srgb\"", .sRGB),
+                                      (", \"colorEncoding\": \"sRGB\"", .sRGB), (", \"colorEncoding\": \"linear\"", .linear)] {
+                let json = """
+                { "version": 1, "nodes": [{ "name": "Surface", "procedural": { "type": "cube" },
+                  "material": { "type": "\(kind)", "color": [0.125, 0.25, 0.5]\(field) } }] }
+                """
+                try Data(json.utf8).write(to: url)
+                let legacy = try await loadSceneAsset(json)
+                let product = try await AtomicSceneBuildProductLoader().loadSceneBuildProduct(
+                    SceneBuildProductLoadRequest(url: url), reporter: .init(continuation: progress.continuation))
+                for scene in [legacy, product.sceneAsset] {
+                    let material = try XCTUnwrap(scene.nodes.first?.material)
+                    switch material {
+                    case .basic(let descriptor):
+                        XCTAssertEqual(descriptor.colorEncoding, expected)
+                        XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
+                    case .textured(let descriptor):
+                        XCTAssertEqual(descriptor.colorEncoding, expected)
+                        XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
+                    default: XCTFail("Expected the authored material family")
+                    }
+                }
+            }
+        }
+    }
+
+    func testUnsupportedInlineMaterialEncodingReportsExactPath() async throws {
+        for kind in ["basic", "textured"] {
+            do {
+                _ = try await loadSceneAsset("""
+                { "version": 1, "nodes": [{ "name": "Surface", "procedural": { "type": "cube" },
+                  "material": { "type": "\(kind)", "colorEncoding": "display-p3" } }] }
+                """)
+                XCTFail("Expected unsupported color encoding")
+            } catch let error as AtomicSceneAssetLoaderError {
+                XCTAssertEqual(error, .unsupportedColorEncoding(path: "nodes[0].material.colorEncoding", encoding: "display-p3"))
+            }
+        }
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

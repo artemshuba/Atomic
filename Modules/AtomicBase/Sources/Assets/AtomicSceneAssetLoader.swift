@@ -24,6 +24,9 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
 /// Loads `.ascene` (and legacy `.hscene`) JSON scene documents into a ``SceneAsset``, resolving
 /// referenced meshes/materials/textures through the registry and degrading gracefully on bad
 /// references (recording ``SceneAssetIssue``s rather than failing the whole load).
+/// Inline basic/textured materials accept `colorEncoding` (`sRGB` by default, or `linear`) for
+/// their base color; unsupported encodings produce a path-aware error. Texture encodings remain
+/// slot-defined: sRGB diffuse, linear data/emission/lightmap maps.
 public final class AtomicSceneAssetLoader: AssetLoader {
     /// Lowercased scene document extensions accepted by this loader.
     public let supportedFileExtensions: Set<String>
@@ -1900,6 +1903,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var asset: String?
     var type: String?
     var color: Vector3Value?
+    var colorEncoding: String?
     var isEmissive: Bool?
     var lightingEnabled: Bool?
     var usesVertexColor: Bool?
@@ -2032,6 +2036,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
             return try .basic(
                 BasicMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
+                    colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     isEmissive: isEmissive ?? false,
                     lightingEnabled: lightingEnabled ?? true,
                     usesVertexColor: usesVertexColor ?? false,
@@ -2063,6 +2068,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
             return try .textured(
                 TextureMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
+                    colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     diffuseTexture: try makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
                     specularTexture: try makeTextureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
                     normalTexture: try makeTextureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
@@ -2124,6 +2130,15 @@ private struct SceneMaterialFile: Decodable, Sendable {
             )
         }
         return mode
+    }
+
+    private func makeColorEncoding(path: String) throws -> ColorEncoding {
+        switch colorEncoding {
+        case nil, "sRGB", "srgb": return .sRGB
+        case "linear": return .linear
+        case let value?:
+            throw AtomicSceneAssetLoaderError.unsupportedColorEncoding(path: path, encoding: value)
+        }
     }
 
     private func makeTextureReference(_ path: String?, baseURL: URL, colorEncoding: ColorEncoding) throws -> TextureReference? {
