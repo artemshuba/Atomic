@@ -37,7 +37,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         let options: WorkloadOptions
         do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
         catch {
-            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
             exit(2)
         }
         if options.offscreenOnly {
@@ -144,7 +144,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 "renderMode": renderer.renderMode.rawValue, "device": renderer.device.name,
                 "backingScaleFactor": screen.backingScaleFactor,
                 "configurationDescription": String(reflecting: options.configuration),
-                "overrides": ["atmosphere": renderer.atmosphere.isEnabled, "pointShadowBudget": renderer.shadowSettings.maxPointShadowLights, "detailedStats": true]]
+                "overrides": ["atmosphere": renderer.atmosphere.isEnabled, "pointShadowBudget": renderer.shadowSettings.maxPointShadowLights, "shadowsEnabled": renderer.shadowSettings.isEnabled, "detailedStats": true]]
             frames.reserveCapacity(admission.tickLimit)
             timeout = Timer.scheduledTimer(withTimeInterval: 300, repeats: false) { [weak self] _ in
                 Task { @MainActor in self?.finish(reason: "capture-timeout") }

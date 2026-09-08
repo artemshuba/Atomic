@@ -42,4 +42,17 @@ final class WorkloadOptionsTests: XCTestCase {
             XCTAssertThrowsError(try WorkloadOptions(arguments: arguments))
         }
     }
+
+    func testAssemblyScenariosRemainSeparateFromDenseAndPlanetary() throws {
+        for scenario in AssemblyScenario.allCases {
+            let options = try WorkloadOptions(arguments: ["--output", "/tmp/unused.json", "--workload", "assembly",
+                                                         "--scenario", scenario.rawValue])
+            XCTAssertEqual(options.profileID, scenario.rawValue)
+            XCTAssertEqual(options.assemblyScenario, scenario)
+            XCTAssertEqual(options.preferredFPS, 60)
+            XCTAssertEqual(options.configuration.shadowSettings.isEnabled, scenario.shadows)
+        }
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "assembly", "--scenario", "parked"]))
+        XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "dense", "--scenario", "unique"]))
+    }
 }

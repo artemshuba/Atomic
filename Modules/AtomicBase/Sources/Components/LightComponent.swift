@@ -170,9 +170,11 @@ public class LightComponent: Component {
     /// Physical radius in meters for progressive path-tracer area-light sampling. Zero keeps
     /// legacy point/spot behavior.
     public var sourceRadius: Float
-    /// Whether this light casts shadows. The renderer's shadow budget is limited, so only lights
-    /// that opt in are given a shadow map (directional → cascaded map, point → cube map,
-    /// spot → single perspective map).
+    /// Requests a shadow map within the renderer's budget (directional → cascades, point → cube,
+    /// spot → perspective). Raster cascades select the strongest opted-in directional light.
+    /// For compatibility, if no directional opts in, the first submitted directional still owns
+    /// cascades; disable ``RendererShadowSettings/isEnabled`` to turn off raster shadows globally.
+    /// Point/spot maps and ray-traced selection require this flag.
     public var castsShadows: Bool
     /// How this light computes its shadow when ``castsShadows`` is set. Default ``LightShadowTechnique/shadowMap``
     /// keeps the rasterized shadow map. ``LightShadowTechnique/rayTraced`` opts the light into hardware
