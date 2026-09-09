@@ -1,3 +1,4 @@
+// atomic-feature: materials.alpha_cutout
 import Metal
 import simd
 

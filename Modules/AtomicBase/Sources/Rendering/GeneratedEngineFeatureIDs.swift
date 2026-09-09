@@ -3,6 +3,7 @@
 /// Stable identifiers for engine capabilities tracked by the generated feature matrix.
 public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case accelerationStructures = "path_tracing.acceleration_structures"
+    case alphaCutout = "materials.alpha_cutout"
     case ambientOcclusion = "environment.ambient_occlusion"
     case analyticLights = "lighting.analytic_lights"
     case atmosphere = "environment.atmosphere"
