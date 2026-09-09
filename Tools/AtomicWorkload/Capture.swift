@@ -8,6 +8,7 @@ struct PresentationRow: Codable, Sendable {
     let frameIndex: UInt64
     let drawableID: UInt64
     let time: Double?
+    let status: String
 }
 
 /// Fixed admission budget; a broken/repeated callback cannot grow storage without bound.
@@ -29,7 +30,7 @@ final class PresentationCapture: Sendable {
         state.withLock {
             guard $0.rows.count < limit else { $0.overflow += 1; return }
             $0.rows.append(PresentationRow(tick: tick, frameIndex: sample.frameIndex,
-                drawableID: sample.drawableID, time: sample.presentedTimeSeconds))
+                drawableID: sample.drawableID, time: sample.presentedTimeSeconds, status: sample.status.rawValue))
             if let time = sample.presentedTimeSeconds, time.isFinite, time > 0 {
                 $0.validTimestampCount += 1
             }
