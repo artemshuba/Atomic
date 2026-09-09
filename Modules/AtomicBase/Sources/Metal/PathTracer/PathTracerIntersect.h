@@ -253,17 +253,60 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // constructed locally inside the intersect helpers — only the acceleration-structure handle and
 // the geometry buffers are stored here.
 
+// Alpha-cutout re-trace, shared by both backends.
+//
+// A closest hit whose texel is masked out is not a hit at all: the ray must continue as if the
+// surface were not there. Rather than an any-hit intersection function (which the hardware path
+// would need an intersection-function table for, and the software path could not share), both
+// queries advance the ray just past the rejected hit and trace again. That keeps the two backends
+// identical by construction, needs no change to the acceleration structure, and — crucially — does
+// not consume a bounce or touch throughput the way the transmission lobe does.
+//
+// `Traversal` is the backend's raw closest-hit callable. The returned hit is re-based onto the
+// ORIGINAL origin: `position` already is (it is `origin + direction * distance` at the shifted
+// origin), but `distance` must have the skipped span added back or depth/attenuation would read
+// short. A ray that exhausts `ptMaxCutoutSkips` returns the last rejected hit's miss, i.e. it is
+// treated as unblocked, which errs toward light leaking rather than a black hole.
+#define PT_DEFINE_CUTOUT_CLOSEST_HIT(TRAVERSAL_EXPR)                                              \
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {             \
+        float3 rayOrigin = origin;                                                                 \
+        float remaining = maxDistance;                                                             \
+        float travelled = 0.0;                                                                     \
+        PreviewHit hit;                                                                            \
+        for (uint skip = 0; skip < ptMaxCutoutSkips; ++skip) {                                     \
+            hit = TRAVERSAL_EXPR;                                                                  \
+            if (!hit.didHit) {                                                                     \
+                return hit;                                                                        \
+            }                                                                                      \
+            if (!pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                                \
+                hit.distance += travelled;                                                         \
+                return hit;                                                                        \
+            }                                                                                      \
+            /* Step just past the masked surface. The offset is relative to the hit distance so it \
+               scales with scene units and cannot stall on a grazing hit. */                       \
+            float advance = hit.distance + max(hit.distance, 1.0) * 1e-4;                          \
+            travelled += advance;                                                                  \
+            rayOrigin = origin + direction * travelled;                                            \
+            remaining = maxDistance - travelled;                                                   \
+            if (!(remaining > 0.0)) {                                                              \
+                hit.didHit = false;                                                                \
+                return hit;                                                                        \
+            }                                                                                      \
+        }                                                                                          \
+        hit.didHit = false;                                                                        \
+        return hit;                                                                                \
+    }
+
 struct BVHSceneQuery {
     constant PathTracerTriangle* triangles;
     uint triangleCount;
     constant PathTracerBVHNode* nodes;
     uint nodeCount;
     uint rootNodeIndex;
+    PathTracerCutoutContext cutout;
 
-    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
-        return preview_intersect_scene(
-            origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex, maxDistance);
-    }
+    PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene(
+        rayOrigin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex, remaining))
 
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
         float3 origin = position + lightDirection * 0.001;
@@ -278,12 +321,11 @@ struct RTSceneQuery {
     constant uint* instancePrimitiveOffsets;
     constant uint* primitiveTriangleIndices;
     instance_acceleration_structure accelerationStructure;
+    PathTracerCutoutContext cutout;
 
-    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {
-        return preview_intersect_scene_metal_rt(
-            origin, direction, triangles, triangleCount,
-            instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure, maxDistance);
-    }
+    PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene_metal_rt(
+        rayOrigin, direction, triangles, triangleCount,
+        instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure, remaining))
 
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
         float3 origin = position + lightDirection * 0.001;

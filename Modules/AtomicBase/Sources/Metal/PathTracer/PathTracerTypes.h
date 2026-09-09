@@ -145,6 +145,63 @@ static inline float4 pt_atlas_sample(PathTracerTextureAtlas atlas,
     return atlas.srgb8.sample(materialSampler, atlasUV);
 }
 
+// --- Alpha cutout (opacity threshold) ---
+//
+// Everything the traversal layer needs to reject a masked texel. Carried by the scene-query structs
+// so `closestHit`/`visibility` can skip past a hole without the integrator knowing: a masked hit must
+// be transparent to primary, shadow and bounce rays alike, and must NOT consume a bounce or scale
+// throughput the way the transmission lobe does.
+//
+// A triangle packs its threshold in `uv2AndTexture.w` (0 = no cutout) and its dedicated mask slot in
+// `textureSlots3.y` (-1 = read the base-colour texture's alpha instead). Both lanes were previously
+// unused padding, so the record layout is unchanged.
+struct PathTracerCutoutContext {
+    PathTracerTextureAtlas atlas;
+    constant PathTracerTextureRegion* regions;
+    uint regionCount;
+    sampler materialSampler;
+};
+
+/// One atlas fetch at an explicit slot, mirroring `preview_sample_texture_rgba` (which lives in
+/// PathTracerMaterial.h, above this layer). Returns `fallback` for an unresolved slot, so a texture
+/// that is not resident yet renders solid rather than vanishing.
+static inline float4 pt_cutout_atlas_fetch(PathTracerCutoutContext cutout, float slot, float2 uv, float4 fallback) {
+    int index = int(round(slot));
+    if (index < 0 || index >= int(cutout.regionCount)) {
+        return fallback;
+    }
+    PathTracerTextureRegion region = cutout.regions[index];
+    if (region.originAndScale.z <= 0.0 || region.originAndScale.w <= 0.0) {
+        return fallback;
+    }
+    float2 atlasUV = region.originAndScale.xy + fract(uv) * region.originAndScale.zw;
+    return pt_atlas_sample(cutout.atlas, cutout.materialSampler, region, atlasUV);
+}
+
+/// True when the material masks this texel out. Resolves opacity exactly as the raster path does —
+/// the dedicated mask's red channel when one is bound, otherwise the base-colour texture's alpha —
+/// so raster and path-traced silhouettes agree. Costs one compare on a scene with no cutout material.
+static inline bool pt_cutout_rejects(thread const PathTracerTriangle& triangle,
+                                     float2 uv,
+                                     PathTracerCutoutContext cutout) {
+    float threshold = triangle.uv2AndTexture.w;
+    if (threshold <= 0.0) {
+        return false;
+    }
+    float maskSlot = triangle.textureSlots3.y;
+    float opacity;
+    if (int(round(maskSlot)) >= 0) {
+        opacity = pt_cutout_atlas_fetch(cutout, maskSlot, uv, float4(1.0)).r;
+    } else {
+        opacity = pt_cutout_atlas_fetch(cutout, triangle.textureSlots.x, uv, float4(1.0)).a;
+    }
+    return opacity < threshold;
+}
+
+/// Bound on how many masked surfaces one ray may pass through before it is treated as blocked.
+/// Layered foliage needs several; an unbounded loop would let a degenerate scene hang the GPU.
+constant uint ptMaxCutoutSkips = 8;
+
 struct PathTracerUniforms {
     float4 cameraPosition;
     float4 cameraForward;

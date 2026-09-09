@@ -37,8 +37,12 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     uint nodeCount = uniforms.acceleration.x;
     uint rootNodeIndex = uniforms.acceleration.y;
-    BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
     PathTracerTextureAtlas materialTextureAtlas{materialTextureAtlasSRGB8, materialTextureAtlasLinear8, materialTextureAtlasHDR};
+    // The traversal layer needs the atlas so a masked texel can be skipped during traversal itself
+    // (see `PT_DEFINE_CUTOUT_CLOSEST_HIT`), not after the fact in shading.
+    PathTracerCutoutContext cutout{materialTextureAtlas, materialTextureRegions,
+                                   (uint)uniforms.accumulation.y, materialSampler};
+    BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex, cutout};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
@@ -82,8 +86,11 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
     }
 
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
-    RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
     PathTracerTextureAtlas materialTextureAtlas{materialTextureAtlasSRGB8, materialTextureAtlasLinear8, materialTextureAtlasHDR};
+    PathTracerCutoutContext cutout{materialTextureAtlas, materialTextureRegions,
+                                   (uint)uniforms.accumulation.y, materialSampler};
+    RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices,
+                       accelerationStructure, cutout};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,

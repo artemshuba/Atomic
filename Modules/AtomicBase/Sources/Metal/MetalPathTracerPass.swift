@@ -1957,6 +1957,9 @@ final class MetalPathTracerPass {
         var lightmapSlots: SIMD4<Float>
         var lightmapLayerCount: Float
         var lightLayerWeights: SIMD4<Float>
+        /// Alpha-cutout threshold; 0 (the default for every material without the channel) keeps the
+        /// packed lane at the zero it always held.
+        var opacityThreshold: Float
     }
 
     /// Resolves a material's constant triangle lanes. Every call is the same expression the per-triangle
@@ -1984,8 +1987,17 @@ final class MetalPathTracerPass {
             subsurfaceColorAndRadius: subsurfaceColorAndRadiusOptions(for: material),
             lightmapSlots: baked.slots,
             lightmapLayerCount: baked.count,
-            lightLayerWeights: bakedLightingWeights(for: material)
+            lightLayerWeights: bakedLightingWeights(for: material),
+            opacityThreshold: opacityThreshold(for: material)
         )
+    }
+
+    /// Alpha-cutout threshold for a material, or `0` when it does not alpha-test. Portal backdrops and
+    /// basic materials have no base-colour texture to read opacity from, so only textured materials
+    /// can carry one.
+    private static func opacityThreshold(for material: RenderMaterialSnapshot) -> Float {
+        guard case .texture(let material) = material else { return 0 }
+        return material.surface.opacityThreshold
     }
 
     /// Assembles one packed triangle from its geometry and the owning item's precomputed lanes.
@@ -2015,7 +2027,7 @@ final class MetalPathTracerPass {
             sheen: lanes.sheen,
             anisotropy: lanes.anisotropy,
             uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
-            uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, lanes.textureSlots.x, 0),
+            uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, lanes.textureSlots.x, lanes.opacityThreshold),
             textureSlots: lanes.textureSlots,
             textureSlots2: lanes.textureSlots2,
             textureSlots3: lanes.textureSlots3,
@@ -2337,7 +2349,10 @@ final class MetalPathTracerPass {
             material.specularTexture,
             material.normalTexture,
             material.emissionTexture,
-            material.displacementTexture
+            material.displacementTexture,
+            // Only atlased when the material actually alpha-tests, so an unused mask never spends
+            // atlas bytes (the atlas is byte-budgeted).
+            material.surface.opacityThreshold > 0 ? material.opacityTexture : nil
         ].compactMap { $0 }
         references.append(contentsOf: bakedLightingLayerReferences(for: material))
         return references
@@ -2418,7 +2433,11 @@ final class MetalPathTracerPass {
         guard case .texture(let material) = material else { return missingTextureSlots }
         return SIMD4<Float>(
             textureSlot(for: material.emissionTexture, in: slotsByReference),
-            -1,
+            // Dedicated alpha-cutout mask; -1 means the cutout reads the base-colour texture's alpha
+            // (`pt_cutout_rejects`). Previously an unused lane, so the record layout is unchanged.
+            material.surface.opacityThreshold > 0
+                ? textureSlot(for: material.opacityTexture, in: slotsByReference)
+                : -1,
             -1,
             -1
         )
