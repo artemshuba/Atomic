@@ -1,5 +1,6 @@
 import XCTest
 import MetalKit
+import Synchronization
 @testable import AtomicBase
 
 @MainActor
@@ -339,6 +340,107 @@ final class RenderOutcomeRegressionTests: XCTestCase {
         }
     }
 
+    func testMeshBatchAcceptsEmptyAndNonIndexedGeometry() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let cache = MetalResourceCache(device: device)
+        var stats = RendererStats()
+        XCTAssertTrue(cache.uploadBuffers(for: [], stats: &stats))
+        let empty = Mesh(vertices: [], indices: [])
+        XCTAssertTrue(cache.uploadBuffers(for: [MetalMeshBufferUploadRequest(mesh: empty)], stats: &stats))
+        XCTAssertEqual(cache.meshBufferCacheCount, 0)
+        let nonIndexed = Mesh(vertices: Array(Primitives.cube().vertices.prefix(3)), indices: [])
+        XCTAssertTrue(cache.uploadBuffers(for: [MetalMeshBufferUploadRequest(mesh: nonIndexed)], stats: &stats))
+        let buffers = try XCTUnwrap(cache.buffers(for: nonIndexed, stats: &stats))
+        XCTAssertEqual(buffers.vertexCount, 3)
+        XCTAssertEqual(buffers.indexCount, 0)
+        XCTAssertNil(buffers.indexBuffer)
+        XCTAssertEqual(cache.meshBufferCacheCount, 1)
+    }
+
+    func testRequiredMeshAllocationFailureRejectsLiveFramesAndReleasesSlots() throws {
+        for mode in [RendererMode.realtime, .pathTracer] {
+            for asyncWorker in [false, true] {
+                let fault = MeshAllocationFault(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+                let renderer = try MetalRenderer(meshBufferAllocator: fault.allocate)
+                let fixture = try liveFixture(mode: mode, asyncWorker: asyncWorker, renderer: renderer)
+                defer { fixture.driver.onDraw = nil; renderer.teardown(); fixture.window.contentView = nil }
+                if mode == .pathTracer {
+                    let mesh = try XCTUnwrap(fixture.scene.root.children.first { $0.getComponent(MeshComponent.self) != nil })
+                    renderer.objectOutlines = .init(targetIDs: [RendererObjectID(node: mesh)], edgeStyle: nil)
+                }
+                for allocation in [1, 2] {
+                    renderer.clearResourceCache()
+                    // More failures than the three live slots: an abandoned slot must be reusable.
+                    for _ in 0..<4 {
+                        fault.arm(allocation)
+                        let outcome = draw(fixture)
+                        if case .failed = outcome {} else { XCTFail("Required mesh allocation must fail the entire frame: \(String(describing: outcome))") }
+                        XCTAssertEqual(renderer.stats.frameStatus, .failedRenderEncoding)
+                        XCTAssertFalse(renderer.stats.didRenderFrame)
+                        XCTAssertFalse(renderer.stats.gpuCompletionPending)
+                    }
+                    fault.arm(nil)
+                    XCTAssertEqual(draw(fixture), .presented)
+                    XCTAssertNil(renderer.lastRenderFailure)
+                }
+            }
+        }
+    }
+
+    func testRequiredMeshAllocationFailureRejectsExportsAndRecoversPixels() async throws {
+        for accumulated in [false, true] {
+            for allocation in [1, 2] {
+                let fault = MeshAllocationFault(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+                let renderer = try MetalRenderer(meshBufferAllocator: fault.allocate)
+                defer { renderer.teardown() }
+                let scene = Scene()
+                let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero)
+                scene.addMesh(name: "Red", mesh: Primitives.cube(),
+                    material: BasicMaterial(color: Vector3(1, 0, 0), isEmissive: true, lightingEnabled: false))
+                fault.arm(allocation)
+                let failed = accumulated
+                    ? await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32), frames: 4)
+                    : await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32), supersampleFactor: 1)
+                XCTAssertNil(failed, "Never export an image with missing required geometry")
+                XCTAssertNotNil(renderer.lastRenderFailure)
+                fault.arm(nil)
+                let recovered = accumulated
+                    ? await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32), frames: 4)
+                    : await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32), supersampleFactor: 1)
+                let image = try XCTUnwrap(recovered)
+                let center = (16 * image.width + 16) * 4
+                XCTAssertGreaterThan(image.rgba8Pixels[center], 180)
+                XCTAssertLessThan(image.rgba8Pixels[center + 1], 60)
+                XCTAssertNil(renderer.lastRenderFailure)
+            }
+        }
+    }
+
+    func testRequiredMeshAllocationFailurePreservesSurfaceRevisionAndAdmission() throws {
+        let fault = MeshAllocationFault(device: try XCTUnwrap(MTLCreateSystemDefaultDevice()))
+        let renderer = try MetalRenderer(meshBufferAllocator: fault.allocate)
+        defer { renderer.teardown() }
+        let scene = Scene()
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero)
+        scene.addMesh(name: "Cube", mesh: Primitives.cube())
+        let surface = try XCTUnwrap(renderer.makeRenderViewSurface(size: CGSize(width: 32, height: 32)))
+        let revision = surface.revision
+        for allocation in [1, 2, 1, 2] {
+            renderer.clearResourceCache()
+            fault.arm(allocation)
+            XCTAssertFalse(renderer.renderView(scene: scene, camera: camera, to: surface))
+            XCTAssertEqual(surface.revision, revision)
+            // Drain only if the unfixed implementation submitted an incomplete image.
+            let drain = try XCTUnwrap(surface.commandQueue.makeCommandBuffer())
+            drain.commit(); drain.waitUntilCompleted()
+        }
+        fault.arm(nil)
+        XCTAssertTrue(renderer.renderView(scene: scene, camera: camera, to: surface))
+        XCTAssertEqual(surface.revision, revision + 1)
+        let drain = try XCTUnwrap(surface.commandQueue.makeCommandBuffer())
+        drain.commit(); drain.waitUntilCompleted()
+    }
+
     private struct LiveFixture {
         let renderer: MetalRenderer
         let scene: Scene
@@ -347,8 +449,8 @@ final class RenderOutcomeRegressionTests: XCTestCase {
         let driver: OutcomeDrawDriver
     }
 
-    private func liveFixture(mode: RendererMode, asyncWorker: Bool) throws -> LiveFixture {
-        let renderer = try MetalRenderer()
+    private func liveFixture(mode: RendererMode, asyncWorker: Bool, renderer supplied: MetalRenderer? = nil) throws -> LiveFixture {
+        let renderer = try supplied ?? MetalRenderer()
         renderer.renderMode = mode
         renderer.usesAsyncRenderWorker = asyncWorker
         renderer.pathTracerBackend = .compute
@@ -392,4 +494,18 @@ private final class OutcomeDrawDriver: NSObject, MTKViewDelegate {
     var onDraw: (() -> Void)?
     func draw(in view: MTKView) { onDraw?() }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+}
+
+private final class MeshAllocationFault: Sendable {
+    let device: MTLDevice
+    private let state = Mutex<(count: Int, failure: Int?)>((0, nil))
+    init(device: MTLDevice) { self.device = device }
+    func arm(_ allocation: Int?) { state.withLock { $0 = (0, allocation) } }
+    func allocate(_ bytes: UnsafeRawPointer, _ count: Int) -> MTLBuffer? {
+        let reject = state.withLock { value in
+            value.count += 1
+            return value.count == value.failure
+        }
+        return reject ? nil : device.makeBuffer(bytes: bytes, length: count, options: .storageModeShared)
+    }
 }

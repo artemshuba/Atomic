@@ -2431,7 +2431,7 @@ public enum RendererFrameStatus: Equatable, Sendable {
     /// The transient texture pool could not allocate the frame's intermediate render targets.
     case failedTransientAllocation
     /// A render pass failed while encoding: a required pipeline, intermediate texture, or command
-    /// encoder was unavailable mid-frame.
+    /// encoder was unavailable mid-frame, or required mesh buffers could not be allocated.
     case failedRenderEncoding
     /// At least one command buffer failed GPU execution; see the renderer failure diagnostic.
     case failedGPUExecution

@@ -531,14 +531,21 @@ final class MetalResourceCache: @unchecked Sendable {
         return meshBufferCache[key] != nil
     }
 
+    /// Prepares every nonempty required mesh before encoding. Failure leaves earlier immutable
+    /// cache entries valid, but callers must reject the frame rather than draw partial geometry.
+    /// Empty vertices contribute no draw; empty indices remain valid non-indexed geometry.
+    @discardableResult
     func uploadBuffers(
         for requests: [MetalMeshBufferUploadRequest],
         frameSlot: Int = 0,
         stats: inout RendererStats
-    ) {
-        for request in requests {
-            _ = uploadBuffers(for: request, frameSlot: frameSlot, stats: &stats)
+    ) -> Bool {
+        for request in requests where !request.vertices.isEmpty {
+            guard uploadBuffers(for: request, frameSlot: frameSlot, stats: &stats) != nil else {
+                return false
+            }
         }
+        return true
     }
 
     func uploadBuffers(

@@ -775,7 +775,13 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     /// Creates and configures a Metal renderer.
-    public init(configuration: RenderConfiguration = RenderConfiguration()) throws {
+    public convenience init(configuration: RenderConfiguration = RenderConfiguration()) throws {
+        try self.init(configuration: configuration, meshBufferAllocator: nil)
+    }
+
+    /// Internal allocation-failure injection; preserves the public initializer and normal allocator.
+    init(configuration: RenderConfiguration = RenderConfiguration(),
+         meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)?) throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
 
@@ -817,7 +823,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.objectOutlines = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
-        self.resourceCache = MetalResourceCache(device: device)
+        self.resourceCache = MetalResourceCache(device: device, meshBufferAllocator: meshBufferAllocator)
         self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
@@ -2211,11 +2217,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 MetalPresentationObservation(frameIndex: statsBox.stats.frameIndex, handler: $0)
             },
             uploadBuffers: {
-                self.resourceCache.uploadBuffers(
+                guard self.resourceCache.uploadBuffers(
                     for: meshUploadRequests,
                     frameSlot: frameSlot,
                     stats: &statsBox.stats
-                )
+                ) else {
+                    context.pipelineFailure = .failedRenderEncoding
+                    return
+                }
                 self.resourceCache.prepareDynamicTextures(
                     retaining: rasterFrameSnapshot.activeTextureReferences,
                     commandBuffer: cmd,
@@ -2605,7 +2614,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 requestedKeys: &chromeUploadRequestKeys,
                 stats: &stats
             )
-            resourceCache.uploadBuffers(for: chromeUploadRequests, stats: &stats)
+            guard resourceCache.uploadBuffers(for: chromeUploadRequests, stats: &stats) else {
+                stats.frameStatus = .failedRenderEncoding
+                // Both commands are registered with the completion group. Commit without
+                // presenting; chrome completion returns the slot and the caller reports failure.
+                ptCommandBuffer.commit()
+                cmd.commit()
+                return false
+            }
         }
         frameResourcePreparer.prepareSelectionWireResources(
             settings: objectOutlines,
@@ -3234,7 +3250,10 @@ public final class MetalRenderer: @MainActor Renderer {
                     stats: &stats
                 ))
             }
-            resourceCache.uploadBuffers(for: meshUploadRequests, frameSlot: frameSlot, stats: &stats)
+            guard resourceCache.uploadBuffers(for: meshUploadRequests, frameSlot: frameSlot, stats: &stats) else {
+                stats.frameStatus = .failedRenderEncoding
+                return false
+            }
 
             let contentPlan = RasterContentPlan(snapshot: rasterFrameSnapshot,
                 shadowFrame: shadowFrame, shadowStage: shadowStage,

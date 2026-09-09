@@ -215,7 +215,7 @@ final class MetalFramePacer {
                     }
                     let workerEncodeStart = CACurrentMediaTime()
                     request.uploadBuffers()
-                    request.runGraph()
+                    if context.pipelineFailure == nil { request.runGraph() }
                     if context.pipelineFailure == nil, let presentable {
                         statsBox.stats.usedRenderGraph = true
                         statsBox.stats.didRenderFrame = true
@@ -259,7 +259,7 @@ final class MetalFramePacer {
         renderWorker.encodeFrame(for: request.framePlan) {
             let workerEncodeStart = CACurrentMediaTime()
             request.uploadBuffers()
-            request.runGraph()
+            if context.pipelineFailure == nil { request.runGraph() }
             statsBox.stats.cpuWorkerEncodeTimeSeconds += max(
                 0,
                 CACurrentMediaTime() - workerEncodeStart
