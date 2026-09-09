@@ -140,6 +140,7 @@ final class PathTracerAccumulationAuthorityTests: XCTestCase {
         let edits: [(String, (inout RendererPathTracerSettings) -> Void)] = [
             ("bounces", { $0.maxBounces = 6 }), ("roulette", { $0.russianRouletteStartBounce = 3 }),
             ("bindingLimit", { $0.materialTextureBindingLimit = 1024 }),
+            ("atlasBudget", { $0.materialTextureAtlasByteBudget = 64 * 1024 * 1024 }),
             ("bakedLighting", { $0.bakedLightingMode = .emissive }),
             ("lightSampling", { $0.lightSampling = .nee }), ("candidates", { $0.restirCandidateCount = 4 }),
             ("temporalReuse", { $0.restirTemporalReuse = false }), ("spatialReuse", { $0.restirSpatialReuse = false }),

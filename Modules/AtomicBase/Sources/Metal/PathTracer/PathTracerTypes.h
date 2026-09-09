@@ -112,6 +112,39 @@ struct PathTracerTextureRegion {
     float4 texelSizeAndFlags;
 };
 
+// Material texture atlas pages, mirrored from Swift `MetalPathTracerTextureAtlasPage`: a region's
+// `texelSizeAndFlags.w` names the page its tile lives on. The kernels bind the pages at texture(3),
+// texture(9), texture(10) in this order; a page no tile uses is a 1x1 white fallback, so every slot is
+// always bound. Storing 8-bit sources on 8-bit pages (with hardware sRGB decode for colour) is what
+// keeps a texture-heavy interior's atlas near its source byte count instead of 8 bytes per texel.
+#define PT_ATLAS_PAGE_SRGB8 0
+#define PT_ATLAS_PAGE_LINEAR8 1
+#define PT_ATLAS_PAGE_HALF 2
+
+struct PathTracerTextureAtlas {
+    texture2d<float> srgb8;    // rgba8Unorm_srgb: authored sRGB bytes, decoded to linear by the sampler
+    texture2d<float> linear8;  // rgba8Unorm: linear 8-bit data (normals, roughness/metallic/ORM, masks)
+    texture2d<float> hdr;      // rgba16Float: 16-bit sources, HDR values above one preserved
+};
+
+// One atlas texel fetch: `atlasUV` is already mapped into the region, so this only routes the sample to
+// the page the region was packed on. Compute kernels have no implicit derivatives, so this is a
+// level-0 bilinear fetch on every page; progressive accumulation integrates the texture over the pixel
+// footprint across samples.
+static inline float4 pt_atlas_sample(PathTracerTextureAtlas atlas,
+                                     sampler materialSampler,
+                                     PathTracerTextureRegion region,
+                                     float2 atlasUV) {
+    int page = int(round(region.texelSizeAndFlags.w));
+    if (page == PT_ATLAS_PAGE_LINEAR8) {
+        return atlas.linear8.sample(materialSampler, atlasUV);
+    }
+    if (page == PT_ATLAS_PAGE_HALF) {
+        return atlas.hdr.sample(materialSampler, atlasUV);
+    }
+    return atlas.srgb8.sample(materialSampler, atlasUV);
+}
+
 struct PathTracerUniforms {
     float4 cameraPosition;
     float4 cameraForward;

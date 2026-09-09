@@ -19,7 +19,9 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         constant PathTracerLight* lights [[buffer(1)]],
                                         constant PathTracerUniforms& uniforms [[buffer(2)]],
                                         constant PathTracerBVHNode* nodes [[buffer(3)]],
-                                        texture2d<float> materialTextureAtlas [[texture(3)]],
+                                        texture2d<float> materialTextureAtlasSRGB8 [[texture(3)]],
+                                        texture2d<float> materialTextureAtlasLinear8 [[texture(9)]],
+                                        texture2d<float> materialTextureAtlasHDR [[texture(10)]],
                                         constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                         constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                         const device PathTracerReservoir* prevReservoir [[buffer(9)]],
@@ -36,6 +38,7 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     uint nodeCount = uniforms.acceleration.x;
     uint rootNodeIndex = uniforms.acceleration.y;
     BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex};
+    PathTracerTextureAtlas materialTextureAtlas{materialTextureAtlasSRGB8, materialTextureAtlasLinear8, materialTextureAtlasHDR};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
@@ -63,7 +66,9 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  constant uint* instancePrimitiveOffsets [[buffer(4)]],
                                                  constant uint* primitiveTriangleIndices [[buffer(5)]],
                                                  instance_acceleration_structure accelerationStructure [[buffer(6)]],
-                                                 texture2d<float> materialTextureAtlas [[texture(3)]],
+                                                 texture2d<float> materialTextureAtlasSRGB8 [[texture(3)]],
+                                                 texture2d<float> materialTextureAtlasLinear8 [[texture(9)]],
+                                                 texture2d<float> materialTextureAtlasHDR [[texture(10)]],
                                                  constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                                  const device PathTracerReservoir* prevReservoir [[buffer(9)]],
@@ -78,6 +83,7 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
 
     uint triangleCount = (uint)round(uniforms.principalPointAndCounts.z);
     RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure};
+    PathTracerTextureAtlas materialTextureAtlas{materialTextureAtlasSRGB8, materialTextureAtlasLinear8, materialTextureAtlasHDR};
     preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,

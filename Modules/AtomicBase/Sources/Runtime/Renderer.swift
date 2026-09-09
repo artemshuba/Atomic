@@ -1490,6 +1490,13 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public static let maximumMaterialTextureBindings = 4096
     /// Upper bound for the path tracer's per-path vertex/bounce count.
     public static let maximumBounces = 32
+    /// Default ``materialTextureAtlasByteBudget``: 512 MiB, roughly 110 uncompressed 1K RGBA8 maps at
+    /// full resolution once packing headroom is counted.
+    public static let defaultMaterialTextureAtlasByteBudget = 512 * 1024 * 1024
+    /// Lower bound for ``materialTextureAtlasByteBudget`` (1 MiB).
+    public static let minimumMaterialTextureAtlasByteBudget = 1024 * 1024
+    /// Upper bound for ``materialTextureAtlasByteBudget`` (4 GiB).
+    public static let maximumMaterialTextureAtlasByteBudget = 4 * 1024 * 1024 * 1024
 
     /// Maximum number of path vertices traced per sample (primary hit plus bounces). Higher values
     /// capture more indirect light at higher cost. Clamped to `1...maximumBounces`.
@@ -1505,6 +1512,16 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public var denoiser: RendererPathTracerDenoiser
     /// Upper bound for material textures packed into the path-tracer atlas.
     public var materialTextureBindingLimit: Int
+    /// Upper bound, in bytes, for the path-tracer material texture atlas's resident page textures
+    /// combined. 8-bit sources cost 4 bytes per texel (sRGB colour is decoded by the sampler, not
+    /// pre-expanded to half), 16-bit float sources 8. When the referenced textures do not fit, the atlas
+    /// halves the largest tiles (box-filtered) until they do and reports how many in
+    /// ``RendererStats/pathTracerTextureAtlasDownscaledTextureCount``; no texture is dropped.
+    /// Clamped to `minimumMaterialTextureAtlasByteBudget...maximumMaterialTextureAtlasByteBudget`.
+    ///
+    /// - Important: changing the budget repacks every resident texture and restarts progressive
+    ///   accumulation, like ``materialTextureBindingLimit``.
+    public var materialTextureAtlasByteBudget: Int
     /// Presentation upscaler for the path-tracer result.
     public var upscalerMode: RendererUpscalerMode
     /// Progressive-sampling budget — the real-time vs production switch (see ``RendererSamplingBudget``).
@@ -1602,6 +1619,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         denoiseStrength: Float = 1,
         denoiser: RendererPathTracerDenoiser = .resolveFilter,
         materialTextureBindingLimit: Int = RendererPathTracerSettings.maximumMaterialTextureBindings,
+        materialTextureAtlasByteBudget: Int = RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget,
         upscalerMode: RendererUpscalerMode = .native,
         samplingBudget: RendererSamplingBudget = .convergeTo(samples: 256),
         russianRouletteStartBounce: Int = 2,
@@ -1622,6 +1640,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         self.materialTextureBindingLimit = min(
             max(materialTextureBindingLimit, 1),
             RendererPathTracerSettings.maximumMaterialTextureBindings
+        )
+        self.materialTextureAtlasByteBudget = min(
+            max(materialTextureAtlasByteBudget, RendererPathTracerSettings.minimumMaterialTextureAtlasByteBudget),
+            RendererPathTracerSettings.maximumMaterialTextureAtlasByteBudget
         )
         self.upscalerMode = upscalerMode
         self.samplingBudget = samplingBudget.sanitized()
@@ -1660,6 +1682,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             denoiseStrength: denoiseStrength,
             denoiser: denoiser,
             materialTextureBindingLimit: materialTextureBindingLimit,
+            materialTextureAtlasByteBudget: materialTextureAtlasByteBudget,
             upscalerMode: upscalerMode,
             samplingBudget: samplingBudget,
             russianRouletteStartBounce: russianRouletteStartBounce,
@@ -2908,9 +2931,13 @@ public struct RendererStats: Equatable, Sendable {
     /// The difference is the number of full repacks, so "one material came into view" is distinguishable
     /// from "every texture was packed again". Cumulative.
     public var pathTracerTextureAtlasIncrementalUpdateCount: Int = 0
-    /// Bytes currently resident in the path-tracer material texture atlas (packed texture + region
+    /// Bytes currently resident in the path-tracer material texture atlas (page textures + region
     /// tables). Diagnostics only.
     public var pathTracerTextureAtlasByteCount: Int = 0
+    /// Resident path-tracer atlas tiles stored below their source resolution because
+    /// ``RendererPathTracerSettings/materialTextureAtlasByteBudget`` could not hold them at full size.
+    /// `0` means every referenced texture is resident at source resolution. Diagnostics only.
+    public var pathTracerTextureAtlasDownscaledTextureCount: Int = 0
     /// Emissive-triangle light-list rebuilds this frame (`0` or `1`). The list plus its Walker alias table
     /// is O(emissive triangles) to build and upload, so it is cached on a content hash over which items
     /// emit, their transforms, mesh versions, and emission. A frame in which no geometry or material

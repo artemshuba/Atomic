@@ -462,6 +462,50 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertLessThan(center.z, 0.08)
     }
 
+    /// An 8-bit sRGB source is stored as authored bytes on the `.rgba8Unorm_srgb` page and decoded by the
+    /// sampler, so the traced radiance must equal the sRGB EOTF of the byte — and the same bytes read as
+    /// `.linear` must come back undecoded. Pins the page routing end to end through the kernel.
+    @MainActor
+    func testGPUPathTracerDecodesSRGBAtlasPageInHardware() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasSRGBPageTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("gray.png")
+        // sRGB 188 decodes to linear 0.503; read as linear data it is 0.737.
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                188, 188, 188, 255, 188, 188, 188, 255,
+                188, 188, 188, 255, 188, 188, 188, 255
+            ]
+        )
+
+        for (encoding, expected) in [(ColorEncoding.sRGB, ColorEncoding.sRGB.decodeToLinear(188 / 255)), (.linear, 188 / 255)] {
+            let snapshot = try makeUnlitTexturedSnapshot(
+                textureReference: TextureReference.file(textureURL, colorEncoding: encoding))
+            let pixels = try renderPreviewPixels(
+                backend: .compute,
+                snapshot: snapshot,
+                width: 16,
+                height: 16,
+                device: device,
+                library: library,
+                waitForMaterialTextureAtlas: true
+            )
+            let center = pixels[8 + 8 * 16]
+            XCTAssertEqual(center.x, expected, accuracy: 0.03, "\(encoding) red")
+            XCTAssertEqual(center.y, expected, accuracy: 0.03, "\(encoding) green")
+            XCTAssertEqual(center.z, expected, accuracy: 0.03, "\(encoding) blue")
+        }
+    }
+
     @MainActor
     func testGPUPathTracerSamplesEmissionTextureAtlas() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
@@ -976,10 +1020,13 @@ final class MetalPathTracerPassTests: XCTestCase {
         let pendingFrame = try XCTUnwrap(atlas.frame(for: [firstReference, secondReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference, secondReference]))
-        XCTAssertEqual(ObjectIdentifier(pendingFrame.texture as AnyObject), ObjectIdentifier(firstFrame.texture as AnyObject))
         XCTAssertEqual(pendingFrame.regionCount, 2)
         XCTAssertEqual(pendingFrame.contentRevision, firstFrame.contentRevision)
         let pendingRegions = atlasRegions(in: pendingFrame)
+        XCTAssertEqual(
+            ObjectIdentifier(pendingFrame.texture(for: pendingRegions[0]) as AnyObject),
+            ObjectIdentifier(firstFrame.texture(for: pendingRegions[0]) as AnyObject),
+            "the ready prefix is served from the resident page while the append is pending")
         XCTAssertTrue(isValidAtlasRegion(pendingRegions[0]))
         XCTAssertFalse(isValidAtlasRegion(pendingRegions[1]))
 
@@ -1042,18 +1089,23 @@ final class MetalPathTracerPassTests: XCTestCase {
         let replacementFrame = try XCTUnwrap(atlas.frame(for: [firstReference, thirdReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference, thirdReference]))
-        XCTAssertEqual(ObjectIdentifier(replacementFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
         XCTAssertEqual(replacementFrame.contentRevision, readyFrame.contentRevision)
         let replacementRegions = atlasRegions(in: replacementFrame)
+        XCTAssertEqual(
+            ObjectIdentifier(replacementFrame.texture(for: replacementRegions[0]) as AnyObject),
+            ObjectIdentifier(readyFrame.texture(for: replacementRegions[0]) as AnyObject))
         XCTAssertTrue(isValidAtlasRegion(replacementRegions[0]))
         XCTAssertFalse(isValidAtlasRegion(replacementRegions[1]))
 
         let removalFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference]))
-        XCTAssertEqual(ObjectIdentifier(removalFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
         XCTAssertEqual(removalFrame.regionCount, 1)
-        XCTAssertTrue(isValidAtlasRegion(atlasRegions(in: removalFrame)[0]))
+        let removalRegions = atlasRegions(in: removalFrame)
+        XCTAssertTrue(isValidAtlasRegion(removalRegions[0]))
+        XCTAssertEqual(
+            ObjectIdentifier(removalFrame.texture(for: removalRegions[0]) as AnyObject),
+            ObjectIdentifier(readyFrame.texture(for: removalRegions[0]) as AnyObject))
 
         try waitForTextureAtlasReady(atlas, references: [firstReference])
         let completeFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
@@ -2530,35 +2582,13 @@ final class MetalPathTracerPassTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: regions, count: max(frame.regionCount, 1)))
     }
 
+    /// The linear value the sampler returns at a reference's tile origin, whichever page holds it.
     @MainActor
     private func atlasPixel(
         in frame: MetalPathTracerTextureAtlasFrame,
         referenceIndex: Int
     ) -> SIMD4<Float> {
-        let region = atlasRegions(in: frame)[referenceIndex]
-        let x = min(
-            frame.texture.width - 1,
-            max(0, Int((region.originAndScale.x * Float(frame.texture.width)).rounded())))
-        let y = min(
-            frame.texture.height - 1,
-            max(0, Int((region.originAndScale.y * Float(frame.texture.height)).rounded())))
-        var pixel = [Float16](repeating: 0, count: 4)
-        pixel.withUnsafeMutableBytes { raw in
-            frame.texture.getBytes(
-                raw.baseAddress!,
-                bytesPerRow: 4 * MemoryLayout<Float16>.stride,
-                from: MTLRegionMake2D(x, y, 1, 1),
-                mipmapLevel: 0)
-        }
-        return SIMD4<Float>(
-            Float(pixel[0]),
-            Float(pixel[1]),
-            Float(pixel[2]),
-            Float(pixel[3]))
-    }
-
-    private func isValidAtlasRegion(_ region: GPUPathTracerTextureRegion) -> Bool {
-        region.originAndScale.z > 0 && region.originAndScale.w > 0
+        frame.linearTexel(of: atlasRegions(in: frame)[referenceIndex])
     }
 
     private func decodeSRGB(_ value: Float) -> Float {

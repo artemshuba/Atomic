@@ -29,14 +29,14 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
             .pinDynamicTextureForRenderFrame()
 
         let frame = try XCTUnwrap(atlas.frame(for: [reference], allowsSynchronousBuild: true))
-        let pixels = try readBack(texture: frame.texture, device: device)
         let region = try XCTUnwrap(regions(of: frame).first)
-        let originX = Int((region.originAndScale.x * Float(frame.texture.width)).rounded())
-        let originY = Int((region.originAndScale.y * Float(frame.texture.height)).rounded())
+        let originX = frame.origin(of: region).x
+        let originY = frame.origin(of: region).y
+        let page = MetalPathTracerTextureAtlasFrame.page(of: region)
+        XCTAssertEqual(page, .linear8, "a `.linear` RGBA8 source lives on the linear 8-bit page")
 
         func texel(_ x: Int, _ y: Int) -> SIMD4<Float> {
-            let base = (y * frame.texture.width + x) * 4
-            return SIMD4<Float>(pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3])
+            frame.linearTexel(page: page, x: x, y: y)
         }
 
         let red = SIMD4<Float>(1, 0, 0, 1)
@@ -84,8 +84,8 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
         let second = makeReference(seed: 2, size: 4)
 
         let firstFrame = try XCTUnwrap(atlas.frame(for: [first], allowsSynchronousBuild: true))
-        let residentTexture = firstFrame.texture
         let firstRegion = try XCTUnwrap(regions(of: firstFrame).first)
+        let residentTexture = firstFrame.texture(for: firstRegion)
 
         _ = atlas.frame(for: [first, second])
         try waitForReady(atlas, references: [first, second])
@@ -95,11 +95,15 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
             atlas.incrementalUpdateCount, 1,
             "bringing one new material into view must cost one append, not a repack"
         )
-        XCTAssertTrue(
-            secondFrame.texture === residentTexture,
-            "an append reuses the resident atlas texture — nothing already packed is moved"
-        )
         let updatedRegions = regions(of: secondFrame)
+        XCTAssertTrue(
+            secondFrame.texture(for: updatedRegions[0]) === residentTexture,
+            "an append reuses the resident page texture — nothing already packed is moved"
+        )
+        XCTAssertTrue(
+            secondFrame.texture(for: updatedRegions[1]) === residentTexture,
+            "the added tile shares the resident page"
+        )
         XCTAssertEqual(updatedRegions.count, 2)
         XCTAssertEqual(updatedRegions[0].originAndScale, firstRegion.originAndScale,
                        "the resident tile keeps its exact placement")
@@ -127,16 +131,8 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
         let frame = try XCTUnwrap(atlas.frame(for: [first, second]))
         XCTAssertEqual(atlas.incrementalUpdateCount, 1)
 
-        let pixels = try readBack(texture: frame.texture, device: device)
         let region = regions(of: frame)[1]
-        let originX = Int((region.originAndScale.x * Float(frame.texture.width)).rounded())
-        let originY = Int((region.originAndScale.y * Float(frame.texture.height)).rounded())
-        let base = (originY * frame.texture.width + originX) * 4
-        assertTexel(
-            SIMD4<Float>(pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3]),
-            SIMD4<Float>(0, 0, 1, 1),
-            "appended tile"
-        )
+        assertTexel(frame.linearTexel(of: region), SIMD4<Float>(0, 0, 1, 1), "appended tile")
     }
 
     /// An animated surface advances the *content* of an allocation-stable reference. Its tile is the same
@@ -157,8 +153,8 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
         let firstFrame = try XCTUnwrap(
             atlas.frame(for: [still, animatedFrame()], allowsSynchronousBuild: true)
         )
-        let residentTexture = firstFrame.texture
         let residentRegions = regions(of: firstFrame)
+        let residentTexture = firstFrame.texture(for: residentRegions[1])
 
         XCTAssertTrue(asset.replaceSlice(Array(repeating: UInt8(240), count: 4 * 4 * 4)))
         let advanced = animatedFrame()
@@ -170,17 +166,13 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
             atlas.incrementalUpdateCount, 1,
             "advancing an animated texture must refresh one tile, not repack the atlas"
         )
-        XCTAssertTrue(secondFrame.texture === residentTexture)
+        let region = regions(of: secondFrame)[1]
+        XCTAssertTrue(secondFrame.texture(for: region) === residentTexture)
         XCTAssertEqual(regions(of: secondFrame).map(\.originAndScale), residentRegions.map(\.originAndScale),
                        "every tile keeps its placement, including the animated one")
 
         // The refreshed pixels really landed.
-        let pixels = try readBack(texture: secondFrame.texture, device: device)
-        let region = regions(of: secondFrame)[1]
-        let originX = Int((region.originAndScale.x * Float(secondFrame.texture.width)).rounded())
-        let originY = Int((region.originAndScale.y * Float(secondFrame.texture.height)).rounded())
-        let base = (originY * secondFrame.texture.width + originX) * 4
-        XCTAssertEqual(pixels[base], 240.0 / 255.0, accuracy: 0.02)
+        XCTAssertEqual(secondFrame.linearTexel(of: region).x, 240.0 / 255.0, accuracy: 0.02)
     }
 
     func testReplacedReferenceFallsBackToAFullRepack() throws {
@@ -224,20 +216,6 @@ final class PathTracerTextureAtlasIncrementalTests: XCTestCase {
         let count = frame.regionsBuffer.length / MemoryLayout<GPUPathTracerTextureRegion>.stride
         let raw = frame.regionsBuffer.contents().bindMemory(to: GPUPathTracerTextureRegion.self, capacity: count)
         return (0..<count).map { raw[$0] }
-    }
-
-    private func readBack(texture: MTLTexture, device: MTLDevice) throws -> [Float] {
-        let componentCount = texture.width * texture.height * 4
-        var storage = [Float16](repeating: 0, count: componentCount)
-        storage.withUnsafeMutableBytes { raw in
-            texture.getBytes(
-                raw.baseAddress!,
-                bytesPerRow: texture.width * 4 * MemoryLayout<Float16>.stride,
-                from: MTLRegionMake2D(0, 0, texture.width, texture.height),
-                mipmapLevel: 0
-            )
-        }
-        return storage.map { Float($0) }
     }
 
     private func waitForReady(

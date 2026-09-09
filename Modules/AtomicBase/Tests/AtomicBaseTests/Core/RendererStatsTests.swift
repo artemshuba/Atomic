@@ -179,19 +179,27 @@ final class RendererStatsTests: XCTestCase {
         let low = RendererPathTracerSettings(
             denoiseStrength: -1,
             materialTextureBindingLimit: 0,
+            materialTextureAtlasByteBudget: 0,
             upscalerMode: .spatial
         )
         let high = RendererPathTracerSettings(
             denoiseStrength: 2,
-            materialTextureBindingLimit: 10_000
+            materialTextureBindingLimit: 10_000,
+            materialTextureAtlasByteBudget: 64 * 1024 * 1024 * 1024
         )
 
         XCTAssertEqual(low.denoiseStrength, 0)
         XCTAssertEqual(low.materialTextureBindingLimit, 1)
+        XCTAssertEqual(low.materialTextureAtlasByteBudget, RendererPathTracerSettings.minimumMaterialTextureAtlasByteBudget)
         XCTAssertEqual(low.upscalerMode, .spatial)
         XCTAssertEqual(high.denoiseStrength, 1)
         XCTAssertEqual(high.materialTextureBindingLimit, RendererPathTracerSettings.maximumMaterialTextureBindings)
+        XCTAssertEqual(high.materialTextureAtlasByteBudget, RendererPathTracerSettings.maximumMaterialTextureAtlasByteBudget)
         XCTAssertEqual(high.upscalerMode, .native)
+        XCTAssertEqual(
+            RendererPathTracerSettings().materialTextureAtlasByteBudget,
+            RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget)
+        XCTAssertEqual(RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget, 512 * 1024 * 1024)
     }
 
     func testSamplingBudgetSanitizesAndReportsSampleTarget() {

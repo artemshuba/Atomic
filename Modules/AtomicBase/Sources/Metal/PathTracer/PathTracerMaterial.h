@@ -6,7 +6,7 @@ static inline bool preview_valid_texture_slot(float slot, uint textureRegionCoun
     return index >= 0 && index < int(textureRegionCount);
 }
 
-static inline float3 preview_sample_texture(texture2d<float> materialTextureAtlas,
+static inline float3 preview_sample_texture(PathTracerTextureAtlas materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
                                      sampler materialSampler,
@@ -24,11 +24,11 @@ static inline float3 preview_sample_texture(texture2d<float> materialTextureAtla
     }
 
     float2 atlasUV = region.originAndScale.xy + fract(uv) * region.originAndScale.zw;
-    return materialTextureAtlas.sample(materialSampler, atlasUV).rgb;
+    return pt_atlas_sample(materialTextureAtlas, materialSampler, region, atlasUV).rgb;
 }
 
 static inline float3 preview_base_color(PreviewHit hit,
-                                 texture2d<float> materialTextureAtlas,
+                                 PathTracerTextureAtlas materialTextureAtlas,
                                  constant PathTracerTextureRegion* materialTextureRegions,
                                  uint materialTextureRegionCount,
                                  sampler materialSampler) {
@@ -59,7 +59,7 @@ static inline float3 preview_base_color(PreviewHit hit,
 // matching the raster contract exactly. Absent layers keep the white placeholder the bounded loop never
 // samples, so weights beyond the active count cannot brighten a surface.
 static inline float3 pt_baked_lighting_sum(PreviewHit hit,
-                                    texture2d<float> materialTextureAtlas,
+                                    PathTracerTextureAtlas materialTextureAtlas,
                                     constant PathTracerTextureRegion* materialTextureRegions,
                                     uint materialTextureRegionCount,
                                     sampler materialSampler) {
@@ -92,7 +92,7 @@ static inline float3 preview_explicit_emission(PathTracerTriangle triangle) {
 }
 
 static inline float3 preview_emission(PreviewHit hit,
-                               texture2d<float> materialTextureAtlas,
+                               PathTracerTextureAtlas materialTextureAtlas,
                                constant PathTracerTextureRegion* materialTextureRegions,
                                uint materialTextureRegionCount,
                                sampler materialSampler) {
@@ -113,7 +113,7 @@ static inline float3 preview_emission(PreviewHit hit,
 
 // RGBA atlas sample for layered compositing (the RGB helper above discards alpha, which portal
 // backdrop foreground layers need). Out-of-range or unresolved slots return `fallback`.
-static inline float4 preview_sample_texture_rgba(texture2d<float> materialTextureAtlas,
+static inline float4 preview_sample_texture_rgba(PathTracerTextureAtlas materialTextureAtlas,
                                           constant PathTracerTextureRegion* materialTextureRegions,
                                           uint materialTextureRegionCount,
                                           sampler materialSampler,
@@ -131,7 +131,7 @@ static inline float4 preview_sample_texture_rgba(texture2d<float> materialTextur
     }
 
     float2 atlasUV = region.originAndScale.xy + fract(uv) * region.originAndScale.zw;
-    return materialTextureAtlas.sample(materialSampler, atlasUV);
+    return pt_atlas_sample(materialTextureAtlas, materialSampler, region, atlasUV);
 }
 
 // True for a portal-backdrop triangle (packed with lightingFlag == -1; see the lane-reuse contract
@@ -149,7 +149,7 @@ static inline float3 preview_portal_backdrop_layer(float3 color,
                                             float4 transform,
                                             float4 scrollOpacity,
                                             float slot,
-                                            texture2d<float> materialTextureAtlas,
+                                            PathTracerTextureAtlas materialTextureAtlas,
                                             constant PathTracerTextureRegion* materialTextureRegions,
                                             uint materialTextureRegionCount,
                                             sampler materialSampler) {
@@ -171,7 +171,7 @@ static inline float3 preview_portal_backdrop_layer(float3 color,
 // Lane-reuse layout is documented at the packers in MetalPathTracerPass.
 static inline float3 preview_portal_backdrop_radiance(PathTracerTriangle triangle,
                                                float3 rayDirection,
-                                               texture2d<float> materialTextureAtlas,
+                                               PathTracerTextureAtlas materialTextureAtlas,
                                                constant PathTracerTextureRegion* materialTextureRegions,
                                                uint materialTextureRegionCount,
                                                sampler materialSampler) {
@@ -202,7 +202,7 @@ static inline float3 preview_portal_backdrop_radiance(PathTracerTriangle triangl
 // `albedo × Σ(weights × layers)` either way); they diverge only for surfaces the tracer also lights.
 static inline float3 preview_unlit_surface_radiance(PreviewHit hit,
                                              float3 rayDirection,
-                                             texture2d<float> materialTextureAtlas,
+                                             PathTracerTextureAtlas materialTextureAtlas,
                                              constant PathTracerTextureRegion* materialTextureRegions,
                                              uint materialTextureRegionCount,
                                              sampler materialSampler,
@@ -319,7 +319,7 @@ static inline float3 preview_sheen_brdf(float sheenAmount,
     return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
 }
 
-static inline float preview_sample_height(texture2d<float> materialTextureAtlas,
+static inline float preview_sample_height(PathTracerTextureAtlas materialTextureAtlas,
                                    constant PathTracerTextureRegion* materialTextureRegions,
                                    uint materialTextureRegionCount,
                                    sampler materialSampler,
@@ -337,7 +337,7 @@ static inline float preview_sample_height(texture2d<float> materialTextureAtlas,
 }
 
 static inline float3 preview_shading_normal(PreviewHit hit,
-                                     texture2d<float> materialTextureAtlas,
+                                     PathTracerTextureAtlas materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
                                      uint materialTextureRegionCount,
                                      sampler materialSampler) {
@@ -383,7 +383,7 @@ static inline float3 preview_shading_normal(PreviewHit hit,
 // `bakedLightingMode` is one of the `PT_BAKED_LIGHTING_*` constants; the host chooses it explicitly so a
 // bake that already contains a bounce is not silently re-lit (which reads as an exposure bug).
 static inline PreviewMaterialSample preview_material_sample(PreviewHit hit,
-                                                     texture2d<float> materialTextureAtlas,
+                                                     PathTracerTextureAtlas materialTextureAtlas,
                                                      constant PathTracerTextureRegion* materialTextureRegions,
                                                      uint materialTextureRegionCount,
                                                      sampler materialSampler,

@@ -250,7 +250,11 @@ final class MetalPathTracerPass {
     var configuredMaximumDimension: Int { maximumDimension }
     var materialTextureAtlasRebuildCount: Int { materialTextureAtlas.rebuildCount }
     var hasPendingRenderResources: Bool { materialTextureAtlas.hasPendingBuild }
-    var isMaterialTextureAtlasReady: Bool { materialTextureAtlas.isReady(for: textureReferences) }
+    var isMaterialTextureAtlasReady: Bool {
+        materialTextureAtlas.isReady(
+            for: textureReferences,
+            byteBudget: qualitySettings.materialTextureAtlasByteBudget)
+    }
 
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
@@ -292,12 +296,15 @@ final class MetalPathTracerPass {
         let sanitizedSettings = settings.sanitized()
         guard sanitizedSettings != qualitySettings else { return }
 
-        let didChangeTextureBindingLimit =
+        let didChangeTextureAtlasSettings =
             sanitizedSettings.materialTextureBindingLimit != qualitySettings.materialTextureBindingLimit
+            || sanitizedSettings.materialTextureAtlasByteBudget != qualitySettings.materialTextureAtlasByteBudget
         // Retain the prior accumulation key until render compares the new sampling identity.
         // Erasing it here would hide the cut from reservoir/denoiser/upscaler history invalidation.
         qualitySettings = sanitizedSettings
-        if didChangeTextureBindingLimit {
+        if didChangeTextureAtlasSettings {
+            // A new byte budget re-plans every tile's resolution; dropping the resident pages here
+            // releases the old allocation now instead of holding both until the repack lands.
             triangleBufferKey = nil
             materialTextureAtlas.reset()
             materialTextureAtlasContentRevision = 0
@@ -544,11 +551,13 @@ final class MetalPathTracerPass {
         }
         guard let textureAtlasFrame = materialTextureAtlas.frame(
             for: textureReferences,
+            byteBudget: qualitySettings.materialTextureAtlasByteBudget,
             allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously
         ) else { return nil }
         stats.pathTracerTextureAtlasBuildCount = materialTextureAtlas.rebuildCount
         stats.pathTracerTextureAtlasIncrementalUpdateCount = materialTextureAtlas.incrementalUpdateCount
         stats.pathTracerTextureAtlasByteCount = materialTextureAtlas.memoryByteCount
+        stats.pathTracerTextureAtlasDownscaledTextureCount = materialTextureAtlas.downscaledTileCount
         if materialTextureAtlasContentRevision != textureAtlasFrame.contentRevision {
             accumulationSampleCount = 0
             transportHistoryDidReset = true
@@ -642,7 +651,10 @@ final class MetalPathTracerPass {
                 encoder.useResource(blas, usage: .read)
             }
         }
-        encoder.setTexture(textureAtlasFrame.texture, index: 3)
+        // Atlas pages in `MetalPathTracerTextureAtlasPage` order; the region flag selects one per fetch.
+        encoder.setTexture(textureAtlasFrame.srgb8, index: 3)
+        encoder.setTexture(textureAtlasFrame.linear8, index: 9)
+        encoder.setTexture(textureAtlasFrame.half, index: 10)
         encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
         encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
         encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
