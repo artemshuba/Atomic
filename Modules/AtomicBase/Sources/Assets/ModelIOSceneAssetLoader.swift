@@ -231,16 +231,53 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             }
 
             let indices = try makeIndices(from: submesh, path: submeshPath, meshName: name)
+            let geometry = submeshes.count > 1
+                ? compactVertices(vertices, referencedBy: indices)
+                : (vertices: vertices, indices: indices)
             let meshID = context.meshID(path: submeshPath)
             let submeshName = submesh.name.isEmpty ? "\(name) Submesh \(index)" : submesh.name
             entries.append(ModelIOMeshEntry(
                 name: submeshName,
-                mesh: MeshAsset(id: meshID, vertices: vertices, indices: indices),
+                mesh: MeshAsset(id: meshID, vertices: geometry.vertices, indices: geometry.indices),
                 material: makeMaterialAsset(from: submesh.material, baseURL: context.sourceURL.deletingLastPathComponent())
             ))
         }
 
         return entries
+    }
+
+    /// Restricts a shared ModelIO vertex buffer to the vertices one submesh references and remaps
+    /// its indices, preserving triangle order and first-use vertex order.
+    ///
+    /// ModelIO keeps one vertex buffer per `MDLMesh` and one index buffer per material submesh.
+    /// Handing the whole buffer to every split `MeshAsset` multiplied mesh memory by the submesh
+    /// count: a 25-material, 787k-vertex model imported as 19.7M vertices (~1 GB of `.amesh`
+    /// payload) before this compaction. Indices outside the buffer pass through unchanged so the
+    /// existing downstream validation still reports them.
+    nonisolated private func compactVertices(
+        _ vertices: [Vertex],
+        referencedBy indices: [UInt32]
+    ) -> (vertices: [Vertex], indices: [UInt32]) {
+        var remap = [UInt32](repeating: UInt32.max, count: vertices.count)
+        var compacted: [Vertex] = []
+        compacted.reserveCapacity(min(indices.count, vertices.count))
+        var remappedIndices: [UInt32] = []
+        remappedIndices.reserveCapacity(indices.count)
+
+        for index in indices {
+            let source = Int(index)
+            guard source < vertices.count else {
+                remappedIndices.append(index)
+                continue
+            }
+            if remap[source] == UInt32.max {
+                remap[source] = UInt32(compacted.count)
+                compacted.append(vertices[source])
+            }
+            remappedIndices.append(remap[source])
+        }
+
+        return (compacted, remappedIndices)
     }
 
     nonisolated private func makeVertices(from mesh: MDLMesh, path: String, meshName: String) throws -> [Vertex] {
@@ -352,7 +389,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let baseColor = materialColor(material, semantic: .baseColor) ?? Vector3(1, 1, 1)
         let roughness = materialScalar(material, semantics: [.roughness]) ?? 0.5
         let metallic = materialScalar(material, semantics: [.metallic]) ?? 0
-        let specular = materialScalar(material, semantics: [.specular]) ?? 0.5
+        let specular = materialSpecularStrength(material) ?? 0.5
         let clearcoat = materialScalar(material, semantics: [.clearcoat]) ?? 0
         let clearcoatGloss = materialScalar(material, semantics: [.clearcoatGloss])
         let clearcoatRoughness = clearcoatGloss.map { max(0, min(1, 1 - $0)) } ?? 0.1
@@ -489,6 +526,41 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
     }
 
+    /// Specular strength as authored, or `nil` when ModelIO only carries its default.
+    ///
+    /// ModelIO materialises the `.specular` semantic on every USD material as a `.float` `0` when the
+    /// stage does not author one (`UsdPreviewSurface` has no scalar specular input at all), so a zero
+    /// float is ModelIO's placeholder rather than an authored "no specular"; reading it literally
+    /// removed every dielectric reflection from USD imports. Authored values arrive as a positive
+    /// float or as a color (OBJ `Ks`, USD `specularColor`) and are honoured.
+    nonisolated private func materialSpecularStrength(_ material: MDLMaterial) -> Float? {
+        guard let property = material.property(with: .specular) else {
+            return nil
+        }
+        switch property.type {
+        case .float:
+            return property.floatValue > 0 ? property.floatValue : nil
+        case .color:
+            return materialColor(property).map { ($0.x + $0.y + $0.z) / 3 }
+        default:
+            return nil
+        }
+    }
+
+    /// Resolves a ModelIO string texture reference. For stages loaded from disk ModelIO has already
+    /// resolved `inputs:file` against the layer and reports an absolute path (or a `file:` URL);
+    /// appending that to the model's folder produced `<folder>/Users/...` and lost every texture.
+    /// Only genuinely relative strings are anchored at the model's directory.
+    nonisolated private func resolveTexturePath(_ path: String, baseURL: URL) -> URL {
+        if let fileURL = URL(string: path), fileURL.isFileURL {
+            return fileURL
+        }
+        if path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        return baseURL.appendingPathComponent(path)
+    }
+
     nonisolated private func materialTexture(
         _ material: MDLMaterial,
         semantic: MDLMaterialSemantic,
@@ -504,7 +576,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         case .URL:
             url = property.urlValue
         case .string:
-            url = property.stringValue.map { baseURL.appendingPathComponent($0) }
+            url = property.stringValue.map { resolveTexturePath($0, baseURL: baseURL) }
         case .texture:
             url = nil
         default:
