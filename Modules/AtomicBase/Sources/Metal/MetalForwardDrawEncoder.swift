@@ -247,6 +247,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                  frameSlot: Int,
                                  instanceFrame: InstanceFrameBinding?,
                                  basePipeline: MTLRenderPipelineState? = nil,
+                                 alphaCutoutPipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
                                  shaderColorFormat: MTLPixelFormat? = nil,
@@ -263,6 +264,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             frameSlot: frameSlot,
             instanceFrame: instanceFrame,
             basePipeline: basePipeline,
+            alphaCutoutPipeline: alphaCutoutPipeline,
             shaderPipelineMode: shaderPipelineMode,
             sampleCount: sampleCount,
             shaderColorFormat: shaderColorFormat,
@@ -281,6 +283,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                                  frameSlot: Int,
                                  instanceFrame: InstanceFrameBinding?,
                                  basePipeline: MTLRenderPipelineState? = nil,
+                                 alphaCutoutPipeline: MTLRenderPipelineState? = nil,
                                  shaderPipelineMode: ShaderPipelineMode = .opaque,
                                  sampleCount: Int = 1,
                                  shaderColorFormat: MTLPixelFormat? = nil,
@@ -297,6 +300,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             frameSlot: frameSlot,
             instanceFrame: instanceFrame,
             basePipeline: basePipeline,
+            alphaCutoutPipeline: alphaCutoutPipeline,
             shaderPipelineMode: shaderPipelineMode,
             sampleCount: sampleCount,
             shaderColorFormat: shaderColorFormat,
@@ -316,6 +320,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         frameSlot: Int,
         instanceFrame: InstanceFrameBinding?,
         basePipeline: MTLRenderPipelineState?,
+        alphaCutoutPipeline: MTLRenderPipelineState?,
         shaderPipelineMode: ShaderPipelineMode,
         sampleCount: Int,
         shaderColorFormat: MTLPixelFormat?,
@@ -338,6 +343,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: basePipeline,
+                    alphaCutoutPipeline: alphaCutoutPipeline,
                     shaderPipelineMode: shaderPipelineMode,
                     sampleCount: sampleCount,
                     shaderColorFormat: shaderColorFormat,
@@ -366,6 +372,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                         encoder: encoder,
                         stats: &stats,
                         basePipeline: basePipeline,
+                        alphaCutoutPipeline: alphaCutoutPipeline,
                         shaderPipelineMode: shaderPipelineMode,
                         sampleCount: sampleCount,
                         shaderColorFormat: shaderColorFormat,
@@ -391,6 +398,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                             encoder: encoder,
                             stats: &stats,
                             basePipeline: basePipeline,
+                            alphaCutoutPipeline: alphaCutoutPipeline,
                             shaderPipelineMode: shaderPipelineMode,
                             sampleCount: sampleCount,
                             shaderColorFormat: shaderColorFormat,
@@ -411,6 +419,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                     encoder: encoder,
                     stats: &stats,
                     basePipeline: basePipeline,
+                    alphaCutoutPipeline: alphaCutoutPipeline,
                     shaderPipelineMode: shaderPipelineMode,
                     sampleCount: sampleCount,
                     shaderColorFormat: shaderColorFormat,
@@ -760,12 +769,39 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         return meshBufferSlots[index]
     }
 
+    /// Alpha-cutout state for an item when the caller supplied a cutout pipeline, else `nil`.
+    ///
+    /// Only the passes that pass a cutout pipeline (today the depth prepass) pay anything here: with
+    /// `alphaCutoutPipeline == nil` this is one `nil` check per draw and the cold material is never
+    /// touched, which is what keeps the fragment-less depth path free of dead fragment binds.
+    private func resolveAlphaCutout(
+        item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
+        alphaCutoutPipeline: MTLRenderPipelineState?,
+        stats: inout RendererStats
+    ) -> MetalAlphaCutoutBinding? {
+        guard alphaCutoutPipeline != nil, item.isAlphaCutout, cold.indices.contains(item.coldIndex) else {
+            return nil
+        }
+        return materialBinder.alphaCutoutBinding(for: cold[item.coldIndex].material, stats: &stats)
+    }
+
+    /// Binds the cutout mask and its uniform block on the slots the cutout fragments declare
+    /// (fragment texture 0 and fragment buffer 0) — the only fragment-stage state those pipelines
+    /// read, so nothing bound here goes unconsumed.
+    private func bindAlphaCutout(_ cutout: MetalAlphaCutoutBinding, encoder: MTLRenderCommandEncoder) {
+        var uniforms = cutout.uniforms
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUAlphaCutoutUniforms>.stride, index: 0)
+        encoderState.setFragmentTexture(cutout.texture, index: 0, on: encoder)
+    }
+
     private func drawMesh(
         item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         basePipeline: MTLRenderPipelineState? = nil,
+        alphaCutoutPipeline: MTLRenderPipelineState? = nil,
         shaderPipelineMode: ShaderPipelineMode = .opaque,
         sampleCount: Int = 1,
         shaderColorFormat: MTLPixelFormat? = nil,
@@ -791,11 +827,23 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             sampleCount: sampleCount,
             colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
         )
+        // Fragment-less targets (the depth prepass) pass a cutout pipeline so masked casters do not
+        // write depth across their holes. Resolved before the pipeline bind so the choice and the
+        // mask bind stay in one place.
+        let cutout = resolveAlphaCutout(
+            item: item,
+            cold: cold,
+            alphaCutoutPipeline: alphaCutoutPipeline,
+            stats: &stats
+        )
         // Exactly one pipeline bind per draw: a registered shader material binds its own pipeline
         // directly, never the base pipeline it would replace before any draw consumed it ("previous
         // setRenderPipelineState was unused" — once per shader-material draw).
-        if let pipeline = shaderPipeline?.state ?? basePipeline {
+        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
+        }
+        if let cutout {
+            bindAlphaCutout(cutout, encoder: encoder)
         }
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
@@ -851,6 +899,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
         basePipeline: MTLRenderPipelineState?,
+        alphaCutoutPipeline: MTLRenderPipelineState?,
         shaderPipelineMode: ShaderPipelineMode,
         sampleCount: Int,
         shaderColorFormat: MTLPixelFormat?,
@@ -868,8 +917,18 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             sampleCount: sampleCount,
             colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
         )
-        if let pipeline = shaderPipeline?.state ?? basePipeline {
+        // An instanced run is material-homogeneous, so this item's cutout state covers the run.
+        let cutout = resolveAlphaCutout(
+            item: item,
+            cold: cold,
+            alphaCutoutPipeline: alphaCutoutPipeline,
+            stats: &stats
+        )
+        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
+        }
+        if let cutout {
+            bindAlphaCutout(cutout, encoder: encoder)
         }
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)

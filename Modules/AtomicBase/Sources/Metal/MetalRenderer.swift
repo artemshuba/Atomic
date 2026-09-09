@@ -627,6 +627,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Depth-only raster pipeline that fills the chrome depth buffer with real scene-geometry depth in
     /// the path-tracer viewport, so editor chrome occludes against rasterized depth like the raster path.
     var forwardDepthOnlyPipeline: MTLRenderPipelineState?
+    /// Alpha-tested companion to ``forwardDepthOnlyPipeline`` for masked casters.
+    var forwardDepthOnlyCutoutPipeline: MTLRenderPipelineState?
     /// Live-raster attachment allocation extracted into ``RasterTargetSet``. The
     /// forwarders below keep every read/write site (`self.forwardDepthTexture`, …) unchanged; the 7
     /// allocation methods now live on `rasterTargets` and are called through it.
@@ -997,6 +999,10 @@ public final class MetalRenderer: @MainActor Renderer {
             rtShadowPass = try MetalRTShadowPass(device: device, library: lib)
         }
         forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
+            device: device,
+            library: lib
+        )
+        forwardDepthOnlyCutoutPipeline = try MetalPipelineFactory.makeForwardDepthOnlyCutoutPipelineState(
             device: device,
             library: lib
         )
@@ -2364,7 +2370,8 @@ public final class MetalRenderer: @MainActor Renderer {
             useGPULightTiling: useGPULightTiling,
             configuration: configuration,
             screenSpaceReflection: screenSpaceReflection,
-            forwardDepthOnlyPipeline: forwardDepthOnlyPipeline
+            forwardDepthOnlyPipeline: forwardDepthOnlyPipeline,
+            forwardDepthOnlyCutoutPipeline: forwardDepthOnlyCutoutPipeline
         )
     }
 
@@ -2710,6 +2717,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 frameUniforms: &chromeFrameUniforms,
                 viewportGrid: viewportGrid,
                 depthOnlyPipeline: forwardDepthOnlyPipeline,
+                depthOnlyCutoutPipeline: forwardDepthOnlyCutoutPipeline,
                 drawableTexture: drawable.texture,
                 drawableSize: drawableSize,
                 frameSlot: frameSlot,
@@ -3426,6 +3434,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &reducedDepthFrameU,
                     pipeline: forwardDepthOnlyPipeline,
+                    cutoutPipeline: forwardDepthOnlyCutoutPipeline,
                     viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
                     encoder: reducedDepthEncoder,
                     stats: &stats,

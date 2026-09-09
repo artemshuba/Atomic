@@ -36,4 +36,7 @@ struct RasterPassBundle {
     let configuration: RenderConfiguration
     let screenSpaceReflection: RendererScreenSpaceReflectionSettings
     let forwardDepthOnlyPipeline: MTLRenderPipelineState?
+    /// Alpha-tested companion to ``forwardDepthOnlyPipeline``: masked casters draw through it so the
+    /// prepass does not write depth across their holes.
+    let forwardDepthOnlyCutoutPipeline: MTLRenderPipelineState?
 }

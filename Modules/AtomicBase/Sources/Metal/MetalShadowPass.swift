@@ -10,6 +10,8 @@ import simd
 final class MetalShadowPass: @unchecked Sendable {
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
+    /// Alpha-tested variant used only for masked casters; `nil` keeps them on the opaque pipeline.
+    private var cutoutPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     /// A 2D array depth texture — one slice per cascade.
     private(set) var depthTexture: MTLTexture?
@@ -39,6 +41,7 @@ final class MetalShadowPass: @unchecked Sendable {
     @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
+        cutoutPipeline = try MetalPipelineFactory.makeShadowCutoutPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
     }
 
@@ -324,16 +327,31 @@ final class MetalShadowPass: @unchecked Sendable {
             var clipEquation = clipPlaneEquation(snapshot.clipPlane)
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
+            // Tracks which pipeline is currently set so a cascade with no cutout caster issues
+            // exactly the one `setRenderPipelineState` it always did.
+            var boundPipeline = ObjectIdentifier(pipeline)
             if let instanceBinding {
                 encodeInstancedCascade(
                     items: snapshot.shadowItems.hot,
+                    cold: snapshot.shadowItems.cold,
                     binding: instanceBinding,
+                    opaquePipeline: pipeline,
+                    boundPipeline: &boundPipeline,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
                 )
             } else {
                 for item in snapshot.shadowItems.hot where item.castsShadow {
+                    selectShadowPipeline(
+                        for: item,
+                        cold: snapshot.shadowItems.cold,
+                        opaquePipeline: pipeline,
+                        boundPipeline: &boundPipeline,
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                     drawShadowMesh(
                         item: item,
                         participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
@@ -446,7 +464,10 @@ final class MetalShadowPass: @unchecked Sendable {
     /// Encodes one cascade as instanced runs over the shared caster upload.
     private func encodeInstancedCascade(
         items: [RasterRenderItemHot],
+        cold: [RasterRenderItemCold],
         binding: MetalDrawUniformRing.Binding,
+        opaquePipeline: MTLRenderPipelineState,
+        boundPipeline: inout ObjectIdentifier,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -465,6 +486,17 @@ final class MetalShadowPass: @unchecked Sendable {
             let item = items[run.itemRange.lowerBound]
             guard item.castsShadow, item.vertexCount > 0 else { continue }
             guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { continue }
+            // An instanced run is material-homogeneous (`RasterInstanceBatchKey` keys on the material
+            // identity slot), so the run's first item decides the pipeline for the whole run.
+            selectShadowPipeline(
+                for: item,
+                cold: cold,
+                opaquePipeline: opaquePipeline,
+                boundPipeline: &boundPipeline,
+                encoder: encoder,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
             if boundMesh != item.mesh {
                 encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
                 boundMesh = item.mesh
@@ -493,6 +525,36 @@ final class MetalShadowPass: @unchecked Sendable {
             if run.mode == .instanced {
                 stats.shadowInstancedDrawCallCount += 1
             }
+        }
+    }
+
+    /// Points the encoder at the cutout pipeline (binding the mask) for a masked caster, and back at
+    /// the opaque depth-only pipeline otherwise. Redundant pipeline switches are skipped, so an
+    /// all-opaque cascade encodes exactly as it did before the channel existed.
+    private func selectShadowPipeline(
+        for item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
+        opaquePipeline: MTLRenderPipelineState,
+        boundPipeline: inout ObjectIdentifier,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        var cutout: MetalAlphaCutoutBinding?
+        if item.isAlphaCutout, cutoutPipeline != nil, cold.indices.contains(item.coldIndex) {
+            cutout = MetalAlphaCutout.binding(
+                for: cold[item.coldIndex].material,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        }
+        let pipelineForItem = cutout != nil ? (cutoutPipeline ?? opaquePipeline) : opaquePipeline
+        if boundPipeline != ObjectIdentifier(pipelineForItem) {
+            encoder.setRenderPipelineState(pipelineForItem)
+            boundPipeline = ObjectIdentifier(pipelineForItem)
+        }
+        if let cutout {
+            MetalAlphaCutout.bind(cutout, on: encoder)
         }
     }
 

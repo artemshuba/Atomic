@@ -122,6 +122,7 @@ struct MetalFrameGraphBuilder {
         let configuration = passes.configuration
         let screenSpaceReflection = passes.screenSpaceReflection
         let forwardDepthOnlyPipeline = passes.forwardDepthOnlyPipeline
+        let forwardDepthOnlyCutoutPipeline = passes.forwardDepthOnlyCutoutPipeline
         // Alias the frame-planning inputs back to the local names the moved node bodies use, so the
         // relocated graph code stays byte-identical to its former inline form.
         let cmd = inputs.commandBuffer
@@ -728,6 +729,7 @@ struct MetalFrameGraphBuilder {
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &reducedDepthFrameU,
                     pipeline: forwardDepthOnlyPipeline,
+                    cutoutPipeline: forwardDepthOnlyCutoutPipeline,
                     viewportSize: CGSize(width: reducedWidth, height: reducedHeight),
                     encoder: depthEncoder,
                     stats: &statsBox.stats,
@@ -1028,6 +1030,9 @@ struct MetalFrameGraphBuilder {
                     let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
                     velocityPass.encode(
                         items: opaqueItems,
+                        // `coldIndex` indexes the owning store, so the unfiltered cold array is the
+                        // right companion for the filtered hot subset above.
+                        cold: rasterFrameSnapshot.visibleItems.cold,
                         viewProjection: inputs.unjitteredViewProjectionMatrix,
                         width: graphWidth,
                         height: graphHeight,
@@ -1323,6 +1328,7 @@ struct MetalFrameGraphBuilder {
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &depthPrepassFrameU,
                     pipeline: forwardDepthOnlyPipeline,
+                    cutoutPipeline: forwardDepthOnlyCutoutPipeline,
                     viewportSize: drawableSize,
                     encoder: depthEncoder,
                     stats: &statsBox.stats,

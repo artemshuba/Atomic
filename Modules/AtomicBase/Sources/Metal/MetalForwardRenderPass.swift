@@ -544,6 +544,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         snapshot: RenderFrameSnapshot,
         frameUniforms: inout GPUFrameUniforms,
         pipeline: MTLRenderPipelineState,
+        cutoutPipeline: MTLRenderPipelineState? = nil,
         viewportSize: CGSize,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
@@ -582,6 +583,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         )
         // The depth-only pipeline has no fragment function, so material binding is skipped whole:
         // every fragment-stage bind would be dead weight (and an unused-binding validation warning).
+        // Masked casters are the one exception: they swap to the alpha-tested variant, which reads
+        // only the mask and its threshold, so they do not write depth across their holes and occlude
+        // whatever stands behind them.
         drawEncoder.drawRenderItemSnapshots(
             drawEncoder.opaqueMainItemSnapshots,
             cold: snapshot.visibleItems.cold,
@@ -590,6 +594,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameSlot: frameSlot,
             instanceFrame: instanceFrame,
             basePipeline: pipeline,
+            alphaCutoutPipeline: cutoutPipeline,
             shaderPipelineMode: .disabled,
             bindsMaterial: false
         )

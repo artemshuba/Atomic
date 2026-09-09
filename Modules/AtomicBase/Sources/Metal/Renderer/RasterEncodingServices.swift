@@ -432,6 +432,7 @@ extension RasterPassBundle {
             snapshot: snapshot,
             frameUniforms: &depthFrameUniforms,
             pipeline: depthPipeline,
+            cutoutPipeline: forwardDepthOnlyCutoutPipeline,
             viewportSize: CGSize(width: width, height: height),
             encoder: depthEncoder,
             stats: &stats,

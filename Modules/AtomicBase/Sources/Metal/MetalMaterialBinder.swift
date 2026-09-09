@@ -113,6 +113,16 @@ final class MetalMaterialBinder: @unchecked Sendable {
         }
     }
 
+    /// Resolves the alpha-cutout binding for a captured material, or `nil` when it does not
+    /// alpha-test. Exposed here because the binder owns the resource cache the passes resolve
+    /// textures through.
+    func alphaCutoutBinding(
+        for material: RasterMaterialSnapshot,
+        stats: inout RendererStats
+    ) -> MetalAlphaCutoutBinding? {
+        MetalAlphaCutout.binding(for: material, resourceCache: resourceCache, stats: &stats)
+    }
+
     private func bindBasicMaterial(
         _ material: RenderBasicMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,

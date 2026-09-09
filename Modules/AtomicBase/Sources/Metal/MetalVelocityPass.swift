@@ -53,6 +53,10 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// The velocity re-draw's depth (valid after a successful encode). TAA samples it for
     /// closest-depth velocity dilation.
     private(set) var depthTexture: MTLTexture?
+    /// Alpha-tested variants, used only for masked items so opaque geometry keeps the leaner
+    /// position-only vertex input.
+    private var cutoutPipeline: MTLRenderPipelineState?
+    private var instancedCutoutPipeline: MTLRenderPipelineState?
     private var motionTracker = ObjectMotionTracker()
     private let motionFlagLock = NSLock()
     private var hadObjectMotionStorage = false
@@ -71,6 +75,10 @@ final class MetalVelocityPass: @unchecked Sendable {
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeVelocityPipelineState(device: device, library: library)
         instancedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
+            device: device, library: library, instanced: true)
+        cutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
+            device: device, library: library)
+        instancedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
             device: device, library: library, instanced: true)
         uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
         let depthDescriptor = MTLDepthStencilDescriptor()
@@ -157,6 +165,7 @@ final class MetalVelocityPass: @unchecked Sendable {
     @discardableResult
     func encode(
         items: [RasterRenderItemHot],
+        cold: [RasterRenderItemCold] = [],
         viewProjection: Matrix4x4,
         width: Int,
         height: Int,
@@ -222,7 +231,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         // motion is never dropped — the output is byte-identical either way (same per-vertex math).
         if usesInstancing,
            encodeInstancedRuns(
-               items: items, deltas: deltas, frameSlot: frameSlot,
+               items: items, cold: cold, deltas: deltas, frameSlot: frameSlot,
                encoder: encoder, resourceCache: resourceCache,
                hiZCulledObjectIDs: hiZCulledObjectIDs, stats: &stats) {
             encoder.endEncoding()
@@ -230,12 +239,23 @@ final class MetalVelocityPass: @unchecked Sendable {
         }
 
         encoder.setRenderPipelineState(pipeline)
+        var boundPipelineID: ObjectIdentifier? = ObjectIdentifier(pipeline)
         var encodedCullMode: MTLCullMode?
         for (index, item) in items.enumerated() {
             if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
             guard item.vertexCount > 0,
                   let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
 
+            selectPipeline(
+                for: item,
+                cold: cold,
+                opaquePipeline: pipeline,
+                cutoutVariant: cutoutPipeline,
+                boundPipelineID: &boundPipelineID,
+                encoder: encoder,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
             let cullMode = MetalMaterialBinder.metalCullMode(for: item.cullMode)
             if cullMode != encodedCullMode {
                 encoder.setCullMode(cullMode)
@@ -264,6 +284,38 @@ final class MetalVelocityPass: @unchecked Sendable {
         return true
     }
 
+    /// Points the encoder at the alpha-tested velocity pipeline (binding the mask) for a masked item
+    /// and at the ordinary one otherwise, skipping redundant pipeline switches. A scene with no
+    /// cutout material encodes exactly the pipeline sequence it did before the channel existed.
+    private func selectPipeline(
+        for item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
+        opaquePipeline: MTLRenderPipelineState,
+        cutoutVariant: MTLRenderPipelineState?,
+        boundPipelineID: inout ObjectIdentifier?,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        var cutout: MetalAlphaCutoutBinding?
+        if item.isAlphaCutout, cutoutVariant != nil, cold.indices.contains(item.coldIndex) {
+            cutout = MetalAlphaCutout.binding(
+                for: cold[item.coldIndex].material,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        }
+        let pipelineForItem = cutout != nil ? (cutoutVariant ?? opaquePipeline) : opaquePipeline
+        let id = ObjectIdentifier(pipelineForItem)
+        if boundPipelineID != id {
+            encoder.setRenderPipelineState(pipelineForItem)
+            boundPipelineID = id
+        }
+        if let cutout {
+            MetalAlphaCutout.bind(cutout, on: encoder)
+        }
+    }
+
     /// Packs the per-object velocity uniforms once and draws the planner's runs (instanced runs as
     /// one call, ineligible/singleton runs scalar). Returns `false` — having drawn nothing — when a
     /// precondition fails (no ring/pipeline, a snapshot whose `instanceBufferIndex != position`, no
@@ -272,6 +324,7 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// motion output is byte-identical.
     private func encodeInstancedRuns(
         items: [RasterRenderItemHot],
+        cold: [RasterRenderItemCold],
         deltas: [Int: Matrix4x4],
         frameSlot: Int,
         encoder: MTLRenderCommandEncoder,
@@ -314,8 +367,17 @@ final class MetalVelocityPass: @unchecked Sendable {
             case .instanced:
                 guard firstItem.vertexCount > 0,
                       let buffers = resourceCache.cachedBuffers(for: firstItem.mesh) else { continue }
-                let id = ObjectIdentifier(instancedPipeline)
-                if boundPipelineID != id { encoder.setRenderPipelineState(instancedPipeline); boundPipelineID = id }
+                // Runs are material-homogeneous, so the first item decides the run's pipeline.
+                selectPipeline(
+                    for: firstItem,
+                    cold: cold,
+                    opaquePipeline: instancedPipeline,
+                    cutoutVariant: instancedCutoutPipeline,
+                    boundPipelineID: &boundPipelineID,
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
                 // Whole-buffer bind + `baseInstance` (Metal's `instance_id` includes it), matching
                 // the forward encoder — no per-run offset, so one upload serves the frame.
                 encoder.setVertexBuffer(binding.buffer, offset: 0, index: 2)
@@ -332,12 +394,20 @@ final class MetalVelocityPass: @unchecked Sendable {
                 }
                 stats.drawCallCount += 1
             case .scalar:
-                let id = ObjectIdentifier(pipeline)
-                if boundPipelineID != id { encoder.setRenderPipelineState(pipeline); boundPipelineID = id }
                 for index in run.itemRange {
                     let item = items[index]
                     guard item.vertexCount > 0,
                           let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                    selectPipeline(
+                        for: item,
+                        cold: cold,
+                        opaquePipeline: pipeline,
+                        cutoutVariant: cutoutPipeline,
+                        boundPipelineID: &boundPipelineID,
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                     var draw = uniformScratch[index]
                     encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
                     encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)

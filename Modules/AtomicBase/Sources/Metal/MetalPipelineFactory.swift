@@ -132,6 +132,32 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Alpha-cutout velocity pipeline. A masked texel writes no colour, so it must write no motion
+    /// vector either — otherwise temporal reconstruction reprojects a neighbouring pixel through a
+    /// hole that is not there. Separate from ``makeVelocityPipelineState`` so opaque geometry keeps
+    /// the position-only vertex input.
+    static func makeVelocityCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        instanced: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        let vertexName = instanced ? "v_velocity_instanced_cutout" : "v_velocity_cutout"
+        guard let vertexFunction = library.makeFunction(name: vertexName) else {
+            throw MetalRendererError.functionNotFound(vertexName)
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_velocity_cutout") else {
+            throw MetalRendererError.functionNotFound("f_velocity_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
+        descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
+        descriptor.rasterSampleCount = 1
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// TAA resolve pipeline: a fullscreen triangle (`v_taa_fullscreen`)
     /// feeds `f_taa_resolve`, which blends the reprojected, YCoCg-clamped history with the current
     /// scene color into the `rgba16Float` history target (no blending — the pass ping-pongs).
@@ -416,6 +442,29 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Alpha-cutout cascade/spot shadow pipeline (`v_shadow_cutout` + `f_shadow_cutout`).
+    ///
+    /// A separate pipeline rather than a fragment on ``makeShadowPipelineState`` so ordinary casters
+    /// keep the fragment-less depth-only fast path: only the handful of masked casters in a scene pay
+    /// for the UV interpolant and the texel fetch.
+    static func makeShadowCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("v_shadow_cutout")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("f_shadow_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Section-cut cap pipeline (`v_clip_cap` + `f_clip_cap`): fills the exposed cut faces of clipped
     /// closed meshes with the scene cap color. Drawn with front-face culling and standard depth
     /// (`less`, write) after the opaque forward items; the fragment discards the culled side of the
@@ -462,6 +511,25 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Alpha-cutout depth prepass pipeline: the same `v_main` vertex stage as the depth-only pipeline
+    /// plus `f_depth_cutout`, which discards masked texels so a cutout caster does not write depth
+    /// across its holes and occlude what stands behind them.
+    static func makeForwardDepthOnlyCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat = .depth32Float
+    ) throws -> MTLRenderPipelineState {
+        guard let fragmentFunction = library.makeFunction(name: "f_depth_cutout") else {
+            throw MetalRendererError.functionNotFound("f_depth_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Fullscreen depth reconstruction pipeline for path-tracer attribute buffers.
     ///
     /// The current viewport path uses ``makeForwardDepthOnlyPipelineState`` to give editor chrome a
@@ -485,6 +553,27 @@ enum MetalPipelineFactory {
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_point_shadow")
         descriptor.fragmentFunction = library.makeFunction(name: "f_point_shadow")
+        descriptor.colorAttachments[0].pixelFormat = .r32Float
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Alpha-cutout cube-face shadow pipeline (`v_point_shadow_cutout` + `f_point_shadow_cutout`),
+    /// so a masked caster punches the same hole in the cube map that it does on screen.
+    static func makePointShadowCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_point_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("v_point_shadow_cutout")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_point_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("f_point_shadow_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
         descriptor.colorAttachments[0].pixelFormat = .r32Float
         descriptor.depthAttachmentPixelFormat = .depth32Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
