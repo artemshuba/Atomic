@@ -409,7 +409,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             ?? Vector3(1, 1, 1)
         let anisotropy = materialScalar(material, semantics: [.anisotropic]) ?? 0
         let anisotropyRotation = (materialScalar(material, semantics: [.anisotropicRotation]) ?? 0) * 2 * Float.pi
+        // `.opacity` carries two very different authoring intents and ModelIO flattens both onto one
+        // property. A *scalar* opacity is uniform see-through glass and keeps its existing mapping to
+        // transmission. A *texture-valued* opacity is an alpha mask (glTF `alphaMode: MASK`, USD
+        // `opacityThreshold`), which must cut out rather than blend.
         let opacity = materialScalar(material, semantics: [.opacity])
+        let opacityMask = materialTexture(material, semantic: .opacity, baseURL: baseURL, colorEncoding: .linear)
         let transmission = opacity.map { 1 - max(0, min(1, $0)) } ?? 0
         let ior = materialScalar(material, semantics: [.materialIndexOfRefraction]) ?? 1.5
         let subsurface = materialScalar(material, semantics: [.subsurface]) ?? 0
@@ -417,6 +422,19 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let emissionColor = importedEmissionColor ?? Vector3(0, 0, 0)
         let emissionStrength: Float = importedEmissionColor == nil ? 0 : 1
         let baseColorTexture = materialTexture(material, semantic: .baseColor, baseURL: baseURL, colorEncoding: .sRGB)
+        // ModelIO exposes neither `opacityThreshold`/`alphaCutoff` nor the mesh's `doubleSided` flag
+        // (verified against a Blender-authored USD: `propertyNamed("opacityThreshold")` is nil and
+        // `MDLObject` is not KVC-compliant for `doubleSided`), so both are inferred from the presence
+        // of a mask: the cutoff takes the glTF/USD default of 0.5, and the material becomes two-sided
+        // because masked geometry is authored as thin cards — foliage, chains, grilles — which read as
+        // half-missing under back-face culling. Set the cull mode explicitly afterwards to override.
+        let opacityThreshold: Float = opacityMask != nil ? Self.defaultAlphaCutoff : 0
+        let cullMode: MaterialCullMode = opacityMask != nil ? .none : .back
+        // When the mask is the base-colour file itself — the ordinary case, since both come from the
+        // same PNG's RGB and A — no separate map is bound and the cutout reads base-colour alpha.
+        let opacityTexture = opacityMask.flatMap { mask -> TextureReference? in
+            mask.url == baseColorTexture?.url ? nil : mask
+        }
         let specularTexture = materialTexture(material, semantic: .specular, baseURL: baseURL, colorEncoding: .linear)
         let normalTexture = materialTexture(material, semantic: .tangentSpaceNormal, baseURL: baseURL, colorEncoding: .linear)
         let roughnessTexture = materialTexture(material, semantic: .roughness, baseURL: baseURL, colorEncoding: .linear)
@@ -432,7 +450,8 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             metallicTexture != nil ||
             ambientOcclusionTexture != nil ||
             emissionTexture != nil ||
-            displacementTexture != nil {
+            displacementTexture != nil ||
+            opacityTexture != nil {
             var descriptor = TextureMaterialDescriptor(
                 color: baseColor,
                 colorEncoding: .sRGB,
@@ -444,6 +463,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 ambientOcclusionTexture: ambientOcclusionTexture,
                 emissionTexture: emissionTexture,
                 displacementTexture: displacementTexture,
+                opacityTexture: opacityTexture,
                 lightingEnabled: true,
                 specularStrength: specular,
                 roughness: roughness,
@@ -459,7 +479,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 anisotropyRotation: anisotropyRotation,
                 transmission: transmission,
                 ior: ior,
-                subsurface: subsurface
+                subsurface: subsurface,
+                opacityThreshold: opacityThreshold,
+                cullMode: cullMode
             )
             adoptPackedRoughnessMetallic(in: &descriptor)
             return .textured(descriptor)
@@ -483,9 +505,15 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             anisotropyRotation: anisotropyRotation,
             transmission: transmission,
             ior: ior,
-            subsurface: subsurface
+            subsurface: subsurface,
+            opacityThreshold: opacityThreshold,
+            cullMode: cullMode
         ))
     }
+
+    /// Cutoff assumed for an imported alpha mask. ModelIO does not surface the authored
+    /// `opacityThreshold` / `alphaCutoff`, and both glTF and `UsdPreviewSurface` default to `0.5`.
+    nonisolated static let defaultAlphaCutoff: Float = 0.5
 
     nonisolated private func materialScalar(_ material: MDLMaterial, semantics: [MDLMaterialSemantic]) -> Float? {
         for semantic in semantics {

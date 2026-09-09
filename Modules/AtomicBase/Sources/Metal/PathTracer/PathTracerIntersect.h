@@ -2,11 +2,15 @@
 #include "PathTracerTypes.h"
 using namespace raytracing;
 
+/// Möller–Trumbore, with an explicit near cutoff. `minDistance` is what lets the alpha-cutout
+/// re-trace resume *past* a rejected hit without moving the ray origin — moving it loses precision at
+/// large scene coordinates and the ray then re-hits the surface it just skipped.
 static inline bool preview_intersect_triangle(float3 origin,
                                        float3 direction,
                                        PathTracerTriangle triangle,
                                        thread float& distance,
-                                       thread float2& barycentricUV) {
+                                       thread float2& barycentricUV,
+                                       float minDistance = 0.0001) {
     float3 v0 = triangle.v0.xyz;
     float3 v1 = triangle.v1.xyz;
     float3 v2 = triangle.v2.xyz;
@@ -32,7 +36,7 @@ static inline bool preview_intersect_triangle(float3 origin,
     }
 
     float resolvedDistance = dot(edge2, q) * inverseDeterminant;
-    if (resolvedDistance < 0.0001 || resolvedDistance >= distance) {
+    if (resolvedDistance < minDistance || resolvedDistance >= distance) {
         return false;
     }
 
@@ -112,7 +116,8 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
                                                      float3 direction,
                                                      constant PathTracerTriangle* triangles,
                                                      uint triangleCount,
-                                                     float maxDistance) {
+                                                     float maxDistance,
+                                                     float minDistance = 0.0001) {
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
@@ -126,7 +131,7 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
         float candidateDistance = hit.distance;
         float2 barycentricUV = float2(0.0);
         PathTracerTriangle triangle = triangles[i];
-        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+        if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV, minDistance)) {
             preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
         }
     }
@@ -141,9 +146,11 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
                                           constant PathTracerBVHNode* nodes,
                                           uint nodeCount,
                                           uint rootNodeIndex,
-                                          float maxDistance) {
+                                          float maxDistance,
+                                          float minDistance = 0.0001) {
     if (nodeCount == 0 || rootNodeIndex >= nodeCount) {
-        return preview_intersect_scene_bruteforce(origin, direction, triangles, triangleCount, maxDistance);
+        return preview_intersect_scene_bruteforce(
+            origin, direction, triangles, triangleCount, maxDistance, minDistance);
     }
 
     PreviewHit hit;
@@ -178,7 +185,8 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
                 float candidateDistance = hit.distance;
                 float2 barycentricUV = float2(0.0);
                 PathTracerTriangle triangle = triangles[triangleIndex];
-                if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV)) {
+                if (preview_intersect_triangle(
+                        origin, direction, triangle, candidateDistance, barycentricUV, minDistance)) {
                     preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
                 }
             }
@@ -205,7 +213,8 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                                                    constant uint* instancePrimitiveOffsets,
                                                    constant uint* primitiveTriangleIndices,
                                                    instance_acceleration_structure accelerationStructure,
-                                                   float maxDistance) {
+                                                   float maxDistance,
+                                                   float minDistance = 0.0001) {
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
@@ -218,7 +227,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     ray rtRay;
     rtRay.origin = origin;
     rtRay.direction = direction;
-    rtRay.min_distance = 0.0001;
+    rtRay.min_distance = minDistance;
     rtRay.max_distance = maxDistance;
 
     intersector<triangle_data, instancing> intersector;
@@ -258,20 +267,22 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // A closest hit whose texel is masked out is not a hit at all: the ray must continue as if the
 // surface were not there. Rather than an any-hit intersection function (which the hardware path
 // would need an intersection-function table for, and the software path could not share), both
-// queries advance the ray just past the rejected hit and trace again. That keeps the two backends
-// identical by construction, needs no change to the acceleration structure, and — crucially — does
-// not consume a bounce or touch throughput the way the transmission lobe does.
+// queries re-trace the SAME ray with the near cutoff pushed just past the rejected hit. That keeps
+// the two backends identical by construction, needs no change to the acceleration structure, and —
+// crucially — does not consume a bounce or touch throughput the way the transmission lobe does.
 //
-// `Traversal` is the backend's raw closest-hit callable. The returned hit is re-based onto the
-// ORIGINAL origin: `position` already is (it is `origin + direction * distance` at the shifted
-// origin), but `distance` must have the skipped span added back or depth/attenuation would read
-// short. A ray that exhausts `ptMaxCutoutSkips` returns the last rejected hit's miss, i.e. it is
-// treated as unblocked, which errs toward light leaking rather than a black hole.
+// Advancing `minDistance` rather than the ray origin is not a stylistic choice. Re-originating at the
+// rejected hit throws away the precision the hit distance was computed with: at interior-scene
+// coordinates in the hundreds of units, float32 error at the new origin is already the size of the
+// old 1e-4 near cutoff, so the re-trace re-hits the surface it just skipped, burns every retry, and
+// reports a miss — which reads as the background showing through solid geometry. Keeping the origin
+// fixed and moving only the cutoff leaves `distance` and `position` correct with no bookkeeping.
+//
+// A ray that exhausts `ptMaxCutoutSkips` reports a miss, i.e. it is treated as unblocked; that errs
+// toward light leaking through very deep foliage rather than a black hole in the image.
 #define PT_DEFINE_CUTOUT_CLOSEST_HIT(TRAVERSAL_EXPR)                                              \
     PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {             \
-        float3 rayOrigin = origin;                                                                 \
-        float remaining = maxDistance;                                                             \
-        float travelled = 0.0;                                                                     \
+        float minDistance = 0.0001;                                                                \
         PreviewHit hit;                                                                            \
         for (uint skip = 0; skip < ptMaxCutoutSkips; ++skip) {                                     \
             hit = TRAVERSAL_EXPR;                                                                  \
@@ -279,16 +290,12 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                 return hit;                                                                        \
             }                                                                                      \
             if (!pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                                \
-                hit.distance += travelled;                                                         \
                 return hit;                                                                        \
             }                                                                                      \
-            /* Step just past the masked surface. The offset is relative to the hit distance so it \
-               scales with scene units and cannot stall on a grazing hit. */                       \
-            float advance = hit.distance + max(hit.distance, 1.0) * 1e-4;                          \
-            travelled += advance;                                                                  \
-            rayOrigin = origin + direction * travelled;                                            \
-            remaining = maxDistance - travelled;                                                   \
-            if (!(remaining > 0.0)) {                                                              \
+            /* Push the cutoff past this surface by a distance-relative epsilon, so it clears       \
+               float32 error at any scene scale instead of a fixed world-space nudge. */           \
+            minDistance = hit.distance * 1.0001 + 0.0001;                                          \
+            if (minDistance >= maxDistance) {                                                      \
                 hit.didHit = false;                                                                \
                 return hit;                                                                        \
             }                                                                                      \
@@ -306,7 +313,8 @@ struct BVHSceneQuery {
     PathTracerCutoutContext cutout;
 
     PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene(
-        rayOrigin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex, remaining))
+        origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex,
+        maxDistance, minDistance))
 
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
         float3 origin = position + lightDirection * 0.001;
@@ -324,8 +332,9 @@ struct RTSceneQuery {
     PathTracerCutoutContext cutout;
 
     PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene_metal_rt(
-        rayOrigin, direction, triangles, triangleCount,
-        instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure, remaining))
+        origin, direction, triangles, triangleCount,
+        instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure,
+        maxDistance, minDistance))
 
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
         float3 origin = position + lightDirection * 0.001;

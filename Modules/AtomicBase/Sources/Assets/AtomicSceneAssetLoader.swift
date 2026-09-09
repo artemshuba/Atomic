@@ -1925,6 +1925,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var subsurface: Float?
     var subsurfaceColor: Vector3Value?
     var subsurfaceRadius: Float?
+    var opacityThreshold: Float?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -1939,6 +1940,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var emissionTexture: String?
     var lightmapTexture: String?
     var displacementTexture: String?
+    var opacityTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
     var textureFactors: SceneMaterialTextureFactorsFile?
@@ -2061,6 +2063,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     subsurface: subsurface ?? 0,
                     subsurfaceColor: try subsurfaceColor?.makeVector(path: "\(path).subsurfaceColor"),
                     subsurfaceRadius: subsurfaceRadius ?? 0,
+                    opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
             )
@@ -2083,6 +2086,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     emissionTexture: try makeTextureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
                     lightmapTexture: try makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
                     displacementTexture: try makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
+                    opacityTexture: try makeTextureReference(opacityTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
@@ -2108,6 +2112,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     subsurface: subsurface ?? 0,
                     subsurfaceColor: try subsurfaceColor?.makeVector(path: "\(path).subsurfaceColor"),
                     subsurfaceRadius: subsurfaceRadius ?? 0,
+                    opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
             )
