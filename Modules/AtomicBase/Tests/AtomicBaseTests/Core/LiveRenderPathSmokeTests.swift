@@ -232,6 +232,71 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 0))
     }
 
+    /// Engine Metal-scan coverage for the alpha-cutout pipelines. A cutout material is drawn through
+    /// pipeline *variants* the ordinary path never uses — the forward pass reads an extra texture slot,
+    /// and the depth prepass, the directional cascade, the spot and point cube shadow passes and the
+    /// velocity pass each swap to an alpha-tested pipeline that binds a mask texture and a small
+    /// uniform block. Those binds are only correct if every one of them is a slot the chosen pipeline
+    /// actually reads, so this frame has to be inside the debug-layer scan (`verify_atomic.sh
+    /// --engine-metal-scan` filters to this suite): an unscanned path is an unvalidated path.
+    ///
+    /// The scene mixes cutout and opaque casters under all three shadowed light types with temporal AA
+    /// on (so the velocity pass encodes), which is exactly the mix that makes each pass switch pipelines
+    /// mid-encoder and back.
+    func testLiveFramePathDrawsAlphaCutoutCastersUnderEveryShadowedLight() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.03, 0.05)),
+            ambientLight: .color(Vector3(0.05, 0.05, 0.06))))
+        _ = scene.addCamera(position: Vector3(0, 1.5, 6), lookAt: Vector3(0, 0.4, 0), fov: 55)
+        scene.addLight(type: .directional, intensity: 1, castsShadows: true,
+                       rotation: Vector3(-0.9, 0.6, 0))
+        scene.addLight(type: .point, intensity: 0.6, range: 12, castsShadows: true,
+                       position: Vector3(2, 2, 2))
+        scene.addLight(type: .spot, intensity: 0.8, range: 12, castsShadows: true,
+                       position: Vector3(-2, 3, 2), rotation: Vector3(-1.0, 0.3, 0))
+
+        // Left half opaque, right half masked out — the same half-and-half mask the cutout regression
+        // tests use, so the pipelines run over texels that actually discard.
+        var bytes: [UInt8] = []
+        for _ in 0..<8 {
+            for x in 0..<8 { bytes.append(contentsOf: [255, 255, 255, x < 4 ? 255 : 0]) }
+        }
+        let mask = DynamicTextureAsset(width: 8, height: 8, mipmapped: false, initialBytes: bytes)
+        let cutout = TextureMaterial(
+            diffuse: .dynamic(mask, colorEncoding: .sRGB),
+            opacityThreshold: 0.5,
+            cullMode: .none)
+        scene.addMesh(name: "Cutout", mesh: Primitives.quad(size: 1.6), material: cutout,
+                      position: Vector3(-0.8, 0.8, 0))
+        // A second cutout sharing the material exercises the instanced run path.
+        scene.addMesh(name: "Cutout2", mesh: Primitives.quad(size: 1.6), material: cutout,
+                      position: Vector3(0.8, 0.8, 0))
+        // Opaque casters on either side, so every pass switches to the cutout pipeline and back.
+        scene.addMesh(name: "Opaque", mesh: Primitives.sphere(radius: 0.45),
+                      material: BasicMaterial(color: Vector3(0.6, 0.5, 0.4)),
+                      position: Vector3(0, 0.4, 1.2))
+        scene.addMesh(name: "Floor", mesh: Primitives.cube(size: 1),
+                      material: BasicMaterial(color: Vector3(0.35, 0.35, 0.38)),
+                      position: Vector3(0, -0.55, 0), scale: Vector3(10, 0.1, 10),
+                      castsShadows: false)
+
+        // Two frames: the second has a velocity history, so the velocity pass encodes for real.
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertGreaterThan(stats.drawCallCount, 0, "the cutout frame must actually draw")
+        XCTAssertGreaterThan(stats.shadowDrawCallCount, 0,
+                             "cutout casters must reach the shadow passes, not be skipped")
+    }
+
     /// Engine Metal-scan coverage (`verify_atomic.sh --engine-metal-scan`, zero-warning) for host
     /// shader materials whose fragments read only their parameter block: one opaque and one
     /// alpha-blended in the main encoders plus a reduced-resolution shell in its side encoder — first

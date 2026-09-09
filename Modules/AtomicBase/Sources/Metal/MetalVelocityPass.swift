@@ -216,6 +216,8 @@ final class MetalVelocityPass: @unchecked Sendable {
         // first run rebinds the same scalar pipeline.
         encoder.setDepthStencilState(depthState)
         encoder.setFrontFacing(.counterClockwise) // engine-wide winding (matches the forward pass)
+        // One memo per encoder — this pass opens exactly one.
+        var cutoutState = MetalAlphaCutoutEncoderState()
 
         var frameUniforms = GPUVelocityFrameUniforms(
             viewProj: viewProjection.metalSIMD,
@@ -232,6 +234,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         if usesInstancing,
            encodeInstancedRuns(
                items: items, cold: cold, deltas: deltas, frameSlot: frameSlot,
+               cutoutState: &cutoutState,
                encoder: encoder, resourceCache: resourceCache,
                hiZCulledObjectIDs: hiZCulledObjectIDs, stats: &stats) {
             encoder.endEncoding()
@@ -252,6 +255,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                 opaquePipeline: pipeline,
                 cutoutVariant: cutoutPipeline,
                 boundPipelineID: &boundPipelineID,
+                cutoutState: &cutoutState,
                 encoder: encoder,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -293,6 +297,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         opaquePipeline: MTLRenderPipelineState,
         cutoutVariant: MTLRenderPipelineState?,
         boundPipelineID: inout ObjectIdentifier?,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -312,7 +317,7 @@ final class MetalVelocityPass: @unchecked Sendable {
             boundPipelineID = id
         }
         if let cutout {
-            MetalAlphaCutout.bind(cutout, on: encoder)
+            cutoutState.bind(cutout, on: encoder)
         }
     }
 
@@ -327,6 +332,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         cold: [RasterRenderItemCold],
         deltas: [Int: Matrix4x4],
         frameSlot: Int,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         hiZCulledObjectIDs: Set<UInt64>?,
@@ -374,6 +380,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                     opaquePipeline: instancedPipeline,
                     cutoutVariant: instancedCutoutPipeline,
                     boundPipelineID: &boundPipelineID,
+                    cutoutState: &cutoutState,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
@@ -404,6 +411,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                         opaquePipeline: pipeline,
                         cutoutVariant: cutoutPipeline,
                         boundPipelineID: &boundPipelineID,
+                        cutoutState: &cutoutState,
                         encoder: encoder,
                         resourceCache: resourceCache,
                         stats: &stats

@@ -330,6 +330,8 @@ final class MetalShadowPass: @unchecked Sendable {
             // Tracks which pipeline is currently set so a cascade with no cutout caster issues
             // exactly the one `setRenderPipelineState` it always did.
             var boundPipeline = ObjectIdentifier(pipeline)
+            // One memo per encoder: a fresh cascade encoder starts with nothing bound.
+            var cutoutState = MetalAlphaCutoutEncoderState()
             if let instanceBinding {
                 encodeInstancedCascade(
                     items: snapshot.shadowItems.hot,
@@ -337,6 +339,7 @@ final class MetalShadowPass: @unchecked Sendable {
                     binding: instanceBinding,
                     opaquePipeline: pipeline,
                     boundPipeline: &boundPipeline,
+                    cutoutState: &cutoutState,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
@@ -348,6 +351,7 @@ final class MetalShadowPass: @unchecked Sendable {
                         cold: snapshot.shadowItems.cold,
                         opaquePipeline: pipeline,
                         boundPipeline: &boundPipeline,
+                        cutoutState: &cutoutState,
                         encoder: encoder,
                         resourceCache: resourceCache,
                         stats: &stats
@@ -468,6 +472,7 @@ final class MetalShadowPass: @unchecked Sendable {
         binding: MetalDrawUniformRing.Binding,
         opaquePipeline: MTLRenderPipelineState,
         boundPipeline: inout ObjectIdentifier,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -493,6 +498,7 @@ final class MetalShadowPass: @unchecked Sendable {
                 cold: cold,
                 opaquePipeline: opaquePipeline,
                 boundPipeline: &boundPipeline,
+                cutoutState: &cutoutState,
                 encoder: encoder,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -536,6 +542,7 @@ final class MetalShadowPass: @unchecked Sendable {
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
         boundPipeline: inout ObjectIdentifier,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -554,7 +561,7 @@ final class MetalShadowPass: @unchecked Sendable {
             boundPipeline = ObjectIdentifier(pipelineForItem)
         }
         if let cutout {
-            MetalAlphaCutout.bind(cutout, on: encoder)
+            cutoutState.bind(cutout, on: encoder)
         }
     }
 

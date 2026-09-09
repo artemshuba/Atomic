@@ -237,12 +237,15 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 let hasClipPlane = snapshot.clipPlane != nil
 
                 var boundPipeline = ObjectIdentifier(pipeline)
+                // One memo per encoder: each cube face opens its own.
+                var cutoutState = MetalAlphaCutoutEncoderState()
                 for item in snapshot.shadowItems.hot where item.castsShadow {
                     selectPipeline(
                         for: item,
                         cold: snapshot.shadowItems.cold,
                         opaquePipeline: pipeline,
                         boundPipeline: &boundPipeline,
+                        cutoutState: &cutoutState,
                         encoder: encoder,
                         resourceCache: resourceCache,
                         stats: &stats
@@ -368,6 +371,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
         boundPipeline: inout ObjectIdentifier,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -386,7 +390,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
             boundPipeline = ObjectIdentifier(pipelineForItem)
         }
         if let cutout {
-            MetalAlphaCutout.bind(cutout, on: encoder)
+            cutoutState.bind(cutout, on: encoder)
         }
     }
 

@@ -5,7 +5,7 @@ import simd
 /// Per-draw alpha-cutout state for the depth, shadow and velocity prepasses. Mirrors the Metal
 /// `AlphaCutoutUniforms` in `AlphaCutout.h`; the forward pass uses the full `MaterialUniforms`
 /// instead and must stay in agreement with this (see `MetalAlphaCutout`).
-struct GPUAlphaCutoutUniforms {
+struct GPUAlphaCutoutUniforms: Equatable {
     /// x = threshold in `(0, 1]`; y = source channel (0 = `.a`, 1 = `.r`); zw reserved.
     var params: SIMD4<Float>
     /// xy = UV offset, zw = UV scale.
@@ -69,12 +69,35 @@ enum MetalAlphaCutout {
         )
     }
 
-    /// Binds a resolved cutout state on a prepass encoder: the opacity source at fragment texture 0
-    /// and the uniform block at fragment buffer 0. The cutout pipelines read exactly these two slots
-    /// (plus their own frame/draw uniforms), so nothing bound here goes unread.
-    static func bind(_ binding: MetalAlphaCutoutBinding, on encoder: MTLRenderCommandEncoder) {
-        var uniforms = binding.uniforms
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUAlphaCutoutUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(binding.texture, index: 0)
+}
+
+/// Per-encoder memo of what the cutout binds already hold.
+///
+/// The prepasses draw item by item, and consecutive masked casters usually share one material, so
+/// re-issuing the same texture every draw is a *redundant* bind — which the Metal debug layer reports
+/// and the engine's binding gate fails on ("redundant setting of <texture>"). These passes own no
+/// `MetalEncoderStateCache`, so they carry this instead. One value per render command encoder: a new
+/// encoder starts with nothing bound, which is exactly the default state.
+struct MetalAlphaCutoutEncoderState {
+    private var boundTexture: ObjectIdentifier?
+    private var boundUniforms: GPUAlphaCutoutUniforms?
+
+    init() {}
+
+    /// Binds a resolved cutout state: the opacity source at fragment texture 0 and the uniform block at
+    /// fragment buffer 0. The cutout pipelines read exactly these two slots (plus their own frame/draw
+    /// uniforms), so nothing bound here goes unread — and nothing is re-bound if it already holds.
+    mutating func bind(_ binding: MetalAlphaCutoutBinding, on encoder: MTLRenderCommandEncoder) {
+        if boundUniforms != binding.uniforms {
+            var uniforms = binding.uniforms
+            encoder.setFragmentBytes(
+                &uniforms, length: MemoryLayout<GPUAlphaCutoutUniforms>.stride, index: 0)
+            boundUniforms = binding.uniforms
+        }
+        let texture = ObjectIdentifier(binding.texture)
+        if boundTexture != texture {
+            encoder.setFragmentTexture(binding.texture, index: 0)
+            boundTexture = texture
+        }
     }
 }

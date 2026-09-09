@@ -198,12 +198,15 @@ final class MetalSpotShadowPass: @unchecked Sendable {
             // Masked casters swap to the alpha-tested pipeline; the tracker keeps an all-opaque slice
             // at its single original pipeline bind.
             var boundPipeline = ObjectIdentifier(pipeline)
+            // One memo per encoder: a fresh slice encoder starts with nothing bound.
+            var cutoutState = MetalAlphaCutoutEncoderState()
             for item in shadowItems.hot where castsShadow(shadowItems.cold[item.coldIndex].material) {
                 selectPipeline(
                     for: item,
                     cold: shadowItems.cold,
                     opaquePipeline: pipeline,
                     boundPipeline: &boundPipeline,
+                    cutoutState: &cutoutState,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
@@ -353,6 +356,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
         boundPipeline: inout ObjectIdentifier,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -371,7 +375,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
             boundPipeline = ObjectIdentifier(pipelineForItem)
         }
         if let cutout {
-            MetalAlphaCutout.bind(cutout, on: encoder)
+            cutoutState.bind(cutout, on: encoder)
         }
     }
 
