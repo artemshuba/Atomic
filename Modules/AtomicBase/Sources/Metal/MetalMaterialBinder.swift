@@ -17,7 +17,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     /// Forward `texture2d` material slots. Excludes the IBL cubes (8/9), the BRDF LUT (10), and the
     /// refraction slot (16) — the forward pass always binds slot 16 to a 2D texture itself.
-    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21]
+    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21, opacityTextureSlot]
+
+    /// Fragment texture slot of the dedicated alpha-cutout mask. Sits above the baked-lighting /
+    /// shader-material range (18…21) and below the 32-slot window ``MetalEncoderStateCache`` dedups,
+    /// so repeat binds still collapse.
+    static let opacityTextureSlot = 30
 
     /// Fragment texture slot of baked-lighting layer 0. Extra layers (1…) occupy the following slots.
     /// These share the numeric range used by ``ShaderMaterial`` custom textures, which is safe because
@@ -111,6 +116,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private func bindBasicMaterial(
         _ material: RenderBasicMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,
+        alphaCutoutEnabled: Bool = true,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder
     ) {
@@ -126,6 +132,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
         } else {
             uniforms = Self.makeSurfaceUniforms(for: material)
             state.storeBasicMaterialUniforms(uniforms, for: material)
+        }
+        if !alphaCutoutEnabled {
+            uniforms.alphaMask = .zero
         }
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -160,7 +169,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationColor: material.surface.attenuationColor,
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
-            subsurfaceColor: material.surface.subsurfaceColor
+            subsurfaceColor: material.surface.subsurfaceColor,
+            opacityThreshold: material.surface.opacityThreshold
         )
     }
 
@@ -220,6 +230,11 @@ final class MetalMaterialBinder: @unchecked Sendable {
         let emissionTexture = resourceCache.resolveTexture(material.emissionTexture, stats: &stats)
         let lightmapTexture = resourceCache.resolveTexture(material.lightmapTexture, stats: &stats)
         let displacementTexture = resourceCache.resolveTexture(material.displacementTexture, stats: &stats)
+        // The dedicated cutout mask is only resolved (and only uploaded) for a material that actually
+        // alpha-tests; otherwise the slot keeps the sanitize placeholder and the shader never reads it.
+        let opacityTexture = material.surface.opacityThreshold > 0
+            ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
+            : nil
 
         if let diffuseTexture {
             state.setFragmentTexture(diffuseTexture, index: 0, on: encoder)
@@ -247,6 +262,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
         }
         if let emissionTexture {
             state.setFragmentTexture(emissionTexture, index: 17, on: encoder)
+        }
+        if let opacityTexture {
+            state.setFragmentTexture(opacityTexture, index: Self.opacityTextureSlot, on: encoder)
         }
         // Baked-lighting layers: layer 0 is `lightmapTexture` at the base slot; extra layers follow.
         // Absent layers keep the sanitize placeholder, which the shader never samples (the layer loop
@@ -302,7 +320,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationColor: material.surface.attenuationColor,
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
-            subsurfaceColor: material.surface.subsurfaceColor
+            subsurfaceColor: material.surface.subsurfaceColor,
+            opacityThreshold: material.surface.opacityThreshold,
+            hasOpacityTexture: opacityTexture != nil
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
@@ -346,7 +366,16 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        bindBasicMaterial(material.fallback, usage: usage, state: state, encoder: encoder)
+        // The cutout channel is inert for shader materials (see
+        // `RasterMaterialSnapshot.rasterOpacityThreshold`): the depth/shadow/velocity passes never
+        // route them to a cutout pipeline, so the colour pass must not alpha-test them either.
+        bindBasicMaterial(
+            material.fallback,
+            usage: usage,
+            alphaCutoutEnabled: false,
+            state: state,
+            encoder: encoder
+        )
 
         var parameters = material.parameters
         if usage.readsFragmentBuffer(5) {

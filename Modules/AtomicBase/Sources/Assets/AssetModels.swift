@@ -149,6 +149,7 @@ public enum MaterialAsset: Sendable, Hashable {
                 emissionTexture: descriptor.emissionTexture,
                 lightmapTexture: descriptor.lightmapTexture,
                 displacementTexture: descriptor.displacementTexture,
+                opacityTexture: descriptor.opacityTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
@@ -305,6 +306,12 @@ public struct BasicMaterialDescriptor: Sendable, Equatable {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -339,6 +346,7 @@ public struct BasicMaterialDescriptor: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -365,7 +373,8 @@ public struct BasicMaterialDescriptor: Sendable, Equatable {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -398,6 +407,9 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
     public var lightmapTexture: TextureReference?
     /// Height/displacement texture for shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
+    /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` reads the base-colour
+    /// texture's alpha instead. See ``TextureMaterial/opacityTexture``.
+    public var opacityTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar factors applied over sampled data maps.
@@ -541,6 +553,12 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -561,6 +579,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         emissionTexture: TextureReference? = nil,
         lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
+        opacityTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -586,6 +605,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -612,7 +632,8 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
@@ -624,6 +645,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         self.emissionTexture = emissionTexture
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
+        self.opacityTexture = opacityTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

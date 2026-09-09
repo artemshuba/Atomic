@@ -214,6 +214,22 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var subsurfaceRadius: Float {
         didSet { subsurfaceRadius = Self.nonNegative(subsurfaceRadius) }
     }
+    /// Alpha-cutout threshold in `0...1`. `0` (default) disables the alpha test and preserves the
+    /// pre-cutout look; a positive value discards fragments and ray hits whose resolved opacity is
+    /// **strictly below** it, giving a hard-edged mask rather than blending.
+    ///
+    /// Opacity is the base-colour texture's alpha, or the red channel of
+    /// ``TextureMaterial/opacityTexture`` when that map is bound. This is the glTF `MASK` /
+    /// USD `opacityThreshold` channel; it is independent of ``transmission``, which blends instead of
+    /// discarding. A cutout material stays in the opaque draw queue: it writes depth, casts shadows
+    /// through the alpha-tested prepasses, and is not routed to order-independent transparency.
+    ///
+    /// - Important: Masked geometry is usually authored as thin two-sided cards, so a cutout material
+    ///   normally also wants ``MaterialCullMode/none``. The channel does not imply it — set the cull
+    ///   mode explicitly (importers that can detect a mask do it for you).
+    public var opacityThreshold: Float {
+        didSet { opacityThreshold = Self.saturate(opacityThreshold) }
+    }
 
     /// Legacy shininess view derived from ``roughness``.
     public var shininess: Float {
@@ -243,7 +259,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
-        subsurfaceRadius: Float = 0
+        subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0
     ) {
         self.baseColor = baseColor
         self.colorEncoding = colorEncoding
@@ -267,6 +284,7 @@ public struct SurfaceProperties: Sendable, Equatable {
         self.subsurface = Self.saturate(subsurface)
         self.subsurfaceColor = subsurfaceColor ?? baseColor
         self.subsurfaceRadius = Self.nonNegative(subsurfaceRadius)
+        self.opacityThreshold = Self.saturate(opacityThreshold)
     }
 
     /// Creates a surface from legacy shininess-first material parameters.
@@ -293,7 +311,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
-        subsurfaceRadius: Float = 0
+        subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0
     ) {
         self.init(
             baseColor: color,
@@ -317,7 +336,8 @@ public struct SurfaceProperties: Sendable, Equatable {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
     }
 
@@ -554,6 +574,12 @@ public class BasicMaterial: Material {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -588,6 +614,7 @@ public class BasicMaterial: Material {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -614,7 +641,8 @@ public class BasicMaterial: Material {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -1730,6 +1758,8 @@ struct MaterialUniforms {
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
     var lightLayerWeights: SIMD4<Float> // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
+    // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), zw=reserved
+    var alphaMask: SIMD4<Float>
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -1772,6 +1802,8 @@ struct MaterialUniforms {
         attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
+        opacityThreshold: Float = 0,
+        hasOpacityTexture: Bool = false,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -1926,7 +1958,15 @@ struct MaterialUniforms {
                 max(0, min(1, emissionKeyLightSuppression)),
                 0
             ),
-            lightLayerWeights: lightLayerWeights
+            lightLayerWeights: lightLayerWeights,
+            // Zero while the cutout is off, so a material without a threshold encodes exactly as it
+            // did before the channel existed (pinned by ShaderAlignmentTests).
+            alphaMask: SIMD4<Float>(
+                max(0, min(1, opacityThreshold)),
+                hasOpacityTexture ? 1 : 0,
+                0,
+                0
+            )
         )
     }
 
@@ -1999,7 +2039,10 @@ struct MaterialUniforms {
             backdropLayer1Transform: backdropTransform(layer1),
             backdropLayer1ScrollOpacity: backdropScrollOpacity(layer1, hasTexture: hasLayer1Texture),
             emissionTextureOptions: .zero,
-            lightLayerWeights: SIMD4<Float>(repeating: 1)
+            lightLayerWeights: SIMD4<Float>(repeating: 1),
+            // A portal backdrop is never alpha-cutout: it returns from the forward shader before the
+            // test and has no base-colour alpha of its own.
+            alphaMask: .zero
         )
     }
 
@@ -2088,6 +2131,14 @@ public class TextureMaterial: Material {
     public var lightLayerWeights: [Float]
     /// Height/displacement map used by shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
+    /// Optional dedicated alpha-cutout mask, linear (non-colour) encoded and sampled from its **red**
+    /// channel — the engine's convention for scalar data maps.
+    ///
+    /// Only consulted when ``SurfaceProperties/opacityThreshold`` is positive. When `nil` (default)
+    /// the cutout reads the alpha of ``diffuseTexture`` instead, which is what glTF `MASK` materials
+    /// and USD `opacityThreshold` surfaces normally want. Bind this only when the mask lives in a
+    /// separate file from the base colour.
+    public var opacityTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar multipliers over the sampled data maps (and displacement height).
@@ -2231,6 +2282,12 @@ public class TextureMaterial: Material {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -2253,6 +2310,7 @@ public class TextureMaterial: Material {
         lightmapLayerTextures: [TextureReference] = [],
         lightLayerWeights: [Float] = [],
         displacementTexture: TextureReference? = nil,
+        opacityTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -2278,6 +2336,7 @@ public class TextureMaterial: Material {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -2304,7 +2363,8 @@ public class TextureMaterial: Material {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular
@@ -2318,6 +2378,7 @@ public class TextureMaterial: Material {
         self.lightmapLayerTextures = lightmapLayerTextures
         self.lightLayerWeights = lightLayerWeights
         self.displacementTexture = displacementTexture
+        self.opacityTexture = opacityTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

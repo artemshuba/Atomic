@@ -96,6 +96,7 @@ struct RasterMaterialProjection {
     let snapshot: RasterMaterialSnapshot
     let cullMode: MaterialCullMode
     let transmission: Float
+    let opacityThreshold: Float
     let kind: RasterMaterialKind
     let depthPolicyHash: Int
     let reducesResolution: Bool
@@ -104,6 +105,7 @@ struct RasterMaterialProjection {
         self.snapshot = snapshot
         self.cullMode = snapshot.cullMode
         self.transmission = snapshot.rasterTransmission
+        self.opacityThreshold = snapshot.rasterOpacityThreshold
         self.kind = snapshot.kind
         self.depthPolicyHash = snapshot.rasterDepthPolicyHash
         self.reducesResolution = snapshot.reducesRasterResolution
@@ -193,7 +195,12 @@ public struct RasterRenderItemHot: Sendable {
     /// into the Hi-Z visibility signature so it changes exactly when the depth policy does.
     let depthPolicyHash: Int
     /// Whether this item can cast an opaque shadow: not transmissive and not a portal backdrop.
+    /// A cutout caster is included here — it casts through the alpha-tested shadow pipelines.
     let castsShadow: Bool
+    /// Whether this item alpha-tests (``RasterMaterialSnapshot/rasterOpacityThreshold`` > 0). Selects
+    /// the cutout pipeline variant in the depth, shadow and velocity passes, which is why it is hot:
+    /// those passes bucket items without touching the cold material.
+    let isAlphaCutout: Bool
     /// Whether this item is a shader shell flagged for reduced-resolution transparent rendering.
     let reducesResolution: Bool
     /// Index of this item's ``RasterRenderItemCold`` sibling in the owning store. Travels with the
@@ -241,6 +248,7 @@ public struct RasterRenderItemHot: Sendable {
             && !material.reducesResolution
         self.depthPolicyHash = material.depthPolicyHash
         self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
+        self.isAlphaCutout = material.opacityThreshold > 0
         self.reducesResolution = material.reducesResolution
         self.coldIndex = coldIndex
     }
@@ -446,6 +454,29 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
             return material.surface.transmission
         case .shader(let material):
             return material.rasterTransmission
+        case .portalBackdrop, .fallback:
+            return 0
+        }
+    }
+
+    /// Alpha-cutout threshold used by the raster passes; `0` means the material does not alpha-test.
+    ///
+    /// A cutout material is *opaque* for queueing purposes — it keeps depth writes, shadow casting
+    /// and instance batching — so this is a separate signal from ``rasterTransmission`` rather than a
+    /// transmission value.
+    public var rasterOpacityThreshold: Float {
+        switch self {
+        case .basic(let material):
+            return material.surface.opacityThreshold
+        case .grid(let material):
+            return material.surface.opacityThreshold
+        case .texture(let material):
+            return material.surface.opacityThreshold
+        case .shader:
+            // A registered shader material's fragment is host code the engine cannot alpha-test, so
+            // the channel is deliberately inert here rather than cutting shadows and depth out of a
+            // surface the colour pass still draws solid. Hosts mask inside their own fragment.
+            return 0
         case .portalBackdrop, .fallback:
             return 0
         }

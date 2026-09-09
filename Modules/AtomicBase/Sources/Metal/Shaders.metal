@@ -382,6 +382,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> ltcMatrixLUT,
                                  texture2d<float> ltcMagnitudeLUT,
                                  texture2d<float> ssgiTexture,
+                                 texture2d<float> opacityTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -501,6 +502,22 @@ static float4 shade_forward_main(VSOut in,
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
         overlayAlbedo *= textureColor.rgb;
+    }
+
+    // Alpha cutout: hard-mask the texel before any lighting work. Runs after the diffuse sample (so
+    // base-colour alpha is resolved) and after parallax (so the mask follows the displaced UV). The
+    // threshold is 0 on every material without the channel, which short-circuits the branch and keeps
+    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — this discards
+    // rather than blends, so depth, early-Z and shadow casting all still behave like an opaque draw.
+    {
+        float opacity = atomic_alpha_cutout_opacity(baseColor.a,
+                                                    material.alphaMask.y > 0.5,
+                                                    opacityTexture,
+                                                    textureSampler,
+                                                    materialUV);
+        if (atomic_alpha_cutout_rejects(opacity, material.alphaMask.x)) {
+            discard_fragment();
+        }
     }
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
@@ -698,6 +715,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
                        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                        texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
+                       texture2d<float> opacityTexture [[texture(30)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -745,6 +763,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         ltcMatrixLUT,
         ltcMagnitudeLUT,
         ssgiTexture,
+        opacityTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -787,6 +806,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
                                    texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                                    texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
+                                   texture2d<float> opacityTexture [[texture(30)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -831,6 +851,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         ltcMatrixLUT,
         ltcMagnitudeLUT,
         ssgiTexture,
+        opacityTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -840,6 +861,24 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightTileIndices
     );
     return encode_weighted_oit(shaded, in.position.z);
+}
+
+// Depth-prepass alpha cutout.
+//
+// The ordinary depth prepass pipeline is deliberately fragment-less (`fragmentFunction = nil`) so
+// opaque geometry keeps the hardware depth-only fast path. A cutout caster cannot use it: it would
+// write depth for masked texels and occlude whatever stands behind the hole. Those items are drawn
+// with this fragment instead — the same `v_main` vertex stage, so no extra vertex work and no second
+// vertex output layout, plus one texture fetch and one compare.
+//
+// Writes no colour (the prepass has no colour attachment); depth comes from the rasterizer.
+fragment void f_depth_cutout(VSOut in [[stage_in]],
+                             constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                             texture2d<float> opacitySource [[texture(0)]])
+{
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
 }
 
 // --- Section-cut cap pass ---

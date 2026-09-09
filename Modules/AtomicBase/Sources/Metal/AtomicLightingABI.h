@@ -72,7 +72,30 @@ struct MaterialUniforms {
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
     float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
+    float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), zw=reserved
 };
+
+/// Alpha-cutout (opacity threshold) test shared by the forward pass and the depth/shadow/velocity
+/// cutout prepasses. `threshold <= 0` disables the test, so a material without the channel keeps its
+/// pre-cutout behaviour and the branch costs one compare. Returns true when the texel is masked out
+/// and the caller must `discard_fragment()`.
+static inline bool atomic_alpha_cutout_rejects(float opacity, float threshold) {
+    return threshold > 0.0 && opacity < threshold;
+}
+
+/// Resolved opacity for the cutout test: the dedicated mask's red channel when one is bound,
+/// otherwise the base colour's alpha. Both sources are already linear (Metal never applies the sRGB
+/// transfer function to alpha, and mask maps are packed on a linear page).
+static inline float atomic_alpha_cutout_opacity(float baseColorAlpha,
+                                                bool hasOpacityTexture,
+                                                texture2d<float> opacityTexture,
+                                                sampler opacitySampler,
+                                                float2 uv) {
+    if (hasOpacityTexture) {
+        return opacityTexture.sample(opacitySampler, uv).r;
+    }
+    return baseColorAlpha;
+}
 
 struct FrameUniforms {
     float4x4 viewProj;

@@ -76,6 +76,7 @@ struct VSOut {
 };
 
 #include "AtomicLightingABI.h"
+#include "AlphaCutout.h"
 struct DrawUniforms {
     float4x4 model;
     float3x3 normalMatrix;

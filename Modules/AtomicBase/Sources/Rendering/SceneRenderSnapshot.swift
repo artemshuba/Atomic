@@ -502,6 +502,10 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let lightmapLayerCount: Int
     /// Height/displacement texture.
     public let displacementTexture: TextureReference?
+    /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` means the cutout
+    /// reads the base-colour texture's alpha. Only consulted when the surface has a positive
+    /// ``SurfaceProperties/opacityThreshold``.
+    public let opacityTexture: TextureReference?
     /// UV transform applied to texture lookups.
     public let uvTransform: MaterialUVTransform
     /// Scalar texture factors.
@@ -542,6 +546,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightLayerWeights = resolvedLayers.weights
         self.lightmapLayerCount = resolvedLayers.count
         self.displacementTexture = texturePins.pin(material.displacementTexture)
+        self.opacityTexture = texturePins.pin(material.opacityTexture)
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors
         self.lightingEnabled = material.lightingEnabled
@@ -571,6 +576,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightLayerWeights = snapshot.lightLayerWeights
         self.lightmapLayerCount = snapshot.lightmapLayerCount
         self.displacementTexture = snapshot.displacementTexture?.unpinnedIdentity
+        self.opacityTexture = snapshot.opacityTexture?.unpinnedIdentity
         self.uvTransform = snapshot.uvTransform
         self.textureFactors = snapshot.textureFactors
         self.lightingEnabled = snapshot.lightingEnabled

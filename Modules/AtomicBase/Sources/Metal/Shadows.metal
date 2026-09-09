@@ -31,6 +31,42 @@ vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
     return out;
 }
 
+// Alpha-cutout cascade caster.
+//
+// `v_shadow` above is fragment-less so ordinary casters keep the depth-only fast path. A masked
+// caster needs its texel test in the shadow map too — otherwise ivy, chains and grilles cast the
+// shadow of their solid card. Those items are drawn with this pair instead: the same projection and
+// the same section-cut clip distance, plus a UV interpolant and one texture fetch.
+//
+// Used by the directional cascades and by the spot shadow pass, which shares this vertex stage.
+struct ShadowCutoutVSOut {
+    float4 position [[position]];
+    float clipDistance [[clip_distance]];
+    float2 uv;
+};
+
+vertex ShadowCutoutVSOut v_shadow_cutout(VSIn in [[stage_in]],
+                                         constant float4x4& cascadeViewProjection [[buffer(1)]],
+                                         device const DrawUniforms* draws [[buffer(2)]],
+                                         constant float4& clipPlane [[buffer(3)]],
+                                         uint instanceID [[instance_id]]) {
+    device const DrawUniforms& D = draws[instanceID];
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    ShadowCutoutVSOut out;
+    out.position = cascadeViewProjection * worldPos;
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.uv = in.uv;
+    return out;
+}
+
+fragment void f_shadow_cutout(ShadowCutoutVSOut in [[stage_in]],
+                              constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                              texture2d<float> opacitySource [[texture(0)]]) {
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
+}
+
 // 16-sample Poisson disk for soft-shadow PCF: smooth penumbra at a fixed tap count.
 constant float2 shadowPoissonDisk[16] = {
     float2(-0.942016, -0.399062), float2( 0.945586, -0.768907),
@@ -346,6 +382,39 @@ vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
 // Stores normalized distance from the light (0 at the light, 1 at its range).
 fragment float4 f_point_shadow(PointShadowVSOut in [[stage_in]],
                                constant PointShadowFaceUniforms& F [[buffer(1)]]) {
+    float dist = length(in.worldPos - F.lightPositionAndRange.xyz) / max(F.lightPositionAndRange.w, 0.0001);
+    return float4(dist, 0.0, 0.0, 1.0);
+}
+
+// Alpha-cutout cube-face caster: `v_point_shadow`/`f_point_shadow` with a UV interpolant and the
+// texel test, so a masked caster punches the same hole in the cube map that it does on screen.
+struct PointShadowCutoutVSOut {
+    float4 position [[position]];
+    float3 worldPos;
+    float clipDistance [[clip_distance]];
+    float2 uv;
+};
+
+vertex PointShadowCutoutVSOut v_point_shadow_cutout(VSIn in [[stage_in]],
+                                                    constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                                    constant DrawUniforms& D [[buffer(2)]],
+                                                    constant float4& clipPlane [[buffer(3)]]) {
+    float4 worldPos = D.model * float4(in.position, 1.0);
+    PointShadowCutoutVSOut out;
+    out.position = F.viewProjection * worldPos;
+    out.worldPos = worldPos.xyz;
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.uv = in.uv;
+    return out;
+}
+
+fragment float4 f_point_shadow_cutout(PointShadowCutoutVSOut in [[stage_in]],
+                                      constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                                      constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                      texture2d<float> opacitySource [[texture(0)]]) {
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
     float dist = length(in.worldPos - F.lightPositionAndRange.xyz) / max(F.lightPositionAndRange.w, 0.0001);
     return float4(dist, 0.0, 0.0, 1.0);
 }
