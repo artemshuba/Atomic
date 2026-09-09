@@ -400,13 +400,14 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         shaderMaterialRegistry.hasOITFragment(shaderID: shaderID)
     }
 
-    /// Registered-material pipeline for `shaderID` against `colorFormat` (built/cached by the registry).
+    /// Registered-material pipeline for `shaderID` against `colorFormat` (built/cached by the
+    /// registry), paired with the slots its functions read.
     func shaderMaterialPipeline(
         shaderID: String,
         colorFormat: MTLPixelFormat,
         sampleCount: Int,
         isBlendingEnabled: Bool
-    ) -> MTLRenderPipelineState? {
+    ) -> ShaderMaterialPipeline? {
         shaderMaterialRegistry.pipeline(
             for: shaderID,
             device: device,
@@ -418,8 +419,9 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
     }
 
-    /// Registered weighted-OIT pipeline for `shaderID`, or `nil` if the host registered none.
-    func shaderMaterialOITPipeline(shaderID: String) -> MTLRenderPipelineState? {
+    /// Registered weighted-OIT pipeline for `shaderID` (with the slots it reads), or `nil` if the
+    /// host registered none.
+    func shaderMaterialOITPipeline(shaderID: String) -> ShaderMaterialPipeline? {
         shaderMaterialRegistry.oitPipeline(
             for: shaderID,
             device: device,

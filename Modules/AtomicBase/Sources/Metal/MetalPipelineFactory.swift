@@ -263,12 +263,15 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    /// Forward pipeline for a host shader material.
+    /// Forward pipeline for a host shader material, with the slots its functions read.
     ///
     /// `vertexFunctionName` is the material's optional host vertex stage (looked up in
     /// `vertexLibrary`, which the caller points at the host's metallib in that case); `nil` keeps
     /// Atomic's `v_main`. Either way the vertex descriptor, attachment formats, and blend state are
     /// the engine's, so a displaced material stays a normal forward draw and keeps instancing.
+    ///
+    /// The pipeline is built with binding reflection so the draw path binds only what the host's
+    /// compiled functions consume (``RenderPipelineBindingUsage``).
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
@@ -279,7 +282,7 @@ enum MetalPipelineFactory {
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false
-    ) throws -> MTLRenderPipelineState {
+    ) throws -> ShaderMaterialPipeline {
         let resolvedVertexName = vertexFunctionName ?? "v_main"
         guard let vertexFunction = vertexLibrary.makeFunction(name: resolvedVertexName) else {
             throw MetalRendererError.functionNotFound(resolvedVertexName)
@@ -306,20 +309,36 @@ enum MetalPipelineFactory {
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return try makeShaderMaterialPipeline(device: device, descriptor: descriptor)
+    }
+
+    /// Builds `descriptor` with binding reflection and pairs the state with the slots its functions
+    /// read. Reflection is requested once here, at build time; the result is cached with the pipeline.
+    nonisolated private static func makeShaderMaterialPipeline(
+        device: MTLDevice,
+        descriptor: MTLRenderPipelineDescriptor
+    ) throws -> ShaderMaterialPipeline {
+        var reflection: MTLRenderPipelineReflection?
+        let state = try device.makeRenderPipelineState(
+            descriptor: descriptor, options: [.bindingInfo], reflection: &reflection)
+        // A missing reflection (not expected from a successful build) degrades to the stock
+        // pipelines' conservative "reads everything" — correct, just not minimal.
+        let usage = reflection.map(RenderPipelineBindingUsage.init(reflection:)) ?? .all
+        return ShaderMaterialPipeline(state: state, bindingUsage: usage)
     }
 
     /// Weighted-OIT variant of a host shader-material pipeline: Atomic's `v_main` vertex + the host's
     /// fragment returning `AtomicOITFragmentOut`, with the same accumulation/revealage attachment formats
     /// and blend state as the built-in `f_main_oit` so custom and stock transparent materials composite
-    /// consistently. Single-sampled, matching the engine's weighted-OIT pass.
+    /// consistently. Single-sampled, matching the engine's weighted-OIT pass. Built with binding
+    /// reflection like the forward variant.
     nonisolated static func makeShaderMaterialWeightedOITPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
         fragmentLibrary: MTLLibrary,
         fragmentFunctionName: String,
         depthPixelFormat: MTLPixelFormat
-    ) throws -> MTLRenderPipelineState {
+    ) throws -> ShaderMaterialPipeline {
         guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
             throw MetalRendererError.functionNotFound("v_main")
         }
@@ -352,7 +371,7 @@ enum MetalPipelineFactory {
 
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = 1
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return try makeShaderMaterialPipeline(device: device, descriptor: descriptor)
     }
 
     static func makeForwardWeightedOITPipelineState(

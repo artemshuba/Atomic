@@ -30,13 +30,27 @@ final class MetalMaterialBinder: @unchecked Sendable {
     /// Materials overwrite these with their real maps; an absent map keeps the placeholder — or a
     /// previous item's 2D map, which is equally type-safe — because the shader never samples a slot
     /// its `has*Texture` uniform gates off. Runs once per encoder via the state cache's claim.
+    ///
+    /// A shader-material pipeline passes its reflected `usage`, and only the standard slots its
+    /// fragment reads get the placeholder (a slot it never reads would be a bound-but-unread binding,
+    /// which the debug layer reports). That partial pass does not take the encoder-wide claim — a
+    /// later `f_main` draw must still be able to cover the rest — and is skipped entirely once the
+    /// claim has run, because every standard slot then already holds a 2D texture.
     private func sanitizeStandardMaterialTextureSlots(
         state: MetalEncoderStateCache,
-        encoder: MTLRenderCommandEncoder
+        encoder: MTLRenderCommandEncoder,
+        usage: RenderPipelineBindingUsage = .all
     ) {
-        guard state.claimStandardMaterialSanitize(on: encoder) else { return }
-        for index in Self.standardMaterialTextureSlots {
-            state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+        if usage == .all {
+            guard state.claimStandardMaterialSanitize(on: encoder) else { return }
+            for index in Self.standardMaterialTextureSlots {
+                state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+            }
+        } else {
+            guard !state.hasSanitizedStandardMaterialSlots(on: encoder) else { return }
+            for index in Self.standardMaterialTextureSlots where usage.readsFragmentTexture(index) {
+                state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+            }
         }
     }
 
@@ -54,8 +68,15 @@ final class MetalMaterialBinder: @unchecked Sendable {
         return texture
     }
 
+    /// Binds `material` for the draw that follows.
+    ///
+    /// - Parameter usage: The slots the draw's pipeline reads. Stock materials draw with the stock
+    ///   forward pipelines, which read the whole material binding set, so they ignore it (`.all`); a
+    ///   ``ShaderMaterial`` passes its pipeline's reflected usage and gets only the slots its host
+    ///   functions consume.
     func bind(
         _ material: RasterMaterialSnapshot,
+        usage: RenderPipelineBindingUsage = .all,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
@@ -70,7 +91,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         case .portalBackdrop(let material):
             bindPortalBackdropMaterial(material, state: state, encoder: encoder, stats: &stats)
         case .shader(let material):
-            bindShaderMaterial(material, state: state, encoder: encoder, stats: &stats)
+            bindShaderMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .fallback:
             bindDefaultMaterial(state: state, encoder: encoder)
         }
@@ -89,10 +110,13 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     private func bindBasicMaterial(
         _ material: RenderBasicMaterialSnapshot,
+        usage: RenderPipelineBindingUsage = .all,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder
     ) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage)
+        // A shader-material fragment that never reads `MaterialUniforms` (buffer 0) gets no copy.
+        guard usage.readsFragmentBuffer(0) else { return }
         // Decode the material's sRGB->linear colours once per encoder, not per draw. The render-item
         // sort key orders draws into material-contiguous runs (material outranks mesh), so this cache
         // hits for every draw after a material's first. The GPU bind is still issued every draw.
@@ -310,38 +334,51 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
+    /// Binds a host shader material for the slots its pipeline reads (``RenderPipelineBindingUsage``,
+    /// from build-time reflection). A surface shader (`ATOMIC_SURFACE_LIGHTING_BINDINGS`) reads the
+    /// fallback `MaterialUniforms` and the standard material slots like `f_main`; a procedural fragment
+    /// reads its parameter block alone, and every slot it does not read stays unbound — the debug
+    /// layer reports each bound-but-unread slot, and the engine gates on zero of them.
     private func bindShaderMaterial(
         _ material: RasterShaderMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        bindBasicMaterial(material.fallback, state: state, encoder: encoder)
+        bindBasicMaterial(material.fallback, usage: usage, state: state, encoder: encoder)
 
         var parameters = material.parameters
-        encoder.setFragmentBytes(
-            &parameters,
-            length: MemoryLayout<ShaderMaterialParameters>.stride,
-            index: 5
-        )
-        // Mirrored to the vertex stage at the same index so a material with a host vertex function
-        // (GPU displacement — wind, waves) reads the same parameter block the fragment does. Bound
-        // unconditionally: vertex buffer 5 is otherwise unused, and binding it for every shader
-        // material keeps the slot contract identical whether or not this material displaces.
-        encoder.setVertexBytes(
-            &parameters,
-            length: MemoryLayout<ShaderMaterialParameters>.stride,
-            index: 5
-        )
+        if usage.readsFragmentBuffer(5) {
+            encoder.setFragmentBytes(
+                &parameters,
+                length: MemoryLayout<ShaderMaterialParameters>.stride,
+                index: 5
+            )
+        }
+        // Mirrored to the vertex stage at the same index for a material with a host vertex function
+        // (GPU displacement — wind, waves), which reads the same parameter block the fragment does.
+        // Only when that vertex function reads it: the stock `v_main` never does, and the slot is
+        // otherwise unused.
+        if usage.readsVertexBuffer(5) {
+            encoder.setVertexBytes(
+                &parameters,
+                length: MemoryLayout<ShaderMaterialParameters>.stride,
+                index: 5
+            )
+        }
 
-        // Empty custom slots get the 2D placeholder, not nil: these slots are shared with f_main's
-        // baked-lighting layers (see `lightLayerTextureBaseSlot`), and a nil left here would turn a
-        // later basic/texture draw on the same encoder into a missing-texture validation error now
-        // that the placeholder sanitize runs once per encoder rather than once per draw.
-        for slot in 0..<ShaderMaterial.maximumTextureCount {
+        // Custom texture slots the fragment reads: an empty one gets the 2D placeholder, not nil.
+        // These slots are shared with f_main's baked-lighting layers (see `lightLayerTextureBaseSlot`),
+        // and a nil left here would turn a later basic/texture draw on the same encoder into a
+        // missing-texture validation error now that the placeholder sanitize runs once per encoder
+        // rather than once per draw. Slots the fragment never reads are left alone — and their
+        // textures are never resolved (no upload for a map nothing samples).
+        for slot in 0..<ShaderMaterial.maximumTextureCount where usage.readsFragmentTexture(18 + slot) {
             state.setFragmentTexture(placeholderTexture2D, index: 18 + slot, on: encoder)
         }
-        for (slot, reference) in material.textures.prefix(ShaderMaterial.maximumTextureCount).enumerated() {
+        for (slot, reference) in material.textures.prefix(ShaderMaterial.maximumTextureCount).enumerated()
+        where usage.readsFragmentTexture(18 + slot) {
             if let texture = resourceCache.resolveTexture(reference, stats: &stats) {
                 state.setFragmentTexture(texture, index: 18 + slot, on: encoder)
             }

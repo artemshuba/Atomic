@@ -213,7 +213,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             colorFormat: colorFormat,
             sampleCount: 1,
             isBlendingEnabled: true
-        )
+        )?.state
     }
 
     func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
@@ -238,11 +238,18 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     // MARK: - Snapshot layer queries (delegating to the draw encoder)
 
-    func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+    /// Whether `snapshot` has a transparent main item for the inline transparent layer to draw.
+    ///
+    /// With `separatesReducedResolution`, transparent items flagged for reduced-resolution rendering
+    /// do not count: the reduced side pass draws them, so a frame whose only transparency is a
+    /// reduced shell has no inline transparent work — and must not plan the refraction split or the
+    /// weighted-OIT pass, whose inline transparent encoder would then end with no GPU work.
+    func hasRasterTransparentMainItems(in snapshot: RenderFrameSnapshot, separatesReducedResolution: Bool = false) -> Bool {
         let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
         guard !ranges.main.isEmpty else { return false }
 
         for item in snapshot.visibleItems.hot[ranges.main] where drawEncoder.isRasterTransparent(item) {
+            if separatesReducedResolution && drawEncoder.isReducedResolutionTransparent(item) { continue }
             return true
         }
         return false
@@ -630,12 +637,6 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         } else {
             effectiveTransparentPipeline = transparentPipeline
         }
-        // The reduced pass only draws the transparent reduced layer, so its base bind uses the
-        // reduced-target transparent variant; all other modes keep the passed-in opaque `pipeline`.
-        let effectivePipeline = layerMode == .reducedResolutionOnly
-            ? (effectiveTransparentPipeline ?? pipeline)
-            : pipeline
-
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
@@ -682,8 +683,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             : nil
 
         // Fragment-stage frame resources (environment/shadow/LTC textures, samplers, light + tile
-        // buffers) bind only for pipelines that shade, and only once the pass reaches a layer that
-        // draws with one. Two ways they would otherwise go unconsumed:
+        // buffers) bind only for pipelines that read them — slot by slot — and only once the pass
+        // reaches a layer that draws with one. Three ways they would otherwise go unconsumed:
         //
         // - `bindsFragmentResources == false`: the SSR G-buffer prepass reuses this pass with
         //   `f_gbuffer`, which consumes just the vertex transform and MaterialUniforms.
@@ -691,59 +692,75 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         //   own fragment shaders and read none of this, so an encoder whose only content is grid or
         //   visual — an offscreen still of a scene with no meshes, say — ends encoding with the whole
         //   set unbound-but-unread: one validation warning per binding (self-check finding).
-        var fragmentFrameResourcesBound = false
-        func bindFragmentFrameResources() {
-            guard bindsFragmentResources, !fragmentFrameResourcesBound else { return }
-            fragmentFrameResourcesBound = true
+        // - A layer draws only host shader materials whose fragments read none (or part) of it. A
+        //   procedural fragment reading just its parameter block, alone in the reduced-resolution side
+        // encoder, left 38 bindings unread per frame. Each layer
+        //   block therefore passes the union of its draws' reflected usage
+        //   (`RenderPipelineBindingUsage`), and a slot binds the first time a block reads it. Stock
+        //   pipelines read everything (`.all`), so a block holding one stock draw binds the full set
+        //   exactly as before.
+        var boundFragmentFrameResources = RenderPipelineBindingUsage.none
+        func bindFragmentFrameResources(_ usage: RenderPipelineBindingUsage) {
+            guard bindsFragmentResources else { return }
+            let pending = usage.subtracting(boundFragmentFrameResources)
+            boundFragmentFrameResources.formUnion(usage)
+            func bindTexture(_ texture: MTLTexture?, index: Int) {
+                if pending.readsFragmentTexture(index) {
+                    encoder.setFragmentTexture(texture, index: index)
+                }
+            }
 
-            if let sampler = pipelines.defaultSamplerState {
+            if pending.readsFragmentSampler(0), let sampler = pipelines.defaultSamplerState {
                 encoder.setFragmentSamplerState(sampler, index: 0)
             }
-            if let shadowSamplerState = pipelines.shadowSamplerState {
+            if pending.readsFragmentSampler(1), let shadowSamplerState = pipelines.shadowSamplerState {
                 encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
             }
             if let shadowDepthTexture = shadows.directionalDepthTexture {
-                encoder.setFragmentTexture(shadowDepthTexture, index: 3)
+                bindTexture(shadowDepthTexture, index: 3)
             }
-            encoder.setFragmentTexture(environment.irradianceTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 8)
-            encoder.setFragmentTexture(environment.prefilteredTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 9)
-            encoder.setFragmentTexture(environment.brdfLUTTexture ?? pipelines.placeholderEnvironmentTexture(), index: 10)
-            encoder.setFragmentTexture(environment.atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(), index: 22)
-            encoder.setFragmentTexture(environment.atmosphereAerialRadianceLUT ?? pipelines.placeholderVolumeTexture(), index: 27)
-            encoder.setFragmentTexture(environment.atmosphereAerialTransmittanceLUT ?? pipelines.placeholderVolumeTexture(), index: 28)
-            encoder.setFragmentTexture(environment.atmosphereMultipleScatteringLUT ?? pipelines.placeholderEnvironmentTexture(), index: 29)
-            encoder.setFragmentTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
-            encoder.setFragmentTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
-            encoder.setFragmentTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
-            encoder.setFragmentTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
-            encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
-            encoder.setFragmentTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
-            encoder.setFragmentTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
+            bindTexture(environment.irradianceTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 8)
+            bindTexture(environment.prefilteredTexture ?? pipelines.placeholderEnvironmentCubeTexture(), index: 9)
+            bindTexture(environment.brdfLUTTexture ?? pipelines.placeholderEnvironmentTexture(), index: 10)
+            bindTexture(environment.atmosphereTransmittanceLUT ?? pipelines.placeholderEnvironmentTexture(), index: 22)
+            bindTexture(environment.atmosphereAerialRadianceLUT ?? pipelines.placeholderVolumeTexture(), index: 27)
+            bindTexture(environment.atmosphereAerialTransmittanceLUT ?? pipelines.placeholderVolumeTexture(), index: 28)
+            bindTexture(environment.atmosphereMultipleScatteringLUT ?? pipelines.placeholderEnvironmentTexture(), index: 29)
+            bindTexture(shadows.pointShadowCubeArray ?? pipelines.placeholderPointShadowCubeArray(), index: 11)
+            bindTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
+            bindTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
+            bindTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
+            bindTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
+            bindTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
+            bindTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
             // LTC (Linearly Transformed Cosines) fit tables for analytic rect area lights. Bound
             // every draw; the shader only samples them for `.area` lights, so scenes without any area
             // light are byte-identical (the placeholder is a harmless 1x1 when the assets are missing).
-            let ltcTables = pipelines.ltcTables()
-            encoder.setFragmentTexture(ltcTables?.matrixTexture ?? pipelines.placeholderEnvironmentTexture(), index: 24)
-            encoder.setFragmentTexture(ltcTables?.magnitudeTexture ?? pipelines.placeholderEnvironmentTexture(), index: 25)
+            if pending.readsFragmentTexture(24) || pending.readsFragmentTexture(25) {
+                let ltcTables = pipelines.ltcTables()
+                bindTexture(ltcTables?.matrixTexture ?? pipelines.placeholderEnvironmentTexture(), index: 24)
+                bindTexture(ltcTables?.magnitudeTexture ?? pipelines.placeholderEnvironmentTexture(), index: 25)
+            }
 
-            if let lightBuffer {
+            if pending.readsFragmentBuffer(2), let lightBuffer {
                 encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)
             }
             if let tileBindings {
-                encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
-                encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+                if pending.readsFragmentBuffer(3) {
+                    encoder.setFragmentBuffer(tileBindings.headerBuffer, offset: 0, index: 3)
+                }
+                if pending.readsFragmentBuffer(4) {
+                    encoder.setFragmentBuffer(tileBindings.indexBuffer, offset: 0, index: 4)
+                }
             }
         }
 
-        // Frame-uniform bytes bind lazily: the first layer block that actually draws binds them, and
-        // the grid invalidates them (it overwrites both slots with its own payloads).
-        var frameUniformBytesCurrent = false
-        func bindFrameUniformBytes() {
-            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            if bindsFragmentResources {
-                encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-            }
-            frameUniformBytesCurrent = true
+        // Frame-uniform bytes bind lazily, per stage: the first layer block whose draws read a stage's
+        // copy binds it, and the grid invalidates both (it overwrites both slots with its own payloads).
+        // The fragment copy is skipped for a block whose fragments never read `FrameUniforms`.
+        var frameUniformBytes = MetalForwardDrawEncoder.FrameUniformBytesState()
+        func bindFrameUniformBytes(_ usage: RenderPipelineBindingUsage) {
+            drawEncoder.bindFrameUniformBytes(&frameUniforms, usage: usage, state: &frameUniformBytes, encoder: encoder)
         }
 
         let cold = snapshot.visibleItems.cold
@@ -762,9 +779,22 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             var foregroundFrameUniforms = frameUniforms
             foregroundFrameUniforms.clipPlane = .zero
             // `drawForegroundItemSnapshots` is a no-op on an empty slice, so match its guard: an
-            // enabled-but-empty foreground layer must not bind fragment resources nothing reads.
+            // enabled-but-empty foreground layer must not bind fragment resources nothing reads. The
+            // layer draws its opaque items under the opaque mode and its transparent ones under the
+            // transparent mode, so the frame resources it needs are the union of both buckets.
             if !foregroundItems.isEmpty {
-                bindFragmentFrameResources()
+                let drawEncoder = self.drawEncoder
+                let transparentMode: MetalForwardDrawEncoder.ShaderPipelineMode =
+                    usesWeightedOIT ? .weightedOIT : .alphaBlend
+                var foregroundUsage = drawEncoder.bindingUsage(
+                    of: foregroundItems.lazy.filter { !drawEncoder.isRasterTransparent($0) },
+                    cold: cold, mode: .opaque, sampleCount: sampleCount,
+                    colorFormat: pipelines.colorPixelFormat)
+                foregroundUsage.formUnion(drawEncoder.bindingUsage(
+                    of: foregroundItems.lazy.filter { drawEncoder.isRasterTransparent($0) },
+                    cold: cold, mode: transparentMode, sampleCount: usesWeightedOIT ? 1 : sampleCount,
+                    colorFormat: pipelines.colorPixelFormat))
+                bindFragmentFrameResources(foregroundUsage)
             }
             drawEncoder.drawForegroundItemSnapshots(
                 foregroundItems,
@@ -794,14 +824,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             // buffer at the clear value so far-plane effects (the light-source visual, atmosphere/sky
             // post, AO depth fallbacks) still see "empty sky"; main-layer geometry drawn afterwards
             // writes real depth and naturally occludes the background.
-            bindFragmentFrameResources()
+            let backgroundUsage = drawEncoder.bindingUsage(
+                of: backgroundItems, cold: cold, mode: .opaque, sampleCount: sampleCount,
+                colorFormat: reducedColorFormat)
+            bindFragmentFrameResources(backgroundUsage)
             drawEncoder.encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
             drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             if hasClipPlane {
-                drawEncoder.bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
-            } else {
-                bindFrameUniformBytes()
+                drawEncoder.setClipPlane(enabled: false, into: &frameUniforms, state: &frameUniformBytes)
             }
+            bindFrameUniformBytes(backgroundUsage)
             drawEncoder.drawRenderItemSnapshots(
                 backgroundItems,
                 cold: cold,
@@ -814,8 +846,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 shaderColorFormat: targetColorFormat
             )
             if hasClipPlane {
-                drawEncoder.bindClipPlane(enabled: true, into: &frameUniforms, encoder: encoder)
-                frameUniformBytesCurrent = true
+                // Restore the cut on the CPU copy only; the main layer uploads it for the stages its
+                // own draws read.
+                drawEncoder.setClipPlane(enabled: true, into: &frameUniforms, state: &frameUniformBytes)
             }
         }
 
@@ -839,7 +872,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 depthState: depthAlwaysReadOnlyState,
                 encoder: encoder
             ) {
-                frameUniformBytesCurrent = false
+                frameUniformBytes = MetalForwardDrawEncoder.FrameUniformBytesState()
             }
         }
 
@@ -847,20 +880,23 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             drawEncoder.splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
                                                separateReducedResolution: separateReducedResolution)
-            // Each segment binds pipeline/frame bytes only when its bucket actually draws — state that
-            // the next segment would replace unconsumed is a validation warning.
+            // Each segment binds frame resources/bytes only when its bucket actually draws, and only
+            // the slots its draws' pipelines read — state that the next segment would replace
+            // unconsumed is a validation warning. Pipelines bind per draw (`drawMesh`), so no segment
+            // pre-binds one a shader-material draw would immediately replace.
             if drawsOpaqueLayers && !drawEncoder.opaqueMainItemSnapshots.isEmpty {
-                bindFragmentFrameResources()
-                drawEncoder.encoderState.setRenderPipelineState(effectivePipeline, on: encoder)
-                if !frameUniformBytesCurrent {
-                    bindFrameUniformBytes()
-                }
+                let opaqueUsage = drawEncoder.bindingUsage(
+                    of: drawEncoder.opaqueMainItemSnapshots, cold: cold, mode: .opaque,
+                    sampleCount: sampleCount, colorFormat: reducedColorFormat)
+                bindFragmentFrameResources(opaqueUsage)
                 drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
                 if hasClipPlane {
                     // Draw opted-out opaque meshes (they render whole) with the cut disabled, the rest with
                     // the cut on, then fill the exposed cut faces of the clipped meshes with the cap pass.
-                    frameUniformBytesCurrent = drawEncoder.encodeClippedOpaqueMainItems(
+                    // The block binds the frame bytes per group for what each group reads.
+                    drawEncoder.encodeClippedOpaqueMainItems(
                         frameUniforms: &frameUniforms,
+                        frameUniformBytes: &frameUniformBytes,
                         cold: cold,
                         pipeline: pipeline,
                         encoder: encoder,
@@ -872,6 +908,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                         shaderColorFormat: targetColorFormat
                     )
                 } else {
+                    bindFrameUniformBytes(opaqueUsage)
                     drawEncoder.drawOpaqueMainItemSnapshots(
                         drawEncoder.opaqueMainItemSnapshots,
                         cold: cold,
@@ -891,12 +928,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                !drawEncoder.transparentMainItemSnapshots.isEmpty,
                let transparentPipeline,
                let depthReadOnlyState {
-                bindFragmentFrameResources()
-                drawEncoder.encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
+                let transparentMode: MetalForwardDrawEncoder.ShaderPipelineMode =
+                    usesWeightedOIT ? .weightedOIT : .alphaBlend
+                let transparentSampleCount = usesWeightedOIT ? 1 : sampleCount
+                let transparentUsage = drawEncoder.bindingUsage(
+                    of: drawEncoder.transparentMainItemSnapshots, cold: cold, mode: transparentMode,
+                    sampleCount: transparentSampleCount, colorFormat: reducedColorFormat)
+                bindFragmentFrameResources(transparentUsage)
                 drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
-                if !frameUniformBytesCurrent {
-                    bindFrameUniformBytes()
-                }
+                bindFrameUniformBytes(transparentUsage)
                 drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.transparentMainItemSnapshots,
@@ -906,8 +946,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     frameSlot: frameSlot,
                     instanceFrame: instanceFrame,
                     basePipeline: transparentPipeline,
-                    shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
-                    sampleCount: usesWeightedOIT ? 1 : sampleCount,
+                    shaderPipelineMode: transparentMode,
+                    sampleCount: transparentSampleCount,
                     shaderColorFormat: targetColorFormat
                 )
             }
@@ -926,12 +966,12 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                !drawEncoder.reducedResolutionMainItemSnapshots.isEmpty,
                let effectiveTransparentPipeline,
                let depthReadOnlyState {
-                bindFragmentFrameResources()
-                drawEncoder.encoderState.setRenderPipelineState(effectiveTransparentPipeline, on: encoder)
+                let reducedUsage = drawEncoder.bindingUsage(
+                    of: drawEncoder.reducedResolutionMainItemSnapshots, cold: cold, mode: .alphaBlend,
+                    sampleCount: 1, colorFormat: reducedColorFormat)
+                bindFragmentFrameResources(reducedUsage)
                 drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
-                if !frameUniformBytesCurrent {
-                    bindFrameUniformBytes()
-                }
+                bindFrameUniformBytes(reducedUsage)
                 drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
                 drawEncoder.drawRenderItemSnapshots(
                     drawEncoder.reducedResolutionMainItemSnapshots,

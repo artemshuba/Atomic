@@ -60,7 +60,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     private var meshBufferSlots: [GPUMeshBuffers?] = []
 
     /// The plane equation captured at the start of the current forward pass, restored by
-    /// ``bindClipPlane(enabled:into:encoder:)`` when re-enabling the cut after a whole-mesh group.
+    /// ``setClipPlane(enabled:into:state:)`` when re-enabling the cut after a whole-mesh group.
     var activeClipPlaneEquation: SIMD4<Float> = .zero
 
     init(
@@ -437,37 +437,43 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     ) {
         guard !items.isEmpty else { return }
         var uniformBytes = frameUniforms
-        encoderState.setRenderPipelineState(pipeline, on: encoder)
+        var uniformBytesState = FrameUniformBytesState()
         encoderState.setTriangleFillMode(options.isWireframeModeEnabled ? .lines : .fill, on: encoder)
-        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        if bindsFragmentResources {
-            encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        }
         splitMainItemSnapshots(items, cameraPosition: frameUniforms.cameraPositionAndTime)
 
-        switch options.foregroundLayer.depthMode {
-        case .clearDepthBeforeLayer:
-            encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
-        case .alwaysPassNoDepthWrite:
-            encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
+        // Every draw binds its own pipeline (`drawMesh`), and the frame-uniform bytes bind per stage
+        // for what each bucket's pipelines read — the transparent bucket adds only the stages the
+        // opaque one left unbound (same bytes, so nothing is re-uploaded).
+        if !opaqueMainItemSnapshots.isEmpty {
+            let opaqueUsage = bindingUsage(
+                of: opaqueMainItemSnapshots, cold: cold, mode: .opaque,
+                sampleCount: sampleCount, colorFormat: pipelines.colorPixelFormat)
+            bindFrameUniformBytes(&uniformBytes, usage: opaqueUsage, state: &uniformBytesState, encoder: encoder)
+            switch options.foregroundLayer.depthMode {
+            case .clearDepthBeforeLayer:
+                encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
+            case .alwaysPassNoDepthWrite:
+                encoderState.setDepthStencilState(pipelines.depthAlwaysReadOnlyState, on: encoder)
+            }
+            drawRenderItemSnapshots(
+                opaqueMainItemSnapshots,
+                cold: cold,
+                encoder: encoder,
+                stats: &stats,
+                frameSlot: frameSlot,
+                instanceFrame: instanceFrame,
+                basePipeline: pipeline,
+                sampleCount: sampleCount
+            )
         }
-        drawRenderItemSnapshots(
-            opaqueMainItemSnapshots,
-            cold: cold,
-            encoder: encoder,
-            stats: &stats,
-            frameSlot: frameSlot,
-            instanceFrame: instanceFrame,
-            basePipeline: pipeline,
-            sampleCount: sampleCount
-        )
 
         guard !transparentMainItemSnapshots.isEmpty, let transparentPipeline else { return }
-        encoderState.setRenderPipelineState(transparentPipeline, on: encoder)
-        encoder.setVertexBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        if bindsFragmentResources {
-            encoder.setFragmentBytes(&uniformBytes, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        }
+        let transparentMode: ShaderPipelineMode = usesWeightedOIT ? .weightedOIT : .alphaBlend
+        let transparentSampleCount = usesWeightedOIT ? 1 : sampleCount
+        let transparentUsage = bindingUsage(
+            of: transparentMainItemSnapshots, cold: cold, mode: transparentMode,
+            sampleCount: transparentSampleCount, colorFormat: pipelines.colorPixelFormat)
+        bindFrameUniformBytes(&uniformBytes, usage: transparentUsage, state: &uniformBytesState, encoder: encoder)
         switch options.foregroundLayer.depthMode {
         case .clearDepthBeforeLayer:
             encoderState.setDepthStencilState(pipelines.depthReadOnlyState, on: encoder)
@@ -482,8 +488,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             frameSlot: frameSlot,
             instanceFrame: instanceFrame,
             basePipeline: transparentPipeline,
-            shaderPipelineMode: usesWeightedOIT ? .weightedOIT : .alphaBlend,
-            sampleCount: usesWeightedOIT ? 1 : sampleCount
+            shaderPipelineMode: transparentMode,
+            sampleCount: transparentSampleCount
         )
     }
 
@@ -521,13 +527,15 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// Only called when a clip plane is active; the no-clip path stays on the single-group draw above,
     /// so a clip-free scene is byte-identical.
     ///
-    /// - Returns: `true` when the frame-uniform bytes still bound at vertex/fragment index 1 match
-    ///   `frameUniforms` on return, so the caller's next layer can skip rebinding them. `false` after
-    ///   the clip-disabled variant is left bound, which happens only when opted-out meshes drew and
-    ///   the cap pass did not follow.
-    @discardableResult
+    /// Owns the frame-uniform bytes for the whole block: each group binds them for exactly the stages
+    /// its pipelines read (`frameUniformBytes` tracks what the encoder holds), so the caller must not
+    /// bind them ahead of this call. On return `frameUniforms` carries the active plane again and
+    /// `frameUniformBytes` says whether the encoder still holds it — `true` for both stages after the
+    /// cap pass (it binds `frameUniforms` verbatim), cleared when opted-out meshes drew and no cap
+    /// pass followed, so the caller's next layer rebinds for what it reads.
     func encodeClippedOpaqueMainItems(
         frameUniforms: inout GPUFrameUniforms,
+        frameUniformBytes: inout FrameUniformBytesState,
         cold: [RasterRenderItemCold],
         pipeline: MTLRenderPipelineState,
         encoder: MTLRenderCommandEncoder,
@@ -537,7 +545,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         sampleCount: Int,
         hiZCulledObjectIDs: Set<UInt64>?,
         shaderColorFormat: MTLPixelFormat? = nil
-    ) -> Bool {
+    ) {
         clipParticipatingOpaqueItems.removeAll(keepingCapacity: true)
         clipExemptOpaqueItems.removeAll(keepingCapacity: true)
         for item in opaqueMainItemSnapshots {
@@ -548,31 +556,44 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 clipParticipatingOpaqueItems.append(item)
             }
         }
+        let colorFormat = shaderColorFormat ?? pipelines.colorPixelFormat
 
-        // Cut geometry first, with the plane active (base bind already uploaded it).
-        drawOpaqueMainItemSnapshots(
-            clipParticipatingOpaqueItems,
-            cold: cold,
-            culledObjectIDs: hiZCulledObjectIDs,
-            encoder: encoder,
-            stats: &stats,
-            frameSlot: frameSlot,
-            instanceFrame: instanceFrame,
-            basePipeline: pipeline,
-            sampleCount: sampleCount,
-            shaderColorFormat: shaderColorFormat
-        )
+        // Cut geometry first, with the plane active.
+        if !clipParticipatingOpaqueItems.isEmpty {
+            bindFrameUniformBytes(
+                &frameUniforms,
+                usage: bindingUsage(of: clipParticipatingOpaqueItems, cold: cold, mode: .opaque,
+                                    sampleCount: sampleCount, colorFormat: colorFormat),
+                state: &frameUniformBytes,
+                encoder: encoder)
+            drawOpaqueMainItemSnapshots(
+                clipParticipatingOpaqueItems,
+                cold: cold,
+                culledObjectIDs: hiZCulledObjectIDs,
+                encoder: encoder,
+                stats: &stats,
+                frameSlot: frameSlot,
+                instanceFrame: instanceFrame,
+                basePipeline: pipeline,
+                sampleCount: sampleCount,
+                shaderColorFormat: shaderColorFormat
+            )
+        }
 
         // Opted-out meshes render whole: disable the cut for their draw, then restore it on the CPU
         // copy. Re-uploading the restored plane here would be dead weight — the cap pass below binds
         // its own copy of the same bytes before anything else draws, and when the cap pass is skipped
-        // the caller rebinds on the returned `false`. (Unconditionally rebinding it is what tripped
-        // "unused vertex/fragment binding in render encoder at Buffer index 1", once per section-cut
-        // encoder.)
-        var frameUniformBytesCurrent = true
+        // the caller's next layer rebinds for what it reads. (Unconditionally rebinding it is what
+        // tripped "unused vertex/fragment binding in render encoder at Buffer index 1", once per
+        // section-cut encoder.)
         if !clipExemptOpaqueItems.isEmpty {
-            bindClipPlane(enabled: false, into: &frameUniforms, encoder: encoder)
-            encoderState.setRenderPipelineState(pipeline, on: encoder)
+            setClipPlane(enabled: false, into: &frameUniforms, state: &frameUniformBytes)
+            bindFrameUniformBytes(
+                &frameUniforms,
+                usage: bindingUsage(of: clipExemptOpaqueItems, cold: cold, mode: .opaque,
+                                    sampleCount: sampleCount, colorFormat: colorFormat),
+                state: &frameUniformBytes,
+                encoder: encoder)
             drawOpaqueMainItemSnapshots(
                 clipExemptOpaqueItems,
                 cold: cold,
@@ -585,12 +606,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 sampleCount: sampleCount,
                 shaderColorFormat: shaderColorFormat
             )
-            frameUniforms.clipPlane = activeClipPlaneEquation
-            frameUniformBytesCurrent = false
+            setClipPlane(enabled: true, into: &frameUniforms, state: &frameUniformBytes)
         }
 
         // Fill the exposed cut faces of the participating (closed) meshes. It binds `frameUniforms`
-        // verbatim at index 1, which is exactly what the caller's next layer expects to find there.
+        // verbatim at index 1 for both stages, which is exactly what the caller's next layer expects
+        // to find there. No pipeline restore follows: every later draw binds its own.
         if encodeClipCapPass(
             items: clipParticipatingOpaqueItems,
             frameUniforms: frameUniforms,
@@ -602,12 +623,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             hiZCulledObjectIDs: hiZCulledObjectIDs,
             shaderColorFormat: shaderColorFormat
         ) {
-            frameUniformBytesCurrent = true
+            frameUniformBytes = FrameUniformBytesState(vertex: true, fragment: bindsFragmentResources)
         }
-
-        // Restore the standard forward pipeline for any layers drawn after the opaque block.
-        encoderState.setRenderPipelineState(pipeline, on: encoder)
-        return frameUniformBytesCurrent
     }
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
@@ -660,15 +677,45 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         return true
     }
 
-    /// Patches the frame uniform's section-cut plane on or off and rebinds it. `enabled == false`
-    /// zeroes the plane so the fragment keep-test always passes (the mesh renders whole); the cap flag
-    /// is preserved so it is not consulted here (the cap pass binds its own frame copy).
-    func bindClipPlane(enabled: Bool, into frameUniforms: inout GPUFrameUniforms, encoder: MTLRenderCommandEncoder) {
-        frameUniforms.clipPlane = enabled ? activeClipPlaneEquation : .zero
-        encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
-        if bindsFragmentResources {
-            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+    /// Which stages of the current encoder hold the pass's current `frameUniforms` at buffer index 1.
+    ///
+    /// Passes bind those bytes lazily, per stage, for what the next draws' pipelines read
+    /// (``bindFrameUniformBytes(_:usage:state:encoder:)``); whatever overwrites the slots (the
+    /// viewport grid) or patches the uniforms (``setClipPlane(enabled:into:state:)``) resets this.
+    struct FrameUniformBytesState {
+        var vertex = false
+        var fragment = false
+    }
+
+    /// Binds `frameUniforms` at vertex/fragment buffer index 1 for the stages `usage` reads that
+    /// `state` does not already hold, and records them. The fragment copy also requires the pass to
+    /// bind fragment resources at all (`bindsFragmentResources`; the SSR G-buffer prepass does not).
+    /// A stage nothing in the following draws reads stays unbound — a bound-but-unread copy is an
+    /// unused-binding validation warning.
+    func bindFrameUniformBytes(
+        _ frameUniforms: inout GPUFrameUniforms,
+        usage: RenderPipelineBindingUsage,
+        state: inout FrameUniformBytesState,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        if !state.vertex, usage.readsVertexBuffer(1) {
+            encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            state.vertex = true
         }
+        if bindsFragmentResources, !state.fragment, usage.readsFragmentBuffer(1) {
+            encoder.setFragmentBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
+            state.fragment = true
+        }
+    }
+
+    /// Patches the frame uniform's section-cut plane on or off on the CPU copy and drops the bound
+    /// copies, so the next ``bindFrameUniformBytes(_:usage:state:encoder:)`` uploads the patched
+    /// value for exactly the stages the following draws read. `enabled == false` zeroes the plane so
+    /// the fragment keep-test always passes (the mesh renders whole); the cap flag is preserved so it
+    /// is not consulted here (the cap pass binds its own frame copy).
+    func setClipPlane(enabled: Bool, into frameUniforms: inout GPUFrameUniforms, state: inout FrameUniformBytesState) {
+        frameUniforms.clipPlane = enabled ? activeClipPlaneEquation : .zero
+        state = FrameUniformBytesState()
     }
 
     /// Resolves each distinct mesh's GPU buffers once per pass into a slot-indexed array, so the draw
@@ -734,25 +781,33 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // for (`MetalRenderer.encodePathTracerFrame`), so its whole item list resolves to nothing.
         guard item.vertexCount > 0, let buffers = meshBufferSlot(item.meshSlot) else { return }
 
-        if let basePipeline {
-            encoderState.setRenderPipelineState(basePipeline, on: encoder)
+        // Reach the cold material only at bind time — and not at all for fragmentless targets (the
+        // depth pre-pass): every fragment-stage bind would be dead there, and Metal validation
+        // flags each one as an unused binding.
+        let material: RasterMaterialSnapshot? = bindsMaterial ? cold[item.coldIndex].material : nil
+        let shaderPipeline = resolveShaderMaterialPipeline(
+            material: material,
+            mode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
+        )
+        // Exactly one pipeline bind per draw: a registered shader material binds its own pipeline
+        // directly, never the base pipeline it would replace before any draw consumed it ("previous
+        // setRenderPipelineState was unused" — once per shader-material draw).
+        if let pipeline = shaderPipeline?.state ?? basePipeline {
+            encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
-        // Reach the cold material only at bind time — and not at all for fragmentless targets (the
-        // depth pre-pass): every fragment-stage bind would be dead there, and Metal validation
-        // flags each one as an unused binding.
-        if bindsMaterial {
-            let material = cold[item.coldIndex].material
-            applyShaderMaterialPipelineIfNeeded(
-                material: material,
-                mode: shaderPipelineMode,
-                sampleCount: sampleCount,
-                colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
-                encoder: encoder
+        if let material {
+            materialBinder.bind(
+                material,
+                usage: shaderPipeline?.bindingUsage ?? .all,
+                state: encoderState,
+                encoder: encoder,
+                stats: &stats
             )
-            materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
         }
 
         var drawUniforms = GPUDrawUniforms(
@@ -805,22 +860,28 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Same ordering rule as `drawMesh`: no binds before the geometry is known to be drawable.
         guard item.vertexCount > 0, instanceCount > 1, let buffers = meshBufferSlot(item.meshSlot) else { return }
 
-        if let basePipeline {
-            encoderState.setRenderPipelineState(basePipeline, on: encoder)
+        // Same single-bind rule as `drawMesh`: the shader material's own pipeline, or the base one.
+        let material: RasterMaterialSnapshot? = bindsMaterial ? cold[item.coldIndex].material : nil
+        let shaderPipeline = resolveShaderMaterialPipeline(
+            material: material,
+            mode: shaderPipelineMode,
+            sampleCount: sampleCount,
+            colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
+        )
+        if let pipeline = shaderPipeline?.state ?? basePipeline {
+            encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
-        if bindsMaterial {
-            let material = cold[item.coldIndex].material
-            applyShaderMaterialPipelineIfNeeded(
-                material: material,
-                mode: shaderPipelineMode,
-                sampleCount: sampleCount,
-                colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat,
-                encoder: encoder
+        if let material {
+            materialBinder.bind(
+                material,
+                usage: shaderPipeline?.bindingUsage ?? .all,
+                state: encoderState,
+                encoder: encoder,
+                stats: &stats
             )
-            materialBinder.bind(material, state: encoderState, encoder: encoder, stats: &stats)
         }
 
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
@@ -897,50 +958,60 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         return addOverflow ? Int.max : total
     }
 
-    private func applyShaderMaterialPipelineIfNeeded(
-        material: RasterMaterialSnapshot,
+    /// The registered pipeline a draw of `material` binds under `mode`, with the slots its functions
+    /// read — or `nil` when the draw keeps the caller's base pipeline: a stock material, `.disabled`
+    /// (fragmentless prepasses), a shader material with no pipeline for this mode (the weighted-OIT
+    /// pass keeps `f_main_oit` so the draw still composites, with fallback shading), or an
+    /// unregistered shader ID. The base pipelines read the whole forward set (`.all`).
+    func resolveShaderMaterialPipeline(
+        material: RasterMaterialSnapshot?,
         mode: ShaderPipelineMode,
         sampleCount: Int,
-        colorFormat: MTLPixelFormat,
-        encoder: MTLRenderCommandEncoder
-    ) {
-        guard case .shader(let shaderMaterial) = material else { return }
-        applyShaderMaterialPipeline(
-            shaderID: shaderMaterial.shaderID,
-            mode: mode,
-            sampleCount: sampleCount,
-            colorFormat: colorFormat,
-            encoder: encoder
-        )
-    }
-
-    private func applyShaderMaterialPipeline(
-        shaderID: String,
-        mode: ShaderPipelineMode,
-        sampleCount: Int,
-        colorFormat: MTLPixelFormat,
-        encoder: MTLRenderCommandEncoder
-    ) {
+        colorFormat: MTLPixelFormat
+    ) -> ShaderMaterialPipeline? {
+        guard case .shader(let shaderMaterial)? = material else { return nil }
         switch mode {
         case .disabled:
-            return
+            return nil
         case .weightedOIT:
-            // Use the host's OIT fragment if registered; otherwise keep the base f_main_oit pipeline
-            // already bound, so the transparent draw still composites (with fallback shading).
-            guard let pipeline = pipelines.shaderMaterialOITPipeline(shaderID: shaderID) else {
-                return
-            }
-            encoderState.setRenderPipelineState(pipeline, on: encoder)
+            return pipelines.shaderMaterialOITPipeline(shaderID: shaderMaterial.shaderID)
         case .opaque, .alphaBlend:
-            guard let pipeline = pipelines.shaderMaterialPipeline(
-                shaderID: shaderID,
+            return pipelines.shaderMaterialPipeline(
+                shaderID: shaderMaterial.shaderID,
                 colorFormat: colorFormat,
                 sampleCount: max(1, sampleCount),
                 isBlendingEnabled: mode.isBlendingEnabled
-            ) else {
-                return
-            }
-            encoderState.setRenderPipelineState(pipeline, on: encoder)
+            )
         }
+    }
+
+    /// The union of the reflected binding usage of every item in `items` drawn under `mode` — what a
+    /// pass must have bound before the bucket draws. Stock materials read the whole forward set, so
+    /// the union is ``RenderPipelineBindingUsage/all`` as soon as one appears (the common case, and
+    /// the early exit). Mesh residency is not consulted, matching the passes' existing "bind for a
+    /// non-empty bucket" rule.
+    ///
+    /// - Performance: one registry lookup per shader-material item, the same lookup the draw
+    ///   itself makes; a bucket of stock materials costs a single cold-material read.
+    func bindingUsage<Items: Sequence>(
+        of items: Items,
+        cold: [RasterRenderItemCold],
+        mode: ShaderPipelineMode,
+        sampleCount: Int,
+        colorFormat: MTLPixelFormat
+    ) -> RenderPipelineBindingUsage where Items.Element == RasterRenderItemHot {
+        var usage = RenderPipelineBindingUsage.none
+        for item in items where item.vertexCount > 0 {
+            guard let pipeline = resolveShaderMaterialPipeline(
+                material: cold[item.coldIndex].material,
+                mode: mode,
+                sampleCount: sampleCount,
+                colorFormat: colorFormat
+            ) else {
+                return .all
+            }
+            usage.formUnion(pipeline.bindingUsage)
+        }
+        return usage
     }
 }

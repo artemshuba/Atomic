@@ -1702,7 +1702,13 @@ public final class MetalRenderer: @MainActor Renderer {
             submission: submission,
             snapshot: rasterFrameSnapshot
         )
-        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(in: rasterFrameSnapshot)
+        // Inline transparency only: a reduced-resolution shell draws in its own side pass
+        // whenever the composite pass exists, so it must not open the inline transparent encoder —
+        // an encoder that then ends with no GPU work (debug-layer validation warning).
+        let hasRasterTransparentMainItems = forwardPass.hasRasterTransparentMainItems(
+            in: rasterFrameSnapshot,
+            separatesReducedResolution: reducedResolutionCompositePass != nil
+        )
         let hasRasterShaderAlphaBlendMainItems = forwardPass.hasRasterShaderAlphaBlendMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
         let hasWeightedOITPipeline = !hasRasterShaderAlphaBlendMainItems

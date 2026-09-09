@@ -232,6 +232,62 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             gpuGridCount: 1, gpuTileCount: 16, gpuOverflowCount: 0))
     }
 
+    /// Engine Metal-scan coverage (`verify_atomic.sh --engine-metal-scan`, zero-warning) for host
+    /// shader materials whose fragments read only their parameter block: one opaque and one
+    /// alpha-blended in the main encoders plus a reduced-resolution shell in its side encoder — first
+    /// with a stock mesh alongside (mixed buckets), then alone (custom-only buckets, where no stock
+    /// draw consumes the frame resources). Every slot the passes bind must be one the pipeline reads;
+    /// before the reflection-driven binding this frame left 38 bindings unread per encoder and bound a
+    /// base pipeline it replaced before drawing.
+    func testLiveFramePathDrawsProceduralShaderMaterialsInEveryLayer() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let source = try ShaderMaterialABISource.header() + """
+        fragment float4 f_procedural_flat(ShaderMaterialVertex in [[stage_in]],
+                                          constant ShaderMaterialParameters& params [[buffer(5)]]) {
+            return params.vector0;
+        }
+        """
+        let library = try renderer.device.makeLibrary(source: source, options: nil)
+        let shaderID = "atomic.test.procedural.flat"
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: shaderID, fragmentFunctionName: "f_procedural_flat", library: library))
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero)
+        scene.addLight(type: .directional, intensity: 1)
+        let stock = scene.addMesh(name: "stock", mesh: Primitives.cube(size: 1), material: BasicMaterial(),
+                                  position: Vector3(-1.5, 0, 0), castsShadows: false)
+        scene.addMesh(name: "opaqueShader", mesh: Primitives.cube(size: 1), material: ShaderMaterial(
+            shaderID: shaderID, parameters: ShaderMaterialParameters([SIMD4<Float>(1, 0, 0, 1)])),
+            position: Vector3(1.5, 0, 0), castsShadows: false)
+        scene.addMesh(name: "blendShader", mesh: Primitives.sphere(radius: 0.6), material: ShaderMaterial(
+            shaderID: shaderID, parameters: ShaderMaterialParameters([SIMD4<Float>(0, 1, 0, 0.5)]),
+            fallbackSurface: SurfaceProperties(transmission: 0.5), rasterBlendMode: .alphaBlend),
+            position: Vector3(0, 1, 0), castsShadows: false)
+        scene.addMesh(name: "reducedShell", mesh: Primitives.sphere(radius: 1.2), material: ShaderMaterial(
+            shaderID: shaderID, parameters: ShaderMaterialParameters([SIMD4<Float>(0, 0, 1, 0.5)]),
+            fallbackSurface: SurfaceProperties(transmission: 0.5), rasterBlendMode: .alphaBlend,
+            reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)),
+            castsShadows: false)
+
+        // Mixed buckets: main opaque = stock + shader, transparent = shader, reduced = shader, and
+        // the reduced depth prepass re-draws both opaque items — 6 forward mesh draws.
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, 6)
+
+        // Custom-only buckets: nothing stock consumes the frame resources in any encoder.
+        stock.isVisible = false
+        stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, 4)
+    }
+
     func testOffscreenCPUOverflowCountsCurrentFrame() async throws {
         let renderer = try MetalRenderer()
         defer { renderer.teardown() }

@@ -51,6 +51,16 @@ public struct MetalShaderMaterialDefinition: @unchecked Sendable {
     }
 }
 
+/// A built host shader-material pipeline and the encoder slots its compiled functions read.
+struct ShaderMaterialPipeline: @unchecked Sendable {
+    /// The render pipeline state a draw of the material binds.
+    let state: MTLRenderPipelineState
+    /// The slots `state`'s vertex and fragment functions actually read (build-time reflection). The
+    /// forward path binds these for the draw — and nothing else, so a procedural fragment that reads
+    /// only its parameter block is not handed the shading frame resources it would leave unread.
+    let bindingUsage: RenderPipelineBindingUsage
+}
+
 final class MetalShaderMaterialRegistry: @unchecked Sendable {
     private struct StoredDefinition: @unchecked Sendable {
         var fragmentFunctionName: String
@@ -94,8 +104,8 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var definitions: [String: StoredDefinition] = [:]
-    private var pipelineCache: [PipelineKey: MTLRenderPipelineState] = [:]
-    private var oitPipelineCache: [OITPipelineKey: MTLRenderPipelineState] = [:]
+    private var pipelineCache: [PipelineKey: ShaderMaterialPipeline] = [:]
+    private var oitPipelineCache: [OITPipelineKey: ShaderMaterialPipeline] = [:]
 
     func register(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
         let shaderID = definition.shaderID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,7 +182,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int,
         isBlendingEnabled: Bool
-    ) -> MTLRenderPipelineState? {
+    ) -> ShaderMaterialPipeline? {
         let key = PipelineKey(
             shaderID: shaderID,
             colorPixelFormat: colorPixelFormat.rawValue,
@@ -197,7 +207,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
             return nil
         }
 
-        let pipeline: MTLRenderPipelineState
+        let pipeline: ShaderMaterialPipeline
         do {
             pipeline = try MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
                 device: device,
@@ -231,7 +241,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         device: MTLDevice,
         defaultLibrary: MTLLibrary?,
         depthPixelFormat: MTLPixelFormat
-    ) -> MTLRenderPipelineState? {
+    ) -> ShaderMaterialPipeline? {
         let key = OITPipelineKey(shaderID: shaderID, depthPixelFormat: depthPixelFormat.rawValue)
 
         lock.lock()
@@ -251,7 +261,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
             return nil
         }
 
-        let pipeline: MTLRenderPipelineState
+        let pipeline: ShaderMaterialPipeline
         do {
             pipeline = try MetalPipelineFactory.makeShaderMaterialWeightedOITPipelineState(
                 device: device,

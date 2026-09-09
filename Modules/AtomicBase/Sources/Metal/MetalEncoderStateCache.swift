@@ -98,6 +98,14 @@ final class MetalEncoderStateCache {
         return true
     }
 
+    /// Whether the once-per-encoder standard-slot sanitize has already run on `encoder` — every
+    /// standard material slot then holds a 2D texture, so a partial (per-slot) sanitize for a shader
+    /// material that reads only some of them has nothing left to make type-safe.
+    func hasSanitizedStandardMaterialSlots(on encoder: MTLRenderCommandEncoder) -> Bool {
+        reuseOrBegin(encoder)
+        return hasSanitizedStandardMaterialSlots
+    }
+
     /// Returns the cached decoded uniforms for `material` if it is byte-for-byte the last basic
     /// material bound on this encoder, else `nil`. A cheap `Equatable` compare (~value fields) that
     /// avoids re-running the material's sRGB->linear colour decode on every draw of a run.
