@@ -361,6 +361,34 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         return asset
     }
 
+    func testImportFlipsBottomLeftTextureCoordinatesToTopLeftOrigin() throws {
+        let directory = try makeTemporaryDirectory()
+        let objURL = directory.appendingPathComponent("triangle.obj")
+        try Data(Self.triangleOBJ.utf8).write(to: objURL)
+        let loader = ModelIOSceneAssetLoader()
+
+        let sceneAsset = try loader.loadSceneAsset(at: objURL)
+
+        // OBJ `vt` (like USD `st`) is bottom-left based: (0,0), (1,0), (0,1). Atomic samples textures with
+        // v = 0 at the top of the image, so the imported coordinates must be mirrored in v: (0,1), (1,1), (0,0).
+        let vertices = try XCTUnwrap(firstMeshVertices(in: sceneAsset.nodes))
+        let imported = Set(vertices.map { "\(Int(round($0.uv.x * 10))),\(Int(round($0.uv.y * 10)))" })
+        XCTAssertEqual(imported, ["0,10", "10,10", "0,0"])
+
+        // Tiled coordinates keep their period; only the orientation changes.
+        let tiled = ModelIOSceneAssetLoader.flippedTextureCoordinate(Vector2(0.25, 2.5))
+        XCTAssertEqual(tiled.x, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(tiled.y, -1.5, accuracy: 0.0001)
+    }
+
+    private func firstMeshVertices(in nodes: [SceneNodeAsset]) -> [Vertex]? {
+        for node in nodes {
+            if let mesh = node.mesh { return mesh.vertices }
+            if let vertices = firstMeshVertices(in: node.children) { return vertices }
+        }
+        return nil
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("ModelIOSceneAssetLoaderTests-\(UUID().uuidString)", isDirectory: true)

@@ -113,6 +113,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return SceneAsset(nodes: nodes)
     }
 
+    /// Converts a bottom-left-origin texture coordinate (ModelIO/USD/OBJ) to Atomic's top-left origin.
+    /// Only `v` changes; tiling outside `0...1` is preserved because `1 - v` keeps the fractional period.
+    nonisolated static func flippedTextureCoordinate(_ uv: Vector2) -> Vector2 {
+        Vector2(uv.x, 1 - uv.y)
+    }
+
     nonisolated private func makeModelIOAsset(for url: URL) throws -> MDLAsset {
         let fileExtension = url.pathExtension.lowercased()
         guard MDLAsset.canImportFileExtension(fileExtension) else {
@@ -328,8 +334,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         for vertexIndex in 0..<mesh.vertexCount {
             let position = try positionReader.vector3(at: vertexIndex)
             let normal = try normalReader?.vector3(at: vertexIndex).normalized() ?? Vector3(0, 1, 0)
-            let uv = try uvReader?.vector2(at: vertexIndex) ?? .zero
-            let uv1 = try secondaryUVReader?.vector2(at: vertexIndex) ?? .zero
+            // ModelIO formats (USD `st`, OBJ `vt`, Alembic) place texture-coordinate (0, 0) at the
+            // bottom-left of the image, while Atomic samples textures as loaded by Metal, with row 0
+            // (the top of the image) at v = 0. Flip v on import so authored textures appear upright
+            // instead of vertically mirrored (an asymmetric atlas would otherwise sample its wrong half).
+            let uv = Self.flippedTextureCoordinate(try uvReader?.vector2(at: vertexIndex) ?? .zero)
+            let uv1 = Self.flippedTextureCoordinate(try secondaryUVReader?.vector2(at: vertexIndex) ?? .zero)
             vertices.append(
                 Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv, uv1: uv1)
             )
