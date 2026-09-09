@@ -30,8 +30,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 448)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 448)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 464)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 464)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -62,6 +62,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.lightLayerWeights), 432)
+        // Appended for the alpha-cutout channel; the block is append-only across releases, so every
+        // offset above must stay where it is.
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.alphaMask), 448)
     }
 
     func testShaderMaterialParametersAlignment() {
