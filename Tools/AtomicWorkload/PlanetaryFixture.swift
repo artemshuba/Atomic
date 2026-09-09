@@ -112,6 +112,10 @@ final class PlanetaryFixture {
         for body in auxiliaryBodies {
             body.node.position = Vector3.cameraRelative(world: absoluteCenter + body.offset, origin: origin)
         }
+        // Forward Float depth loses shell separation if near stays at 0.1 km in the overview.
+        // Keep near at one percent of the nearest cloud-shell clearance: enough depth precision,
+        // while staying well in front of the surface throughout the overview/focus orbit.
+        camera.getComponent(CameraComponent.self)?.near = Float(max(0.1, (distance - 6_375) * 0.01))
         camera.lookAt(target: relative)
         renderer.atmosphere.profile.planetCenter = relative
     }
