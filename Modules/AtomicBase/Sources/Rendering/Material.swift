@@ -227,6 +227,9 @@ public struct SurfaceProperties: Sendable, Equatable {
     /// - Important: Masked geometry is usually authored as thin two-sided cards, so a cutout material
     ///   normally also wants ``MaterialCullMode/none``. The channel does not imply it — set the cull
     ///   mode explicitly (importers that can detect a mask do it for you).
+    /// - Note: Combined with a displacement/parallax map, the colour pass masks on the parallax-shifted
+    ///   UV while the depth, shadow and velocity prepasses mask on the plain UV — the parallax offset is
+    ///   view-dependent, so those passes cannot reproduce it.
     public var opacityThreshold: Float {
         didSet { opacityThreshold = Self.saturate(opacityThreshold) }
     }
