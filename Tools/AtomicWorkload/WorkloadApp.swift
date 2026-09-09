@@ -272,20 +272,23 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             exit(2)
         }
         Task { @MainActor in
-            if let renderer, let fixture {
-                do { try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output) }
-                catch { fputs("companion visual capture failed: \(error)\n", stderr) }
+            await CaptureFollowUp.run(nativeTermination: reason) {
+                if let renderer, let fixture {
+                    do { try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output) }
+                    catch { fputs("companion visual capture failed: \(error)\n", stderr) }
+                }
+                fixture = nil
+                if let renderer {
+                    do { try await LifecycleEvidence.capture(renderer: renderer, output: output) {
+                            try options.makeFixture(renderer: renderer, assets: assets)
+                        } }
+                    catch { fputs("lifecycle capture failed: \(error)\n", stderr) }
+                }
+            } teardown: {
+                renderer?.teardown()
+                window?.orderOut(nil)
+                NSApp.terminate(nil)
             }
-            fixture = nil
-            if let renderer {
-                do { try await LifecycleEvidence.capture(renderer: renderer, output: output) {
-                        try options.makeFixture(renderer: renderer, assets: assets)
-                    } }
-                catch { fputs("lifecycle capture failed: \(error)\n", stderr) }
-            }
-            renderer?.teardown()
-            window?.orderOut(nil)
-            NSApp.terminate(nil)
         }
     }
 }
