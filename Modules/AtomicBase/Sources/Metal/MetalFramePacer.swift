@@ -67,6 +67,15 @@ final class MetalFramePacer {
         self.usesWorkerDrawableAcquisition = usesWorkerDrawableAcquisition
     }
 
+    /// Exact lower-divisor rates need a display hold to avoid alternating refresh counts. Unknown
+    /// or non-divisor rates retain immediate presentation rather than guessing MetalKit's rounding.
+    nonisolated static func minimumPresentationDuration(preferredFPS: Int, maximumFPS: Int,
+                                                        displaySyncEnabled: Bool) -> TimeInterval? {
+        guard displaySyncEnabled, preferredFPS > 0, maximumFPS > preferredFPS,
+              maximumFPS % preferredFPS == 0 else { return nil }
+        return 1 / Double(preferredFPS)
+    }
+
     // MARK: Frames-in-flight slot
 
     /// Waits for a free frames-in-flight slot and returns its index. Every `beginSlot()` must be paired
@@ -142,6 +151,8 @@ final class MetalFramePacer {
         var rendersOffscreenTarget = false
         /// Optional immutable diagnostics captured before the worker is admitted.
         var presentationObservation: MetalPresentationObservation? = nil
+        /// Captured on main; the worker never reads mutable view/screen settings.
+        var minimumPresentationDuration: TimeInterval? = nil
         /// Uploads pending mesh buffers (worker thread, before graph execution).
         let uploadBuffers: () -> Void
         /// Executes the compiled graph.
@@ -222,7 +233,11 @@ final class MetalFramePacer {
                         statsBox.stats.frameStatus = .rendered
                         request.markEncodedFrame()
                         request.presentationObservation?.observe(presentable)
-                        cmd.present(presentable)
+                        if let duration = request.minimumPresentationDuration {
+                            cmd.present(presentable, afterMinimumDuration: duration)
+                        } else {
+                            cmd.present(presentable)
+                        }
                         cmd.commit()
                     } else {
                         cmd.commit()
@@ -301,7 +316,11 @@ final class MetalFramePacer {
         statsBox.stats.frameStatus = .rendered
         request.markEncodedFrame()
         request.presentationObservation?.observe(drawable)
-        cmd.present(drawable)
+        if let duration = request.minimumPresentationDuration {
+            cmd.present(drawable, afterMinimumDuration: duration)
+        } else {
+            cmd.present(drawable)
+        }
         cmd.commit()
         return .submittedSynchronously
     }

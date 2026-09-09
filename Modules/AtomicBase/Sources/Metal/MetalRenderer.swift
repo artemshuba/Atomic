@@ -950,6 +950,9 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Attaches the renderer to an `MTKView` and configures view-dependent pipelines after draining
     /// admitted CPU encoding. Throws `rendererTornDown` after terminal teardown.
+    /// Live raster presentation honors synchronized exact lower-divisor view frame rates with a
+    /// minimum display duration. The drawable-pool size remains host-owned: three buffers can add
+    /// queue latency; hosts choosing two must validate throughput on their target hardware.
     public func attachTo(view: MTKView) throws {
         guard !isTornDown else { throw MetalRendererError.rendererTornDown }
         renderWorker.waitUntilIdleEncoding()
@@ -2215,6 +2218,12 @@ public final class MetalRenderer: @MainActor Renderer {
             rendersOffscreenTarget: accumulatedStillTarget != nil,
             presentationObservation: presentationHandler.map {
                 MetalPresentationObservation(frameIndex: statsBox.stats.frameIndex, handler: $0)
+            },
+            minimumPresentationDuration: view.flatMap { view in
+                MetalFramePacer.minimumPresentationDuration(
+                    preferredFPS: view.preferredFramesPerSecond,
+                    maximumFPS: view.window?.screen?.maximumFramesPerSecond ?? 0,
+                    displaySyncEnabled: (view.layer as? CAMetalLayer)?.displaySyncEnabled == true)
             },
             uploadBuffers: {
                 guard self.resourceCache.uploadBuffers(

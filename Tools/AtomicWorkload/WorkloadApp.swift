@@ -127,6 +127,12 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             view.autoResizeDrawable = false
             view.drawableSize = CGSize(width: 2560, height: 1440)
             view.preferredFramesPerSecond = options.preferredFPS
+            // Bound presentation latency for lower-rate captures; the renderer's duration policy
+            // paces actual display while a two-drawable pool limits queued finished frames.
+            // This is host policy, not a mutation of other applications' layers.
+            if options.preferredFPS < maximumFPS {
+                (view.layer as? CAMetalLayer)?.maximumDrawableCount = 2
+            }
             view.isPaused = true
             try renderer.attachTo(view: view)
             renderer.updateDrawableSize(to: view.drawableSize)
@@ -139,6 +145,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             self.view = view
             settings = ["drawableWidth": Int(view.drawableSize.width), "drawableHeight": Int(view.drawableSize.height),
                 "sampleCount": view.sampleCount, "preferredFramesPerSecond": view.preferredFramesPerSecond,
+                "maximumDrawableCount": (view.layer as? CAMetalLayer)?.maximumDrawableCount ?? 0,
                 "maximumFramesPerSecond": maximumFPS, "modeRefreshHz": modeRefreshHz,
                 "displaySyncEnabled": (view.layer as? CAMetalLayer)?.displaySyncEnabled ?? false,
                 "asyncWorker": renderer.usesAsyncRenderWorker,
