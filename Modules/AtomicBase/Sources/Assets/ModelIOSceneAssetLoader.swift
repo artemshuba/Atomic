@@ -423,7 +423,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             ambientOcclusionTexture != nil ||
             emissionTexture != nil ||
             displacementTexture != nil {
-            return .textured(TextureMaterialDescriptor(
+            var descriptor = TextureMaterialDescriptor(
                 color: baseColor,
                 colorEncoding: .sRGB,
                 diffuseTexture: baseColorTexture,
@@ -450,7 +450,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 transmission: transmission,
                 ior: ior,
                 subsurface: subsurface
-            ))
+            )
+            adoptPackedRoughnessMetallic(in: &descriptor)
+            return .textured(descriptor)
         }
 
         return .basic(BasicMaterialDescriptor(
@@ -544,6 +546,30 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             return materialColor(property).map { ($0.x + $0.y + $0.z) / 3 }
         default:
             return nil
+        }
+    }
+
+    /// Routes a metallic-roughness texture shared by both slots through the packed ORM slot.
+    ///
+    /// USD (and glTF via Blender/ModelIO) packs roughness in G and metallic in B of one image and
+    /// selects channels in the shader network; ModelIO drops that selection and reports the same
+    /// file for both semantics. The separate `roughnessTexture`/`metallicTexture` slots sample `.r`,
+    /// which for such textures is an empty (or occlusion) channel — every surface rendered at the
+    /// minimum roughness. The ORM slot reads G/B correctly; occlusion strength is zeroed unless the
+    /// material authored its own occlusion, because R is not an authored AO map here.
+    nonisolated private func adoptPackedRoughnessMetallic(in descriptor: inout TextureMaterialDescriptor) {
+        guard let roughness = descriptor.roughnessTexture,
+              let metallic = descriptor.metallicTexture,
+              let roughnessURL = roughness.fileURL,
+              roughnessURL == metallic.fileURL,
+              descriptor.occlusionRoughnessMetallicTexture == nil else {
+            return
+        }
+        descriptor.occlusionRoughnessMetallicTexture = TextureReference.file(roughnessURL, colorEncoding: .linear)
+        descriptor.roughnessTexture = nil
+        descriptor.metallicTexture = nil
+        if descriptor.ambientOcclusionTexture == nil {
+            descriptor.textureFactors.ambientOcclusionStrength = 0
         }
     }
 

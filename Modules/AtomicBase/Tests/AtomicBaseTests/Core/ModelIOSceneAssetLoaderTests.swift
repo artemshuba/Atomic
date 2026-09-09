@@ -148,6 +148,46 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         )
     }
 
+    /// A metallic-roughness image reported for both the roughness and the metallic semantic is the
+    /// packed G/B layout whose channel selection ModelIO dropped; it must be imported through the ORM
+    /// slot (with occlusion strength off, since R is not an authored AO map) rather than sampled as
+    /// two `.r` grayscale maps. Distinct files keep the separate slots.
+    func testSharedMetallicRoughnessTextureImportsAsPackedORM() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let sourceURL = URL(fileURLWithPath: "/tmp/models/fixture.usdc")
+
+        let packed = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, string: "/abs/textures/mr.png"))
+            material.setProperty(MDLMaterialProperty(name: "metallic", semantic: .metallic, string: "/abs/textures/mr.png"))
+        }
+        guard case .textured(let orm) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: packed, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a textured material")
+        }
+        XCTAssertEqual(
+            orm.occlusionRoughnessMetallicTexture,
+            TextureReference.file(URL(fileURLWithPath: "/abs/textures/mr.png"), colorEncoding: .linear)
+        )
+        XCTAssertNil(orm.roughnessTexture)
+        XCTAssertNil(orm.metallicTexture)
+        XCTAssertEqual(orm.textureFactors.ambientOcclusionStrength, 0)
+
+        let separate = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, string: "/abs/textures/roughness.png"))
+            material.setProperty(MDLMaterialProperty(name: "metallic", semantic: .metallic, string: "/abs/textures/metallic.png"))
+        }
+        guard case .textured(let split) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: separate, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a textured material")
+        }
+        XCTAssertNil(split.occlusionRoughnessMetallicTexture)
+        XCTAssertNotNil(split.roughnessTexture)
+        XCTAssertNotNil(split.metallicTexture)
+        XCTAssertEqual(split.textureFactors.ambientOcclusionStrength, 1)
+    }
+
     /// ModelIO materialises `.specular` as a `.float` `0` on every USD material that does not author
     /// one (UsdPreviewSurface has no scalar specular input). That placeholder must keep the engine's
     /// default dielectric specular rather than switching reflections off; authored values still win.
