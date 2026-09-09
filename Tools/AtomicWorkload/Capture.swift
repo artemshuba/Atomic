@@ -15,6 +15,7 @@ final class PresentationCapture: Sendable {
     struct State: Sendable {
         var rows: [PresentationRow] = []
         var overflow = 0
+        var validTimestampCount = 0
     }
     let limit: Int
     let state: Mutex<State>
@@ -29,6 +30,9 @@ final class PresentationCapture: Sendable {
             guard $0.rows.count < limit else { $0.overflow += 1; return }
             $0.rows.append(PresentationRow(tick: tick, frameIndex: sample.frameIndex,
                 drawableID: sample.drawableID, time: sample.presentedTimeSeconds))
+            if let time = sample.presentedTimeSeconds, time.isFinite, time > 0 {
+                $0.validTimestampCount += 1
+            }
         }
     }
 }

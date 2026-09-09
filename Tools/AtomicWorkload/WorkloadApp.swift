@@ -20,6 +20,8 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     private var timeout: Timer?
     private var progressTimeout: Timer?
     private var captureStartedAt: Double = 0
+    private var progressWatchdog: CaptureProgressWatchdog?
+    private var windowObservation: [String: Any] = [:]
     private var finishing = false
     private var finished = false
     private var output: URL!
@@ -150,11 +152,23 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 Task { @MainActor in self?.finish(reason: "capture-timeout") }
             }
             captureStartedAt = CACurrentMediaTime()
+            progressWatchdog = CaptureProgressWatchdog(startedAt: captureStartedAt)
             progressTimeout = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, !self.finishing else { return }
-                    let last = self.frames.last?.startTime ?? self.captureStartedAt
-                    if CACurrentMediaTime() - last > 15 { self.finish(reason: "native-frame-stall") }
+                    let now = CACurrentMediaTime()
+                    let visible = self.window?.isVisible == true
+                    let unoccluded = self.window?.occlusionState.contains(.visible) == true
+                    let hasScreen = self.window?.screen != nil
+                    let presented = self.capture?.state.withLock { $0.validTimestampCount } ?? 0
+                    self.windowObservation = ["elapsedSeconds": now - self.captureStartedAt,
+                        "isVisible": visible, "occlusionVisible": unoccluded, "hasScreen": hasScreen,
+                        "applicationActive": NSApp.isActive, "validPresentationCount": presented]
+                    if let reason = self.progressWatchdog?.failure(now: now,
+                        windowVisible: visible && unoccluded && hasScreen,
+                        latestDrawTime: self.frames.last?.startTime, validPresentationCount: presented) {
+                        self.finish(reason: reason)
+                    }
                 }
             }
             view.isPaused = false
@@ -228,7 +242,8 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 "termination": reason, "warmupFrames": warmupFrames, "measuredFrames": measuredFrames,
                 "measuredBeginTick": admission.measuredBeginTick.map { $0 as Any } ?? NSNull(),
                 "completedMeasuredFrames": admission.measuredCompleted,
-                "settings": settings, "frames": encodedFrames, "presentations": encodedPresentation,
+                "settings": settings, "windowObservation": windowObservation,
+                "frames": encodedFrames, "presentations": encodedPresentation,
                 "statistics": encodedStatistics, "statisticsOverflow": statisticsOverflow,
                 "lightTiling": encodedTiling, "lightTilingOverflow": tiling.overflow,
                 "presentationOverflow": presentation.overflow, "memory": encodedMemory,
