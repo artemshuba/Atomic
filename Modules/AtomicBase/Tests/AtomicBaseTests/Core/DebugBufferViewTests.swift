@@ -3,7 +3,7 @@ import MetalKit
 import XCTest
 @testable import AtomicBase
 
-/// Coverage for the debug buffer visualizations (Render Lab slice 0a): the four
+/// Coverage for the debug buffer visualizations: the four
 /// ``RendererDebugViewMode`` cases that present an intermediate render target instead of the
 /// composited image.
 ///

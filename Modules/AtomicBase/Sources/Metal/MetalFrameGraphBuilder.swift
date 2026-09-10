@@ -1234,7 +1234,7 @@ struct MetalFrameGraphBuilder {
             }
         }
 
-        // Debug buffer visualization (Render Lab slice 0a): the frame rendered its normal shaded
+        // Debug buffer visualization: the frame rendered its normal shaded
         // pipeline — that is what produced the buffer — and this node replaces the presented image with
         // the selected target. Placed after the composite (and after the render-scale upscale, so it
         // always writes the full-resolution drawable) and before the foreground/chrome nodes, which stay

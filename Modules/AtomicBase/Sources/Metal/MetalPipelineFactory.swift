@@ -798,7 +798,7 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    /// Debug buffer visualization (Render Lab slice 0a): presents an intermediate target instead of
+    /// Debug buffer visualization: presents an intermediate target instead of
     /// the composited image. `fragmentFunctionName` selects the plain (`f_debug_buffer_view`) or
     /// layered (`f_debug_buffer_view_array`) variant, because the shadow mask is a texture array and
     /// Metal cannot bind one to a `texture2d` slot.

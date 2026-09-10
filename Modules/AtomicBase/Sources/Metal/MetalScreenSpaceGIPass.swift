@@ -127,7 +127,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
         // Depth linearization terms — exactly the AO pattern (`gpuDepthParams`): the perspective
         // projection's `A = P[2][2]` / `B = P[2][3]` reconstruct positive view distance from device
         // depth as `viewDistance = B / (depth + A)`. `B == 0` (non-perspective) makes the bilateral
-        // upsample fall back to raw depth deltas.
+        // upsample fall back to raw depth deltas. `P[1][1]` (= 1/tan(fovY/2)) additionally gives the
+        // gather the world size of a depth texel at a given distance, which is the march's step unit.
         let depthA = projectionMatrix[2, 2]
         let depthB = projectionMatrix[2, 3]
 
@@ -142,7 +143,7 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
                 max(0.05, settings.radius * 0.1)
             ),
             params1: SIMD4<Float>(Float(frameIndex % 1024), feedback, historyValid ? 1 : 0, 0),
-            depthParams: SIMD4<Float>(depthA, depthB, 0.1, 0)
+            depthParams: SIMD4<Float>(depthA, depthB, 0.1, projectionMatrix[1, 1])
         )
         frameIndex &+= 1
 

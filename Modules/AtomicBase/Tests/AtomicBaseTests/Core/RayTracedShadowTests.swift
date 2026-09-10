@@ -162,7 +162,7 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<(1 + budget)))
     }
 
-    // MARK: - Renderer-level technique override (Render Lab enabler)
+    // MARK: - Renderer-level technique override
 
     func testShadowTechniqueOverrideDefaultsToNilAndLeavesSubmissionUnchanged() throws {
         let renderer = try requireRenderer()
