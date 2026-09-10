@@ -30,15 +30,25 @@ enum LifecycleEvidence {
         return construction
     }
 
+    /// Cycles run before the measured baseline, recorded with negative indices rather than dropped.
+    ///
+    /// `phys_footprint` counts driver-owned graphics memory, not only what this renderer allocates.
+    /// In native captures that working set grows once — about 72 MiB, measured in two independent
+    /// runs — between the first cycle's sample and the second, and then stops. A cycle-zero baseline
+    /// therefore reported one-time process warm-up as growth in all one hundred later cycles, while
+    /// `MTLDevice.currentAllocatedSize` stayed byte-identical throughout. Two settled cycles precede
+    /// the baseline so the measured range starts at the process's steady state.
+    static let warmupCycles = 2
+
     static func capture(renderer: MetalRenderer, output: URL, makeFixture: () throws -> any WorkloadFixture) async throws {
         let empty = Scene()
         let camera = empty.addCamera(position: .zero)
         var rows: [Row] = []
-        rows.reserveCapacity(101)
-        // Cycle zero settles the pipeline/driver caches and is the measured return baseline.
-        for cycle in 0...100 {
+        rows.reserveCapacity(101 + warmupCycles)
+        for cycle in -warmupCycles...100 {
             let started = CACurrentMediaTime()
-            let construction = try await loadAndEdit(renderer: renderer, cycle: cycle, makeFixture: makeFixture)
+            // Warm-up repeats cycle zero's edit; only the recorded index is negative.
+            let construction = try await loadAndEdit(renderer: renderer, cycle: max(0, cycle), makeFixture: makeFixture)
             renderer.atmosphere.isEnabled = false
             renderer.clearResourceCache()
             guard await renderer.renderImage(scene: empty, camera: camera,
