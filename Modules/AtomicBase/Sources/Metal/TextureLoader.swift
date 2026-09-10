@@ -103,7 +103,7 @@ public class TextureLoader {
         // A native cube container (cube KTX/KTX2) already declares six faces → a plain load returns a cube.
         if let texture = try? textureLoader.newTexture(URL: url, options: baseOptions),
            texture.textureType == .typeCube {
-            return texture
+            return decodedToLinear(texture, colorEncoding: colorEncoding)
         }
         // Otherwise interpret a 1:6 vertical strip image as the six cube faces.
         var cubeOptions = baseOptions
@@ -112,7 +112,7 @@ public class TextureLoader {
               texture.textureType == .typeCube else {
             throw TextureLoaderError.notACubemap(url)
         }
-        return texture
+        return decodedToLinear(texture, colorEncoding: colorEncoding)
     }
 
     /// Assembles a `.typeCube` texture from **six separate face images** (order: +X, −X, +Y, −Y, +Z, −Z),
@@ -153,7 +153,8 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return try textureLoader.newTexture(URL: url, options: options)
+        return decodedToLinear(try textureLoader.newTexture(URL: url, options: options),
+                               colorEncoding: colorEncoding)
     }
 
     /// Loads the texture described by a ``TextureReference``.
@@ -188,7 +189,189 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return try textureLoader.newTexture(data: data, options: options)
+        return decodedToLinear(try textureLoader.newTexture(data: data, options: options),
+                               colorEncoding: colorEncoding)
+    }
+
+    /// Metal applies the sRGB transfer decode only for `_srgb` pixel formats. `MTKTextureLoader`
+    /// honours the `.SRGB` option by *choosing* such a format, but 16-bit sources have no sRGB
+    /// counterpart, so it returns gamma-encoded values in a format the sampler reads literally and
+    /// shading uses encoded color — visibly brighter and flatter than the same file in the path
+    /// tracer, whose atlas decodes explicitly. Those textures are decoded once here, at load, so
+    /// both renderers sample the same linear RGB.
+    ///
+    /// Alpha is data and is never decoded, and `.linear` references (roughness, metalness, packed
+    /// ORM, normal maps) are returned untouched. Floating-point results are also left alone: an HDR
+    /// source is scene-linear by convention and decoding would clamp its range to one. Decoding an
+    /// 8-bit format in place trades sRGB's perceptual spacing for linear steps, but it only happens
+    /// when the decoder declined an available `_srgb` format; 16-bit results keep ample precision.
+    private func decodedToLinear(_ texture: MTLTexture, colorEncoding: ColorEncoding) -> MTLTexture {
+        guard colorEncoding == .sRGB,
+              !Self.decodesSRGBInHardware(texture.pixelFormat),
+              let layout = Self.softwareDecodedLayout(for: texture.pixelFormat),
+              let sliceCount = Self.sliceCount(of: texture),
+              texture.depth == 1,
+              let decoded = decodedCopy(of: texture, layout: layout, sliceCount: sliceCount) else {
+            return texture
+        }
+        return decoded
+    }
+
+    /// Pixel formats whose sampler performs the sRGB transfer decode in hardware. Compressed sRGB
+    /// formats belong here too: they are already decoded on sampling and cannot be rewritten on the CPU.
+    private static func decodesSRGBInHardware(_ format: MTLPixelFormat) -> Bool {
+        switch format {
+        case .r8Unorm_srgb, .rg8Unorm_srgb, .rgba8Unorm_srgb, .bgra8Unorm_srgb,
+             .bgr10_xr_srgb, .bgra10_xr_srgb,
+             .bc1_rgba_srgb, .bc2_rgba_srgb, .bc3_rgba_srgb, .bc7_rgbaUnorm_srgb,
+             .astc_4x4_srgb, .astc_5x4_srgb, .astc_5x5_srgb, .astc_6x5_srgb, .astc_6x6_srgb,
+             .astc_8x5_srgb, .astc_8x6_srgb, .astc_8x8_srgb, .astc_10x5_srgb, .astc_10x6_srgb,
+             .astc_10x8_srgb, .astc_10x10_srgb, .astc_12x10_srgb, .astc_12x12_srgb,
+             .etc2_rgb8_srgb, .etc2_rgb8a1_srgb, .eac_rgba8_srgb:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Channel layout of an uncompressed unorm format this loader can rewrite. The trailing channel of
+    /// a two- or four-channel format is alpha and is excluded from the decode.
+    private struct DecodedLayout {
+        let bytesPerChannel: Int
+        let channels: Int
+        var colorChannels: Int { channels == 1 ? 1 : channels - 1 }
+        var bytesPerPixel: Int { bytesPerChannel * channels }
+    }
+
+    private static func softwareDecodedLayout(for format: MTLPixelFormat) -> DecodedLayout? {
+        switch format {
+        case .r8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 1)
+        case .rg8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 2)
+        // Byte order does not matter: every channel but the trailing alpha is color either way.
+        case .rgba8Unorm, .bgra8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 4)
+        case .r16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 1)
+        case .rg16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 2)
+        case .rgba16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 4)
+        default: return nil
+        }
+    }
+
+    private static func sliceCount(of texture: MTLTexture) -> Int? {
+        switch texture.textureType {
+        case .type2D: return 1
+        case .type2DArray: return texture.arrayLength
+        case .typeCube: return 6
+        case .typeCubeArray: return 6 * texture.arrayLength
+        default: return nil
+        }
+    }
+
+    /// Reads every slice's base level back, decodes its color channels, and uploads them into a new
+    /// texture of the same shape, storage and usage.
+    private func decodedCopy(of texture: MTLTexture, layout: DecodedLayout, sliceCount: Int) -> MTLTexture? {
+        let bytesPerRow = texture.width * layout.bytesPerPixel
+        let bytesPerSlice = bytesPerRow * texture.height
+        // Cube faces and array slices share one staging buffer; each starts at an aligned offset so a
+        // narrow format or an odd size cannot produce a misaligned buffer copy.
+        let sliceStride = (bytesPerSlice + 255) & ~255
+        guard bytesPerSlice > 0,
+              let queue = commandQueue,
+              let staging = device.makeBuffer(length: sliceStride * sliceCount, options: .storageModeShared),
+              let commandBuffer = queue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            return nil
+        }
+        for slice in 0..<sliceCount {
+            blit.copy(from: texture, sourceSlice: slice, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                      to: staging, destinationOffset: sliceStride * slice,
+                      destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: bytesPerSlice)
+        }
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.error == nil else { return nil }
+
+        decodeColorChannels(in: staging, sliceCount: sliceCount, sliceStride: sliceStride,
+                            pixelsPerSlice: texture.width * texture.height, layout: layout)
+
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = texture.textureType
+        descriptor.pixelFormat = texture.pixelFormat
+        descriptor.width = texture.width
+        descriptor.height = texture.height
+        descriptor.arrayLength = texture.arrayLength
+        descriptor.mipmapLevelCount = texture.mipmapLevelCount
+        // The decoder's own choices are preserved: replacing them here would silently change how the
+        // texture is stored and compressed, which is not what this fix is about.
+        descriptor.usage = texture.usage.union(.shaderRead)
+        descriptor.storageMode = texture.storageMode
+        descriptor.cpuCacheMode = texture.cpuCacheMode
+        guard let decoded = device.makeTexture(descriptor: descriptor),
+              let uploadBuffer = queue.makeCommandBuffer(),
+              let upload = uploadBuffer.makeBlitCommandEncoder() else {
+            return nil
+        }
+        decoded.label = texture.label
+        // Uploaded through the blit encoder rather than `replace(region:)` so a private-storage
+        // decoder result keeps its storage mode.
+        for slice in 0..<sliceCount {
+            upload.copy(from: staging, sourceOffset: sliceStride * slice,
+                        sourceBytesPerRow: bytesPerRow, sourceBytesPerImage: bytesPerSlice,
+                        sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                        to: decoded, destinationSlice: slice, destinationLevel: 0,
+                        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        // Mip levels are regenerated from the decoded base instead of copied, so they average linear
+        // color rather than encoded color.
+        if decoded.mipmapLevelCount > 1 { upload.generateMipmaps(for: decoded) }
+        upload.endEncoding()
+        uploadBuffer.commit()
+        uploadBuffer.waitUntilCompleted()
+        return uploadBuffer.error == nil ? decoded : nil
+    }
+
+    private func decodeColorChannels(
+        in buffer: MTLBuffer, sliceCount: Int, sliceStride: Int, pixelsPerSlice: Int, layout: DecodedLayout
+    ) {
+        let raw = UnsafeMutableRawBufferPointer(start: buffer.contents(), count: sliceStride * sliceCount)
+        for slice in 0..<sliceCount {
+            let sliceOffset = sliceStride * slice
+            if layout.bytesPerChannel == 1 {
+                let table = SRGBDecodeTable.unorm8
+                for pixel in 0..<pixelsPerSlice {
+                    let pixelOffset = sliceOffset + pixel * layout.bytesPerPixel
+                    for channel in 0..<layout.colorChannels {
+                        let offset = pixelOffset + channel
+                        raw.storeBytes(of: table[Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt8.self))],
+                                       toByteOffset: offset, as: UInt8.self)
+                    }
+                }
+            } else {
+                let table = SRGBDecodeTable.unorm16
+                for pixel in 0..<pixelsPerSlice {
+                    let pixelOffset = sliceOffset + pixel * layout.bytesPerPixel
+                    for channel in 0..<layout.colorChannels {
+                        let offset = pixelOffset + channel * 2
+                        raw.storeBytes(of: table[Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self))],
+                                       toByteOffset: offset, as: UInt16.self)
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ColorEncoding.decodeToLinear` is a pure function of the stored integer, so each format's whole
+    /// domain is tabulated once and shared. A 1024x1024 16-bit map would otherwise evaluate three
+    /// million transfer curves while loading.
+    private enum SRGBDecodeTable {
+        static let unorm8: [UInt8] = (0...255).map {
+            UInt8((ColorEncoding.sRGB.decodeToLinear(Float($0) / 255) * 255).rounded())
+        }
+        static let unorm16: [UInt16] = (0...65535).map {
+            UInt16((ColorEncoding.sRGB.decodeToLinear(Float($0) / 65535) * 65535).rounded())
+        }
     }
 
     /// Creates a Metal texture from an in-memory texture asset.
