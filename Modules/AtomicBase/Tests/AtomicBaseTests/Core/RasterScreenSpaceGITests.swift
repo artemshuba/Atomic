@@ -60,13 +60,13 @@ final class RasterScreenSpaceGITests: XCTestCase {
         return scene
     }
 
-    private func makeLiveView(device: MTLDevice) -> MTKView {
-        let rect = NSRect(x: 0, y: 0, width: 256, height: 256)
+    private func makeLiveView(device: MTLDevice, size: CGFloat = 256) -> MTKView {
+        let rect = NSRect(x: 0, y: 0, width: size, height: size)
         let view = MTKView(frame: rect, device: device)
         view.isPaused = true
         view.enableSetNeedsDisplay = false
         view.autoResizeDrawable = false
-        view.drawableSize = CGSize(width: 256, height: 256)
+        view.drawableSize = CGSize(width: size, height: size)
         let host = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         host.contentView = view
         window = host
@@ -280,6 +280,67 @@ final class RasterScreenSpaceGITests: XCTestCase {
             encoded[p * 4 + 3] = 255
         }
         try assertMatchesGolden(encoded, width: width, height: height, named: "ssgi_bounce_injection")
+    }
+
+    /// A lone flat surface cannot bounce light onto itself: every ray in its hemisphere leaves it, so
+    /// the gather must report no hits over an unoccluded plane seen at a grazing angle.
+    ///
+    /// The SSGI sibling of `ScreenSpaceEstimatorCorrectnessTests.testPlanesDoNotSelfOccludeAtAnyPitch`
+    /// and, like it, an invariant rather than a reproduction: the march now starts a self-hit guard
+    /// away from its own surface and steps in screen-space strides, and this pins that it stays that
+    /// way. (Honest scope: the banding once seen here does *not* fail this test on the pre-fix shader —
+    /// its arcs came from the unsnapped depth lattice and the correlated ray pairs as much as from
+    /// near-surface hits. The guard against that is the `ssgi_bounce_injection` golden below.)
+    func testFlatSurfaceDoesNotIlluminateItself() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let view = makeLiveView(device: device)
+
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        renderer.globalIllumination = RendererGlobalIlluminationSettings(
+            screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, intensity: 1, radius: 3, quality: .balanced)
+        )
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        // One brightly lit floor and nothing else, with the camera low and looking along it, so most
+        // of the frame is the plane at a grazing angle.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.025)),
+            ambientLight: .color(Vector3(0.1, 0.1, 0.1))
+        ))
+        scene.addCamera(position: Vector3(0, 0.5, 6), lookAt: Vector3(0, 0.25, -6), fov: 60)
+        scene.addLight(type: .directional, intensity: 2.5, rotation: Vector3(-1.1, 0.2, 0))
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)),
+            position: Vector3(0, -0.05, 0),
+            scale: Vector3(120, 0.1, 120),
+            castsShadows: false
+        )
+
+        _ = renderFrames(20, renderer: renderer, view: view, driver: driver, scene: scene)
+        let injection = try XCTUnwrap(renderer.screenSpaceGIInjectionTextureForTesting())
+        let pixels = try readback(injection, device: device, queue: queue)
+
+        // The middle band of the frame is plane only — away from the horizon and from the screen
+        // edges, where a march legitimately runs out of data.
+        let region = regionMean(pixels, width: injection.width, height: injection.height,
+                                x0: 0.2, x1: 0.8, y0: 0.55, y1: 0.9)
+        var peakConfidence: Float = 0
+        for y in Int(Float(injection.height) * 0.55)..<Int(Float(injection.height) * 0.9) {
+            for x in Int(Float(injection.width) * 0.2)..<Int(Float(injection.width) * 0.8) {
+                peakConfidence = max(peakConfidence, pixels[y * injection.width + x].w)
+            }
+        }
+        XCTAssertLessThan(region.w, 0.02,
+                          "an unoccluded plane must gather no bounce from itself (mean confidence \(region.w))")
+        XCTAssertLessThan(peakConfidence, 0.25,
+                          "no pixel of an unoccluded plane may read as a confident self-hit (peak \(peakConfidence))")
     }
 
     // MARK: - Golden helpers (the GoldenImageRegressionTests protocol: same directory + record env var)

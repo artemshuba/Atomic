@@ -66,7 +66,7 @@ struct SSGIUniforms {
     float4 cameraPos;     // xyz = world camera position
     float4 params0;       // x = radius (m), y = ray count, z = step count, w = thickness (m)
     float4 params1;       // x = temporal jitter frame index, y = feedback, z = history valid (0/1), w = reserved
-    float4 depthParams;   // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
+    float4 depthParams;   // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), z = bilateral depth tolerance, w = projection P11 (= 1/tan(fovY/2))
 };
 
 static float3 ssgi_world_position(float2 uv, float deviceDepth, float4x4 invViewProj) {
@@ -77,6 +77,26 @@ static float3 ssgi_world_position(float2 uv, float deviceDepth, float4x4 invView
 
 static float ssgi_interleaved_gradient_noise(float2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+}
+
+// Second, decorrelated IGN realization: the weights are *swapped*, not offset. An offset IGN is the
+// same gradient shifted, so using it as a second dimension would leave both dimensions on one line
+// of the sample square — every pixel along an iso-noise line would then draw the same ray set, which
+// is what turns a march's discretization error into coherent bands instead of noise.
+static float ssgi_interleaved_gradient_noise_alt(float2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel + 71.31, float2(0.00583715, 0.06711056))));
+}
+
+// World size of one full-resolution depth texel at view distance `z`: the vertical extent of the
+// frustum at that distance divided by the texture height. The march uses it as its length unit so a
+// step is a screen-space stride rather than a fixed number of metres — near the camera the steps are
+// small enough not to jump over the surface the ray is grazing, far away they are large enough not to
+// resample one texel a dozen times.
+static float ssgi_texel_world_size(float z, float p11, float heightPixels) {
+    if (p11 <= 0.0 || heightPixels <= 0.0) {
+        return 0.0;
+    }
+    return z * 2.0 / (p11 * heightPixels);
 }
 
 static float ssgi_luminance(float3 c) {
@@ -123,13 +143,25 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    float depth = sceneDepth.sample(pointSampler, in.uv);
+    // Depth-lattice snap — the same correction `raster_gtao_factor` carries, for the same reason.
+    // This pass runs at half resolution, so its fragment centers land exactly ON full-resolution depth
+    // texel boundaries: a nearest fetch returns a texel whose center is half a texel away from the
+    // coordinate the reconstruction assumes, and the reconstructed point therefore sits off the true
+    // surface by the depth gradient across that half texel. At grazing view that error alternates
+    // sign along the surface, so every ray origin (and the normal built from its neighbours) zigzags
+    // with it — a coherent herringbone in the gathered bounce instead of noise the temporal pass can
+    // average away. Snapping to the fetched texel's center puts the origin exactly on the sampled
+    // surface, whichever side of the boundary the fetch resolved to.
+    float2 depthDims = float2(sceneDepth.get_width(), sceneDepth.get_height());
+    float2 uv = (floor(in.uv * depthDims) + 0.5) / depthDims;
+
+    float depth = sceneDepth.sample(pointSampler, uv);
     if (depth >= 1.0 || depth <= 0.0) {
         return float4(0.0); // sky / no geometry: nothing to bounce onto
     }
 
-    float3 P = ssgi_world_position(in.uv, depth, U.invViewProj);
-    float3 N = ssgi_reconstruct_normal(in.uv, depth, P, sceneDepth, U.invViewProj);
+    float3 P = ssgi_world_position(uv, depth, U.invViewProj);
+    float3 N = ssgi_reconstruct_normal(uv, depth, P, sceneDepth, U.invViewProj);
     // Flip toward the camera if the reconstruction faced away (grazing silhouettes).
     float3 toCamera = normalize(U.cameraPos.xyz - P);
     if (dot(N, toCamera) < 0.0) {
@@ -141,12 +173,16 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
     uint stepCount = uint(clamp(U.params0.z, 2.0, 64.0));
     float thickness = max(U.params0.w, 0.01);
 
-    // Deterministic per-pixel, per-frame sampling: IGN gives the spatial decorrelation, the
-    // golden-ratio frame offset walks the pattern so the temporal pass accumulates new directions
-    // every frame (the same scheme GTAO + TAA use).
-    float2 pixel = in.uv * float2(sceneDepth.get_width(), sceneDepth.get_height());
-    float baseNoise = ssgi_interleaved_gradient_noise(pixel);
-    float frameOffset = fract(U.params1.x * 0.618034);
+    // Deterministic per-pixel, per-frame sampling. Both hemisphere dimensions come from an R2
+    // (Roberts) low-discrepancy sequence indexed by ray *and* frame, Cranley-Patterson rotated by two
+    // decorrelated per-pixel IGN realizations: stratified within a frame, walking across frames for
+    // the temporal pass, and neighbouring pixels draw genuinely different ray sets.
+    float2 pixel = floor(uv * depthDims);
+    float2 pixelNoise = float2(ssgi_interleaved_gradient_noise(pixel),
+                               ssgi_interleaved_gradient_noise_alt(pixel));
+    float frameIndex = U.params1.x;
+    float viewDistance = length(P - U.cameraPos.xyz);
+    float texelWorld = ssgi_texel_world_size(viewDistance, U.depthParams.w, depthDims.y);
 
     // Tangent basis around N for hemisphere sampling.
     float3 reference = abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
@@ -156,22 +192,42 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
     float3 radianceSum = float3(0.0);
     float hitCount = 0.0;
 
+    // Ray origin and self-hit guard scale with the pixel footprint: a fixed 2 cm offset is far too
+    // small close to the camera (where one texel is centimetres across), so a grazing ray spent its
+    // first steps inside its own surface and reported the surface as its own bounce source.
+    float originBias = max(0.02, texelWorld * 2.0);
+    float selfHitGuard = max(0.05, texelWorld * 4.0);
+
     for (uint r = 0; r < rayCount; ++r) {
-        // Cosine-weighted hemisphere direction (pdf = cosθ/π): golden-angle azimuth + stratified
-        // radial term, both jittered per pixel and per frame.
-        float u1 = fract(baseNoise + float(r) * 0.618034 + frameOffset);
-        float u2 = fract(baseNoise * 0.7548776 + float(r) * 0.381966 + frameOffset * 0.5);
-        float phi = u1 * 2.0 * M_PI_F;
-        float sinTheta = sqrt(u2);          // sinθ = √u → cosine-weighted
-        float cosTheta = sqrt(1.0 - u2);
+        // Cosine-weighted hemisphere direction (pdf = cosθ/π) from the decorrelated 2D sample.
+        float sampleIndex = float(r) + frameIndex * float(rayCount);
+        float2 xi = fract(float2(0.7548776662, 0.5698402910) * sampleIndex + pixelNoise);
+        float phi = xi.x * 2.0 * M_PI_F;
+        float sinTheta = sqrt(xi.y);        // sinθ = √u → cosine-weighted
+        float cosTheta = sqrt(1.0 - xi.y);
         float3 dir = normalize(T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta);
 
-        float stepLength = radius / float(stepCount);
-        // Per-ray jittered start offset breaks banding along the march.
-        float3 marchPos = P + N * 0.02 + dir * (stepLength * fract(u1 + u2));
+        // Geometric march: the first step is ~one texel of screen-space stride and each step grows,
+        // so the whole `radius` is still covered in `stepCount` samples. A constant world-space step
+        // (radius/steps — 25 cm at the defaults) both skipped near geometry entirely and, on a large
+        // flat surface a ray grazes along, crossed the thickness tolerance at positions that varied
+        // smoothly with view distance: coherent bands rather than noise.
+        float firstStep = clamp(texelWorld * 2.0, radius * 0.002, radius / float(stepCount));
+        float growth = pow(max(radius / (firstStep * float(stepCount)), 1.0), 1.0 / float(stepCount));
+        // Per-ray start jitter, decorrelated from the direction pair, so the residual discretization
+        // error lands in different places on neighbouring pixels and averages out temporally.
+        float jitter = fract(dot(pixelNoise, float2(1.0, 0.61803399)) + sampleIndex * 0.38196601);
+        float stepLength = firstStep * (0.5 + jitter);
+        float travelled = 0.0;
+        float3 marchPos = P + N * originBias;
 
         for (uint s = 0; s < stepCount; ++s) {
             marchPos += dir * stepLength;
+            travelled += stepLength;
+            stepLength *= growth;
+            if (travelled > radius) {
+                break;
+            }
             float4 clip = U.viewProj * float4(marchPos, 1.0);
             if (clip.w <= 0.0) {
                 break;
@@ -190,11 +246,20 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
             float rayDistance = length(marchPos - U.cameraPos.xyz);
             float sceneDistance = length(sceneWorld - U.cameraPos.xyz);
 
-            if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < thickness) {
+            // A ray still inside its own surface's footprint reports nothing: at grazing angles the
+            // first samples sit within a texel of the origin surface, and accepting them made a flat
+            // surface light itself.
+            if (travelled < selfHitGuard) {
+                continue;
+            }
+            // Thickness scales with distance: one depth texel covers more world the further it is, so
+            // a fixed tolerance is simultaneously too tight far away and too loose up close.
+            float hitThickness = max(thickness, sceneDistance * 0.02);
+
+            if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < hitThickness) {
                 // Bounce radiance: the lit HDR scene color at the hit (Lambertian assumption —
                 // radiance toward the camera stands in for radiance toward P). A mild fade toward
                 // the radius end avoids popping when a hit crosses the march boundary.
-                float travelled = length(marchPos - P);
                 float fade = 1.0 - saturate((travelled / radius) * (travelled / radius));
                 radianceSum += max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0)) * fade;
                 hitCount += fade;

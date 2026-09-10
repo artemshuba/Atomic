@@ -733,7 +733,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_gather"))
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_temporal"))
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_upsample"))
-        XCTAssertTrue(source.contains("sqrt(u2)"), "cosine-weighted hemisphere sampling")
+        XCTAssertTrue(source.contains("float sinTheta = sqrt(xi.y);"), "cosine-weighted hemisphere sampling")
+        XCTAssertTrue(source.contains("float2 xi = fract(float2(0.7548776662, 0.5698402910)"),
+                      "decorrelated R2 sample pair (one noise value for both dimensions banded)")
+        XCTAssertTrue(source.contains("uv = (floor(in.uv * depthDims) + 0.5) / depthDims;"),
+                      "half-resolution depth-lattice snap")
         XCTAssertTrue(source.contains("motion / float2(motionTexture.get_width()"), "velocity reprojection")
         XCTAssertTrue(source.contains("clamp(reprojected, minBox, maxBox)"), "temporal rectification")
         XCTAssertTrue(source.contains("1.0 + ssgi_luminance"), "Karis-weighted HDR feedback")

@@ -847,7 +847,7 @@ fragment float4 f_reduced_resolution_composite(
     return accum / max(weightSum, 1e-4);
 }
 
-// MARK: - Debug buffer visualization (Render Lab slice 0a)
+// MARK: - Debug buffer visualization
 //
 // Presents an intermediate render target instead of the composited image. The frame renders its
 // normal shaded pipeline — these views inspect what that pipeline produced — and this pass overwrites
