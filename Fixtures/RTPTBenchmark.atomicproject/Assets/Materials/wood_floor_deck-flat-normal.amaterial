@@ -1,0 +1,24 @@
+{
+  "color": [
+    1,
+    1,
+    1
+  ],
+  "colorEncoding": "sRGB",
+  "cullMode": "back",
+  "diffuseTexture": "../Textures/wood_floor_deck_diff_1k.png",
+  "isEmissive": false,
+  "lightingEnabled": true,
+  "metallic": 0,
+  "roughness": 1,
+  "roughnessTexture": "../Textures/wood_floor_deck_rough_1k.png",
+  "specularStrength": 0.5,
+  "textureFactors": {
+    "ambientOcclusionStrength": 1,
+    "metallic": 1,
+    "roughness": 1
+  },
+  "type": "textured",
+  "usesVertexColor": false,
+  "version": 1
+}

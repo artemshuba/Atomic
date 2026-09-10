@@ -1,0 +1,1266 @@
+{
+  "cameras": [
+    {
+      "active": true,
+      "far": 80,
+      "fov": 52,
+      "lookAt": [
+        0,
+        0.7,
+        -0.4
+      ],
+      "name": "Overview",
+      "near": 0.05,
+      "position": [
+        8.5,
+        6.5,
+        10.5
+      ]
+    },
+    {
+      "far": 80,
+      "fov": 65,
+      "lookAt": [
+        0,
+        1.5,
+        -2
+      ],
+      "name": "Materials",
+      "near": 0.05,
+      "position": [
+        0,
+        3.3,
+        7
+      ]
+    },
+    {
+      "far": 80,
+      "fov": 50,
+      "lookAt": [
+        2.6,
+        0.7,
+        1.4
+      ],
+      "name": "Glass",
+      "near": 0.05,
+      "position": [
+        5,
+        2.8,
+        7
+      ]
+    }
+  ],
+  "environment": {
+    "background": {
+      "color": [
+        0.06,
+        0.075,
+        0.1
+      ],
+      "type": "color"
+    },
+    "lighting": {
+      "color": [
+        1,
+        1,
+        1
+      ],
+      "intensity": 0.1
+    }
+  },
+  "lights": [
+    {
+      "angularRadius": 0.03,
+      "castsShadows": true,
+      "color": [
+        1,
+        0.94,
+        0.85
+      ],
+      "intensity": 0.7,
+      "name": "Sun",
+      "rotation": [
+        -0.8,
+        -0.4,
+        0
+      ],
+      "shadowTechnique": "rayTraced",
+      "type": "directional"
+    },
+    {
+      "castsShadows": true,
+      "color": [
+        1,
+        0.82,
+        0.65
+      ],
+      "intensity": 2.2,
+      "name": "Warm key",
+      "position": [
+        -3,
+        3,
+        2
+      ],
+      "range": 14,
+      "shadowTechnique": "rayTraced",
+      "sourceRadius": 0.15,
+      "type": "point"
+    },
+    {
+      "castsShadows": true,
+      "color": [
+        0.65,
+        0.8,
+        1
+      ],
+      "innerConeAngle": 25,
+      "intensity": 2.5,
+      "name": "Cool spot",
+      "outerConeAngle": 45,
+      "position": [
+        4,
+        3,
+        -1
+      ],
+      "range": 12,
+      "rotation": [
+        -1.57,
+        0,
+        0
+      ],
+      "shadowTechnique": "rayTraced",
+      "sourceRadius": 0.12,
+      "type": "spot"
+    }
+  ],
+  "nodes": [
+    {
+      "material": {
+        "asset": "../Assets/Materials/wood_floor_deck.amaterial"
+      },
+      "name": "Floor",
+      "position": [
+        0,
+        -0.1,
+        0
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        12,
+        0.2,
+        10
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/brick_wall_001.amaterial"
+      },
+      "name": "Brick wall",
+      "position": [
+        0,
+        2,
+        -5
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        12,
+        4,
+        0.15
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/red.amaterial"
+      },
+      "name": "Red return",
+      "position": [
+        -6,
+        1.5,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.15,
+        3,
+        6
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/blue.amaterial"
+      },
+      "name": "Blue return",
+      "position": [
+        6,
+        1.5,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.15,
+        3,
+        6
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Material plinth brick_wall_001",
+      "position": [
+        -4.5,
+        0.3,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.6,
+        0.6,
+        2.3
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/brick_wall_001.amaterial"
+      },
+      "name": "PBR brick_wall_001",
+      "position": [
+        -4.5,
+        1.45,
+        -2
+      ],
+      "procedural": {
+        "latitudeSegments": 32,
+        "longitudeSegments": 64,
+        "radius": 0.83,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/brick_wall_001.amaterial"
+      },
+      "name": "PBR swatch brick_wall_001",
+      "position": [
+        -4.5,
+        2.8,
+        -4.85
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.4,
+        1.1,
+        0.05
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/brick_wall_001-flat-normal.amaterial"
+      },
+      "name": "Flat normal brick_wall_001",
+      "position": [
+        -5.1,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/brick_wall_001-orm.amaterial"
+      },
+      "name": "Packed ORM brick_wall_001",
+      "position": [
+        -3.9,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Material plinth fabric_pattern_07",
+      "position": [
+        -1.5,
+        0.3,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.6,
+        0.6,
+        2.3
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/fabric_pattern_07.amaterial"
+      },
+      "name": "PBR fabric_pattern_07",
+      "position": [
+        -1.5,
+        1.45,
+        -2
+      ],
+      "procedural": {
+        "latitudeSegments": 32,
+        "longitudeSegments": 64,
+        "radius": 0.83,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/fabric_pattern_07.amaterial"
+      },
+      "name": "PBR swatch fabric_pattern_07",
+      "position": [
+        -1.5,
+        2.8,
+        -4.85
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.4,
+        1.1,
+        0.05
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/fabric_pattern_07-flat-normal.amaterial"
+      },
+      "name": "Flat normal fabric_pattern_07",
+      "position": [
+        -2.1,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/fabric_pattern_07-orm.amaterial"
+      },
+      "name": "Packed ORM fabric_pattern_07",
+      "position": [
+        -0.9,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Material plinth rusty_metal_02",
+      "position": [
+        1.5,
+        0.3,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.6,
+        0.6,
+        2.3
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/rusty_metal_02.amaterial"
+      },
+      "name": "PBR rusty_metal_02",
+      "position": [
+        1.5,
+        1.45,
+        -2
+      ],
+      "procedural": {
+        "latitudeSegments": 32,
+        "longitudeSegments": 64,
+        "radius": 0.83,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/rusty_metal_02.amaterial"
+      },
+      "name": "PBR swatch rusty_metal_02",
+      "position": [
+        1.5,
+        2.8,
+        -4.85
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.4,
+        1.1,
+        0.05
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/rusty_metal_02-flat-normal.amaterial"
+      },
+      "name": "Flat normal rusty_metal_02",
+      "position": [
+        0.9,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/rusty_metal_02-orm.amaterial"
+      },
+      "name": "Packed ORM rusty_metal_02",
+      "position": [
+        2.1,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Material plinth wood_floor_deck",
+      "position": [
+        4.5,
+        0.3,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.6,
+        0.6,
+        2.3
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/wood_floor_deck.amaterial"
+      },
+      "name": "PBR wood_floor_deck",
+      "position": [
+        4.5,
+        1.45,
+        -2
+      ],
+      "procedural": {
+        "latitudeSegments": 32,
+        "longitudeSegments": 64,
+        "radius": 0.83,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/wood_floor_deck.amaterial"
+      },
+      "name": "PBR swatch wood_floor_deck",
+      "position": [
+        4.5,
+        2.8,
+        -4.85
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2.4,
+        1.1,
+        0.05
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/wood_floor_deck-flat-normal.amaterial"
+      },
+      "name": "Flat normal wood_floor_deck",
+      "position": [
+        3.9,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/wood_floor_deck-orm.amaterial"
+      },
+      "name": "Packed ORM wood_floor_deck",
+      "position": [
+        5.1,
+        0.36,
+        0
+      ],
+      "procedural": {
+        "latitudeSegments": 16,
+        "longitudeSegments": 32,
+        "radius": 0.33,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-0.amaterial"
+      },
+      "name": "Metal roughness 0",
+      "position": [
+        -4.7,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-0.amaterial"
+      },
+      "name": "Dielectric roughness 0",
+      "position": [
+        -4.7,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-1.amaterial"
+      },
+      "name": "Metal roughness 1",
+      "position": [
+        -3.85,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-1.amaterial"
+      },
+      "name": "Dielectric roughness 1",
+      "position": [
+        -3.85,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-2.amaterial"
+      },
+      "name": "Metal roughness 2",
+      "position": [
+        -3.0,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-2.amaterial"
+      },
+      "name": "Dielectric roughness 2",
+      "position": [
+        -3.0,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-3.amaterial"
+      },
+      "name": "Metal roughness 3",
+      "position": [
+        -2.1500000000000004,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-3.amaterial"
+      },
+      "name": "Dielectric roughness 3",
+      "position": [
+        -2.1500000000000004,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-4.amaterial"
+      },
+      "name": "Metal roughness 4",
+      "position": [
+        -1.3000000000000003,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-4.amaterial"
+      },
+      "name": "Dielectric roughness 4",
+      "position": [
+        -1.3000000000000003,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-5.amaterial"
+      },
+      "name": "Metal roughness 5",
+      "position": [
+        -0.4500000000000002,
+        0.46,
+        2.1
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/dielectric-5.amaterial"
+      },
+      "name": "Dielectric roughness 5",
+      "position": [
+        -0.4500000000000002,
+        0.46,
+        3.15
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.4,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/glass.amaterial"
+      },
+      "name": "Glass sphere glass",
+      "position": [
+        1.0,
+        0.7,
+        2.2
+      ],
+      "procedural": {
+        "latitudeSegments": 40,
+        "longitudeSegments": 80,
+        "radius": 0.65,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/red.amaterial"
+      },
+      "name": "Behind glass glass",
+      "position": [
+        1.0,
+        0.5,
+        1.2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.65,
+        1,
+        0.2
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/frosted.amaterial"
+      },
+      "name": "Glass sphere frosted",
+      "position": [
+        2.8,
+        0.7,
+        2.2
+      ],
+      "procedural": {
+        "latitudeSegments": 40,
+        "longitudeSegments": 80,
+        "radius": 0.65,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/blue.amaterial"
+      },
+      "name": "Behind glass frosted",
+      "position": [
+        2.8,
+        0.5,
+        1.2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.65,
+        1,
+        0.2
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/tinted.amaterial"
+      },
+      "name": "Glass sphere tinted",
+      "position": [
+        4.6,
+        0.7,
+        2.2
+      ],
+      "procedural": {
+        "latitudeSegments": 40,
+        "longitudeSegments": 80,
+        "radius": 0.65,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/red.amaterial"
+      },
+      "name": "Behind glass tinted",
+      "position": [
+        4.6,
+        0.5,
+        1.2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.65,
+        1,
+        0.2
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/glass.amaterial"
+      },
+      "name": "Thin glass pane",
+      "position": [
+        3,
+        1.1,
+        0.15
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2,
+        2.2,
+        0.03
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 0",
+      "position": [
+        -5.2,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 1",
+      "position": [
+        -5.08,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 2",
+      "position": [
+        -4.96,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 3",
+      "position": [
+        -4.84,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 4",
+      "position": [
+        -4.720000000000001,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 5",
+      "position": [
+        -4.6000000000000005,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 6",
+      "position": [
+        -4.48,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 7",
+      "position": [
+        -4.36,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 8",
+      "position": [
+        -4.24,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 9",
+      "position": [
+        -4.12,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 10",
+      "position": [
+        -4.0,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Thin caster 11",
+      "position": [
+        -3.8800000000000003,
+        0.75,
+        0.8
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        0.025,
+        1.5,
+        0.04
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/metal-1.amaterial"
+      },
+      "name": "Mover",
+      "position": [
+        0,
+        0.55,
+        0.5
+      ],
+      "procedural": {
+        "latitudeSegments": 24,
+        "longitudeSegments": 48,
+        "radius": 0.5,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Geometry complexity 8",
+      "position": [
+        1.5,
+        0.45,
+        4
+      ],
+      "procedural": {
+        "latitudeSegments": 4,
+        "longitudeSegments": 8,
+        "radius": 0.42,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Geometry complexity 24",
+      "position": [
+        3.1,
+        0.45,
+        4
+      ],
+      "procedural": {
+        "latitudeSegments": 12,
+        "longitudeSegments": 24,
+        "radius": 0.42,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/white.amaterial"
+      },
+      "name": "Geometry complexity 96",
+      "position": [
+        4.7,
+        0.45,
+        4
+      ],
+      "procedural": {
+        "latitudeSegments": 48,
+        "longitudeSegments": 96,
+        "radius": 0.42,
+        "type": "sphere"
+      }
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/emitter.amaterial"
+      },
+      "name": "Emissive panel",
+      "position": [
+        0,
+        3.8,
+        -2
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        3,
+        0.06,
+        1.5
+      ]
+    },
+    {
+      "material": {
+        "asset": "../Assets/Materials/emitter.amaterial"
+      },
+      "name": "Behind-camera emitter",
+      "position": [
+        -2,
+        2.5,
+        14
+      ],
+      "procedural": {
+        "size": 1,
+        "type": "cube"
+      },
+      "scale": [
+        2,
+        2,
+        0.05
+      ]
+    }
+  ],
+  "version": 1
+}

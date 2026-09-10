@@ -9,6 +9,7 @@ let package = Package(
         .macOS(.v27)
     ],
     products: [
+        .executable(name: "atomic-render-lab", targets: ["AtomicRenderLab"]),
         .library(
             name: "AtomicBase",
             type: .dynamic,
@@ -34,6 +35,7 @@ let package = Package(
         )
     ],
     targets: [
+        .executableTarget(name: "AtomicRenderLab", dependencies: ["AtomicBase"], path: "Tools/AtomicRenderLab"),
         .target(
             name: "AtomicBase",
             path: "Modules/AtomicBase/Sources",
