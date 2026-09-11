@@ -49,6 +49,14 @@ struct PathTracerTriangle {
     float4 lightmapSlots;
     // Per-layer scalar weights matching `lightmapSlots`.
     float4 lightLayerWeights;
+    // World-space vertex normals at v0/v1/v2 (xyz; w unused), interpolated by the hit barycentrics into
+    // the shading normal — the same smooth normal the raster path interpolates. `normalAndLighting.xyz`
+    // stays the geometric (face) normal: ray-origin offsets and front/back facing use that, shading
+    // uses these. Before they existed every hit shaded with the face normal, so any mesh coarse enough
+    // to show facets in the path tracer looked smooth in the viewport.
+    float4 vertexNormal0;
+    float4 vertexNormal1;
+    float4 vertexNormal2;
 };
 
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
@@ -261,7 +269,12 @@ struct PathTracerDepthOut {
 struct PreviewHit {
     float distance;
     float3 position;
+    // Interpolated vertex normal, facing the incoming ray's side (the shading normal before normal maps).
     float3 normal;
+    // Face normal on the same side as `normal`: the surface the ray actually left or must leave — used
+    // for ray-origin offsets, where a shading normal that leans away from the face would push the next
+    // origin through the surface at grazing angles.
+    float3 geometricNormal;
     float2 uv;
     // Interpolated secondary (baked-lighting) UV. Zero for meshes with no second UV set.
     float2 lightmapUV;

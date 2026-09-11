@@ -61,3 +61,67 @@ final class PathTracerTransmissionTests: XCTestCase {
         XCTAssertLessThan(glassCentre, 0.08, "clear glass over a black world must stay dark (\(glassCentre))")
     }
 }
+
+/// Shading normals in the GPU path tracer.
+@MainActor
+final class PathTracerShadingNormalTests: XCTestCase {
+    /// A coarse sphere must shade like a fine one: the hit interpolates the mesh's vertex normals
+    /// (the raster path's smooth shading), so tessellation changes the silhouette, not the shading
+    /// across a face. Before the vertex-normal lanes existed every hit shaded with the face normal and
+    /// a 12×24 sphere that looked smooth in the viewport rendered faceted in the path tracer.
+    /// Compared on the interior of the projected disc, away from the silhouette the tessellation
+    /// legitimately moves.
+    func testCoarseSphereShadesLikeAFineOne() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let size = CGSize(width: 160, height: 160)
+
+        func render(latitude: Int, longitude: Int) async throws -> [Float] {
+            let scene = Scene(environment: .init(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+            let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: Vector3(0, 0, 0), fov: 35)
+            scene.addMesh(name: "Sphere",
+                          mesh: Primitives.sphere(radius: 1, latitudeSegments: latitude, longitudeSegments: longitude),
+                          material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), roughness: 1))
+            scene.addLight(type: .directional, intensity: 1.5, rotation: Vector3(-0.6, 0.7, 0))
+            let configuration = RenderConfiguration(
+                renderMode: .pathTracer, pathTracerBackend: .hardware, pathTracerMaximumDimension: 160,
+                pathTracerSettings: RendererPathTracerSettings(
+                    maxBounces: 1, denoiseStrength: 0, upscalerMode: .native,
+                    samplingBudget: .convergeTo(samples: 32), pathTracerDisplayTransform: RendererToneMappingMode.none))
+            let renderer = try MetalRenderer(configuration: configuration)
+            defer { renderer.teardown() }
+            var image: RenderedImage?
+            for _ in 0..<48 {
+                await Task.yield()
+                image = renderer.renderPathTracerPreviewImageForTesting(scene: scene, camera: camera, size: size)
+            }
+            let pixels = try XCTUnwrap(image).rgba8Pixels
+            return stride(from: 0, to: pixels.count, by: 4).map { Float(pixels[$0 + 1]) / 255 }
+        }
+
+        let coarse = try await render(latitude: 8, longitude: 16)
+        let fine = try await render(latitude: 64, longitude: 128)
+
+        // Interior disc: the sphere of radius 1 at distance 4 with a 35° vertical FOV projects to a
+        // radius of ≈ 63 px on a 160-px image; compare inside 0.6 of that.
+        let width = 160
+        let centre = Float(width) / 2
+        var totalError: Float = 0
+        var maxError: Float = 0
+        var count = 0
+        for y in 0..<width {
+            for x in 0..<width {
+                let dx = Float(x) + 0.5 - centre, dy = Float(y) + 0.5 - centre
+                guard dx * dx + dy * dy < 38 * 38 else { continue }
+                let error = abs(coarse[y * width + x] - fine[y * width + x])
+                totalError += error
+                maxError = max(maxError, error)
+                count += 1
+            }
+        }
+        let meanError = totalError / Float(count)
+        // Measured: 0.002 mean / 0.016 max with interpolated normals; 0.028 mean / 0.149 max with the
+        // face normal (the facets) — the bounds sit between the two with room on both sides.
+        XCTAssertLessThan(meanError, 0.01, "coarse vs fine sphere interior mean |Δ| \(meanError)")
+        XCTAssertLessThan(maxError, 0.06, "coarse vs fine sphere interior max |Δ| \(maxError)")
+    }
+}

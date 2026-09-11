@@ -93,14 +93,30 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float distance,
                                         float2 barycentricUV,
                                         PathTracerTriangle triangle) {
-    float3 normal = normalize(triangle.normalAndLighting.xyz);
-    if (dot(normal, direction) > 0.0) {
-        normal = -normal;
+    float w = 1.0 - barycentricUV.x - barycentricUV.y;
+    float3 geometricNormal = normalize(triangle.normalAndLighting.xyz);
+    // Smooth shading normal from the vertex normals (raster parity). A triangle packed without them
+    // (zero lanes) falls back to its face normal.
+    float3 shadingNormal = triangle.vertexNormal0.xyz * w
+        + triangle.vertexNormal1.xyz * barycentricUV.x
+        + triangle.vertexNormal2.xyz * barycentricUV.y;
+    float shadingLength = length(shadingNormal);
+    shadingNormal = shadingLength > 1e-6 ? shadingNormal / shadingLength : geometricNormal;
+    // Two-sided: both normals face the side the ray arrives from, decided by the face the ray hits.
+    if (dot(geometricNormal, direction) > 0.0) {
+        geometricNormal = -geometricNormal;
+        shadingNormal = -shadingNormal;
+    }
+    // Keep the shading normal in the geometric hemisphere: near a silhouette an interpolated normal
+    // can lean past the face plane, and a shading normal facing away from the viewer reads as a black
+    // rim (and would flip the BSDF's notion of inside/outside).
+    if (dot(shadingNormal, geometricNormal) < 0.0) {
+        shadingNormal = normalize(shadingNormal - 2.0 * dot(shadingNormal, geometricNormal) * geometricNormal);
     }
     hit.distance = distance;
     hit.position = origin + direction * distance;
-    hit.normal = normal;
-    float w = 1.0 - barycentricUV.x - barycentricUV.y;
+    hit.normal = shadingNormal;
+    hit.geometricNormal = geometricNormal;
     float2 uv0 = triangle.uv0uv1.xy;
     float2 uv1 = triangle.uv0uv1.zw;
     float2 uv2 = triangle.uv2AndTexture.xy;
@@ -122,6 +138,7 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
+    hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
@@ -157,6 +174,7 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
     hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
+    hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
@@ -219,6 +237,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     hit.distance = maxDistance;
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
+    hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];

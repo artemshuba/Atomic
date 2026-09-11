@@ -529,6 +529,10 @@ static inline float3 pt_trace_path(float3 origin,
         float3 nextDir;
         float3 nextOrigin;
         float surfaceBias = 0.001;
+        // Continuations leave the *geometric* surface: offsets go along the face normal, not the
+        // shading normal, which can lean far enough from the face at grazing angles to push the next
+        // origin through the triangle it just hit.
+        float3 geometricNormal = hit.geometricNormal;
         prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
         // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled (emitters + env),
@@ -541,7 +545,10 @@ static inline float3 pt_trace_path(float3 origin,
             // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
             // by the specular Fresnel and by the clearcoat doesn't reach the diffuse substrate.
             nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
-            nextOrigin = hit.position + normal * surfaceBias;
+            if (dot(nextDir, geometricNormal) <= 1e-4) {
+                break; // sampled around the shading normal but below the face: absorbed, not re-hit
+            }
+            nextOrigin = hit.position + geometricNormal * surfaceBias;
             throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
             // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
             // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
@@ -561,12 +568,12 @@ static inline float3 pt_trace_path(float3 origin,
             float3 H = normalize(Ht.x * specTangent + Ht.y * specBitangent + Ht.z * normal);
             nextDir = reflect(rayDir, H);
             float NdotL = dot(normal, nextDir);
-            if (NdotL <= 1e-4) {
+            if (NdotL <= 1e-4 || dot(nextDir, geometricNormal) <= 1e-4) {
                 break; // reflected below the surface: this path sample contributes nothing further
             }
             float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
             float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
-            nextOrigin = hit.position + normal * surfaceBias;
+            nextOrigin = hit.position + geometricNormal * surfaceBias;
             throughput *= microFresnel * specWeight * baseAtten / max(pSpecular, 1e-4);
         } else if (lobeXi < pDiffuse + pSpecular + pClearcoat) {
             // Clearcoat GGX lobe: the same VNDF reflection as specular, but a clear-dielectric F0=0.04 and
@@ -585,7 +592,7 @@ static inline float3 pt_trace_path(float3 origin,
             }
             float ccFresnelMicro = fresnel_schlick(max(dot(ccH, viewDir), 1e-4), float3(0.04)).x * ccAmount;
             float ccWeight = pt_ggx_g2(NdotV, ccNdotL, ccAlpha) / max(pt_ggx_g1(NdotV, ccAlpha), 1e-4);
-            nextOrigin = hit.position + normal * surfaceBias;
+            nextOrigin = hit.position + geometricNormal * surfaceBias;
             throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
         } else {
             // Smooth dielectric (glass): exact Fresnel picks reflection vs refraction, with the correct
@@ -596,6 +603,7 @@ static inline float3 pt_trace_path(float3 origin,
             float cosI = dot(rayDir, normal);
             bool entering = cosI < 0.0;
             float3 n = entering ? normal : -normal;
+            float3 ng = entering ? geometricNormal : -geometricNormal;
             float etaI = entering ? 1.0 : ior;
             float etaT = entering ? ior : 1.0;
             float reflectance = pt_dielectric_fresnel(min(abs(cosI), 1.0), etaI, etaT);
@@ -604,10 +612,10 @@ static inline float3 pt_trace_path(float3 origin,
             float dieXi = preview_hash_unit(vertexSeed * 2654435789u + 19u);
             if (tir || dieXi < reflectance) {
                 nextDir = reflect(rayDir, n);
-                nextOrigin = hit.position + n * surfaceBias;
+                nextOrigin = hit.position + ng * surfaceBias;
             } else {
                 nextDir = normalize(refracted);
-                nextOrigin = hit.position - n * surfaceBias;
+                nextOrigin = hit.position - ng * surfaceBias;
                 if (entering) {
                     throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
                 }

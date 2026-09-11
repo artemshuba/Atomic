@@ -240,6 +240,7 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
             let p1 = worldPosition(vertices[i1].position, item.worldMatrix)
             let p2 = worldPosition(vertices[i2].position, item.worldMatrix)
             let cross = Vector3.cross(p1 - p0, p2 - p0)
+            let faceNormal = (cross.length() > 0 ? cross : Vector3(0, 1, 0)).normalized()
             let renderTriangle = RenderTriangle(
                 geometryIndex: 0,
                 triangleIndex: triangleIndex,
@@ -250,7 +251,11 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
                 lightmapUV0: vertices[i0].uv1,
                 lightmapUV1: vertices[i1].uv1,
                 lightmapUV2: vertices[i2].uv1,
-                normal: cross.length() > 0 ? cross : Vector3(0, 1, 0),
+                normal: faceNormal,
+                // Vertex normals resolved per triangle, as the packer does — one lane set, one rule.
+                vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: faceNormal),
                 material: item.material
             )
             // Resolved per triangle, as before.
