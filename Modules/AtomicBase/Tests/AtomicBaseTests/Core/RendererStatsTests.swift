@@ -476,7 +476,12 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let setterSource = source[setterStart.lowerBound..<setterEnd.lowerBound]
-        XCTAssertTrue(setterSource.contains("pathTracerSettings = settings.pathTracerSettings"))
+        // The preset's path-tracer settings are adopted with the current display transform carried over
+        // (a tier is a cost bundle, not a look — see SceneRenderSettingsApplyTests).
+        XCTAssertTrue(setterSource.contains("var pathTracer = settings.pathTracerSettings"))
+        XCTAssertTrue(setterSource.contains(
+            "pathTracer.pathTracerDisplayTransform = pathTracerSettings.pathTracerDisplayTransform"))
+        XCTAssertTrue(setterSource.contains("pathTracerSettings = pathTracer"))
         XCTAssertTrue(setterSource.contains("shadowSettings = settings.shadowSettings"))
     }
 
