@@ -464,6 +464,13 @@ struct GPUPathTracerTriangle {
     /// Per-layer scalar weights matching ``lightmapSlots``; `TextureMaterial.lightLayerWeights` with
     /// missing entries defaulted to 1. A weight is per-frame animation state, not material identity.
     var lightLayerWeights: SIMD4<Float>
+    /// World-space vertex normals at `v0`/`v1`/`v2` (xyz; w unused). The hit interpolates them into the
+    /// shading normal — the smooth normal the raster path interpolates — while `normalAndLighting.xyz`
+    /// stays the face normal for ray offsets and facing. Zero lanes fall back to the face normal on the
+    /// GPU. Appended — GPU-struct layout is append-only.
+    var vertexNormal0: SIMD4<Float>
+    var vertexNormal1: SIMD4<Float>
+    var vertexNormal2: SIMD4<Float>
 }
 
 struct GPUPathTracerBVHNode {

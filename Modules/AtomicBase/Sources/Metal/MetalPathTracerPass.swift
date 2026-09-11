@@ -1663,13 +1663,17 @@ final class MetalPathTracerPass {
             let p1 = transform(vertices[i1].position, by: item.worldMatrix)
             let p2 = transform(vertices[i2].position, by: item.worldMatrix)
             let crossProduct = Vector3.cross(p1 - p0, p2 - p0)
+            let faceNormal = (crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0)).normalized()
             // Packed directly. Routing through a `RenderTriangle` also computed an AABB (over an array
             // literal) and a centroid per triangle — BVH bookkeeping this layout never reads.
             triangles[slot] = packTriangle(
                 v0: p0,
                 v1: p1,
                 v2: p2,
-                normal: (crossProduct.length() > 0 ? crossProduct : Vector3(0, 1, 0)).normalized(),
+                normal: faceNormal,
+                vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: faceNormal),
                 uv0: transformedUV(vertices[i0].uv, transform: uvTransform),
                 uv1: transformedUV(vertices[i1].uv, transform: uvTransform),
                 uv2: transformedUV(vertices[i2].uv, transform: uvTransform),
@@ -1898,6 +1902,9 @@ final class MetalPathTracerPass {
             triangles.append(.empty)
             return
         }
+        let n0 = worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: normal)
+        let n1 = worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: normal)
+        let n2 = worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: normal)
         triangles.append(GPUPathTracerTriangle(
             v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
@@ -1928,7 +1935,10 @@ final class MetalPathTracerPass {
             ),
             lightmapUV2AndCount: SIMD4<Float>(vertices[i2].uv1.x, vertices[i2].uv1.y, 0, 0),
             lightmapSlots: SIMD4<Float>(repeating: -1),
-            lightLayerWeights: SIMD4<Float>(repeating: 1)
+            lightLayerWeights: SIMD4<Float>(repeating: 1),
+            vertexNormal0: SIMD4<Float>(n0.x, n0.y, n0.z, 0),
+            vertexNormal1: SIMD4<Float>(n1.x, n1.y, n1.z, 0),
+            vertexNormal2: SIMD4<Float>(n2.x, n2.y, n2.z, 0)
         ))
     }
 
@@ -2006,6 +2016,9 @@ final class MetalPathTracerPass {
         v1: Vector3,
         v2: Vector3,
         normal: Vector3,
+        vertexNormal0: Vector3,
+        vertexNormal1: Vector3,
+        vertexNormal2: Vector3,
         uv0: Vector2,
         uv1: Vector2,
         uv2: Vector2,
@@ -2043,7 +2056,10 @@ final class MetalPathTracerPass {
                 lightmapUV2.x, lightmapUV2.y, lanes.lightmapLayerCount, 0
             ),
             lightmapSlots: lanes.lightmapSlots,
-            lightLayerWeights: lanes.lightLayerWeights
+            lightLayerWeights: lanes.lightLayerWeights,
+            vertexNormal0: SIMD4<Float>(vertexNormal0.x, vertexNormal0.y, vertexNormal0.z, 0),
+            vertexNormal1: SIMD4<Float>(vertexNormal1.x, vertexNormal1.y, vertexNormal1.z, 0),
+            vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 0)
         )
     }
 
@@ -2071,6 +2087,9 @@ final class MetalPathTracerPass {
     ) -> GPUPathTracerTriangle {
         packTriangle(
             v0: triangle.v0, v1: triangle.v1, v2: triangle.v2, normal: triangle.normal,
+            vertexNormal0: triangle.vertexNormal0,
+            vertexNormal1: triangle.vertexNormal1,
+            vertexNormal2: triangle.vertexNormal2,
             uv0: triangle.uv0, uv1: triangle.uv1, uv2: triangle.uv2,
             lightmapUV0: triangle.lightmapUV0,
             lightmapUV1: triangle.lightmapUV1,
@@ -2586,7 +2605,10 @@ extension GPUPathTracerTriangle {
         lightmapUV01: .zero,
         lightmapUV2AndCount: .zero,
         lightmapSlots: SIMD4<Float>(repeating: -1),
-        lightLayerWeights: SIMD4<Float>(repeating: 1)
+        lightLayerWeights: SIMD4<Float>(repeating: 1),
+        vertexNormal0: .zero,
+        vertexNormal1: .zero,
+        vertexNormal2: .zero
     )
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// A world-space triangle prepared for ray tracing: positions, UVs, geometric normal, owning
 /// geometry/material, and precomputed bounds + centroid (used by BVH construction).
@@ -28,6 +29,14 @@ public struct RenderTriangle: Sendable, Equatable {
     public let lightmapUV2: Vector2
     /// Geometric triangle normal in world space.
     public let normal: Vector3
+    /// World-space vertex normal at ``v0`` (the mesh's authored normal through the item's normal matrix),
+    /// interpolated into the shading normal at a hit. Defaults to ``normal`` (flat shading) when the
+    /// caller has no vertex normals.
+    public let vertexNormal0: Vector3
+    /// World-space vertex normal at ``v1``. See ``vertexNormal0``.
+    public let vertexNormal1: Vector3
+    /// World-space vertex normal at ``v2``. See ``vertexNormal0``.
+    public let vertexNormal2: Vector3
     /// Material snapshot assigned to this triangle.
     public let material: RenderMaterialSnapshot
     /// World-space triangle bounds.
@@ -49,6 +58,9 @@ public struct RenderTriangle: Sendable, Equatable {
         lightmapUV1: Vector2 = .zero,
         lightmapUV2: Vector2 = .zero,
         normal: Vector3,
+        vertexNormal0: Vector3? = nil,
+        vertexNormal1: Vector3? = nil,
+        vertexNormal2: Vector3? = nil,
         material: RenderMaterialSnapshot
     ) {
         self.geometryIndex = geometryIndex
@@ -56,6 +68,9 @@ public struct RenderTriangle: Sendable, Equatable {
         self.v0 = v0
         self.v1 = v1
         self.v2 = v2
+        self.vertexNormal0 = vertexNormal0 ?? normal
+        self.vertexNormal1 = vertexNormal1 ?? normal
+        self.vertexNormal2 = vertexNormal2 ?? normal
         self.uv0 = uv0
         self.uv1 = uv1
         self.uv2 = uv2
@@ -421,6 +436,9 @@ private struct RenderAccelerationStructureBuilder {
                 lightmapUV1: vertices[i1].uv1,
                 lightmapUV2: vertices[i2].uv1,
                 normal: normal,
+                vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: normal),
+                vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: normal),
+                vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: normal),
                 material: item.material
             )
         }
@@ -581,6 +599,9 @@ private extension RenderTriangle {
             lightmapUV1: vertices[i1].uv1,
             lightmapUV2: vertices[i2].uv1,
             normal: refittedNormal,
+            vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: refittedNormal),
+            vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: refittedNormal),
+            vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: refittedNormal),
             material: item.material
         )
     }
@@ -686,6 +707,16 @@ private extension AxisAlignedBoundingBox {
 private func transform(_ point: Vector3, by matrix: Matrix4x4) -> Vector3 {
     let transformed = matrix * Vector4(point.x, point.y, point.z, 1)
     return Vector3(transformed.x, transformed.y, transformed.z)
+}
+
+/// An authored vertex normal in world space (through the item's normal matrix, the inverse transpose
+/// of its world rotation/scale), or `fallback` — the face normal — when the mesh carries no usable
+/// normal at that vertex, so such a triangle shades flat rather than black.
+func worldVertexNormal(_ normal: Vector3, by normalMatrix: simd_float3x3, fallback: Vector3) -> Vector3 {
+    let transformed = normalMatrix * normal.simd
+    let length = simd_length(transformed)
+    guard length > 1e-6, length.isFinite else { return fallback }
+    return Vector3(transformed / length)
 }
 
 private func transformedUV(_ uv: Vector2, material: RenderMaterialSnapshot) -> Vector2 {
