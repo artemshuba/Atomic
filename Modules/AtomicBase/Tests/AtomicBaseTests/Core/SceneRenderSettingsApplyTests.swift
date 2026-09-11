@@ -105,4 +105,25 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
 
         XCTAssertEqual(renderer.pathTracerSettings.resolvedDisplayTransform, RendererToneMappingMode.none)
     }
+
+    /// The editor applies its quality tier right after the scene's look. A tier is a cost bundle whose
+    /// path-tracer settings carry no display transform, and adopting them wholesale reset the transform
+    /// to the engine default — the authored `none` never reached the viewport, which still resolved
+    /// through ACES while the raster path honoured the scene.
+    func testQualityPresetKeepsThePathTracerDisplayTransform() throws {
+        guard let renderer = try? MetalRenderer() else { throw XCTSkip("Metal device unavailable") }
+        defer { renderer.teardown() }
+        var settings = SceneRenderSettings()
+        settings.includesPostProcessing = true
+        settings.toneMappingMode = .none
+        renderer.applySceneRenderSettings(settings)
+        XCTAssertEqual(renderer.pathTracerSettings.resolvedDisplayTransform, RendererToneMappingMode.none)
+
+        renderer.qualityPreset = .balanced
+
+        XCTAssertEqual(renderer.pathTracerSettings.resolvedDisplayTransform, RendererToneMappingMode.none,
+                       "a quality tier must not change the display transform")
+        XCTAssertEqual(renderer.pathTracerSettings.maxBounces, RendererQualityPreset.balanced.settings.pathTracerSettings.maxBounces,
+                       "the tier's cost settings still apply")
+    }
 }

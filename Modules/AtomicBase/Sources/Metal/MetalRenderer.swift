@@ -125,7 +125,14 @@ public final class MetalRenderer: @MainActor Renderer {
         didSet {
             guard let qualityPreset else { return }
             let settings = qualityPreset.settings
-            pathTracerSettings = settings.pathTracerSettings
+            // A quality tier is a cost bundle, not a look: the path tracer's display transform stays
+            // whatever the scene (or the host) set. Presets carry `nil` there, and adopting it wholesale
+            // silently put the path tracer back on the engine's filmic default after
+            // `applySceneRenderSettings` had applied the authored tone map — the editor applies its
+            // tier right after the scene settings, so the scene's `none` never reached the viewport.
+            var pathTracer = settings.pathTracerSettings
+            pathTracer.pathTracerDisplayTransform = pathTracerSettings.pathTracerDisplayTransform
+            pathTracerSettings = pathTracer
             shadowSettings = settings.shadowSettings
         }
     }

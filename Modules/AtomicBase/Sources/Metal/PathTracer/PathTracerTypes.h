@@ -275,6 +275,11 @@ struct PreviewHit {
     // for ray-origin offsets, where a shading normal that leans away from the face would push the next
     // origin through the surface at grazing angles.
     float3 geometricNormal;
+    // Whether the ray arrived on the triangle's authored front side (counter-clockwise winding, the
+    // face normal pointing out of the volume). Both normals above already face the ray, so this is the
+    // only record of inside/outside left — the dielectric branch needs it to know whether it is
+    // entering or leaving the medium.
+    bool frontFacing;
     float2 uv;
     // Interpolated secondary (baked-lighting) UV. Zero for meshes with no second UV set.
     float2 lightmapUV;
