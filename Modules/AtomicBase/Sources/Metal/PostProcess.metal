@@ -188,6 +188,11 @@ static float3 composite_weighted_oit(float3 opaqueColor,
 // grid choice and the temporal offset matter (grazing-angle banding fix).
 
 #define GTAO_THICKNESS_DECAY 0.1
+// Upper bound on the projected radius as a fraction of the render-target height (never below
+// 64 texels, the historical fixed clamp).
+#define GTAO_MAX_RADIUS_FRACTION 0.2
+// Closest horizon sample, in texels (see the step distribution in `raster_gtao_factor`).
+#define GTAO_MIN_STEP_TEXELS 1.5
 
 // Reconstructs the view-space position (right-handed, camera looking down -Z) of a depth sample.
 // `viewZ = B / (depth + A)` is the positive view distance; xy invert the projection's scales
@@ -257,11 +262,17 @@ static float raster_gtao_factor(float2 uv,
         n = -n;
     }
 
-    // Projected sampling radius (same clamp policy as the SSAO world estimator).
+    // Projected sampling radius. The upper clamp bounds the march footprint; it is relative to the
+    // target height so the world radius stays honest across resolutions. It used to be a fixed 64
+    // texels — at 1200 rows a 0.5 m radius already projects to ~240 px three metres from the
+    // camera, so near geometry got a 64-px screen-space band instead of its world radius: the AO
+    // under a sphere on a plinth ended on a clean arc exactly 64 px from the silhouette, and the
+    // world-radius setting had no visible effect there.
     float worldRadius = max(post.aoWorldParams.y, 0.01);
     float viewDistance = -P.z;
     float projScale = 0.5 * post.aoWorldParams.z * dims.y;
-    float radiusPixels = clamp(worldRadius * projScale / viewDistance, 1.0, 64.0);
+    float maxRadiusPixels = max(64.0, GTAO_MAX_RADIUS_FRACTION * dims.y);
+    float radiusPixels = clamp(worldRadius * projScale / viewDistance, 1.0, maxRadiusPixels);
 
     // Per-pixel rotation + step jitter: a decorrelated interleaved-gradient-noise pair over this
     // pass's own fragment grid. The coordinate must be the render-target pixel index — derived
@@ -308,7 +319,23 @@ static float raster_gtao_factor(float2 uv,
         for (uint side = 0; side < 2; ++side) {
             float sideSign = (side == 0) ? -1.0 : 1.0;
             for (uint j = 0; j < stepsPerSide; ++j) {
-                float t = (float(j) + 0.5 + 0.5 * stepJitter) / float(stepsPerSide);
+                // Stratified: the jitter walks the *whole* of each step's interval, so across the
+                // temporal sequence every distance along the slice gets sampled. The earlier
+                // `0.5 + 0.5 * jitter` covered only the outer half of each interval; the uncovered
+                // inner halves were rings at fixed fractions of the radius in which an occluder's
+                // silhouette was never hit — concentric light bands in the AO under a large occluder.
+                float t = (float(j) + stepJitter) / float(stepsPerSide);
+                // Step distribution: uniform while the projected radius is a few texels (every
+                // step is already fine-grained), blending to quadratic (XeGTAO's sample-distribution
+                // power 2) as the radius grows toward the clamp above — with a 240-px radius and
+                // four steps, uniform steps would put the first sample 30+ texels out and miss the
+                // contact region entirely. Dense near the pixel, sparse toward the radius; the last
+                // interval still reaches the radius. Never closer than 1.5 texels: the snapped
+                // neighbour texel's reconstruction sits a depth-quantum off the surface, and at a
+                // sub-texel distance that reads as a horizon (grazing planes self-occluded by a few
+                // percent).
+                float distributionBlend = saturate((radiusPixels - 16.0) / 48.0);
+                t = max(mix(t, t * t, distributionBlend), GTAO_MIN_STEP_TEXELS / radiusPixels);
                 float2 sampleUV = clamp(uv + sideSign * dir2 * (t * radiusPixels) * texel, minUV, maxUV);
                 // Same depth-lattice snap as the center: the reconstructed occluder must sit on
                 // the surface of the texel the fetch actually resolved to.

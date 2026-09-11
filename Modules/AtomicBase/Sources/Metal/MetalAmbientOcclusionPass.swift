@@ -36,6 +36,13 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
     private var historyTextures: [MTLTexture] = []
     private var historyIndex = 0
     private(set) var historyValid = false
+
+    /// The most recently accumulated AO factor (r16Float, AO-target resolution), or `nil` before the
+    /// first temporal frame. Test seam: lets a regression test measure the *accumulated* AO signal
+    /// itself rather than its product with the lit color.
+    var accumulatedTextureForTesting: MTLTexture? {
+        historyValid && historyIndex < historyTextures.count ? historyTextures[historyIndex] : nil
+    }
     private let pendingHistoryReset = OSAllocatedUnfairLock(initialState: false)
 
     init(device: MTLDevice, library: MTLLibrary) throws {

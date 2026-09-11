@@ -757,6 +757,21 @@ public struct RendererAmbientOcclusionSettings: Equatable, Sendable {
     /// dedicated AO target even at ``resolutionScale`` `1` (the filter needs a texture to read).
     public var usesDenoise: Bool { isEnabled && denoiseStrength > 0 }
 
+    /// Whether the estimator reads ``worldRadius``. ``RendererAmbientOcclusionTechnique/gtao`` is
+    /// always world-radius, and world-radius SSAO routes to the same horizon kernel; only pixel-mode
+    /// SSAO reads ``radius`` and ``bias``. The schema below gates the controls on this so the
+    /// Inspector never shows a radius slider the active estimator ignores.
+    public var usesWorldRadius: Bool { technique == .gtao || radiusMode == .world }
+
+    /// Schema gate: the pixel-radius controls (``radius``, ``bias``) apply to the active estimator.
+    var showsPixelRadiusControls: Bool { isEnabled && !usesWorldRadius }
+    /// Schema gate: ``worldRadius`` applies to the active estimator.
+    var showsWorldRadiusControl: Bool { isEnabled && usesWorldRadius }
+    /// Schema gate: ``radiusMode`` only matters for SSAO — GTAO ignores it.
+    var showsRadiusModeControl: Bool { isEnabled && technique == .ssao }
+    /// Schema gate: ``quality`` is the GTAO slice/step budget.
+    var showsQualityControl: Bool { isEnabled && technique == .gtao }
+
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererAmbientOcclusionSettings {
         RendererAmbientOcclusionSettings(
@@ -785,15 +800,17 @@ extension RendererAmbientOcclusionSettings: RenderSettingsProviding {
                 "intensity", \.intensity,
                 title: "AO Intensity", min: 0, max: 2, step: 0.05, visibleWhen: \.isEnabled
             ),
+            .infer("technique", \.technique, visibleWhen: \.isEnabled),
+            .infer("quality", \.quality, visibleWhen: \.showsQualityControl),
+            .infer("radiusMode", \.radiusMode, visibleWhen: \.showsRadiusModeControl),
             .infer(
                 "radius", \.radius,
-                title: "Pixel Radius", min: 1, max: 24, step: 0.5, visibleWhen: \.isEnabled
+                title: "Pixel Radius", min: 1, max: 24, step: 0.5, visibleWhen: \.showsPixelRadiusControls
             ),
-            .infer("bias", \.bias, min: 0, max: 0.1, step: 0.001, visibleWhen: \.isEnabled),
-            .infer("radiusMode", \.radiusMode, visibleWhen: \.isEnabled),
+            .infer("bias", \.bias, min: 0, max: 0.1, step: 0.001, visibleWhen: \.showsPixelRadiusControls),
             .infer(
                 "worldRadius", \.worldRadius,
-                min: 0.01, max: 10, step: 0.05, visibleWhen: \.isEnabled
+                min: 0.01, max: 10, step: 0.05, visibleWhen: \.showsWorldRadiusControl
             ),
             .infer(
                 "resolutionScale", \.resolutionScale,
@@ -803,9 +820,7 @@ extension RendererAmbientOcclusionSettings: RenderSettingsProviding {
             .infer(
                 "denoiseStrength", \.denoiseStrength,
                 title: "Denoise", min: 0, max: 1, step: 0.05, visibleWhen: \.isEnabled
-            ),
-            .infer("technique", \.technique, visibleWhen: \.isEnabled),
-            .infer("quality", \.quality, visibleWhen: \.isEnabled)
+            )
         ]
     )
 }
