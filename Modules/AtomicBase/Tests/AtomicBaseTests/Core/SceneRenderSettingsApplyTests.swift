@@ -20,6 +20,7 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
         var volumetric = RendererVolumetricSettings()
         var fog = RendererFogSettings()
         var shadowSettings = RendererShadowSettings()
+        var pathTracerSettings = RendererPathTracerSettings()
 
         init() throws {
             guard let device = MTLCreateSystemDefaultDevice() else {
@@ -49,6 +50,8 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
 
         XCTAssertEqual(renderer.exposure, 1.5)
         XCTAssertEqual(renderer.toneMappingMode, .acesApproximation)
+        XCTAssertEqual(renderer.pathTracerSettings.pathTracerDisplayTransform, .acesApproximation,
+                       "the authored tone map is the path tracer's display transform too")
         XCTAssertTrue(renderer.bloom.isEnabled)
         XCTAssertEqual(renderer.bloom.intensity, 0.7)
         XCTAssertEqual(renderer.ambientOcclusion.denoiseStrength, 0.5)
@@ -73,6 +76,7 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
         // Look controls neutralized — including the pre-existing renderer state.
         XCTAssertEqual(renderer.exposure, 0)
         XCTAssertEqual(renderer.toneMappingMode, RendererToneMappingMode.none)
+        XCTAssertEqual(renderer.pathTracerSettings.pathTracerDisplayTransform, RendererToneMappingMode.none)
         XCTAssertFalse(renderer.bloom.isEnabled)
         XCTAssertFalse(renderer.colorGrading.isEnabled)
         XCTAssertEqual(renderer.colorGrading.vignetteIntensity, 0)
@@ -82,5 +86,23 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
         XCTAssertEqual(renderer.ambientOcclusion.intensity, 1.2)
         XCTAssertTrue(renderer.volumetric.isEnabled)
         XCTAssertTrue(renderer.fog.isEnabled)
+    }
+
+    /// A scene authored with no tone map must resolve linearly on *both* paths. The path tracer's
+    /// display transform defaults to the engine filmic curve when a host never sets it; once a scene's
+    /// look is applied, that default must not survive — otherwise the raster and path-traced renders of
+    /// one scene differ by an ACES curve.
+    func testAuthoredNoneToneMapReachesThePathTracer() throws {
+        let renderer = try LookRenderer()
+        renderer.pathTracerSettings.pathTracerDisplayTransform = nil
+        XCTAssertEqual(renderer.pathTracerSettings.resolvedDisplayTransform, .acesApproximation,
+                       "precondition: the engine default is the filmic curve")
+        var settings = SceneRenderSettings()
+        settings.includesPostProcessing = true
+        settings.toneMappingMode = .none
+
+        renderer.applySceneRenderSettings(settings)
+
+        XCTAssertEqual(renderer.pathTracerSettings.resolvedDisplayTransform, RendererToneMappingMode.none)
     }
 }
