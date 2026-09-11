@@ -21,15 +21,15 @@ setting colorGrading.vignetteSoftness title=Vignette Softness help=- control=flo
 group ambientOcclusion title=Ambient Occlusion help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 setting ambientOcclusion.isEnabled title=AO help=- control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[ambientOcclusion.isEnabled]
 setting ambientOcclusion.intensity title=AO Intensity help=- control=float range=0.0...2.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.intensity]
+setting ambientOcclusion.technique title=Technique help=- control=choice options=[SSAO|GTAO] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.technique]
+setting ambientOcclusion.quality title=Quality help=- control=choice options=[Balanced|High] visible(default)=false visible(allOff)=false visible(allOn)=false writes=[ambientOcclusion.quality]
+setting ambientOcclusion.radiusMode title=Radius Mode help=- control=choice options=[Pixels|World] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.radiusMode]
 setting ambientOcclusion.radius title=Pixel Radius help=- control=float range=1.0...24.0 step=0.5 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.radius]
 setting ambientOcclusion.bias title=Bias help=- control=float range=0.0...0.1 step=0.001 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.bias]
-setting ambientOcclusion.radiusMode title=Radius Mode help=- control=choice options=[Pixels|World] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.radiusMode]
-setting ambientOcclusion.worldRadius title=World Radius help=- control=float range=0.01...10.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.worldRadius]
+setting ambientOcclusion.worldRadius title=World Radius help=- control=float range=0.01...10.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=false writes=[ambientOcclusion.worldRadius]
 setting ambientOcclusion.resolutionScale title=Resolution Scale help=- control=float range=0.25...1.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.resolutionScale]
 setting ambientOcclusion.upsampleFilter title=Upsample Filter help=- control=choice options=[Bilinear|Depth Aware] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.upsampleFilter]
 setting ambientOcclusion.denoiseStrength title=Denoise help=- control=float range=0.0...1.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.denoiseStrength]
-setting ambientOcclusion.technique title=Technique help=- control=choice options=[SSAO|GTAO] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.technique]
-setting ambientOcclusion.quality title=Quality help=- control=choice options=[Balanced|High] visible(default)=false visible(allOff)=false visible(allOn)=true writes=[ambientOcclusion.quality]
 group globalIllumination title=Global Illumination help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 group globalIllumination.screenSpaceGI title=Screen Space G I help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 setting globalIllumination.screenSpaceGI.isEnabled title=SSGI help=Requires Temporal AA in the viewport. control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[globalIllumination.screenSpaceGI.isEnabled]
