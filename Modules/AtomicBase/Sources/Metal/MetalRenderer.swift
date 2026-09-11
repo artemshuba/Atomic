@@ -326,6 +326,11 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
     /// since the last invalidation. Not used on the render path.
+    /// The AO pass's accumulated factor texture (see `MetalAmbientOcclusionPass.accumulatedTextureForTesting`).
+    func ambientOcclusionAccumulationTextureForTesting() -> MTLTexture? {
+        ambientOcclusionPass?.accumulatedTextureForTesting
+    }
+
     func screenSpaceGIInjectionTextureForTesting() -> MTLTexture? {
         ssgiPass.injectionTexture
     }

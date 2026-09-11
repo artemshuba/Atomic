@@ -143,13 +143,14 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         size: Int,
         worldRadius: Float,
         scene: Scene,
-        temporalFrame: Float = 0
+        temporalFrame: Float = 0,
+        quality: RendererAmbientOcclusionQuality = .balanced
     ) throws -> [Float] {
         try readFactors(
             harness: harness,
             texture: encodeEstimatorTexture(
                 harness: harness, technique: technique, size: size,
-                worldRadius: worldRadius, scene: scene, temporalFrame: temporalFrame),
+                worldRadius: worldRadius, scene: scene, temporalFrame: temporalFrame, quality: quality),
             size: size)
     }
 
@@ -159,7 +160,8 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         size: Int,
         worldRadius: Float,
         scene: Scene,
-        temporalFrame: Float = 0
+        temporalFrame: Float = 0,
+        quality: RendererAmbientOcclusionQuality = .balanced
     ) throws -> MTLTexture {
         let device = harness.device
         let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -196,7 +198,7 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
 
         let settings = RendererAmbientOcclusionSettings(
             isEnabled: true, intensity: 1, radiusMode: .world,
-            worldRadius: worldRadius, technique: technique == .gtao ? .gtao : .ssao)
+            worldRadius: worldRadius, technique: technique == .gtao ? .gtao : .ssao, quality: quality)
         var uniforms = GPURasterPostUniforms.identity
         uniforms.aoParams = settings.gpuParams
         uniforms.aoWorldParams = settings.gpuWorldParams(projectionMatrix: projection)
@@ -414,6 +416,70 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         XCTAssertLessThanOrEqual(maxError, 0.35, "GTAO corner max |error| vs converged reference")
     }
 
+
+    // MARK: - Projected-radius clamp
+
+    /// The world radius must survive projection near the camera. The march footprint is bounded by
+    /// a clamp on the projected radius; that clamp used to be a fixed 64 texels, so at production
+    /// resolutions any receiver within a few metres got a 64-texel screen-space band instead of its
+    /// world radius — the AO under a large occluder ended on a clean arc one clamp away from the
+    /// silhouette, and the world-radius setting had no visible effect there. Here the corner is
+    /// rendered at 1024 rows with a 2 m radius (≈ 177 texels at the crease) and the estimator is held
+    /// to the converged reference (which has no clamp) on the *wall* band 70–100 texels above the
+    /// crease: the floor there is 0.8–1.1 m away — well inside the radius, so it occludes strongly in
+    /// the reference — but beyond the old clamp's reach, which reported it fully visible.
+    func testProjectedRadiusIsNotClampedAtProductionScale() throws {
+        let harness = try makeHarness()
+        let size = 1024
+        let wallZ: Float = 5
+        let height: Float = 1.2
+        let worldRadius: Float = 2
+        let scene = corner(height: height, wallZ: wallZ)
+        let factorsByTier = try [RendererAmbientOcclusionQuality.balanced, .high].map { tier in
+            try encodeEstimator(
+                harness: harness, technique: .gtao, size: size, worldRadius: worldRadius, scene: scene, quality: tier)
+        }
+
+        // Crease row: the floor/wall meeting line (y = -height at z = -wallZ) in this projection.
+        let creaseNDC = -height / wallZ * p11
+        let creaseRow = Int(((1 - creaseNDC) * 0.5 * Float(size)).rounded())
+        let projectedRadius = worldRadius * 0.5 * p11 * Float(size) / wallZ
+        XCTAssertGreaterThan(projectedRadius, 150, "the scene must project the radius well past 64 texels")
+
+        var estimatedOcclusion: [Float] = [0, 0]
+        var referenceOcclusion: Float = 0
+        var samples = 0
+        for offset in [70, 85, 100] {
+            let y = creaseRow - offset
+            for x in stride(from: 192, to: size - 192, by: 64) {
+                let reference = referenceVisibility(
+                    scene: scene, size: size, worldRadius: worldRadius, x: x, y: y,
+                    slices: 32, stepsPerSide: 128)
+                referenceOcclusion += 1 - reference
+                for (tier, factors) in factorsByTier.enumerated() {
+                    estimatedOcclusion[tier] += 1 - blockMean(factors, size: size, x: x, y: y)
+                }
+                samples += 1
+            }
+        }
+        let count = Float(samples)
+        let reference = referenceOcclusion / count
+        let balanced = estimatedOcclusion[0] / count
+        let high = estimatedOcclusion[1] / count
+        // The band is strongly occluded in the reference (otherwise the test proves nothing)…
+        XCTAssertGreaterThan(reference, 0.1, "reference occlusion in the 70–100 texel band")
+        // …and both tiers report it. The old 64-texel clamp left this band at full visibility
+        // (occlusion ≈ 0.001) regardless of the world radius. The ratios pin today's residual: a
+        // 177-texel radius sampled with 4 (balanced) / 6 (high) steps per side under-resolves the
+        // mid-range horizon — measured 0.18 / 0.22 against a reference of 0.34 — so the bound is a
+        // regression guard on the clamp, not an accuracy claim; the corner test above is that.
+        XCTAssertGreaterThan(
+            balanced, 0.35 * reference,
+            "balanced GTAO occlusion beyond 64 texels (\(balanced)) vs reference (\(reference))")
+        XCTAssertGreaterThan(
+            high, balanced,
+            "the high tier must resolve the mid-range horizon better than balanced (\(high) vs \(balanced))")
+    }
 
     // MARK: - Temporal stability (shimmer)
 
