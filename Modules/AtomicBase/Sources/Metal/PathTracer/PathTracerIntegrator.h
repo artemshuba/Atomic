@@ -220,8 +220,12 @@ static inline float3 pt_trace_path(float3 origin,
         // Ambient light: a uniform fill (aggregated ambient-light nodes + environment ambient, packed
         // into uniforms.ambient by the host). Raster and the CPU path tracer both apply it as a flat
         // diffuse term; the GPU path tracer previously dropped it, so ambient lights had no effect in RT.
-        // Diffuse albedo only — metals reflect ambient specularly, not diffusely.
-        radiance += throughput * material.baseColor * (1.0 - material.metallic)
+        // Diffuse albedo only — metals reflect ambient specularly, not diffusely — and only the
+        // non-transmitted fraction, exactly like the direct term above: the fill is the diffuse lobe's
+        // stand-in for unseen indirect light, and a transmissive surface has (1 − transmission) of that
+        // lobe. Unscaled, a clear glass sphere collected the full white-albedo fill at every interface
+        // a path crossed and rendered as a milky opaque ball.
+        radiance += throughput * material.baseColor * (1.0 - material.metallic) * (1.0 - transmission)
             * uniforms.ambient.rgb * material.ambientOcclusion;
 
         // Next-event estimation (P2): explicitly sample the emissive geometry for the diffuse lobe, so

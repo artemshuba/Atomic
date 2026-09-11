@@ -3577,6 +3577,13 @@ public extension Renderer {
     /// HDR scene color and cannot be skipped), so "post off" means "no look applied" — matching what
     /// a still without post opts out of. AO, volumetrics, fog, and shadow settings are scene
     /// lighting, not look, and always apply.
+    ///
+    /// The authored tone map is one look for both paths: it lands on ``toneMappingMode`` (raster) and
+    /// on ``RendererPathTracerSettings/pathTracerDisplayTransform`` (path tracer), so a scene that
+    /// asks for `none` is resolved linearly by both. Without this the path tracer kept its engine
+    /// default (ACES) while the raster path honoured the scene, and the two renders of one scene
+    /// differed by a filmic curve — read as "the path tracer is more saturated". Hosts that never
+    /// apply scene settings keep the engine default, and a per-still override still wins.
     func applySceneRenderSettings(_ settings: SceneRenderSettings) {
         let sanitized = settings.sanitized()
         if sanitized.includesPostProcessing {
@@ -3590,6 +3597,7 @@ public extension Renderer {
             bloom = RendererBloomSettings(isEnabled: false)
             colorGrading = RendererColorGradeSettings(isEnabled: false)
         }
+        pathTracerSettings.pathTracerDisplayTransform = toneMappingMode
         ambientOcclusion = sanitized.ambientOcclusion
         globalIllumination = sanitized.globalIllumination
         screenSpaceReflection = sanitized.screenSpaceReflection
