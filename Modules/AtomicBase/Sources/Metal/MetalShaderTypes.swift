@@ -537,6 +537,11 @@ struct GPUPathTracerUniforms {
     /// world units along the forward axis. z = keep resolve denoise active past the live-preview early-sample
     /// window (used by still renders). w = reserved.
     var cameraLens: SIMD4<Float>
+    /// Environment lighting as light transport sees it: rgb = linear radiance of the surroundings (the
+    /// scene's `SceneEnvironment.lighting` colour × intensity, or the image-based diffuse constant),
+    /// w = 1 when authored. With w = 0 the background colour doubles as the environment light (the legacy
+    /// behaviour). Appended — GPU-struct layout is append-only.
+    var environmentLighting: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {

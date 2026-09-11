@@ -244,6 +244,11 @@ struct PathTracerUniforms {
     // along the forward axis). z: keep resolve denoise active past the live-preview early-sample window
     // (used by still renders). w: reserved.
     float4 cameraLens;
+    // Environment lighting (appended): rgb = linear radiance of the surroundings as *light* — the scene's
+    // `SceneEnvironment.lighting` (colour × intensity) or the image-based diffuse constant — w = 1 when
+    // authored, 0 when the background colour doubles as the environment light (the legacy behaviour).
+    // Camera rays that miss still see the background colour; only light transport reads this.
+    float4 environmentLighting;
 };
 
 // Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already

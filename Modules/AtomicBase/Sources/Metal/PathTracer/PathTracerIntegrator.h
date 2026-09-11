@@ -91,7 +91,10 @@ static inline float3 pt_trace_path(float3 origin,
                     envMisWeight = 0.0;
                 }
             }
-            radiance += throughput * envMisWeight * preview_background(rayDir, uniforms);
+            // The camera ray shows the backdrop; anything after it gathers the environment *light*.
+            float3 escaped = bounce == 0u ? preview_background(rayDir, uniforms)
+                                          : preview_environment_radiance(rayDir, uniforms);
+            radiance += throughput * envMisWeight * escaped;
             break;
         }
 
@@ -474,7 +477,7 @@ static inline float3 pt_trace_path(float3 origin,
             float cosEnv = dot(normal, wiEnv);
             if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
                 scene.visibility(hit.position, normal, wiEnv, 1e16) > 0.5) {
-                float3 envRadiance = preview_background(wiEnv, uniforms);
+                float3 envRadiance = preview_environment_radiance(wiEnv, uniforms);
                 // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
                 // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
                 // and the background-miss partner is suppressed (envImportanceSampling gates that path too).
