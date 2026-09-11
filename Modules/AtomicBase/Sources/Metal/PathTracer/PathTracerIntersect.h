@@ -1,5 +1,6 @@
 #pragma once
 #include "PathTracerTypes.h"
+#include "PathTracerSampling.h"
 using namespace raytracing;
 
 /// Möller–Trumbore, with an explicit near cutoff. `minDistance` is what lets the alpha-cutout
@@ -103,7 +104,8 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
     float shadingLength = length(shadingNormal);
     shadingNormal = shadingLength > 1e-6 ? shadingNormal / shadingLength : geometricNormal;
     // Two-sided: both normals face the side the ray arrives from, decided by the face the ray hits.
-    if (dot(geometricNormal, direction) > 0.0) {
+    hit.frontFacing = dot(geometricNormal, direction) <= 0.0;
+    if (!hit.frontFacing) {
         geometricNormal = -geometricNormal;
         shadingNormal = -shadingNormal;
     }
@@ -139,6 +141,7 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
+    hit.frontFacing = true;
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
@@ -175,6 +178,7 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
+    hit.frontFacing = true;
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
@@ -238,6 +242,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     hit.position = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
+    hit.frontFacing = true;
     hit.uv = float2(0.0);
     hit.lightmapUV = float2(0.0);
     hit.triangle = triangles[0];
@@ -323,6 +328,64 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
         return hit;                                                                                \
     }
 
+// Shadow-ray visibility through transmissive geometry. An opaque blocker returns 0. A transmissive
+// blocker (glass) lets the shadow ray continue and scales the visibility by what it transmits —
+// `transmission × (1 − F)² × tint`, the two-interface pass at the shadow ray's own incidence — up to
+// `ptMaxTransmissiveShadowHits` surfaces, after which it is treated as opaque. Shadow rays are not
+// refracted, so this is the usual production compromise: glass casts a light, tinted shadow instead of
+// a black one, and there are no caustics. Each blocker is skipped by advancing the near cutoff past
+// it, exactly like the alpha-cutout re-trace, for the same precision reason.
+#define ptMaxTransmissiveShadowHits 4u
+
+// Defined as a member of each query (like the cutout closest-hit above): `this` inside a Metal member
+// function carries no address space, so a free template over the query type does not deduce.
+#define PT_DEFINE_TRANSMISSIVE_VISIBILITY()                                                        \
+    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const { \
+        float3 origin = position + lightDirection * 0.001;                                         \
+        float remaining = max(maxDistance, 0.001);                                                 \
+        float visibility = 1.0;                                                                    \
+        for (uint pass = 0; pass < ptMaxTransmissiveShadowHits; ++pass) {                          \
+            PreviewHit blocker = closestHit(origin, lightDirection, remaining);                    \
+            if (!blocker.didHit) {                                                                 \
+                return visibility;                                                                 \
+            }                                                                                      \
+            float transmission = saturate(blocker.triangle.transmission.x);                       \
+            if (transmission <= 0.001) {                                                           \
+                return 0.0;                                                                        \
+            }                                                                                      \
+            float ior = max(blocker.triangle.transmission.y, 1.0001);                              \
+            float cosI = abs(dot(lightDirection, blocker.geometricNormal));                        \
+            float reflectance = pt_dielectric_fresnel(cosI, 1.0, ior);                             \
+            float passThrough = transmission * (1.0 - reflectance) * (1.0 - reflectance);          \
+            if (blocker.frontFacing) {                                                             \
+                /* Tint once per volume (entering), as the continuation path does. */              \
+                float3 tint = max(blocker.triangle.baseColorAndRoughness.xyz, float3(0.02));       \
+                passThrough *= dot(tint, float3(0.2126, 0.7152, 0.0722));                          \
+            } else {                                                                               \
+                /* Leaving: Beer-Lambert over the segment inside, as the continuation path does. */ \
+                float attenuationDistance = blocker.triangle.transmission.w;                       \
+                if (attenuationDistance > 0.0 && isfinite(attenuationDistance)) {                  \
+                    float3 attenuationColor = clamp(blocker.triangle.attenuationAndSubsurface.rgb, \
+                                                    float3(0.0), float3(1.0));                     \
+                    float3 transmittance = pow(attenuationColor,                                   \
+                                               float3(blocker.distance / attenuationDistance));    \
+                    passThrough *= dot(transmittance, float3(0.2126, 0.7152, 0.0722));             \
+                }                                                                                  \
+            }                                                                                      \
+            visibility *= passThrough;                                                             \
+            if (visibility < 0.01) {                                                               \
+                return 0.0;                                                                        \
+            }                                                                                      \
+            float advance = blocker.distance * 1.0001 + 0.0001;                                    \
+            if (advance >= remaining) {                                                            \
+                return visibility;                                                                 \
+            }                                                                                      \
+            origin += lightDirection * advance;                                                    \
+            remaining -= advance;                                                                  \
+        }                                                                                          \
+        return 0.0;                                                                                \
+    }
+
 struct BVHSceneQuery {
     constant PathTracerTriangle* triangles;
     uint triangleCount;
@@ -335,11 +398,7 @@ struct BVHSceneQuery {
         origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex,
         maxDistance, minDistance))
 
-    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
-        float3 origin = position + lightDirection * 0.001;
-        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
-        return blocker.didHit ? 0.0 : 1.0;
-    }
+    PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };
 
 struct RTSceneQuery {
@@ -355,9 +414,5 @@ struct RTSceneQuery {
         instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure,
         maxDistance, minDistance))
 
-    float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const {
-        float3 origin = position + lightDirection * 0.001;
-        PreviewHit blocker = closestHit(origin, lightDirection, max(maxDistance, 0.001));
-        return blocker.didHit ? 0.0 : 1.0;
-    }
+    PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };

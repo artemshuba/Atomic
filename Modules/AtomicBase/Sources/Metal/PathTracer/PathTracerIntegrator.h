@@ -595,26 +595,72 @@ static inline float3 pt_trace_path(float3 origin,
             nextOrigin = hit.position + geometricNormal * surfaceBias;
             throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
         } else {
-            // Smooth dielectric (glass): exact Fresnel picks reflection vs refraction, with the correct
-            // eta/normal for entering vs exiting the medium and total internal reflection. The smooth
-            // interaction is lossless — reflect/refract radiance cancels with the sampling probability —
-            // so only the lobe-selection prob and an approximate glass tint remain.
+            // Rough dielectric (glass): a GGX microfacet normal sampled from the visible distribution
+            // stands in for the surface normal, exact Fresnel at that microfacet picks reflection vs
+            // refraction, and the microfacet weight G2/G1 is what remains after BSDF×cos/pdf cancels.
+            // At roughness 0 the microfacet is the surface normal and this is the smooth dielectric:
+            // the interaction is lossless, so only the lobe-selection probability and the tint remain.
+            //
+            // Entering vs leaving comes from the hit's winding, not from the normal: both hit normals
+            // already face the ray, so `dot(rayDir, normal) < 0` was true at every interface and a path
+            // leaving a solid refracted as if entering it again — exits bent the wrong way and total
+            // internal reflection never happened.
             float ior = max(hit.triangle.transmission.y, 1.0001);
-            float cosI = dot(rayDir, normal);
-            bool entering = cosI < 0.0;
-            float3 n = entering ? normal : -normal;
-            float3 ng = entering ? geometricNormal : -geometricNormal;
+            bool entering = hit.frontFacing;
             float etaI = entering ? 1.0 : ior;
             float etaT = entering ? ior : 1.0;
-            float reflectance = pt_dielectric_fresnel(min(abs(cosI), 1.0), etaI, etaT);
-            float3 refracted = refract(rayDir, n, etaI / etaT);
+            if (!entering) {
+                // Leaving the volume: the segment just travelled inside it was `hit.distance` long (the
+                // previous vertex was the entry or an internal reflection). Beer–Lambert with the
+                // authored attenuation colour reached at `attenuationDistance` (the glTF volume
+                // convention); an infinite/zero distance means a clear medium.
+                float attenuationDistance = hit.triangle.transmission.w;
+                if (attenuationDistance > 0.0 && isfinite(attenuationDistance)) {
+                    float3 attenuationColor = clamp(hit.triangle.attenuationAndSubsurface.rgb, float3(0.0), float3(1.0));
+                    throughput *= pow(attenuationColor, float3(hit.distance / attenuationDistance));
+                }
+            }
+            // `normal`/`geometricNormal` face the incident side, which is the orientation refract()
+            // expects, so no flip is needed for the exit case.
+            float3 n = normal;
+            float3 ng = geometricNormal;
+
+            // The engine's roughness is the GGX alpha directly (the raster BRDF uses the same mapping),
+            // and `SurfaceProperties.minimumRoughness` floors every material at 0.04 so specular
+            // highlights never alias. That floor is a reflection measure: a 0.04-wide lobe is invisible
+            // in a highlight and a very visible frosting in a refraction of anything a few metres behind
+            // the glass (one stripe of blur at 4 m). So the transmission lobe re-bases roughness on the
+            // floor — authored-at-the-floor glass is perfectly smooth, and roughness above it frosts
+            // continuously (0.22 → 0.19). Read from the triangle, not the clamped material sample (a
+            // roughness texture on glass does not reach the transmission lobe).
+            float authoredRoughness = hit.triangle.baseColorAndRoughness.w;
+            float alphaT = max((authoredRoughness - 0.04) / 0.96, 0.002);
+            float3 tTangent = preview_perpendicular(n);
+            float3 tBitangent = normalize(cross(n, tTangent));
+            float3 Vt = float3(dot(viewDir, tTangent), dot(viewDir, tBitangent), dot(viewDir, n));
+            float2 dieXi2 = preview_hash2(vertexSeed * 3266489917u + 23u);
+            float3 Ht = pt_sample_ggx_vndf(Vt, alphaT, dieXi2.x, dieXi2.y);
+            float3 H = normalize(Ht.x * tTangent + Ht.y * tBitangent + Ht.z * n);
+            float cosIH = clamp(dot(viewDir, H), 0.0, 1.0);
+            float reflectance = pt_dielectric_fresnel(cosIH, etaI, etaT);
+            float3 refracted = refract(rayDir, H, etaI / etaT);
             bool tir = dot(refracted, refracted) < 1e-6;
             float dieXi = preview_hash_unit(vertexSeed * 2654435789u + 19u);
-            if (tir || dieXi < reflectance) {
-                nextDir = reflect(rayDir, n);
+            bool reflectPath = tir || dieXi < reflectance;
+            nextDir = reflectPath ? reflect(rayDir, H) : normalize(refracted);
+            float NdotL = dot(n, nextDir);
+            // A microfacet reflection below the surface, or a refraction that stays on the incident side,
+            // is a sample the microfacet model cannot use: absorbed, not re-hit.
+            if (reflectPath ? (NdotL <= 1e-4 || dot(nextDir, ng) <= 1e-4)
+                            : (NdotL >= -1e-4 || dot(nextDir, ng) >= -1e-4)) {
+                break;
+            }
+            float NdotV = max(dot(n, viewDir), 1e-4);
+            float microfacetWeight = pt_ggx_g2(NdotV, abs(NdotL), alphaT) / max(pt_ggx_g1(NdotV, alphaT), 1e-4);
+            throughput *= microfacetWeight;
+            if (reflectPath) {
                 nextOrigin = hit.position + ng * surfaceBias;
             } else {
-                nextDir = normalize(refracted);
                 nextOrigin = hit.position - ng * surfaceBias;
                 if (entering) {
                     throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
