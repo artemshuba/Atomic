@@ -38,6 +38,19 @@ static inline float3 preview_background(float3 direction, constant PathTracerUni
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
 }
 
+// Radiance the surroundings send *onto* the scene — what a continuation ray or an environment NEE
+// sample gathers when it escapes. The raster path lights every surface with the same constant
+// (`frame.environmentLighting`, its stand-in for image-based lighting), so with this the two paths
+// agree on an unoccluded surface exactly (radiance L over the hemisphere → outgoing albedo × L) and the
+// path tracer additionally occludes it where the raster path relies on AO. Without an authored term
+// the background colour keeps acting as the environment light, as before.
+static inline float3 preview_environment_radiance(float3 direction, constant PathTracerUniforms& uniforms) {
+    if (uniforms.environmentLighting.w > 0.5) {
+        return max(uniforms.environmentLighting.rgb, float3(0.0));
+    }
+    return preview_background(direction, uniforms);
+}
+
 static inline float preview_volumetric_density_at(float3 worldPos, constant PathTracerUniforms& uniforms) {
     float heightFalloff = max(uniforms.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {

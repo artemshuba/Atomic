@@ -1459,7 +1459,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             previousViewProjection: matrix_identity_float4x4,
             samplingParams: .zero,
             restirReuse: .zero,
-            cameraLens: .zero
+            cameraLens: .zero,
+            environmentLighting: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()

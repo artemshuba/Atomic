@@ -1550,8 +1550,27 @@ final class MetalPathTracerPass {
                 // w: baked-lighting treatment (PathTracerBakedLightingMode) — a renderer-level policy, so
                 // it rides the uniforms instead of costing 4 bytes on every packed triangle.
                 Float(qualitySettings.bakedLightingMode.rawValue)
-            )
+            ),
+            environmentLighting: Self.environmentLightingRadiance(snapshot.environment)
         )
+    }
+
+    /// The environment's contribution as *light*, mirroring the raster forward pass's
+    /// `environmentLightingUniforms(from:)`: the image-based diffuse constant when present, else the
+    /// authored `lighting` colour × intensity; `w = 0` (background doubles as environment light) when
+    /// neither is authored.
+    static func environmentLightingRadiance(_ environment: SceneEnvironment) -> SIMD4<Float> {
+        if let imageBasedLighting = environment.imageBasedLighting {
+            let diffuse = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.diffuseColor)
+            let intensity = max(0, imageBasedLighting.diffuseIntensity)
+            return SIMD4<Float>(diffuse.x * intensity, diffuse.y * intensity, diffuse.z * intensity, 1)
+        }
+        guard let lighting = environment.lighting, lighting.intensity > 0 else {
+            return SIMD4<Float>(0, 0, 0, 0)
+        }
+        let color = lighting.colorEncoding.decodeToLinear(lighting.color)
+        let intensity = max(0, lighting.intensity)
+        return SIMD4<Float>(color.x * intensity, color.y * intensity, color.z * intensity, 1)
     }
 
     static func packAccelerationStructure(
