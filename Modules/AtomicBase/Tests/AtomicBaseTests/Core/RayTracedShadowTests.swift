@@ -35,9 +35,11 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertFalse(s.rayTracedShadowDenoise)
     }
 
-    func testLightComponentDefaultsToShadowMapTechnique() {
+    func testLightComponentDefaultsToTheInheritedTechnique() {
         let light = LightComponent(type: .directional)
-        XCTAssertEqual(light.shadowTechnique, .shadowMap)
+        // New lights follow the scene-wide technique; with the scene default that is shadow maps.
+        XCTAssertEqual(light.shadowTechnique, .inherit)
+        XCTAssertEqual(light.shadowTechnique.resolved(sceneWide: RendererShadowSettings().technique), .shadowMap)
         XCTAssertEqual(light.angularRadius, 0)
         // Negative angular radius is clamped to zero.
         let clamped = LightComponent(type: .directional, angularRadius: -1)
@@ -160,6 +162,45 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(assigned, 1 + budget)
         // Layers are unique and contiguous from 0.
         XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<(1 + budget)))
+    }
+
+    // MARK: - Scene-wide technique
+
+    /// `.inherit` resolves to ``RendererShadowSettings/technique`` when the scene is collected, so
+    /// switching the scene-wide technique reaches every inheriting light, while a pinned light keeps
+    /// its own choice. No renderer consumer ever sees `.inherit`.
+    func testInheritingLightsFollowTheSceneWideTechniqueAndPinnedLightsDoNot() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 2, 6), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(name: "Inheriting", type: .directional, castsShadows: true, rotation: Vector3(-1, 0.3, 0))
+        scene.addLight(name: "PinnedMap", type: .point, castsShadows: true, shadowTechnique: .shadowMap, position: Vector3(1, 2, 0))
+        scene.addLight(name: "PinnedRT", type: .spot, castsShadows: true, shadowTechnique: .rayTraced, position: Vector3(-1, 2, 0), rotation: Vector3(-1.2, 0, 0))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10))
+
+        // Collected lights are ordered by importance, not insertion, so key them by type.
+        func technique(_ type: LightType) throws -> LightShadowTechnique {
+            let submission = SceneRenderSnapshot.make(scene: scene, camera: camera)
+            XCTAssertFalse(submission.lights.contains { $0.shadowTechnique == .inherit })
+            return try XCTUnwrap(submission.lights.first { $0.type == type }).shadowTechnique
+        }
+
+        XCTAssertEqual(try technique(.directional), .shadowMap, "scene default: the inheriting light renders with shadow maps")
+        XCTAssertEqual(try technique(.point), .shadowMap)
+        XCTAssertEqual(try technique(.spot), .rayTraced)
+
+        scene.renderSettings.shadow.technique = .rayTraced
+        XCTAssertEqual(try technique(.directional), .rayTraced, "the inheriting light follows the scene")
+        XCTAssertEqual(try technique(.point), .shadowMap, "a pinned light does not")
+        XCTAssertEqual(try technique(.spot), .rayTraced)
+    }
+
+    /// The scene-wide field can never itself be `.inherit`: sanitized to shadow maps.
+    func testSceneWideTechniqueRejectsInherit() {
+        XCTAssertEqual(RendererShadowSettings(technique: .inherit).technique, .shadowMap)
+        var settings = RendererShadowSettings()
+        settings.technique = .rayTraced
+        XCTAssertEqual(settings.sanitized().technique, .rayTraced)
     }
 
     // MARK: - Renderer-level technique override

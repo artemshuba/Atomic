@@ -266,12 +266,14 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
 
         let smooth = sceneAsset.lights[1]
         XCTAssertEqual(smooth.distanceFalloff, .smooth)
-        XCTAssertEqual(smooth.shadowTechnique, .shadowMap)
+        XCTAssertEqual(smooth.shadowTechnique, .shadowMap, "an explicit shadowMap is a pin and stays one")
 
-        // Third light omits all three fields entirely: the pre-serialization defaults.
+        // Third light omits all three fields entirely: the pre-serialization defaults. An absent
+        // technique inherits the scene-wide one (shadow maps by default), which renders exactly as
+        // the old fixed `.shadowMap` did and additionally follows a later scene-wide change.
         let legacy = sceneAsset.lights[2]
         XCTAssertEqual(legacy.distanceFalloff, .smooth)
-        XCTAssertEqual(legacy.shadowTechnique, .shadowMap)
+        XCTAssertEqual(legacy.shadowTechnique, .inherit)
         XCTAssertEqual(legacy.angularRadius, 0, accuracy: 0.0001)
 
         // The values must reach the component the renderer actually reads, not stop at the asset.
@@ -279,7 +281,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         scene.addSceneAsset(sceneAsset)
         let components = scene.root.children.compactMap { $0.getComponent(LightComponent.self) }
         XCTAssertEqual(components.map(\.distanceFalloff), [.linear, .smooth, .smooth])
-        XCTAssertEqual(components.map(\.shadowTechnique), [.rayTraced, .shadowMap, .shadowMap])
+        XCTAssertEqual(components.map(\.shadowTechnique), [.rayTraced, .shadowMap, .inherit])
         XCTAssertEqual(components[0].angularRadius, 0.02, accuracy: 0.0001)
     }
 
@@ -1756,5 +1758,78 @@ private final class TestPanelMeshGenerator: ProceduralMeshGenerator {
     private struct Parameters: Decodable {
         var width: Float
         var height: Float
+    }
+}
+
+/// The scene-wide shadow technique and the authored anti-aliasing: codec round trips and defaults.
+@MainActor
+final class SceneRenderSettingsAuthoringTests: XCTestCase {
+    private func load(_ json: String) async throws -> SceneAsset {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SceneRenderSettingsAuthoringTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Scene.ascene")
+        try json.data(using: .utf8)!.write(to: url)
+        let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader(), AtomicSceneAssetLoader()])
+        let loaded = try await registry.load(AssetLoadRequest(url: url, requestedKind: .scene), context: AssetLoadingContext(registry: registry))
+        guard case .scene(let asset) = loaded else { throw CocoaError(.coderInvalidValue) }
+        return asset
+    }
+
+    /// An archive with no `renderSettings.shadow.technique` and no `antiAliasing` — every archive
+    /// written before the fields existed — decodes to shadow maps and "not authored".
+    func testArchiveWithoutTheNewFieldsKeepsTodaysDefaults() async throws {
+        let asset = try await load("""
+        { "version": 1, "nodes": [], "lights": [ { "name": "Sun", "type": "directional", "castsShadows": true } ] }
+        """)
+        XCTAssertEqual(asset.renderSettings.shadow.technique, .shadowMap)
+        XCTAssertNil(asset.renderSettings.antiAliasing)
+        XCTAssertEqual(asset.lights.first?.shadowTechnique, .inherit)
+    }
+
+    func testSceneWideTechniqueAndAntiAliasingDecode() async throws {
+        let asset = try await load("""
+        { "version": 1, "nodes": [],
+          "renderSettings": {
+            "shadow": { "technique": "rayTraced" },
+            "antiAliasing": { "mode": "temporal", "temporalFeedback": 0.8 }
+          } }
+        """)
+        XCTAssertEqual(asset.renderSettings.shadow.technique, .rayTraced)
+        XCTAssertEqual(asset.renderSettings.antiAliasing?.mode, .temporal)
+        XCTAssertEqual(asset.renderSettings.antiAliasing?.temporalFeedback ?? 0, 0.8, accuracy: 0.0001)
+
+        let msaa = try await load("""
+        { "version": 1, "nodes": [], "renderSettings": { "antiAliasing": { "mode": "msaa", "samples": 2 } } }
+        """)
+        XCTAssertEqual(msaa.renderSettings.antiAliasing?.mode, .msaa(2))
+    }
+
+    /// `inherit` is not a scene-wide value: the loader reports it instead of substituting.
+    func testSceneWideInheritIsRejected() async throws {
+        do {
+            _ = try await load("""
+            { "version": 1, "nodes": [], "renderSettings": { "shadow": { "technique": "inherit" } } }
+            """)
+            XCTFail("expected the loader to reject a scene-wide 'inherit'")
+        } catch {
+            // expected
+        }
+    }
+
+    /// Applying scene settings pushes an authored anti-aliasing to the renderer and leaves the
+    /// renderer's own choice alone when the scene does not say.
+    func testApplyingSceneSettingsHonoursAuthoredAntiAliasingOnly() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+
+        renderer.applySceneRenderSettings(SceneRenderSettings())
+        XCTAssertEqual(renderer.antiAliasing.mode, .temporal, "an unauthored scene leaves the host's AA")
+
+        renderer.applySceneRenderSettings(SceneRenderSettings(antiAliasing: RendererAntiAliasingSettings(mode: .msaa(2))))
+        XCTAssertEqual(renderer.antiAliasing.mode, .msaa(2))
     }
 }

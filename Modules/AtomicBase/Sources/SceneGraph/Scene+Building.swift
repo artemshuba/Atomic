@@ -104,7 +104,7 @@ public extension Scene {
         luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
-        shadowTechnique: LightShadowTechnique = .shadowMap,
+        shadowTechnique: LightShadowTechnique = .inherit,
         angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
         volumetricMultiplier: Float = 1,

@@ -1847,6 +1847,13 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
 public struct RendererShadowSettings: Equatable, Sendable {
     /// Whether shadow mapping is enabled.
     public var isEnabled: Bool
+    /// The scene-wide shadow technique — what every light with
+    /// ``LightShadowTechnique/inherit`` renders with. ``LightShadowTechnique/shadowMap`` by default
+    /// (today's picture for every existing scene); ``LightShadowTechnique/rayTraced`` asks for
+    /// hardware ray-traced soft shadows and degrades to shadow maps where the device or
+    /// ``allowsRayTracedShadows`` cannot honour it. Never ``LightShadowTechnique/inherit`` itself
+    /// (sanitized to `.shadowMap`): this is the value being inherited.
+    public var technique: LightShadowTechnique
     /// Directional cascade shadow-map resolution (per cascade slice).
     public var mapSize: Int
     /// Constant depth bias used for shadow-map comparisons.
@@ -1976,6 +1983,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Creates sanitized shadow settings.
     public init(
         isEnabled: Bool = true,
+        technique: LightShadowTechnique = .shadowMap,
         mapSize: Int = 2048,
         bias: Float = 0.0015,
         slopeBias: Float = 0.002,
@@ -1991,6 +1999,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         rayTracedShadowDenoise: Bool = true
     ) {
         self.isEnabled = isEnabled
+        self.technique = technique == .inherit ? .shadowMap : technique
         self.mapSize = Self.clampedMapSize(mapSize)
         self.bias = max(0, min(0.05, bias))
         self.slopeBias = max(0, min(0.05, slopeBias))
@@ -2010,6 +2019,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
     public func sanitized() -> RendererShadowSettings {
         RendererShadowSettings(
             isEnabled: isEnabled,
+            technique: technique,
             mapSize: mapSize,
             bias: bias,
             slopeBias: slopeBias,
@@ -2054,11 +2064,34 @@ public struct RendererShadowSettings: Equatable, Sendable {
 }
 
 extension RendererShadowSettings: RenderSettingsProviding {
+    /// The techniques a scene can choose as its default — every `LightShadowTechnique` but `.inherit`.
+    static let sceneWideTechniques: [LightShadowTechnique] = [.shadowMap, .rayTraced]
+
     public static let renderSettingsSchema = RenderSettingsSchema<Self>(
         title: "Shadows",
         namespace: "shadow",
         nodes: [
             .infer("isEnabled", \.isEnabled, title: "Shadows"),
+            // Hand-built rather than inferred: the scene-wide picker must not offer `.inherit`, which
+            // is the value being inherited (and is sanitized to shadow maps if it ever arrives).
+            .setting(RenderSettingDescriptor(
+                metadata: RenderSettingMetadata(
+                    id: "technique",
+                    title: "Technique",
+                    help: "The technique every light set to Inherit renders with. Ray Traced needs hardware ray tracing and Allow RT Shadows; otherwise it degrades to shadow maps."
+                ),
+                isVisible: { $0.isEnabled },
+                control: .choice(RenderSettingChoiceValue(
+                    options: Self.sceneWideTechniques.enumerated().map {
+                        RenderSettingChoiceOption(id: $0.offset, title: $0.element.renderSettingTitle)
+                    },
+                    selectedIndex: { root in Self.sceneWideTechniques.firstIndex(of: root.technique) ?? 0 },
+                    setSelectedIndex: { root, index in
+                        guard Self.sceneWideTechniques.indices.contains(index) else { return }
+                        root.technique = Self.sceneWideTechniques[index]
+                    }
+                ))
+            )),
             .infer(
                 "mapSize", \.mapSize,
                 title: "Map Size", min: 128, max: 8192, step: 128, visibleWhen: \.isEnabled
@@ -3604,6 +3637,11 @@ public extension Renderer {
         volumetric = sanitized.volumetric
         fog = sanitized.fog
         shadowSettings = sanitized.shadow
+        // Only an authored value reaches the renderer: a scene that does not say leaves the host's
+        // anti-aliasing alone, exactly as every archive written before the field existed did.
+        if let antiAliasing = sanitized.antiAliasing {
+            self.antiAliasing = antiAliasing
+        }
     }
 
     /// Default teardown drops the GPU resource caches. View-backed renderers override to also detach the

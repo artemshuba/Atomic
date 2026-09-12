@@ -83,6 +83,8 @@ public extension EngineFeatureID {
             ["scene.render.screenSpaceReflection"]
         case .shadowMaps:
             ["scene.render.shadow"]
+        case .temporalAntiAliasing:
+            ["scene.render.antiAliasing"]
         case .volumetrics:
             ["scene.render.volumetric"]
         default:
@@ -94,6 +96,7 @@ public extension EngineFeatureID {
     static var settingCoveragePrefixes: [String: EngineFeatureID] {
         [
             "scene.render.ambientOcclusion": .ambientOcclusion,
+            "scene.render.antiAliasing": .temporalAntiAliasing,
             "scene.render.bloom": .postProcessing,
             "scene.render.colorGrading": .postProcessing,
             "scene.render.exposure": .postProcessing,

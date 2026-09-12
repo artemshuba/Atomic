@@ -871,7 +871,7 @@ public struct SceneLightAsset: Sendable {
         isTwoSided: Bool = false,
         volumetricMultiplier: Float = 1,
         distanceFalloff: LightDistanceFalloff = .smooth,
-        shadowTechnique: LightShadowTechnique = .shadowMap,
+        shadowTechnique: LightShadowTechnique = .inherit,
         angularRadius: Float = 0
     ) {
         self.name = name
@@ -990,7 +990,7 @@ public struct SceneNodeLightAsset: Sendable {
         isTwoSided: Bool = false,
         volumetricMultiplier: Float = 1,
         distanceFalloff: LightDistanceFalloff = .smooth,
-        shadowTechnique: LightShadowTechnique = .shadowMap,
+        shadowTechnique: LightShadowTechnique = .inherit,
         angularRadius: Float = 0
     ) {
         self.type = type

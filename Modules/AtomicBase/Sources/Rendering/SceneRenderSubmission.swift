@@ -721,9 +721,11 @@ public final class SceneRenderCollector {
         collectedLightCandidates.removeAll(keepingCapacity: true)
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = camera.node?.worldPosition ?? .zero
+        let sceneShadowTechnique = scene.renderSettings.shadow.technique
         for source in lightSources {
             collectLight(from: source.component, node: source.node, frustum: frustum,
-                         cameraPosition: cameraPosition, submission: &reusableSubmission)
+                         cameraPosition: cameraPosition, sceneShadowTechnique: sceneShadowTechnique,
+                         submission: &reusableSubmission)
         }
         selectCollectedLights(into: &reusableSubmission)
         for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
@@ -1250,6 +1252,7 @@ public final class SceneRenderCollector {
         node: Node,
         frustum: Frustum,
         cameraPosition: Vector3,
+        sceneShadowTechnique: LightShadowTechnique,
         submission: inout SceneRenderSubmission
     ) {
         switch lightComponent.type {
@@ -1284,7 +1287,9 @@ public final class SceneRenderCollector {
                 distanceFalloff: lightComponent.distanceFalloff,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
-                shadowTechnique: lightComponent.shadowTechnique,
+                // `.inherit` resolves to the scene-wide technique here, so no renderer consumer
+                // ever sees it.
+                shadowTechnique: lightComponent.shadowTechnique.resolved(sceneWide: sceneShadowTechnique),
                 angularRadius: lightComponent.angularRadius,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
                 volumetricMultiplier: lightComponent.rendererVolumetricMultiplier,

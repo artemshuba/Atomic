@@ -101,9 +101,13 @@ public enum LightDistanceFalloff: Equatable, Sendable {
 }
 
 /// How a shadow-casting ``LightComponent`` computes its shadow. Technique-neutral and generic.
-public enum LightShadowTechnique: Equatable, Sendable {
-    /// Rasterized shadow map (cascaded for directional, cube for point, perspective for spot). The
-    /// default; unchanged behavior for every existing scene.
+public enum LightShadowTechnique: Equatable, Sendable, CaseIterable, RenderSettingChoice {
+    /// The scene-wide technique, ``RendererShadowSettings/technique``. The default for new lights:
+    /// one decision per scene, with a per-light exception still available below. Resolved when the
+    /// scene is collected for rendering, so no renderer consumer ever sees this case.
+    case inherit
+    /// Rasterized shadow map (cascaded for directional, cube for point, perspective for spot).
+    /// Unchanged behavior for every existing scene, and the scene-wide default.
     case shadowMap
     /// Hardware ray-traced soft shadow, traced through the renderer's shared acceleration structure.
     /// Requires ``LightComponent/castsShadows`` and
@@ -115,8 +119,25 @@ public enum LightShadowTechnique: Equatable, Sendable {
     /// Stable spelling used by the scene format.
     public var sceneName: String {
         switch self {
+        case .inherit: return "inherit"
         case .shadowMap: return "shadowMap"
         case .rayTraced: return "rayTraced"
+        }
+    }
+
+    /// The technique a light with this value actually renders with, given the scene-wide choice.
+    public func resolved(sceneWide: LightShadowTechnique) -> LightShadowTechnique {
+        switch self {
+        case .inherit: return sceneWide == .inherit ? .shadowMap : sceneWide
+        case .shadowMap, .rayTraced: return self
+        }
+    }
+
+    public var renderSettingTitle: String {
+        switch self {
+        case .inherit: return "Inherit"
+        case .shadowMap: return "Shadow Maps"
+        case .rayTraced: return "Ray Traced"
         }
     }
 
@@ -124,6 +145,7 @@ public enum LightShadowTechnique: Equatable, Sendable {
     /// technique the scene did not ask for.
     public init?(sceneName: String) {
         switch sceneName.lowercased() {
+        case "inherit": self = .inherit
         case "shadowmap", "shadow_map": self = .shadowMap
         case "raytraced", "ray_traced": self = .rayTraced
         default: return nil
@@ -176,10 +198,11 @@ public class LightComponent: Component {
     /// cascades; disable ``RendererShadowSettings/isEnabled`` to turn off raster shadows globally.
     /// Point/spot maps and ray-traced selection require this flag.
     public var castsShadows: Bool
-    /// How this light computes its shadow when ``castsShadows`` is set. Default ``LightShadowTechnique/shadowMap``
-    /// keeps the rasterized shadow map. ``LightShadowTechnique/rayTraced`` opts the light into hardware
-    /// ray-traced soft shadows (falling back to a shadow map on non-RT devices or when the renderer's
-    /// ``RendererShadowSettings/allowsRayTracedShadows`` master enable is off).
+    /// How this light computes its shadow when ``castsShadows`` is set. Default
+    /// ``LightShadowTechnique/inherit`` takes the scene-wide ``RendererShadowSettings/technique``;
+    /// ``LightShadowTechnique/shadowMap`` / ``LightShadowTechnique/rayTraced`` pin this light
+    /// regardless of it (a ray-traced shadow falls back to a shadow map on non-RT devices or when the
+    /// renderer's ``RendererShadowSettings/allowsRayTracedShadows`` master enable is off).
     public var shadowTechnique: LightShadowTechnique
     /// Angular radius of a directional light's source disk, in radians (e.g. the sun subtends ≈0.0047 rad).
     /// Softens a ray-traced directional shadow's penumbra; ignored by the shadow-map path and by
@@ -239,7 +262,7 @@ public class LightComponent: Component {
                 luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
                 sourceRadius: Float = LightComponent.defaultSourceRadius,
                 castsShadows: Bool = false,
-                shadowTechnique: LightShadowTechnique = .shadowMap,
+                shadowTechnique: LightShadowTechnique = .inherit,
                 angularRadius: Float = 0,
                 participatesInVolumetrics: Bool = true,
                 volumetricMultiplier: Float = 1.0,
