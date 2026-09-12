@@ -137,7 +137,7 @@ extension SceneRenderSettings: RenderSettingsProviding {
 
 /// The Inspector's view of ``SceneRenderSettings/antiAliasing``: the optional collapsed to the
 /// choices a scene can author, plus "Renderer Default" for `nil`.
-public enum SceneAntiAliasingChoice: CaseIterable, Equatable, RenderSettingChoice {
+public enum SceneAntiAliasingChoice: String, CaseIterable, Equatable, Sendable, RenderSettingChoice {
     case rendererDefault
     case off
     case msaa2
