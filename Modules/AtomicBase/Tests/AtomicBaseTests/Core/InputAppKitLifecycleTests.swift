@@ -220,6 +220,32 @@ final class InputAppKitLifecycleTests: XCTestCase {
         XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.w))
     }
 
+    /// `replaceInput` runs inside `updateNSView`, i.e. during a SwiftUI update pass; the host's
+    /// focus-loss handler resets `@State` there, so it must be delivered on a later main-queue turn
+    /// — synchronously it is a "Modifying state during view update" violation. The input scope
+    /// itself is still released immediately.
+    func testScopeReplacementDefersTheHostFocusLossNotification() throws {
+        let window = window()
+        let view = capture()
+        let replacement = Input()
+        window.contentView = view
+        defer { window.close(); Input.shared.releaseAllInputs() }
+        XCTAssertTrue(window.makeFirstResponder(view))
+        try send(.keyDown, to: window)
+        XCTAssertTrue(Input.shared.isKeyPressed(KeyCode.w))
+        var focusLosses = 0
+        view.onFocusLost = { focusLosses += 1 }
+
+        view.replaceInput(replacement)
+
+        XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.w), "the old scope is released synchronously")
+        XCTAssertEqual(focusLosses, 0, "the host must not be notified inside the update pass")
+        let delivered = expectation(description: "deferred focus loss")
+        DispatchQueue.main.async { delivered.fulfill() }
+        wait(for: [delivered], timeout: 2)
+        XCTAssertEqual(focusLosses, 1, "the host is notified on the next main-queue turn")
+    }
+
     func testScopedCameraConsumersCannotStealOtherViewportScrollOrClick() {
         let first = Input()
         let second = Input()
