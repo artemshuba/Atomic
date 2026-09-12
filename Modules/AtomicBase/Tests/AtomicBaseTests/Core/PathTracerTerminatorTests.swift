@@ -68,3 +68,51 @@ final class PathTracerTerminatorTests: XCTestCase {
         XCTAssertLessThanOrEqual(maxJump, 4, "the terminator must follow the smooth surface, not the facets (max jump \(maxJump) px)")
     }
 }
+
+/// The same terminator on the raster path's ray-traced shadows: the mask pass re-traces the camera ray
+/// to recover the hit triangle and its vertex normals (primitive data on the acceleration structure)
+/// and starts its shadow rays from the smooth surface, as the path tracer does.
+@MainActor
+final class RayTracedShadowTerminatorTests: XCTestCase {
+    func testCoarseSmoothSphereTerminatorFollowsTheSmoothSurface() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), device.supportsRaytracing else {
+            throw XCTSkip("Hardware ray tracing unavailable")
+        }
+        let scene = Scene(environment: .init(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(-0.6, 2.6, 2.2), lookAt: Vector3(0, 0.1, 0), fov: 30)
+        scene.addMesh(name: "Polyhedron", mesh: Primitives.sphere(radius: 0.6, latitudeSegments: 4, longitudeSegments: 8),
+                      material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), roughness: 1), position: Vector3(0, 0, 0))
+        scene.addLight(type: .point, intensity: 6, range: 12, castsShadows: true, shadowTechnique: .rayTraced,
+                       position: Vector3(1.6, 1.0, 0))
+        let size = CGSize(width: 240, height: 240)
+        camera.getComponent(CameraComponent.self)?.aspect = 1
+
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .msaa(4))
+        let rendered = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 8)
+        let image = try XCTUnwrap(rendered)
+        XCTAssertTrue(renderer.stats.rayTracedShadowRayCount > 0, "the light must actually be ray-traced")
+        let px = image.rgba8Pixels
+        func lum(_ x: Int, _ y: Int) -> Float {
+            let i = (y * image.width + x) * 4
+            return (Float(px[i]) * 0.2126 + Float(px[i + 1]) * 0.7152 + Float(px[i + 2]) * 0.0722) / 255
+        }
+        var maxJump = 0
+        var previousBoundary: Int? = nil
+        for y in 55..<170 {
+            var boundary: Int? = nil
+            for x in 0..<image.width where lum(x, y) > 0.15 {
+                boundary = x
+                break
+            }
+            if let boundary, let previousBoundary {
+                maxJump = max(maxJump, abs(boundary - previousBoundary))
+            }
+            previousBoundary = boundary ?? previousBoundary
+        }
+        // Measured: 1 px per row with shadow rays leaving from the smooth surface; a 9 px facet step
+        // from the depth-reconstructed facet.
+        XCTAssertLessThanOrEqual(maxJump, 4, "the ray-traced shadow terminator must follow the smooth surface (max jump \(maxJump) px)")
+    }
+}

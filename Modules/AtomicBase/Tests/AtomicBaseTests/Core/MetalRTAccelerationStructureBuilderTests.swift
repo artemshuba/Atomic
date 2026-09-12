@@ -14,9 +14,9 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
         XCTAssertEqual(snapshot.items.count, 2)
 
-        // Vertex/index buffers for both distinct meshes, followed by both instance-data buffers.
-        // Fail after an earlier BLAS was encoded as well as before the first one exists.
-        for failedAllocation in 1...6 {
+        // Vertex/index/primitive-data buffers for both distinct meshes, followed by both instance-data
+        // buffers. Fail after an earlier BLAS was encoded as well as before the first one exists.
+        for failedAllocation in 1...8 {
             var allocations = 0
             var shouldFail = true
             let builder = MetalRTAccelerationStructureBuilder(device: device) { bytes, count in
@@ -164,6 +164,7 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         let warm = try build() // TLAS build only: no bottom-level scratch in this frame.
         let geometryBytes = mesh.vertices.count * MemoryLayout<SIMD3<Float>>.stride
             + mesh.indices.count * MemoryLayout<UInt32>.stride
+            + (mesh.indices.count / 3) * MetalRTPrimitiveVertexData.stride
         let uniqueBLASBytes = warm.bottomLevelAccelerationStructures[0].allocatedSize + geometryBytes
         let instanceBytes = 4 * MemoryLayout<MTLAccelerationStructureInstanceDescriptor>.stride
         let descriptor = MTLInstanceAccelerationStructureDescriptor()
