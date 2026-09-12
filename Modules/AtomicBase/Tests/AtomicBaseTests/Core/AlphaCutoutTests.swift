@@ -260,6 +260,26 @@ final class AlphaCutoutTests: XCTestCase {
         }
     }
 
+    /// A close opaque layer remains visible through a cutout even far from the ray origin.
+    func testDistantCutoutDoesNotSkipCloseOpaqueLayer() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try Self.makeAtomicBaseLibrary()
+        let renderer = await RenderActor.shared.run {
+            MetalPathTracerStillImageRenderer(device: device, queue: queue)
+        }
+        for backend in [RayTracingBackend.compute, .hardware] {
+            if backend == .hardware && !device.supportsRaytracing { continue }
+            for distance: Float in [100, 1000] {
+                let regions = try await Self.renderPathTraced(
+                    threshold: 0.5, backend: backend, renderer: renderer, library: library,
+                    device: device, cameraDistance: distance, backdropGap: distance * 0.00005)
+                XCTAssertTrue(regions.left.isGreen, "\(backend), \(distance): opaque mask half \(regions.left)")
+                XCTAssertTrue(regions.right.isRed, "\(backend), \(distance): close opaque backdrop \(regions.right)")
+            }
+        }
+    }
+
     // MARK: - Fixtures
 
     /// Mean colour of a screen region, and the two identity checks the render tests assert on. Comparing
@@ -302,15 +322,15 @@ final class AlphaCutoutTests: XCTestCase {
 
     /// A green masked quad filling the frame, with a red backdrop behind it. Both unlit, so the pixels
     /// report which surface won rather than how it was shaded.
-    private static func makeCutoutScene(threshold: Float) -> (Scene, CameraComponent, Node) {
+    private static func makeCutoutScene(threshold: Float, cameraDistance: Float = 2, backdropGap: Float = 4) -> (Scene, CameraComponent, Node) {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
             ambientLight: .none))
-        let cameraNode = scene.addCamera(position: Vector3(0, 0, 2), lookAt: .zero, fov: 50)
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, cameraDistance), lookAt: .zero, fov: 50)
 
         let backdrop = BasicMaterial(color: Vector3(1, 0, 0), lightingEnabled: false)
-        scene.addMesh(name: "Backdrop", mesh: Primitives.quad(size: 8), material: backdrop,
-                      position: Vector3(0, 0, -4))
+        scene.addMesh(name: "Backdrop", mesh: Primitives.quad(size: cameraDistance * 4), material: backdrop,
+                      position: Vector3(0, 0, -backdropGap))
 
         let leaf = TextureMaterial(
             diffuse: makeHalfMaskedTexture(),
@@ -318,7 +338,7 @@ final class AlphaCutoutTests: XCTestCase {
             opacityThreshold: threshold,
             cullMode: .none)
         leaf.color = Vector3(0, 1, 0)
-        scene.addMesh(name: "Leaf", mesh: Primitives.quad(size: 2), material: leaf)
+        scene.addMesh(name: "Leaf", mesh: Primitives.quad(size: cameraDistance), material: leaf)
 
         let camera = cameraNode.getComponent(CameraComponent.self)!
         return (scene, camera, cameraNode)
@@ -360,9 +380,11 @@ final class AlphaCutoutTests: XCTestCase {
         backend: RayTracingBackend,
         renderer: MetalPathTracerStillImageRenderer,
         library: MTLLibrary,
-        device: MTLDevice
+        device: MTLDevice,
+        cameraDistance: Float = 2,
+        backdropGap: Float = 4
     ) async throws -> RenderRegions {
-        let (scene, camera, _) = makeCutoutScene(threshold: threshold)
+        let (scene, camera, _) = makeCutoutScene(threshold: threshold, cameraDistance: cameraDistance, backdropGap: backdropGap)
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
         let rendered = await renderer.renderImage(
             snapshot: snapshot,

@@ -330,8 +330,8 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // A ray that exhausts `ptMaxCutoutSkips` reports a miss, i.e. it is treated as unblocked; that errs
 // toward light leaking through very deep foliage rather than a black hole in the image.
 #define PT_DEFINE_CUTOUT_CLOSEST_HIT(TRAVERSAL_EXPR)                                              \
-    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance) const {             \
-        float minDistance = 0.0001;                                                                \
+    PreviewHit closestHit(float3 origin, float3 direction, float maxDistance,                     \
+                          float minDistance = 0.0001) const {                                                                \
         PreviewHit hit;                                                                            \
         for (uint skip = 0; skip < ptMaxCutoutSkips; ++skip) {                                     \
             hit = TRAVERSAL_EXPR;                                                                  \
@@ -341,9 +341,9 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
             if (!pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                                \
                 return hit;                                                                        \
             }                                                                                      \
-            /* Push the cutoff past this surface by a distance-relative epsilon, so it clears       \
-               float32 error at any scene scale instead of a fixed world-space nudge. */           \
-            minDistance = hit.distance * 1.0001 + 0.0001;                                          \
+            /* Keep the same ray and exclude only this representable distance. A relative nudge    \
+               can skip a distinct opaque layer immediately behind the masked surface. */         \
+            minDistance = nextafter(hit.distance, INFINITY);                                          \
             if (minDistance >= maxDistance) {                                                      \
                 hit.didHit = false;                                                                \
                 return hit;                                                                        \
@@ -367,10 +367,12 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 #define PT_DEFINE_TRANSMISSIVE_VISIBILITY()                                                        \
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const { \
         float3 origin = position + lightDirection * 0.001;                                         \
-        float remaining = max(maxDistance, 0.001);                                                 \
+        float limit = max(maxDistance, 0.001);                                                     \
+        float minDistance = 0.0001;                                                               \
+        float previousDistance = 0.0;                                                 \
         float visibility = 1.0;                                                                    \
         for (uint pass = 0; pass < ptMaxTransmissiveShadowHits; ++pass) {                          \
-            PreviewHit blocker = closestHit(origin, lightDirection, remaining);                    \
+            PreviewHit blocker = closestHit(origin, lightDirection, limit, minDistance);                    \
             if (!blocker.didHit) {                                                                 \
                 return visibility;                                                                 \
             }                                                                                      \
@@ -393,7 +395,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                     float3 attenuationColor = clamp(blocker.triangle.attenuationAndSubsurface.rgb, \
                                                     float3(0.0), float3(1.0));                     \
                     float3 transmittance = pow(attenuationColor,                                   \
-                                               float3(blocker.distance / attenuationDistance));    \
+                                               float3((blocker.distance - previousDistance) / attenuationDistance));    \
                     passThrough *= dot(transmittance, float3(0.2126, 0.7152, 0.0722));             \
                 }                                                                                  \
             }                                                                                      \
@@ -401,12 +403,11 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
             if (visibility < 0.01) {                                                               \
                 return 0.0;                                                                        \
             }                                                                                      \
-            float advance = blocker.distance * 1.0001 + 0.0001;                                    \
-            if (advance >= remaining) {                                                            \
+            minDistance = nextafter(blocker.distance, INFINITY);                                    \
+            if (minDistance >= limit) {                                                            \
                 return visibility;                                                                 \
             }                                                                                      \
-            origin += lightDirection * advance;                                                    \
-            remaining -= advance;                                                                  \
+            previousDistance = blocker.distance;                                                                  \
         }                                                                                          \
         return 0.0;                                                                                \
     }
