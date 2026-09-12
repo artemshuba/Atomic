@@ -115,7 +115,7 @@ extension SceneRenderSettings: RenderSettingsProviding {
                 metadata: RenderSettingMetadata(
                     id: "antiAliasing",
                     title: "Anti-Aliasing",
-                    help: "The anti-aliasing the scene is authored for. Screen-space GI needs Temporal. Renderer Default leaves the host's choice in place."
+                    help: "The anti-aliasing the scene is authored for. Screen-space GI needs Temporal. Renderer Default is the engine default, or the host's own choice when it set one."
                 ),
                 isVisible: { _ in true },
                 control: .choice(RenderSettingChoiceValue(
@@ -168,7 +168,12 @@ public enum SceneAntiAliasingChoice: String, CaseIterable, Equatable, Sendable, 
 
     public var renderSettingTitle: String {
         switch self {
-        case .rendererDefault: return "Renderer Default"
+        case .rendererDefault:
+            // Names what "default" resolves to, so the card never hides what renders.
+            switch RendererAntiAliasingSettings().mode {
+            case .msaa(let samples): return samples > 1 ? "Renderer Default (MSAA \(samples)×)" : "Renderer Default (Off)"
+            case .temporal: return "Renderer Default (Temporal)"
+            }
         case .off: return "Off"
         case .msaa2: return "MSAA 2×"
         case .msaa4: return "MSAA 4×"
