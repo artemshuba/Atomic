@@ -131,9 +131,22 @@ static float3 ssgi_reconstruct_normal(float2 uv,
 
     // uv.y grows downward while NDC y grows upward, so "up" in uv space is -y in world reconstruction;
     // the sample choices above already account for it through the reconstructed positions.
-    float3 n = cross(vertical, horizontal);
+    //
+    // Normalize the tangents *before* the cross product. Adjacent texels a metre or two from the
+    // camera are about a millimetre apart in world space, so the raw cross product is ~1e-6 m² and an
+    // absolute length threshold on it rejected the reconstruction over most of any nearby surface —
+    // the fallback normal then pointed every hemisphere straight up, and the boundary where the
+    // depth-quantized tangents crossed the threshold drew stair-stepped "facets" of bounce light on
+    // smooth geometry, in a pattern that changed with the output resolution. Only a genuinely
+    // degenerate tangent (zero-length) falls back now.
+    float horizontalLength = length(horizontal);
+    float verticalLength = length(vertical);
+    if (horizontalLength <= 0.0 || verticalLength <= 0.0) {
+        return float3(0.0, 1.0, 0.0);
+    }
+    float3 n = cross(vertical / verticalLength, horizontal / horizontalLength);
     float len = length(n);
-    return len > 1e-6 ? n / len : float3(0.0, 1.0, 0.0);
+    return len > 1e-4 ? n / len : float3(0.0, 1.0, 0.0);
 }
 
 fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
