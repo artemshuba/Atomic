@@ -569,11 +569,22 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         super.rotate(with: event)
     }
 
+    /// Swaps the `Input` scope this view feeds. Called from the representable's `updateNSView`, i.e.
+    /// inside a SwiftUI update pass, so the host's `onFocusLost` — which hosts use to reset gesture
+    /// state that lives in `@State` — must not run synchronously here (SwiftUI reports "Modifying
+    /// state during view update" and the write is undefined). The captured input itself is still
+    /// released synchronously; only the host notification is deferred to the next main-queue turn.
     func replaceInput(_ newInput: Input) {
         guard input !== newInput else { return }
-        releaseCapturedInput()
+        let ownedInput = input.captureOwner === self
+        releaseCapturedInput(notifyingHost: false)
         input = newInput
         if window?.firstResponder === self { claimInput() }
+        if ownedInput {
+            DispatchQueue.main.async { [weak self] in
+                self?.onFocusLost?()
+            }
+        }
     }
 
     private func focusForNavigation() -> Bool {
@@ -588,7 +599,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         input.captureOwner = self
     }
 
-    private func releaseCapturedInput() {
+    private func releaseCapturedInput(notifyingHost: Bool = true) {
         let ownsInput = input.captureOwner === self
         if ownsInput {
             input.releaseAllInputs()
@@ -602,7 +613,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         didDragLeftMouse = false
         didDragRightMouse = false
         primaryDragIsCaptured = false
-        if ownsInput { onFocusLost?() }
+        if ownsInput, notifyingHost { onFocusLost?() }
     }
 
     override func becomeFirstResponder() -> Bool {
