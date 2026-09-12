@@ -12,6 +12,7 @@ struct WorkloadAssets {
 struct WorkloadOptions {
     let output: URL
     let offscreenOnly: Bool
+    let countersOnly: Bool
     let frames: Int
     let profile: PlanetaryProfile
     let workload: WorkloadKind
@@ -72,13 +73,13 @@ struct WorkloadOptions {
         var options: [String: String] = [:]
         for index in stride(from: 0, to: arguments.count, by: 2) {
             let key = arguments[index]
-            guard ["--output", "--offscreen-output", "--frames", "--profile", "--workload", "--scenario"].contains(key), options[key] == nil else {
+            guard ["--output", "--offscreen-output", "--counter-output", "--frames", "--profile", "--workload", "--scenario"].contains(key), options[key] == nil else {
                 throw Invalid.arguments
             }
             options[key] = arguments[index + 1]
         }
-        guard (options["--output"] != nil) != (options["--offscreen-output"] != nil),
-              let path = options["--output"] ?? options["--offscreen-output"], !path.isEmpty,
+        guard ["--output", "--offscreen-output", "--counter-output"].filter({ options[$0] != nil }).count == 1,
+              let path = options["--output"] ?? options["--offscreen-output"] ?? options["--counter-output"], !path.isEmpty,
               let frames = Int(options["--frames"] ?? "10000"), (100...100_000).contains(frames),
               let profile = PlanetaryProfile(rawValue: options["--profile"] ?? "minimum"),
               let workload = WorkloadKind(rawValue: options["--workload"] ?? "planetary"),
@@ -88,7 +89,8 @@ struct WorkloadOptions {
               workload == .dense || workload == .assembly || workload == .classic || options["--scenario"] == nil,
               workload == .planetary || options["--profile"] == nil else { throw Invalid.arguments }
         output = URL(fileURLWithPath: path)
-        offscreenOnly = options["--offscreen-output"] != nil
+        countersOnly = options["--counter-output"] != nil
+        offscreenOnly = options["--offscreen-output"] != nil || countersOnly
         self.frames = frames
         self.profile = profile
         self.workload = workload

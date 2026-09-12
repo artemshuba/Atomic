@@ -228,6 +228,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 )
             }
         }
+        stats.forwardDrawBufferAllocationCount += binding.didAllocate ? 1 : 0
         stats.instanceBufferByteCount = max(stats.instanceBufferByteCount, binding.usedByteCount)
         return InstanceFrameBinding(ringBinding: binding, capBaseInstance: capBaseInstance)
     }

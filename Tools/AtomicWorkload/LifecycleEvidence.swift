@@ -62,8 +62,8 @@ enum LifecycleEvidence {
             rows.append(Row(cycle: cycle, constructionSeconds: construction,
                 totalSeconds: CACurrentMediaTime() - started, settledFootprintBytes: MemoryRow.footprint(),
                 deviceAllocatedBytes: renderer.device.currentAllocatedSize,
-                retainedMeshCacheEntries: renderer.stats.meshBufferCacheCount,
-                retainedTextureCacheEntries: renderer.stats.textureResourceCacheCount))
+                retainedMeshCacheEntries: renderer.lastOffscreenRasterStats.meshBufferCacheCount,
+                retainedTextureCacheEntries: renderer.lastOffscreenRasterStats.textureResourceCacheCount))
         }
         let data = try JSONEncoder().encode(rows)
         try data.write(to: output.deletingPathExtension().appendingPathExtension("lifecycle.json"), options: .withoutOverwriting)

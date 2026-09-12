@@ -471,9 +471,12 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Internal deterministic A/B and emergency fallback switch. Captured into each immutable raster
     /// frame snapshot before worker encoding; production defaults to the instanced path.
     var usesInstancedMeshDrawing = true
-    /// Test/diagnostic seam for the most recent synchronous raster still. Offscreen output does not
-    /// publish the live stats row, so parity tests read its exact physical/logical draw counters here.
-    private(set) var lastOffscreenRasterStats = RendererStats()
+    /// Counters from the most recent synchronous raster still or render-view encode.
+    /// Read immediately after a successful raster `renderImage` call; failed/other render paths do
+    /// not supply a successful observation. This is separate from live `stats` and its frame index.
+    /// Cache byte/count fields require `collectsDetailedStats`; allocation counters cover only their
+    /// named resource categories, not total CPU/Metal allocation traffic or physical ownership.
+    public private(set) var lastOffscreenRasterStats = RendererStats()
     /// Encode live raster frames on the render worker when the host uses the completion-based render
     /// entry point (e.g. `SceneRuntime`/`RenderLoop`). Direct `render(scene:)` calls remain
     /// synchronous for source-compatible host behavior. Enabled by default; disable as an escape hatch
@@ -3164,11 +3167,17 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.useSpatialIndex = useSpatialIndex
             sceneRenderCollector.collectsSceneItems = true
             var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+            stats.sceneTriangleCount = submission.sceneTriangleCount
+            stats.rasterRenderWidth = target.renderWidth
+            stats.rasterRenderHeight = target.renderHeight
+            stats.rasterSampleCount = 1
             defer {
                 pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
                 if collectsDetailedStats {
                     stats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
                     stats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
+                    stats.textureResourceCacheCount = resourceCache.textureResourceCacheCount
+                    stats.textureResourceMemoryByteCount = resourceCache.textureResourceMemoryByteCount()
                 }
                 stats.forwardTileLightOverflowCount = forwardPass.lastTileLightOverflowCount
                 lastOffscreenRasterStats = stats
@@ -3596,6 +3605,8 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
         producedImage = image != nil
+        lastOffscreenRasterStats.didRenderFrame = producedImage
+        lastOffscreenRasterStats.frameStatus = producedImage ? .rendered : .failedRenderEncoding
         return image
     }
 

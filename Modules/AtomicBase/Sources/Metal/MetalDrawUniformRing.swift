@@ -22,6 +22,8 @@ final class MetalDrawUniformRing: @unchecked Sendable {
         let buffer: MTLBuffer
         let instanceCount: Int
         let elementCapacity: Int
+        /// True only for the prepare call that allocated this slot generation.
+        let didAllocate: Bool
 
         /// The entire caller-visible payload starts at buffer offset zero.
         let offset = 0
@@ -96,6 +98,7 @@ final class MetalDrawUniformRing: @unchecked Sendable {
         defer { slotLock.unlock() }
 
         let slotIndex = normalizedSlot(frameSlot)
+        var didAllocate = false
         if slots[slotIndex].buffer == nil || slots[slotIndex].elementCapacity < instanceCount {
             guard let newCapacity = grownCapacity(
                 from: slots[slotIndex].elementCapacity,
@@ -114,13 +117,15 @@ final class MetalDrawUniformRing: @unchecked Sendable {
 
             newBuffer.label = "Atomic.DrawUniforms.FrameSlot\(slotIndex)"
             slots[slotIndex] = Slot(buffer: newBuffer, elementCapacity: newCapacity)
+            didAllocate = true
         }
 
         guard let buffer = slots[slotIndex].buffer else { return nil }
         return Binding(
             buffer: buffer,
             instanceCount: instanceCount,
-            elementCapacity: slots[slotIndex].elementCapacity
+            elementCapacity: slots[slotIndex].elementCapacity,
+            didAllocate: didAllocate
         )
     }
 

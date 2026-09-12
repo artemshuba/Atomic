@@ -90,6 +90,10 @@ struct FrameStatsRow: Codable {
     var laggedGPUSeconds: Double?
     var meshUploads = 0
     var textureUploads = 0
+    var meshIndexUploads = 0
+    var forwardDrawBufferAllocations = 0
+    var particleBufferAllocations = 0
+    var particleBufferUploadBytes = 0
     var meshCacheCount = 0
     var textureCacheCount = 0
     var drawCalls = 0
@@ -119,6 +123,10 @@ struct FrameStatsRow: Codable {
         laggedGPUSeconds = stats.gpuFrameTimeSeconds > 0 ? stats.gpuFrameTimeSeconds : nil
         meshUploads = stats.meshUploadCount
         textureUploads = stats.textureUploadCount
+        meshIndexUploads = stats.meshIndexUploadCount
+        forwardDrawBufferAllocations = stats.forwardDrawBufferAllocationCount
+        particleBufferAllocations = stats.particleBufferAllocationCount
+        particleBufferUploadBytes = stats.particleBufferUploadByteCount
         meshCacheCount = stats.meshBufferCacheCount
         textureCacheCount = stats.textureResourceCacheCount
         drawCalls = stats.drawCallCount

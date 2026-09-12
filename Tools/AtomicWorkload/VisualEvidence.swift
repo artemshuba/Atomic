@@ -28,6 +28,7 @@ enum VisualEvidence {
             try png.write(to: url, options: .withoutOverwriting)
             images[name] = SHA256.hash(data: Data(image.rgba8Pixels)).map { String(format: "%02x", $0) }.joined()
         }
+        try await CounterEvidence.capture(fixture: fixture, renderer: renderer, output: output)
         let pair = fixture.continuityPair
         let record: [String: Any] = ["source": "offscreen-companion; not native cadence", "pixelSHA256": images,
             "continuityPair": [pair.0, pair.1], "continuityByteIdentical": images[pair.0] == images[pair.1],

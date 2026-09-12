@@ -34,6 +34,15 @@ final class WorkloadOptionsTests: XCTestCase {
         XCTAssertThrowsError(try WorkloadOptions(arguments: ["--output", "/tmp/x", "--workload", "interior", "--profile", "minimum"]))
     }
 
+    func testCountersOnlyCannotMasqueradeAsCompleteCompanionRun() throws {
+        let options = try WorkloadOptions(arguments: ["--counter-output", "/tmp/unused.json"])
+        XCTAssertTrue(options.countersOnly)
+        XCTAssertTrue(options.offscreenOnly)
+        for other in ["--output", "--offscreen-output"] {
+            XCTAssertThrowsError(try WorkloadOptions(arguments: ["--counter-output", "/tmp/x", other, "/tmp/y"]))
+        }
+    }
+
     func testMalformedOrAmbiguousArgumentsAreRejected() {
         for arguments in [[], ["--output"], ["--output", ""], ["--output", "/tmp/x", "--profile", "unknown"],
             ["--output", "/tmp/x", "--frames", "NaN"], ["--output", "/tmp/x", "--frames", "99"],

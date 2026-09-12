@@ -39,7 +39,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         let options: WorkloadOptions
         do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
         catch {
-            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly|classic] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json | --counter-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly|classic] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
             exit(2)
         }
         if options.offscreenOnly {
@@ -54,14 +54,20 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                     do {
                         let fixture = try options.makeFixture(renderer: renderer, assets: assets)
                         content = try fixture.contentDescriptor()
-                        try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output)
+                        if options.countersOnly {
+                            try await CounterEvidence.capture(fixture: fixture, renderer: renderer, output: output)
+                        } else {
+                            try await VisualEvidence.capture(fixture: fixture, renderer: renderer, output: output)
+                        }
                     }
-                    try await LifecycleEvidence.capture(renderer: renderer, output: output) {
-                        try options.makeFixture(renderer: renderer, assets: assets)
+                    if !options.countersOnly {
+                        try await LifecycleEvidence.capture(renderer: renderer, output: output) {
+                            try options.makeFixture(renderer: renderer, assets: assets)
+                        }
                     }
                     renderer.teardown()
                     let record: [String: Any] = ["schema": "atomic.workload-companion@1", "workload": options.workload.rawValue,
-                                  "termination": "companion-complete", "nativePresentation": "not captured", "profile": options.profileID, "content": content]
+                                  "termination": options.countersOnly ? "counter-complete" : "companion-complete", "nativePresentation": "not captured", "profile": options.profileID, "content": content]
                     try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]).write(to: output, options: .withoutOverwriting)
                     print("companion-complete: \(output.path)")
                     exit(0)

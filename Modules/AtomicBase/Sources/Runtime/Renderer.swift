@@ -2752,6 +2752,9 @@ public struct RendererStats: Equatable, Sendable {
     /// instancing this frame. This is not cumulative CPU upload traffic: separate pass encoders may
     /// rewrite the same immutable snapshot payload byte-identically.
     public var instanceBufferByteCount: Int = 0
+    /// Successful forward draw-uniform ring growth allocations in this frame.
+    /// Steady capacity is zero; this excludes other buffers/textures and CPU allocations.
+    public var forwardDrawBufferAllocationCount: Int = 0
     /// Logical mesh instances that used scalar submission because batching was disabled/ineligible or
     /// the draw-uniform upload could not be represented or allocated.
     public var instancingFallbackCount: Int = 0
@@ -2882,9 +2885,9 @@ public struct RendererStats: Equatable, Sendable {
     /// per-frame source-count clamp. One ``ParticleSource`` contributes one batch.
     public var particleBatchCount: Int = 0
     /// Successful particle instance-buffer allocations across all particle encodes in this frame.
-    var particleBufferAllocationCount: Int = 0
+    public var particleBufferAllocationCount: Int = 0
     /// Particle instance bytes written by the CPU, excluding buffer capacity and texture uploads.
-    var particleBufferUploadByteCount: Int = 0
+    public var particleBufferUploadByteCount: Int = 0
     /// Number of particle instances dropped this frame because the documented per-frame instance
     /// budget (8192) was
     /// exceeded. `0` when the frame stayed within budget. Diagnostics only — a persistently non-zero

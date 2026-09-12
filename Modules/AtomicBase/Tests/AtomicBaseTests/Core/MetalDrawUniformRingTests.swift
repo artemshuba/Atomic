@@ -54,6 +54,7 @@ final class MetalDrawUniformRingTests: XCTestCase {
         let bindings = try (0..<4).map { slot in
             try XCTUnwrap(ring.prepare(instanceCount: 1, frameSlot: slot))
         }
+        XCTAssertTrue(bindings.allSatisfy(\.didAllocate))
         let identities = Set(bindings.map { ObjectIdentifier($0.buffer) })
         XCTAssertEqual(identities.count, 4, "three live slots plus offscreen must own four allocations")
         XCTAssertEqual(requestedLengths, [stride, stride, stride, stride])
@@ -62,6 +63,8 @@ final class MetalDrawUniformRingTests: XCTestCase {
         let offscreenAgain = try XCTUnwrap(
             ring.prepare(instanceCount: 1, frameSlot: MetalDrawUniformRing.offscreenFrameSlot)
         )
+        XCTAssertFalse(liveAgain.didAllocate)
+        XCTAssertFalse(offscreenAgain.didAllocate)
         XCTAssertTrue(liveAgain.buffer === bindings[0].buffer)
         XCTAssertTrue(offscreenAgain.buffer === bindings[3].buffer)
         XCTAssertFalse(liveAgain.buffer === offscreenAgain.buffer)
