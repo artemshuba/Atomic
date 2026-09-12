@@ -299,6 +299,8 @@ private struct SceneRenderSettingsFile: Decodable, Sendable {
     var volumetric: RendererVolumetricSettingsFile?
     var fog: RendererFogSettingsFile?
     var shadow: RendererShadowSettingsFile?
+    /// Authored anti-aliasing; absent = the renderer keeps whatever the host configured.
+    var antiAliasing: RendererAntiAliasingSettingsFile?
 
     func makeRenderSettings(path: String) throws -> SceneRenderSettings {
         let defaults = SceneRenderSettings()
@@ -346,7 +348,8 @@ private struct SceneRenderSettingsFile: Decodable, Sendable {
             fogSettings = defaults.fog
         }
 
-        let shadowSettings = shadow?.makeShadow(defaults: defaults.shadow) ?? defaults.shadow
+        let shadowSettings = try shadow?.makeShadow(path: "\(path).shadow", defaults: defaults.shadow) ?? defaults.shadow
+        let antiAliasingSettings = try antiAliasing?.makeAntiAliasing(path: "\(path).antiAliasing")
 
         let globalIlluminationSettings = globalIllumination?.makeGlobalIllumination(
             defaults: defaults.globalIllumination
@@ -366,7 +369,8 @@ private struct SceneRenderSettingsFile: Decodable, Sendable {
             screenSpaceReflection: screenSpaceReflectionSettings,
             volumetric: volumetricSettings,
             fog: fogSettings,
-            shadow: shadowSettings
+            shadow: shadowSettings,
+            antiAliasing: antiAliasingSettings
         )
     }
 
@@ -532,6 +536,33 @@ private struct RendererFogSettingsFile: Decodable, Sendable {
     }
 }
 
+private struct RendererAntiAliasingSettingsFile: Decodable, Sendable {
+    /// `"msaa"` or `"temporal"`.
+    var mode: String?
+    /// MSAA sample count (1, 2 or 4); ignored for temporal.
+    var samples: Int?
+    var temporalFeedback: Float?
+    var temporalCameraTeleportDistance: Float?
+
+    func makeAntiAliasing(path: String) throws -> RendererAntiAliasingSettings {
+        let defaults = RendererAntiAliasingSettings()
+        let resolvedMode: RendererAntiAliasingMode
+        switch (mode ?? "msaa").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "msaa":
+            resolvedMode = .msaa(samples ?? 4)
+        case "temporal", "taa":
+            resolvedMode = .temporal
+        case let other:
+            throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: "\(path).mode", value: other)
+        }
+        return RendererAntiAliasingSettings(
+            mode: resolvedMode,
+            temporalFeedback: temporalFeedback ?? defaults.temporalFeedback,
+            temporalCameraTeleportDistance: temporalCameraTeleportDistance ?? defaults.temporalCameraTeleportDistance
+        )
+    }
+}
+
 private struct RendererShadowSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var mapSize: Int?
@@ -545,12 +576,26 @@ private struct RendererShadowSettingsFile: Decodable, Sendable {
     var allowsRayTracedShadows: Bool?
     var rayTracedShadowSamplesPerLight: Int?
     var rayTracedShadowDenoise: Bool?
+    /// Scene-wide shadow technique (`"shadowMap"` / `"rayTraced"`); absent = the defaults'.
+    var technique: String?
 
-    func makeShadow(defaults: RendererShadowSettings) -> RendererShadowSettings {
+    func makeShadow(path: String, defaults: RendererShadowSettings) throws -> RendererShadowSettings {
         // The point/spot slice budgets are deliberately absent: they are init-time renderer
         // allocations chosen through RenderConfiguration, not scene-authored look.
-        RendererShadowSettings(
+        let sceneTechnique: LightShadowTechnique
+        if let technique {
+            guard let parsed = LightShadowTechnique(sceneName: technique.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  parsed != .inherit else {
+                throw AtomicSceneAssetLoaderError.unsupportedLightShadowTechnique(
+                    path: "\(path).technique", technique: technique, name: nil)
+            }
+            sceneTechnique = parsed
+        } else {
+            sceneTechnique = defaults.technique
+        }
+        return RendererShadowSettings(
             isEnabled: isEnabled ?? defaults.isEnabled,
+            technique: sceneTechnique,
             mapSize: mapSize ?? defaults.mapSize,
             bias: bias ?? defaults.bias,
             slopeBias: slopeBias ?? defaults.slopeBias,
@@ -1852,7 +1897,11 @@ private func makeLightDistanceFalloff(
 private func makeLightShadowTechnique(
     _ value: String?, path: String, name: String?
 ) throws -> LightShadowTechnique {
-    guard let value else { return .shadowMap }
+    // Absent = the scene-wide technique. Archives written before the scene-wide field existed omit
+    // the key for every shadow-map light; they inherit the scene-wide default, which is shadow
+    // maps, so they render exactly as before — and a later scene-wide switch to ray tracing reaches
+    // them, which a pinned `.shadowMap` would have prevented.
+    guard let value else { return .inherit }
     let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let technique = LightShadowTechnique(sceneName: normalized) else {
         throw AtomicSceneAssetLoaderError.unsupportedLightShadowTechnique(

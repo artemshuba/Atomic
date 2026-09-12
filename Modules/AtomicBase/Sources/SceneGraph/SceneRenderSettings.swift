@@ -35,6 +35,12 @@ public struct SceneRenderSettings: Sendable, Equatable {
     /// scenes want `strength` 1.0 instead of the preview-friendly 0.85 default). The renderer's
     /// init-time budgets (point/spot slice counts) are unaffected by applying these.
     public var shadow: RendererShadowSettings
+    /// The anti-aliasing the scene was authored for, or `nil` when the scene does not say — the
+    /// renderer then keeps whatever its host configured (every archive written before this field
+    /// existed). Authored because a screen-space effect can depend on it: screen-space GI only runs
+    /// under ``RendererAntiAliasingMode/temporal``, so a scene that turns SSGI on must be able to ask
+    /// for the temporal path.
+    public var antiAliasing: RendererAntiAliasingSettings?
 
     /// Creates sanitized scene render settings.
     public init(
@@ -48,7 +54,8 @@ public struct SceneRenderSettings: Sendable, Equatable {
         screenSpaceReflection: RendererScreenSpaceReflectionSettings = RendererScreenSpaceReflectionSettings(),
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         fog: RendererFogSettings = RendererFogSettings(),
-        shadow: RendererShadowSettings = RendererShadowSettings()
+        shadow: RendererShadowSettings = RendererShadowSettings(),
+        antiAliasing: RendererAntiAliasingSettings? = nil
     ) {
         self.includesPostProcessing = includesPostProcessing
         self.exposure = Self.sanitizedExposure(exposure)
@@ -61,6 +68,7 @@ public struct SceneRenderSettings: Sendable, Equatable {
         self.volumetric = volumetric
         self.fog = fog
         self.shadow = shadow
+        self.antiAliasing = antiAliasing
     }
 
     /// Returns a sanitized copy of these settings.
@@ -76,7 +84,8 @@ public struct SceneRenderSettings: Sendable, Equatable {
             screenSpaceReflection: screenSpaceReflection,
             volumetric: volumetric,
             fog: fog,
-            shadow: shadow
+            shadow: shadow,
+            antiAliasing: antiAliasing
         )
     }
 
@@ -101,7 +110,69 @@ extension SceneRenderSettings: RenderSettingsProviding {
             .infer("screenSpaceReflection", \.screenSpaceReflection),
             .infer("volumetric", \.volumetric),
             .infer("fog", \.fog),
-            .infer("shadow", \.shadow)
+            .infer("shadow", \.shadow),
+            .setting(RenderSettingDescriptor(
+                metadata: RenderSettingMetadata(
+                    id: "antiAliasing",
+                    title: "Anti-Aliasing",
+                    help: "The anti-aliasing the scene is authored for. Screen-space GI needs Temporal. Renderer Default leaves the host's choice in place."
+                ),
+                isVisible: { _ in true },
+                control: .choice(RenderSettingChoiceValue(
+                    options: SceneAntiAliasingChoice.allCases.enumerated().map {
+                        RenderSettingChoiceOption(id: $0.offset, title: $0.element.renderSettingTitle)
+                    },
+                    selectedIndex: { root in
+                        SceneAntiAliasingChoice.allCases.firstIndex(of: SceneAntiAliasingChoice(root.antiAliasing)) ?? 0
+                    },
+                    setSelectedIndex: { root, index in
+                        guard SceneAntiAliasingChoice.allCases.indices.contains(index) else { return }
+                        root.antiAliasing = SceneAntiAliasingChoice.allCases[index].settings(keeping: root.antiAliasing)
+                    }
+                ))
+            ))
         ]
     )
+}
+
+/// The Inspector's view of ``SceneRenderSettings/antiAliasing``: the optional collapsed to the
+/// choices a scene can author, plus "Renderer Default" for `nil`.
+public enum SceneAntiAliasingChoice: CaseIterable, Equatable, RenderSettingChoice {
+    case rendererDefault
+    case off
+    case msaa2
+    case msaa4
+    case temporal
+
+    public init(_ settings: RendererAntiAliasingSettings?) {
+        guard let settings else { self = .rendererDefault; return }
+        switch settings.mode {
+        case .msaa(let samples):
+            self = samples <= 1 ? .off : (samples == 2 ? .msaa2 : .msaa4)
+        case .temporal:
+            self = .temporal
+        }
+    }
+
+    /// The settings this choice authors, keeping the temporal tuning of `current` when there is one.
+    public func settings(keeping current: RendererAntiAliasingSettings?) -> RendererAntiAliasingSettings? {
+        let base = current ?? RendererAntiAliasingSettings()
+        switch self {
+        case .rendererDefault: return nil
+        case .off: return RendererAntiAliasingSettings(mode: .msaa(1), temporalFeedback: base.temporalFeedback, temporalCameraTeleportDistance: base.temporalCameraTeleportDistance)
+        case .msaa2: return RendererAntiAliasingSettings(mode: .msaa(2), temporalFeedback: base.temporalFeedback, temporalCameraTeleportDistance: base.temporalCameraTeleportDistance)
+        case .msaa4: return RendererAntiAliasingSettings(mode: .msaa(4), temporalFeedback: base.temporalFeedback, temporalCameraTeleportDistance: base.temporalCameraTeleportDistance)
+        case .temporal: return RendererAntiAliasingSettings(mode: .temporal, temporalFeedback: base.temporalFeedback, temporalCameraTeleportDistance: base.temporalCameraTeleportDistance)
+        }
+    }
+
+    public var renderSettingTitle: String {
+        switch self {
+        case .rendererDefault: return "Renderer Default"
+        case .off: return "Off"
+        case .msaa2: return "MSAA 2×"
+        case .msaa4: return "MSAA 4×"
+        case .temporal: return "Temporal"
+        }
+    }
 }

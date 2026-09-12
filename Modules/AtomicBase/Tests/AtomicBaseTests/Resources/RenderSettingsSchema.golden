@@ -69,6 +69,7 @@ setting fog.startDistance title=Start Distance help=- control=float range=0.0...
 setting fog.maxOpacity title=Max Opacity help=- control=float range=0.0...1.0 step=0.01 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[fog.maxOpacity]
 group shadow title=Shadow help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 setting shadow.isEnabled title=Shadows help=- control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[shadow.isEnabled]
+setting shadow.technique title=Technique help=The technique every light set to Inherit renders with. Ray Traced needs hardware ray tracing and Allow RT Shadows; otherwise it degrades to shadow maps. control=choice options=[Shadow Maps|Ray Traced] visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.technique]
 setting shadow.mapSize title=Map Size help=- control=integer range=128...8192 step=128 visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.mapSize]
 setting shadow.bias title=Bias help=- control=float range=0.0...0.05 step=0.0001 visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.bias]
 setting shadow.slopeBias title=Slope Bias help=- control=float range=0.0...0.05 step=0.0001 visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.slopeBias]
@@ -80,3 +81,4 @@ setting shadow.spotShadowMapSize title=Spot Map Size help=- control=integer rang
 setting shadow.allowsRayTracedShadows title=Allow RT Shadows help=- control=toggle visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.allowsRayTracedShadows]
 setting shadow.rayTracedShadowSamplesPerLight title=RT Samples help=- control=integer range=1...8 step=1 visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.rayTracedShadowSamplesPerLight]
 setting shadow.rayTracedShadowDenoise title=RT Denoise help=- control=toggle visible(default)=true visible(allOff)=false visible(allOn)=true writes=[shadow.rayTracedShadowDenoise]
+setting antiAliasing title=Anti-Aliasing help=The anti-aliasing the scene is authored for. Screen-space GI needs Temporal. Renderer Default leaves the host's choice in place. control=choice options=[Renderer Default|Off|MSAA 2×|MSAA 4×|Temporal] visible(default)=true visible(allOff)=true visible(allOn)=true writes=[antiAliasing,antiAliasing.some.mode.msaa,antiAliasing.some.temporalCameraTeleportDistance,antiAliasing.some.temporalFeedback]

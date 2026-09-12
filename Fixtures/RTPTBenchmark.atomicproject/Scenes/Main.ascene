@@ -84,7 +84,6 @@
         -0.4,
         0
       ],
-      "shadowTechnique": "rayTraced",
       "type": "directional"
     },
     {
@@ -102,7 +101,6 @@
         2
       ],
       "range": 14,
-      "shadowTechnique": "rayTraced",
       "sourceRadius": 0.15,
       "type": "point"
     },
@@ -128,7 +126,6 @@
         0,
         0
       ],
-      "shadowTechnique": "rayTraced",
       "sourceRadius": 0.12,
       "type": "spot"
     }
@@ -1262,5 +1259,10 @@
       ]
     }
   ],
+  "renderSettings": {
+    "shadow": {
+      "technique": "rayTraced"
+    }
+  },
   "version": 1
 }
