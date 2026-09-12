@@ -404,7 +404,7 @@ static inline float3 pt_trace_path(float3 origin,
             float reservoirW = 0.0;
             if (wSum > 0.0 && selectedTarget > 0.0) {
                 reservoirW = (wSum / reservoirM) / selectedTarget;
-                if (scene.visibility(hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
+                if (scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
                     radiance += throughput * selectedIntegrand * reservoirW;
                 }
             }
@@ -448,7 +448,7 @@ static inline float3 pt_trace_path(float3 origin,
             float cosLight = abs(dot(lightNormal, wi)); // two-sided emission
             float area = max(light.emissionAndArea.w, 1e-8);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&
-                scene.visibility(hit.position, normal, wi, dist - 0.002) > 0.5) {
+                scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, wi, dist - 0.002) > 0.5) {
                 // Area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
                 float pdfLight = selectionPdfChosen * dist2 / (cosLight * area);
                 // MIS weight for this NEE sample. Balance heuristic: w_nee = p_light / (p_light + p_bsdf),
@@ -476,7 +476,7 @@ static inline float3 pt_trace_path(float3 origin,
             float3 wiEnv = pt_sample_environment_direction(normal, sampleIndex, vertexSeed * 6151u + 71u, pdfEnv);
             float cosEnv = dot(normal, wiEnv);
             if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
-                scene.visibility(hit.position, normal, wiEnv, 1e16) > 0.5) {
+                scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, wiEnv, 1e16) > 0.5) {
                 float3 envRadiance = preview_environment_radiance(wiEnv, uniforms);
                 // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
                 // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
@@ -536,6 +536,14 @@ static inline float3 pt_trace_path(float3 origin,
         // shading normal, which can lean far enough from the face at grazing angles to push the next
         // origin through the triangle it just hit.
         float3 geometricNormal = hit.geometricNormal;
+        // Rays that leave toward the outside of a front-facing hit start on the smooth surface the
+        // vertex normals describe (`shadingPosition`), not on the facet: on a coarse smooth-shaded
+        // mesh a direction the shading normal admits can lie below the facet's plane, and from the
+        // facet it would be swallowed by the neighbouring facet — the shadow terminator, which drew
+        // hard dark wedges on the benchmark's 4×8 sphere while the raster viewport shaded it smoothly.
+        // Back-face hits and rays entering a medium keep the true position: the smooth surface bulges
+        // outward, and an interior ray must not be teleported across the wall.
+        float3 exteriorOrigin = hit.frontFacing ? hit.shadingPosition : hit.position;
         prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
         // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled (emitters + env),
@@ -548,10 +556,13 @@ static inline float3 pt_trace_path(float3 origin,
             // Cosine-weighted diffuse: BRDF*cos/pdf cancels to the albedo. Energy split — light reflected
             // by the specular Fresnel and by the clearcoat doesn't reach the diffuse substrate.
             nextDir = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, vertexSeed);
-            if (dot(nextDir, geometricNormal) <= 1e-4) {
-                break; // sampled around the shading normal but below the face: absorbed, not re-hit
+            // Directions between the facet's horizon and the shading normal's are kept: they leave from
+            // the smooth surface, and whatever they hit — including this mesh's own neighbouring facet
+            // — is what the smooth surface would see. Only a back-face origin still rejects them.
+            if (dot(nextDir, hit.frontFacing ? normal : geometricNormal) <= 1e-4) {
+                break; // below the surface: absorbed, not re-hit
             }
-            nextOrigin = hit.position + geometricNormal * surfaceBias;
+            nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
             // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
             // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
@@ -571,12 +582,12 @@ static inline float3 pt_trace_path(float3 origin,
             float3 H = normalize(Ht.x * specTangent + Ht.y * specBitangent + Ht.z * normal);
             nextDir = reflect(rayDir, H);
             float NdotL = dot(normal, nextDir);
-            if (NdotL <= 1e-4 || dot(nextDir, geometricNormal) <= 1e-4) {
+            if (NdotL <= 1e-4 || (!hit.frontFacing && dot(nextDir, geometricNormal) <= 1e-4)) {
                 break; // reflected below the surface: this path sample contributes nothing further
             }
             float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
             float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
-            nextOrigin = hit.position + geometricNormal * surfaceBias;
+            nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             throughput *= microFresnel * specWeight * baseAtten / max(pSpecular, 1e-4);
         } else if (lobeXi < pDiffuse + pSpecular + pClearcoat) {
             // Clearcoat GGX lobe: the same VNDF reflection as specular, but a clear-dielectric F0=0.04 and
@@ -595,7 +606,7 @@ static inline float3 pt_trace_path(float3 origin,
             }
             float ccFresnelMicro = fresnel_schlick(max(dot(ccH, viewDir), 1e-4), float3(0.04)).x * ccAmount;
             float ccWeight = pt_ggx_g2(NdotV, ccNdotL, ccAlpha) / max(pt_ggx_g1(NdotV, ccAlpha), 1e-4);
-            nextOrigin = hit.position + geometricNormal * surfaceBias;
+            nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
         } else {
             // Rough dielectric (glass): a GGX microfacet normal sampled from the visible distribution
@@ -662,7 +673,7 @@ static inline float3 pt_trace_path(float3 origin,
             float microfacetWeight = pt_ggx_g2(NdotV, abs(NdotL), alphaT) / max(pt_ggx_g1(NdotV, alphaT), 1e-4);
             throughput *= microfacetWeight;
             if (reflectPath) {
-                nextOrigin = hit.position + ng * surfaceBias;
+                nextOrigin = exteriorOrigin + ng * surfaceBias;
             } else {
                 nextOrigin = hit.position - ng * surfaceBias;
                 if (entering) {

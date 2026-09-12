@@ -274,6 +274,12 @@ struct PathTracerDepthOut {
 struct PreviewHit {
     float distance;
     float3 position;
+    // Where the *smooth* surface the vertex normals describe passes for this hit — the Phong-
+    // tessellation estimate (each vertex's tangent plane, weighted by the barycentrics). Coincides
+    // with `position` on a flat-shaded or finely tessellated mesh; on a coarse smooth-shaded one it
+    // bulges outward, and secondary rays leave from here so a direction the shading normal admits is
+    // not immediately swallowed by the neighbouring facet (the shadow terminator).
+    float3 shadingPosition;
     // Interpolated vertex normal, facing the incoming ray's side (the shading normal before normal maps).
     float3 normal;
     // Face normal on the same side as `normal`: the surface the ray actually left or must leave — used

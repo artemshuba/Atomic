@@ -119,6 +119,28 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
     hit.position = origin + direction * distance;
     hit.normal = shadingNormal;
     hit.geometricNormal = geometricNormal;
+    // Phong-tessellation estimate of the smooth surface at this hit: project the point onto each
+    // vertex's tangent plane and blend by the barycentrics. A vertex packed with the face normal
+    // contributes no displacement, so flat-shaded and fine meshes are untouched. The displacement is
+    // clamped to a fraction of the triangle's size so a bad normal cannot throw the origin away.
+    {
+        float3 P = hit.position;
+        float3 v0 = triangle.v0.xyz, v1 = triangle.v1.xyz, v2 = triangle.v2.xyz;
+        float3 n0 = triangle.vertexNormal0.xyz, n1 = triangle.vertexNormal1.xyz, n2 = triangle.vertexNormal2.xyz;
+        float3 displacement = float3(0.0);
+        if (dot(n0, n0) > 0.5 && dot(n1, n1) > 0.5 && dot(n2, n2) > 0.5) {
+            displacement = -(w * dot(P - v0, n0) * n0
+                             + barycentricUV.x * dot(P - v1, n1) * n1
+                             + barycentricUV.y * dot(P - v2, n2) * n2);
+            float extent = max(length(v1 - v0), max(length(v2 - v1), length(v0 - v2)));
+            float magnitude = length(displacement);
+            float limit = 0.25 * extent;
+            if (magnitude > limit) {
+                displacement *= limit / magnitude;
+            }
+        }
+        hit.shadingPosition = P + displacement;
+    }
     float2 uv0 = triangle.uv0uv1.xy;
     float2 uv1 = triangle.uv0uv1.zw;
     float2 uv2 = triangle.uv2AndTexture.xy;
@@ -139,6 +161,7 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
+    hit.shadingPosition = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.frontFacing = true;
@@ -176,6 +199,7 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
+    hit.shadingPosition = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.frontFacing = true;
@@ -240,6 +264,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
+    hit.shadingPosition = float3(0.0);
     hit.normal = float3(0.0, 1.0, 0.0);
     hit.geometricNormal = float3(0.0, 1.0, 0.0);
     hit.frontFacing = true;
