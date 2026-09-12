@@ -69,6 +69,44 @@ final class SRGBTextureDecodingTests: XCTestCase {
         assertSampledLinear(cube, device: device, source: "16-bit cube")
     }
 
+    func testRequiredConversionFailureIsReportedForFileDataReferenceAndCube() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let loader = TextureLoader(device: device, conversionQueue: nil)
+        let url = dir.appendingPathComponent("conversion-failure16.png")
+        try writeSolidPNG(bitsPerComponent: 16, rgb: Self.encoded, to: url)
+        let data = try Data(contentsOf: url)
+        for load: () throws -> MTLTexture in [
+            { try loader.loadTexture(from: url, colorEncoding: .sRGB) },
+            { try loader.loadTexture(from: data, colorEncoding: .sRGB) },
+            { try loader.loadTexture(.file(url, colorEncoding: .sRGB)) }
+        ] {
+            XCTAssertThrowsError(try load()) { error in
+                guard case TextureLoaderError.textureCreationFailed = error else {
+                    return XCTFail("Unexpected conversion failure: \(error)")
+                }
+            }
+        }
+        let cube = dir.appendingPathComponent("conversion-failure-cube16.png")
+        try writeSolidPNG(bitsPerComponent: 16, rgb: Self.encoded, to: cube, width: 8, height: 48)
+        XCTAssertThrowsError(try loader.loadCubemap(from: cube)) { error in
+            guard case TextureLoaderError.textureCreationFailed = error else {
+                return XCTFail("Unexpected cubemap conversion failure: \(error)")
+            }
+        }
+    }
+
+    func testNoConversionDoesNotRequireTheConversionQueue() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let loader = TextureLoader(device: device, conversionQueue: nil)
+        let linear = dir.appendingPathComponent("linear16.png")
+        try writeSolidPNG(bitsPerComponent: 16, rgb: Self.encoded, to: linear)
+        XCTAssertNoThrow(try loader.loadTexture(from: linear, colorEncoding: .linear))
+        let srgb = dir.appendingPathComponent("hardware-srgb8.png")
+        try writeSolidPNG(bitsPerComponent: 8, rgb: Self.encoded, to: srgb)
+        let texture = try loader.loadTexture(from: srgb, colorEncoding: .sRGB)
+        assertSampledLinear(texture, device: device, source: "hardware decode without conversion queue", tolerance: 0.005)
+    }
+
     // MARK: - Assertions
 
     private func assertSampledLinear(

@@ -13,6 +13,7 @@ import MetalKit
 /// Errors produced while decoding or creating Metal textures.
 public enum TextureLoaderError: Error {
     case decodeFailed(URL)
+    /// Metal allocation, transfer, or required software color conversion failed.
     case textureCreationFailed
     /// A file could not be interpreted as a 6-face cubemap (native cube container or 1:6 vertical strip).
     case notACubemap(URL)
@@ -21,6 +22,8 @@ public enum TextureLoaderError: Error {
 }
 
 /// Utility for loading file-backed and generated textures into Metal textures.
+/// Loading throws ``TextureLoaderError/textureCreationFailed`` if required software sRGB
+/// conversion fails; a gamma-encoded texture is never returned as a successful conversion.
 public class TextureLoader {
     private let device: MTLDevice
     private let textureLoader: MTKTextureLoader
@@ -31,6 +34,13 @@ public class TextureLoader {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
         self.commandQueue = device.makeCommandQueue()
+    }
+
+    /// Internal queue injection lets tests exercise failure of a required software conversion.
+    init(device: MTLDevice, conversionQueue: MTLCommandQueue?) {
+        self.device = device
+        self.textureLoader = MTKTextureLoader(device: device)
+        self.commandQueue = conversionQueue
     }
 
     /// Loads an equirectangular HDR (e.g. a `.hdr`/Radiance or OpenEXR file) into a linear
@@ -103,7 +113,7 @@ public class TextureLoader {
         // A native cube container (cube KTX/KTX2) already declares six faces → a plain load returns a cube.
         if let texture = try? textureLoader.newTexture(URL: url, options: baseOptions),
            texture.textureType == .typeCube {
-            return decodedToLinear(texture, colorEncoding: colorEncoding)
+            return try decodedToLinear(texture, colorEncoding: colorEncoding)
         }
         // Otherwise interpret a 1:6 vertical strip image as the six cube faces.
         var cubeOptions = baseOptions
@@ -112,7 +122,7 @@ public class TextureLoader {
               texture.textureType == .typeCube else {
             throw TextureLoaderError.notACubemap(url)
         }
-        return decodedToLinear(texture, colorEncoding: colorEncoding)
+        return try decodedToLinear(texture, colorEncoding: colorEncoding)
     }
 
     /// Assembles a `.typeCube` texture from **six separate face images** (order: +X, −X, +Y, −Y, +Z, −Z),
@@ -153,7 +163,7 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return decodedToLinear(try textureLoader.newTexture(URL: url, options: options),
+        return try decodedToLinear(try textureLoader.newTexture(URL: url, options: options),
                                colorEncoding: colorEncoding)
     }
 
@@ -189,7 +199,7 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return decodedToLinear(try textureLoader.newTexture(data: data, options: options),
+        return try decodedToLinear(try textureLoader.newTexture(data: data, options: options),
                                colorEncoding: colorEncoding)
     }
 
@@ -205,14 +215,16 @@ public class TextureLoader {
     /// source is scene-linear by convention and decoding would clamp its range to one. Decoding an
     /// 8-bit format in place trades sRGB's perceptual spacing for linear steps, but it only happens
     /// when the decoder declined an available `_srgb` format; 16-bit results keep ample precision.
-    private func decodedToLinear(_ texture: MTLTexture, colorEncoding: ColorEncoding) -> MTLTexture {
+    private func decodedToLinear(_ texture: MTLTexture, colorEncoding: ColorEncoding) throws -> MTLTexture {
         guard colorEncoding == .sRGB,
               !Self.decodesSRGBInHardware(texture.pixelFormat),
               let layout = Self.softwareDecodedLayout(for: texture.pixelFormat),
               let sliceCount = Self.sliceCount(of: texture),
-              texture.depth == 1,
-              let decoded = decodedCopy(of: texture, layout: layout, sliceCount: sliceCount) else {
+              texture.depth == 1 else {
             return texture
+        }
+        guard let decoded = decodedCopy(of: texture, layout: layout, sliceCount: sliceCount) else {
+            throw TextureLoaderError.textureCreationFailed
         }
         return decoded
     }
