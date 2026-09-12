@@ -366,8 +366,12 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
             continue;
         }
 
+        // Shadow rays leave from the smooth surface the vertex normals describe (see
+        // `PreviewHit.shadingPosition`): from the facet itself, a light the shading normal sees but
+        // the facet's plane does not would be blocked by the neighbouring facet — the shadow
+        // terminator that drew hard dark wedges on coarse smooth-shaded meshes.
         float visibility = light.shadowData.x > 0.5
-            ? scene.visibility(hit.position, normal, L, shadowMaxDistance)
+            ? scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, L, shadowMaxDistance)
             : 1.0;
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
         float3 H = normalize(L + V);
