@@ -662,6 +662,73 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testComputeAnalyticLightsBeyondEightIlluminateSurfaces() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .compute, medium: false)
+    }
+
+    @MainActor
+    func testHardwareAnalyticLightsBeyondEightIlluminateSurfaces() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .hardware, medium: false)
+    }
+
+    @MainActor
+    func testComputeAnalyticLightsBeyondEightIlluminateMedium() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .compute, medium: true)
+    }
+
+    @MainActor
+    func testHardwareAnalyticLightsBeyondEightIlluminateMedium() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .hardware, medium: true)
+    }
+
+    /// Padding is inserted after collection so ranking cannot move the one illuminant back into the
+    /// first eight slots. Compare the same red light at both the old boundary and the admitted limit.
+    @MainActor
+    private func assertLastAdmittedLightMatchesFirst(backend: PreviewParityBackend, medium: Bool) throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        if case .hardware = backend, !device.supportsRaytracing { throw XCTSkip("Metal RT unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(.zero, colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Receiver", mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear),
+            position: medium ? Vector3(100, 0, 0) : .zero)
+        var volume = RendererVolumetricSettings()
+        volume.isEnabled = medium
+        volume.scattering = 0.4
+        volume.absorption = 0
+        volume.anisotropy = 0
+        volume.ambientIntensity = 0
+        volume.maxDistance = 8
+        volume.sampleCount = 16
+        var submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        let red = RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0),
+                              color: Vector3(1, 0, 0), intensity: 1, range: 0, castsShadows: false)
+        var dark = red
+        dark.intensity = 0
+        var reference: SIMD4<Float>?
+        for slot in [0, 8, MetalRenderer.maxPathTracerAnalyticLights - 1] {
+            submission.lights = Array(repeating: dark, count: slot) + [red]
+            let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volume)
+            XCTAssertEqual(snapshot.lights.count, slot + 1)
+            let pixels = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16,
+                height: 16, device: device, library: library)
+            let center = pixels[8 + 8 * 16]
+            XCTAssertGreaterThan(center.x, 0.01, "Red light at slot \(slot + 1) must illuminate the receiver")
+            XCTAssertEqual(center.y, 0, accuracy: 0.0001)
+            XCTAssertEqual(center.z, 0, accuracy: 0.0001)
+            if let reference {
+                XCTAssertEqual(center.x, reference.x, accuracy: 0.001,
+                    "Moving the same light to slot \(slot + 1) must preserve radiance")
+            } else {
+                reference = center
+            }
+        }
+    }
+
+    @MainActor
     func testGPUPreviewNextEventEstimationLightsDiffuseFromEmitter() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")

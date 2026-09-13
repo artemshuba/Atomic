@@ -179,7 +179,8 @@ static inline float3 preview_apply_volumetric_medium(float3 linearColor,
     float opticalDepth = 0.0;
     float3 inScatter = float3(0.0);
     float3 ambientScatter = max(uniforms.volumetricAmbient.rgb, float3(0.0)) * max(uniforms.volumetricAmbient.w, 0.0);
-    uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
+    // The host bounds this count to the packed analytic-light buffer's capacity.
+    uint lightCount = (uint)round(uniforms.principalPointAndCounts.w);
     float stepOffset = preview_hash_unit(pixelSeed * 9781u + frameSeed * 26699u + 4243u);
 
     for (int i = 0; i < sampleCount; ++i) {
@@ -270,7 +271,8 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
         preview_rotated_anisotropy_frame(hit, normal, anisotropyRotation, anisotropicTangent, anisotropicBitangent);
     }
     float3 color = float3(0.0);
-    uint lightCount = min((uint)round(uniforms.principalPointAndCounts.w), 8u);
+    // Share the host's admitted count; a second shader cap silently drops valid lights.
+    uint lightCount = (uint)round(uniforms.principalPointAndCounts.w);
 
     for (uint i = 0; i < lightCount; ++i) {
         PathTracerLight light = lights[i];
