@@ -49,10 +49,23 @@ struct Options {
     }
 }
 enum LabError: Error { case message(String) }
-struct Presented: Codable, Sendable { let tick: Int; let frame: UInt64; let drawableID: UInt64; let time: Double? }
+struct Presented: Codable, Sendable {
+    let tick: Int
+    let frame: UInt64
+    let drawableID: UInt64
+    let time: Double?
+    let requestedAt: Double
+}
 final class Presentations: Sendable {
     let rows = Mutex<[Presented]>([])
-    func append(_ s: RenderPresentationSample, tick: Int) { rows.withLock { if $0.count < 11000 { $0.append(Presented(tick: tick, frame: s.frameIndex, drawableID: s.drawableID, time: s.presentedTimeSeconds)) } } }
+    func append(_ s: RenderPresentationSample, tick: Int, requestedAt: Double) {
+        rows.withLock {
+            if $0.count < 11000 {
+                $0.append(Presented(tick: tick, frame: s.frameIndex, drawableID: s.drawableID,
+                                   time: s.presentedTimeSeconds, requestedAt: requestedAt))
+            }
+        }
+    }
 }
 struct Stat: Codable {
     let frame: UInt64
@@ -239,7 +252,10 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
         // Finish resource preparation before counting the fixed static warmup; material fallback
         // frames and atlas construction must not leak into the measured trajectory.
         if tick >= warmup || !renderer.hasPendingRenderResources { tick += 1 }
-        renderer.presentationHandler = { [presentations] sample in presentations.append(sample, tick: current) }
+        let requestedAt = CACurrentMediaTime()
+        renderer.presentationHandler = { [presentations] sample in
+            presentations.append(sample, tick: current, requestedAt: requestedAt)
+        }
         renderer.render(scene: scene, cameraOverride: camera) { [weak self] outcome in
             guard let self else { return }
             self.outcomes[String(describing: outcome), default: 0] += 1
@@ -276,7 +292,14 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
             let rows = presentations.rows.withLock { $0 }
             let valid = rows.filter { $0.tick >= warmup }.compactMap(\.time).filter { $0 > 0 }.sorted()
             let intervals = zip(valid.dropFirst(), valid).map { ($0-$1)*1000 }.sorted()
+            let latencies = rows.filter { $0.tick >= warmup }.compactMap { row -> Double? in
+                guard let time = row.time, time > row.requestedAt else { return nil }
+                return (time - row.requestedAt) * 1000
+            }.sorted()
             func percentile(_ q: Double) -> Any { intervals.isEmpty ? NSNull() : intervals[min(intervals.count-1, Int(Double(intervals.count-1)*q))] }
+            func latencyPercentile(_ q: Double) -> Any {
+                latencies.isEmpty ? NSNull() : latencies[min(latencies.count-1, Int(Double(latencies.count-1)*q))]
+            }
             let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rows))
             try saveJSON(["status": status, "nativePresentation": encoded, "warmupTicks": warmup, "requestedTicks": tick,
                 "outcomes": outcomes, "images": imageCount, "measuredPresentationCount": valid.count,
@@ -285,6 +308,7 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 "visibilityObservations": visibilityObservations,
                 "imageReadbackPerturbsCadence": options.string("images", "no") == "yes",
                 "presentedIntervalMS": ["p50": percentile(0.5), "p95": percentile(0.95), "p99": percentile(0.99)],
+                "requestToPresentationMS": ["p50": latencyPercentile(0.5), "p95": latencyPercentile(0.95), "p99": latencyPercentile(0.99)],
                 "presentedFPS": valid.count > 1 && valid.last! > valid.first! ? Double(valid.count-1)/(valid.last!-valid.first!) : NSNull(),
                 "wallSeconds": CACurrentMediaTime()-startTime, "deviceAllocatedBytes": renderer.device.currentAllocatedSize], "result.json")
             try JSONEncoder().encode(stats).write(to: options.output.appendingPathComponent("stats.json"))
