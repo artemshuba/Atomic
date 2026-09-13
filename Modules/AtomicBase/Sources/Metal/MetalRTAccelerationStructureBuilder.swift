@@ -105,6 +105,8 @@ final class MetalRTAccelerationStructureBuilder {
     }
 
     private let device: MTLDevice
+    /// Immutable experiment seam; changing a cached generation's build policy requires a new builder.
+    private let bottomLevelUsage: MTLAccelerationStructureUsage
     /// Internal allocation seam for deterministic failure/recovery verification. Nil uses Metal.
     private let sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)?
     private var cachedGeometryKey: PathTracerGeometryKey?
@@ -129,9 +131,11 @@ final class MetalRTAccelerationStructureBuilder {
     /// bound. Submitted geometry is never evicted regardless of this budget.
     static let retainedUnsubmittedByteBudget = 256 * 1024 * 1024
 
-    init(device: MTLDevice, sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
+    init(device: MTLDevice, sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)? = nil,
+         bottomLevelUsage: MTLAccelerationStructureUsage = .preferFastBuild) {
         self.device = device
         self.sharedBufferAllocator = sharedBufferAllocator
+        self.bottomLevelUsage = bottomLevelUsage
     }
 
     var isSupported: Bool {
@@ -442,7 +446,7 @@ final class MetalRTAccelerationStructureBuilder {
         geometryDescriptor.primitiveDataElementSize = MetalRTPrimitiveVertexData.stride
 
         let descriptor = MTLPrimitiveAccelerationStructureDescriptor()
-        descriptor.usage = [.preferFastBuild]
+        descriptor.usage = bottomLevelUsage
         descriptor.geometryDescriptors = [geometryDescriptor]
         return encodeAccelerationStructure(descriptor: descriptor, encoder: encoder, scratchBuffers: &scratchBuffers)
     }
