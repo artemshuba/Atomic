@@ -662,6 +662,88 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testDeferredDisplayResolvePreservesHDRBeforeExposureAndToneMapping() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(4, 2, 1), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Offscreen geometry", mesh: Primitives.cube(), material: BasicMaterial(),
+                      position: Vector3(100, 0, 0))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let backends: [PreviewParityBackend] = device.supportsRaytracing ? [.compute, .hardware] : [.compute]
+        for backend in backends {
+            let raw = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16, height: 16,
+                device: device, library: library, exposure: 2, toneMappingMode: .reinhard, defersDisplayTransform: true)
+            let display = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16, height: 16,
+                device: device, library: library, exposure: 2, toneMappingMode: .reinhard)
+            let center = raw[8 + 8 * 16]
+            XCTAssertEqual(center.x, 4, accuracy: 0.001, "Reconstruction receives unexposed, unbloomed HDR")
+            XCTAssertEqual(center.y, 2, accuracy: 0.001)
+            XCTAssertEqual(center.z, 1, accuracy: 0.001)
+            XCTAssertLessThan(display[8 + 8 * 16].x, 1, "Legacy resolve still applies Reinhard")
+        }
+    }
+
+    @MainActor
+    func testTemporalPreviewAppliesAuthoredExposureExactlyOnce() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.25, 0.125, 0.0625), colorEncoding: .linear), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, far: 20)
+        scene.addMesh(name: "Offscreen geometry", mesh: Primitives.cube(), material: BasicMaterial(),
+                      position: Vector3(100, 0, 0))
+        var modes: [RendererUpscalerMode] = [.temporal]
+        if MetalTemporalDenoisedUpscaler.supportsDevice(device) { modes.append(.temporalDenoised) }
+        for mode in modes {
+            let renderer = try MetalRenderer(configuration: RenderConfiguration(renderMode: .pathTracer,
+                pathTracerBackend: .hardware, pathTracerMaximumDimension: 64,
+                pathTracerSettings: RendererPathTracerSettings(denoiseStrength: 0, upscalerMode: mode,
+                    pathTracerDisplayTransform: .reinhard)))
+            defer { renderer.teardown() }
+            for exposure: Float in [-2, 0, 2] {
+                renderer.exposure = exposure
+                var image: RenderedImage?
+                for _ in 0..<12 {
+                    image = renderer.renderPathTracerPreviewImageForTesting(scene: scene, camera: camera,
+                        size: CGSize(width: 128, height: 128), observeStats: { stats in
+                            XCTAssertEqual(stats.pathTracerAppliedUpscaler, mode)
+                        })
+                    XCTAssertNotNil(image)
+                }
+                let pixels = try XCTUnwrap(image).rgba8Pixels
+                for (channel, input) in [Float(0.25), 0.125, 0.0625].enumerated() {
+                    let exposed = input * exp2(exposure)
+                    let linear = exposed / (1 + exposed)
+                    let srgb = linear <= 0.0031308 ? linear * 12.92 : 1.055 * pow(linear, 1 / 2.4) - 0.055
+                    XCTAssertEqual(Float(pixels[(64 * 128 + 64) * 4 + channel]), srgb * 255, accuracy: 3,
+                        "\(mode), EV \(exposure): flat reference must retain its authored display brightness")
+                }
+            }
+        }
+    }
+
+    func testTemporalExposureHintsRemainImmutableForEarlierReaders() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let hints = MetalTemporalExposure(device: device)
+        let first = try XCTUnwrap(hints.texture(exposureEV: 0))
+        XCTAssertTrue(first === hints.texture(exposureEV: 0))
+        let second = try XCTUnwrap(hints.texture(exposureEV: 2))
+        XCTAssertFalse(first === second)
+        func value(_ texture: MTLTexture) -> Float {
+            var pixel = Float16(0)
+            texture.getBytes(&pixel, bytesPerRow: 2, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+            return Float(pixel)
+        }
+        XCTAssertEqual(value(first), 1, "New exposure must not overwrite an earlier command's texture")
+        XCTAssertEqual(value(second), 4)
+        hints.reset()
+        XCTAssertFalse(second === hints.texture(exposureEV: 2))
+        XCTAssertEqual(value(first), 1)
+    }
+
+    @MainActor
     func testComputeAnalyticLightsBeyondEightIlluminateSurfaces() throws {
         try assertLastAdmittedLightMatchesFirst(backend: .compute, medium: false)
     }
@@ -1838,7 +1920,7 @@ final class MetalPathTracerPassTests: XCTestCase {
             let frame = try XCTUnwrap(pass.render(
                 snapshot: frameSnapshot, requestedWidth: width, requestedHeight: height,
                 exposure: 0, toneMappingMode: .none, frameSlot: 0,
-                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats, defersDisplayTransform: true))
             if frameIndex > 0 {
                 XCTAssertFalse(
                     frame.resetHistory,
@@ -2371,7 +2453,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         height: Int,
         device: MTLDevice,
         library: MTLLibrary,
-        waitForMaterialTextureAtlas: Bool = false
+        waitForMaterialTextureAtlas: Bool = false,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none,
+        defersDisplayTransform: Bool = false
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
@@ -2392,12 +2477,13 @@ final class MetalPathTracerPassTests: XCTestCase {
                     snapshot: snapshot,
                     requestedWidth: width,
                     requestedHeight: height,
-                    exposure: 0,
-                    toneMappingMode: .none,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
                     frameSlot: 0,
                     commandBuffer: commandBuffer,
                     resourceCache: resourceCache,
-                    stats: &stats
+                    stats: &stats,
+                    defersDisplayTransform: defersDisplayTransform
                 )
             case .hardware:
                 let accelerationFrame = try XCTUnwrap(
@@ -2408,13 +2494,14 @@ final class MetalPathTracerPassTests: XCTestCase {
                     snapshot: snapshot,
                     requestedWidth: width,
                     requestedHeight: height,
-                    exposure: 0,
-                    toneMappingMode: .none,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
                     frameSlot: 0,
                     commandBuffer: commandBuffer,
                     resourceCache: resourceCache,
                     accelerationFrame: accelerationFrame,
-                    stats: &stats
+                    stats: &stats,
+                    defersDisplayTransform: defersDisplayTransform
                 )
             }
 

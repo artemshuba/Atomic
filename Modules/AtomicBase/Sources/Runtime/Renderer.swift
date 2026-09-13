@@ -1355,6 +1355,7 @@ public enum RendererUpscalerMode: String, Codable, CaseIterable, Sendable, Equat
     /// Unsupported devices or unavailable inputs fall back to the plain ``temporal`` mode. A GPU fault
     /// inside MetalFX after encoding cannot be recovered, so hosts should keep this opt-in until the
     /// platform implementation is proven stable on their deployment OS and hardware.
+    /// Live temporal reconstruction consumes scene-linear HDR before bloom, exposure and tone mapping.
     case temporalDenoised
 }
 

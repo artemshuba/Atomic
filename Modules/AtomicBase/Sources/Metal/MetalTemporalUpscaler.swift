@@ -83,7 +83,7 @@ final class MetalTemporalUpscaler {
         return outputWidth >= sourceWidth && outputHeight >= sourceHeight
     }
 
-    /// Encodes one temporal upscale. `colorTexture` is the resolved, tone-mapped (`rgba16Float`) preview,
+    /// Encodes one temporal upscale. `colorTexture` is scene-linear HDR (`rgba16Float`) before the display transform,
     /// `depthTexture` the device-depth AOV, `motionTexture` the screen-space motion AOV (prev−cur pixels).
     /// `jitterOffset` is the current frame's sub-pixel jitter; `resetHistory` is true on a content cut.
     ///
@@ -99,8 +99,8 @@ final class MetalTemporalUpscaler {
     ///   matrices, so the MVs are jitter-free as required; `jitterOffset` is that same sub-pixel offset.
     /// - **Depth** (`depthReversed = false`): the depth AOV is `clip.z/clip.w` in `[0,1]` from the standard
     ///   right-handed projection (near = 0, far = 1) — not reverse-Z.
-    /// - **Exposure**: unset (`preExposure = 1`, no exposure texture, auto-exposure off). The color texture
-    ///   is already exposed + tone-mapped by the resolve pass, so a second exposure would double-apply.
+    /// - **Exposure**: scene-referred input (`preExposure = 1`); a 1×1 immutable exposure texture hints
+    ///   at the final authored EV. The presentation draw applies the actual display transform.
     /// - **Reactive mask**: not wired (nil). Acceptable for the current scenes; a reactive mask would only
     ///   help fast-moving transparents/particles favour the current frame — a documented follow-up.
     func encode(
@@ -116,7 +116,8 @@ final class MetalTemporalUpscaler {
         resetHistory: Bool,
         depthReversed: Bool,
         mode: RendererUpscalerMode,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        exposureTexture: MTLTexture? = nil
     ) -> MetalTemporalUpscaledFrame? {
         guard Self.shouldAttempt(
             mode: mode,
@@ -162,6 +163,8 @@ final class MetalTemporalUpscaler {
             return nil
         }
 
+        scaler.exposureTexture = exposureTexture
+        scaler.preExposure = 1
         scaler.colorTexture = colorTexture
         scaler.depthTexture = depthTexture
         scaler.motionTexture = motionTexture

@@ -5,6 +5,7 @@ import Metal
 import simd
 
 struct MetalPathTracerFrame {
+    /// Display-resolved by default; scene-linear HDR when the caller explicitly defers display.
     var texture: MTLTexture
     var attributesTexture: MTLTexture
     var uniforms: GPUPathTracerUniforms
@@ -460,7 +461,8 @@ final class MetalPathTracerPass {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         guard let pipeline else { return nil }
         return renderUsingPipeline(
@@ -475,7 +477,8 @@ final class MetalPathTracerPass {
             frameSlot: frameSlot,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 
@@ -489,7 +492,8 @@ final class MetalPathTracerPass {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         accelerationFrame: MetalRTAccelerationStructureFrame,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         guard let metalRTPipeline else { return nil }
         return renderUsingPipeline(
@@ -504,7 +508,8 @@ final class MetalPathTracerPass {
             frameSlot: frameSlot,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 
@@ -520,7 +525,8 @@ final class MetalPathTracerPass {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         guard let resolvePipeline else { return nil }
 
@@ -725,7 +731,7 @@ final class MetalPathTracerPass {
         // Runs on the HDR accumulation, producing a denoised HDR buffer the resolve reads instead of the raw
         // accumulation (the resolve then skips its own spatial filter and does tone-map + bloom only).
         var resolveInput = resolveAccumulation
-        var denoiseAlreadyApplied: UInt32 = 0
+        var resolveFlags: UInt32 = defersDisplayTransform ? 2 : 0
         let fallbackActive = qualitySettings.denoiser == .svgfFallback
             && !qualitySettings.upscalerMode.usesTemporalReconstruction
             && qualitySettings.denoiseStrength > 0
@@ -741,7 +747,7 @@ final class MetalPathTracerPass {
                commandBuffer: commandBuffer
         ) {
             resolveInput = denoised
-            denoiseAlreadyApplied = 1
+            resolveFlags |= 1
         }
 
         guard let resolveEncoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
@@ -750,7 +756,7 @@ final class MetalPathTracerPass {
         resolveEncoder.setTexture(resolveInput, index: 1)
         resolveEncoder.setTexture(attributes, index: 2)
         resolveEncoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 0)
-        resolveEncoder.setBytes(&denoiseAlreadyApplied, length: MemoryLayout<UInt32>.stride, index: 1)
+        resolveEncoder.setBytes(&resolveFlags, length: MemoryLayout<UInt32>.stride, index: 1)
         let resolveThreadsWide = resolvePipeline.threadExecutionWidth
         let resolveThreadsHigh = max(1, resolvePipeline.maxTotalThreadsPerThreadgroup / max(resolveThreadsWide, 1))
         resolveEncoder.dispatchThreads(

@@ -28,9 +28,9 @@ private struct MetalTemporalDenoisedUpscalerKey: Equatable {
 /// the neural scaler is unsupported or cannot be created. A GPU fault inside MetalFX after encoding
 /// cannot be recovered by Atomic.
 ///
-/// This is currently a stability canary, not the final production-quality integration: Atomic's live
-/// preview color is already display-resolved, while MetalFX recommends placing reconstruction before
-/// exposure and tone mapping. The optional transparency and denoise-strength inputs are also not wired.
+/// The live driver supplies scene-linear HDR and applies the display transform after reconstruction.
+/// This remains experimental: optional transparency, specular-distance and denoise-strength inputs
+/// are not wired, and primary-surface motion cannot describe all refracted/reflected features.
 final class MetalTemporalDenoisedUpscaler {
     private let device: MTLDevice
     private var key: MetalTemporalDenoisedUpscalerKey?
@@ -98,7 +98,8 @@ final class MetalTemporalDenoisedUpscaler {
         worldToViewMatrix: simd_float4x4,
         viewToClipMatrix: simd_float4x4,
         mode: RendererUpscalerMode,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        exposureTexture: MTLTexture? = nil
     ) -> MetalTemporalUpscaledFrame? {
         guard Self.shouldAttempt(
             mode: mode,
@@ -157,6 +158,8 @@ final class MetalTemporalDenoisedUpscaler {
             return nil
         }
 
+        scaler.exposureTexture = exposureTexture
+        scaler.preExposure = 1
         scaler.colorTexture = colorTexture
         scaler.depthTexture = depthTexture
         scaler.motionTexture = motionTexture
@@ -170,7 +173,6 @@ final class MetalTemporalDenoisedUpscaler {
         scaler.motionVectorScaleX = motionVectorScale.x
         scaler.motionVectorScaleY = motionVectorScale.y
         scaler.isDepthReversed = depthReversed
-        scaler.preExposure = 1
         scaler.worldToViewMatrix = worldToViewMatrix
         scaler.viewToClipMatrix = viewToClipMatrix
         scaler.shouldResetHistory = resetHistory || historyNeedsReset

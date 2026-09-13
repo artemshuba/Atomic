@@ -13,9 +13,8 @@ static inline float3 preview_aces(float3 color) {
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
-static inline float3 preview_apply_view_transform(float3 linearColor, constant PathTracerUniforms& uniforms) {
-    uint toneMappingMode = (uint)round(uniforms.viewOptions.y);
-    float exposureMultiplier = exp2(clamp(uniforms.viewOptions.x, -10.0, 10.0));
+static inline float3 preview_apply_view_transform(float3 linearColor, float exposure, uint toneMappingMode) {
+    float exposureMultiplier = exp2(clamp(exposure, -10.0, 10.0));
     float3 exposedColor = max(linearColor, float3(0.0)) * exposureMultiplier;
     if (toneMappingMode == previewToneMappingReinhard) {
         return exposedColor / (exposedColor + float3(1.0));
@@ -24,6 +23,10 @@ static inline float3 preview_apply_view_transform(float3 linearColor, constant P
         return preview_aces(exposedColor);
     }
     return exposedColor;
+}
+
+static inline float3 preview_apply_view_transform(float3 linearColor, constant PathTracerUniforms& uniforms) {
+    return preview_apply_view_transform(linearColor, uniforms.viewOptions.x, (uint)round(uniforms.viewOptions.y));
 }
 
 static inline float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms) {

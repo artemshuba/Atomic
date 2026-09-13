@@ -786,6 +786,18 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makePathTracerDisplayPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_path_tracer_display")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_display")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeRasterBloomCompositePipelineState(
         device: MTLDevice,
         library: MTLLibrary,

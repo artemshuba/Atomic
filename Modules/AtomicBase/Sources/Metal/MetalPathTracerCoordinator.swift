@@ -167,7 +167,8 @@ final class MetalPathTracerCoordinator {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         pass.render(
             snapshot: snapshot,
@@ -178,7 +179,8 @@ final class MetalPathTracerCoordinator {
             frameSlot: frameSlot,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 
@@ -192,7 +194,8 @@ final class MetalPathTracerCoordinator {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         accelerationFrame: MetalRTAccelerationStructureFrame,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         pass.renderMetalRT(
             snapshot: snapshot,
@@ -204,7 +207,8 @@ final class MetalPathTracerCoordinator {
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
             accelerationFrame: accelerationFrame,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 

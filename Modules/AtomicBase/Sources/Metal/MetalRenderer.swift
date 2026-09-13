@@ -1001,6 +1001,7 @@ public final class MetalRenderer: @MainActor Renderer {
             library: lib,
             colorPixelFormat: configuration.metalColorPixelFormat
         )
+        try pathTracerPreviewDriver.configureDisplay(library: lib, colorPixelFormat: configuration.metalColorPixelFormat)
         reducedResolutionCompositePass = try MetalReducedResolutionCompositePass(
             device: device,
             library: lib,
@@ -1135,6 +1136,7 @@ public final class MetalRenderer: @MainActor Renderer {
         spatialUpscaler.reset()
         temporalUpscaler.reset()
         temporalDenoisedUpscaler.reset()
+        pathTracerPreviewDriver.resetPresentationResources()
         rasterPostProcessPass.reset()
         ssgiPass.reset()
         selectionWirePass.clearCache()

@@ -18,6 +18,8 @@ final class MetalPathTracerPreviewDriver {
     private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let spatialUpscaler: MetalSpatialUpscaler
     private let forwardPass: MetalForwardRenderPass
+    private let exposureHint: MetalTemporalExposure
+    private var displayPipeline: MTLRenderPipelineState?
     /// Worker-owned mode snapshot. A mode transition invalidates both independent MetalFX histories
     /// before the next encode, avoiding stale reprojection when switching plain ↔ neural at one size.
     private var lastUpscalerMode: RendererUpscalerMode?
@@ -39,7 +41,16 @@ final class MetalPathTracerPreviewDriver {
         self.temporalDenoisedUpscaler = temporalDenoisedUpscaler
         self.spatialUpscaler = spatialUpscaler
         self.forwardPass = forwardPass
+        self.exposureHint = MetalTemporalExposure(device: device)
     }
+
+    func configureDisplay(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
+        displayPipeline = try MetalPipelineFactory.makePathTracerDisplayPipelineState(
+            device: device, library: library, colorPixelFormat: colorPixelFormat)
+    }
+
+    /// Called after CPU encoding drains. Submitted commands retain their immutable exposure hints.
+    func resetPresentationResources() { exposureHint.reset() }
 
     /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
     /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
@@ -104,6 +115,15 @@ final class MetalPathTracerPreviewDriver {
         stats.pathTracerPresentationWidth = input.requestedWidth
         stats.pathTracerPresentationHeight = input.requestedHeight
 
+        let defersDisplayTransform = input.pathTracerSettings.upscalerMode.usesTemporalReconstruction
+        let exposureTexture: MTLTexture?
+        if defersDisplayTransform {
+            guard displayPipeline != nil, let hint = exposureHint.texture(exposureEV: input.exposure) else { return false }
+            exposureTexture = hint
+        } else {
+            exposureTexture = nil
+        }
+
         let backend = input.backend
         let metalRTAccelerationFrame = coordinator.prepareMetalRTAccelerationIfNeeded(
             for: backend,
@@ -123,7 +143,8 @@ final class MetalPathTracerPreviewDriver {
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
                 accelerationFrame: metalRTAccelerationFrame,
-                stats: &stats
+                stats: &stats,
+                defersDisplayTransform: defersDisplayTransform
             )
             if metalRTFrame != nil {
                 stats.pathTracerResolvedBackend = .hardware
@@ -141,7 +162,8 @@ final class MetalPathTracerPreviewDriver {
                 frameSlot: input.frameSlot,
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
-                stats: &stats
+                stats: &stats,
+                defersDisplayTransform: defersDisplayTransform
             )
             if computeFrame != nil {
                 stats.pathTracerResolvedBackend = .compute
@@ -189,7 +211,8 @@ final class MetalPathTracerPreviewDriver {
                worldToViewMatrix: snapshot.camera.viewMatrix.metalSIMD,
                viewToClipMatrix: snapshot.camera.projectionMatrix.metalSIMD,
                mode: input.pathTracerSettings.upscalerMode,
-               commandBuffer: cmd
+               commandBuffer: cmd,
+               exposureTexture: exposureTexture
         ) {
             sourceTexture = upscaledFrame.texture
             sourceWidth = upscaledFrame.width
@@ -212,7 +235,8 @@ final class MetalPathTracerPreviewDriver {
                resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,
                mode: .temporal,
-               commandBuffer: cmd
+               commandBuffer: cmd,
+               exposureTexture: exposureTexture
         ) {
             // Plain temporal is both a direct mode and the pre-encode fallback when the neural scaler is
             // unsupported, lacks an AOV, or cannot be created. Applied stats make that fallback visible.
@@ -247,13 +271,18 @@ final class MetalPathTracerPreviewDriver {
         }
 
         if let sourceTexture {
-            encoder.setRenderPipelineState(downsamplePipeline)
             encoder.setFragmentTexture(sourceTexture, index: 0)
-            var uniforms = GPUDownsampleUniforms(
-                sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)),
-                factor: 1
-            )
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+            if defersDisplayTransform, let displayPipeline {
+                encoder.setRenderPipelineState(displayPipeline)
+                var display = SIMD4<Float>(input.exposure, Float(input.toneMappingMode.rawValue),
+                    1 / Float(sourceWidth), 1 / Float(sourceHeight))
+                encoder.setFragmentBytes(&display, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            } else {
+                encoder.setRenderPipelineState(downsamplePipeline)
+                var uniforms = GPUDownsampleUniforms(
+                    sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)), factor: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+            }
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             stats.drawCallCount = 1
         } else {

@@ -6,6 +6,66 @@ import XCTest
 /// Opt-in artifact capture through the existing live-preview test seam. Does not require a visible
 /// display, does preserve temporal history, and deliberately makes no native cadence claim.
 final class RTPTBenchmarkCaptureTests: XCTestCase {
+    /// Long-accumulation Atomic references for selected poses of the camera-motion sequence.
+    /// These are self-references for reconstruction error, not independent transport ground truth.
+    @MainActor
+    func testCaptureMotionReferences() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let destination = env["ATOMIC_RTPT_REFERENCE_OUTPUT"],
+              let scenePath = env["ATOMIC_RTPT_CAPTURE_SCENE"] else {
+            throw XCTSkip("Opt-in motion-pose reference capture")
+        }
+        let output = URL(fileURLWithPath: destination, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: output.path) else { throw CocoaError(.fileWriteFileExists) }
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader(), AtomicSceneAssetLoader()])
+        let loaded = try await registry.load(AssetLoadRequest(url: URL(fileURLWithPath: scenePath), requestedKind: .scene),
+            context: AssetLoadingContext(registry: registry))
+        guard case .scene(let asset) = loaded else { throw CocoaError(.coderInvalidValue) }
+        XCTAssertTrue(asset.issues.isEmpty)
+        let scene = Scene(); scene.addSceneAsset(asset, deduplicateInlineMaterials: true)
+        let camera = try XCTUnwrap(scene.root.children.first { $0.name == "Overview" })
+        let start = camera.position
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(renderMode: .pathTracer,
+            pathTracerBackend: .hardware, pathTracerMaximumDimension: 1280,
+            pathTracerSettings: RendererPathTracerSettings(maxBounces: 6, denoiseStrength: 0,
+                upscalerMode: .native, samplingBudget: .convergeTo(samples: 256))))
+        renderer.applySceneRenderSettings(SceneRenderSettings(exposure: 0, toneMappingMode: .acesApproximation,
+            bloom: RendererBloomSettings(isEnabled: false), colorGrading: RendererColorGradeSettings(isEnabled: false)))
+        defer { renderer.teardown() }
+        var hashes: [String: String] = [:]
+        for phase in [0, 30, 60, 90, 120, 179] {
+            camera.position = start + Vector3(sin(Float(phase) / 60 * .pi / 2) * 1.5, 0, 0)
+            let prepared = await renderer.beginPathTracerStillRender(scene: scene, camera: camera,
+                size: CGSize(width: 1280, height: 720),
+                options: RenderImageOptions(includesPostProcessing: true, shaderTimeOverride: 0))
+            let session = try XCTUnwrap(prepared)
+            while await session.wantsMoreSamples {
+                let accumulated = await session.accumulateSample()
+                XCTAssertTrue(accumulated)
+                guard accumulated else { throw CocoaError(.coderInvalidValue) }
+            }
+            let rendered = await session.makeImage()
+            let image = try XCTUnwrap(rendered)
+            let name = String(format: "frame-%04d.png", phase)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: image.width,
+                pixelsHigh: image.height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: image.width * 4, bitsPerPixel: 32))
+            let pixels = try XCTUnwrap(bitmap.bitmapData)
+            image.rgba8Pixels.withUnsafeBufferPointer { pixels.update(from: $0.baseAddress!, count: $0.count) }
+            if let profile = NSColorSpace.sRGB.iccProfileData { bitmap.setProperty(.colorSyncProfileData, withValue: profile) }
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: output.appendingPathComponent(name), options: .withoutOverwriting)
+            hashes[name] = SHA256.hash(data: Data(image.rgba8Pixels)).map { String(format: "%02x", $0) }.joined()
+        }
+        let result: [String: Any] = ["samples": 256, "bounces": 6, "size": [1280, 720],
+            "device": renderer.device.name, "pixelSHA256": hashes,
+            "engineRevision": env["ATOMIC_BENCHMARK_REVISION"] ?? "unrecorded",
+            "reference": "Atomic still self-reference; finite sampling, no independent physical ground truth"]
+        try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
+            .write(to: output.appendingPathComponent("result.json"), options: .withoutOverwriting)
+    }
+
     @MainActor
     func testCaptureLivePreviewSequence() async throws {
         let env = ProcessInfo.processInfo.environment

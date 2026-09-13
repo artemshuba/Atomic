@@ -175,10 +175,9 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
                                       texture2d<float, access::read> accumulation [[texture(1)]],
                                       texture2d<float, access::read> attributes [[texture(2)]],
                                       constant PathTracerUniforms& uniforms [[buffer(0)]],
-                                      // 1 when the SVGF-class fallback denoiser already filtered the input
-                                      // colour (à-trous output bound to texture(1)); the resolve then skips
-                                      // its own spatial filter and does tone-map + bloom only. 0 = legacy.
-                                      constant uint& denoiseAlreadyApplied [[buffer(1)]],
+                                      // Bit 0: SVGF already filtered input. Bit 1: emit scene-linear HDR
+                                      // for reconstruction; the presentation draw owns bloom/view transform.
+                                      constant uint& resolveFlags [[buffer(1)]],
                                       uint2 tid [[thread_position_in_grid]]) {
     uint width = output.get_width();
     uint height = output.get_height();
@@ -194,7 +193,7 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     uint sampleIndex = uniforms.accumulation.x;
     float denoiseStrength = saturate(uniforms.viewOptions.z);
     bool keepResolveDenoise = uniforms.cameraLens.z > 0.5;
-    if (denoiseAlreadyApplied == 0u
+    if ((resolveFlags & 1u) == 0u
         && sampleIndex > 0u
         && (sampleIndex < 96u || keepResolveDenoise)
         && centerDepth >= 0.0
@@ -237,6 +236,11 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
         resolvedColor = mix(centerColor, filteredColor, denoiseStrength);
     }
 
+    if ((resolveFlags & 2u) != 0u) {
+        output.write(float4(resolvedColor, 1.0), tid);
+        return;
+    }
+
     float3 bloomColor = preview_bloom_extract(centerColor) * 0.35;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -253,4 +257,33 @@ kernel void path_tracer_resolve(texture2d<float, access::write> output [[texture
     resolvedColor += bloomColor;
 
     output.write(float4(preview_apply_view_transform(resolvedColor, uniforms), 1.0), tid);
+}
+
+// Final display draw for a reconstructed HDR PT image. Kept separate from the generic copy shader:
+// native/still resolves retain their existing path, and temporal MetalFX sees no tone-mapped input.
+struct PathTracerDisplayOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PathTracerDisplayOut v_path_tracer_display(uint vertexID [[vertex_id]]) {
+    float2 p = float2(vertexID == 1 ? 3.0 : -1.0, vertexID == 2 ? 3.0 : -1.0);
+    return { float4(p, 0.0, 1.0), float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5) };
+}
+
+fragment float4 f_path_tracer_display(PathTracerDisplayOut in [[stage_in]],
+                                     texture2d<float> hdr [[texture(0)]],
+                                     // x: exposure EV, y: tone-map id, zw: reciprocal source dimensions.
+                                     constant float4& display [[buffer(0)]]) {
+    constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float3 center = max(hdr.sample(linearClamp, in.uv).rgb, float3(0.0));
+    float3 bloom = preview_bloom_extract(center) * 0.35;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) { continue; }
+            float3 sampleColor = max(hdr.sample(linearClamp, in.uv + float2(x, y) * display.zw).rgb, float3(0.0));
+            bloom += preview_bloom_extract(sampleColor) * ((x == 0 || y == 0) ? 0.08 : 0.05);
+        }
+    }
+    return float4(preview_apply_view_transform(center + bloom, display.x, (uint)round(display.y)), 1.0);
 }
