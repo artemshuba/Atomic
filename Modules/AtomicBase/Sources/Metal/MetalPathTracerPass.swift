@@ -229,6 +229,8 @@ final class MetalPathTracerPass {
     private var materialSamplerState: MTLSamplerState?
     private var qualitySettings: RendererPathTracerSettings
     private let keepsResolveDenoiseAfterEarlySamples: Bool
+    /// Internal measurement override. Nil selects the device policy; zero preserves Metal's default.
+    private let traceThreadgroupLimit: Int?
 
     init(
         device: MTLDevice,
@@ -236,7 +238,8 @@ final class MetalPathTracerPass {
         frameSlotCount: Int = 3,
         qualitySettings: RendererPathTracerSettings = RendererPathTracerSettings(),
         buildsMaterialTextureAtlasSynchronously: Bool = false,
-        keepsResolveDenoiseAfterEarlySamples: Bool = false
+        keepsResolveDenoiseAfterEarlySamples: Bool = false,
+        traceThreadgroupLimit: Int? = nil
     ) {
         self.device = device
         self.maximumDimension = max(32, maximumDimension)
@@ -245,6 +248,7 @@ final class MetalPathTracerPass {
         self.materialTextureAtlas = MetalPathTracerTextureAtlas(device: device)
         self.buildsMaterialTextureAtlasSynchronously = buildsMaterialTextureAtlasSynchronously
         self.keepsResolveDenoiseAfterEarlySamples = keepsResolveDenoiseAfterEarlySamples
+        self.traceThreadgroupLimit = traceThreadgroupLimit
     }
 
     var configuredMaximumDimension: Int { maximumDimension }
@@ -257,16 +261,8 @@ final class MetalPathTracerPass {
     }
 
     func configure(library: MTLLibrary) throws {
-        pipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device,
-            library: library,
-            function: "path_tracer_first_hit"
-        )
-        metalRTPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device,
-            library: library,
-            function: "path_tracer_metal_rt_first_hit"
-        )
+        pipeline = try makeTracePipeline(library: library, function: "path_tracer_first_hit")
+        metalRTPipeline = try makeTracePipeline(library: library, function: "path_tracer_metal_rt_first_hit")
         resolvePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
             library: library,
@@ -282,6 +278,28 @@ final class MetalPathTracerPass {
             library: library,
             function: "path_tracer_denoise_atrous"
         )
+    }
+
+    private func makeTracePipeline(library: MTLLibrary, function name: String) throws -> MTLComputePipelineState {
+        // Bound the heavy RT kernel to four SIMD groups so the compiler can plan for smaller groups.
+        // Qualified against the legacy 1024-thread pipeline on M4 Pro, with identical output bytes.
+        // Leave the compute fallback and older GPU families unchanged until separately measured.
+        let limit = traceThreadgroupLimit ?? (
+            name == "path_tracer_metal_rt_first_hit" && device.supportsFamily(.apple9) ? 128 : 0)
+        guard limit > 0 else {
+            return try MetalPipelineFactory.makeComputePipelineState(device: device, library: library, function: name)
+        }
+        guard let function = library.makeFunction(name: name) else {
+            throw MetalRendererError.functionNotFound(name)
+        }
+        let descriptor = MTLComputePipelineDescriptor()
+        descriptor.computeFunction = function
+        descriptor.maxTotalThreadsPerThreadgroup = limit
+        return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+    }
+
+    var configuredTraceThreadgroupLimits: [Int] {
+        [pipeline, metalRTPipeline].compactMap { $0?.maxTotalThreadsPerThreadgroup }
     }
 
     func setMaximumDimension(_ dimension: Int) {

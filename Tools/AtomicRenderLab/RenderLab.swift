@@ -11,13 +11,14 @@ struct Options {
     init() throws {
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.count.isMultiple(of: 2) else { throw LabError.message("Expected --name value pairs") }
-        let allowed: Set<String> = ["scene", "output", "capture", "mode", "camera", "motion", "frames", "width", "height", "internal", "samples", "bounces", "denoise", "upscaler", "spp", "backend", "images"]
+        let allowed: Set<String> = ["scene", "output", "capture", "mode", "camera", "motion", "frames", "width", "height", "internal", "samples", "bounces", "denoise", "upscaler", "spp", "backend", "images", "tone-map"]
         for i in stride(from: 0, to: args.count, by: 2) {
             let key = String(args[i].dropFirst(2))
             guard args[i].hasPrefix("--"), allowed.contains(key), values[key] == nil else { throw LabError.message("Unknown/duplicate option: \(args[i])") }
             values[key] = args[i+1]
         }
         guard values["scene"] != nil, values["output"] != nil else { throw LabError.message("Required: --scene FILE.ascene --output NEW_DIRECTORY") }
+        guard ["aces", "none"].contains(string("tone-map", "aces")) else { throw LabError.message("Invalid --tone-map") }
         for (key, range) in [("frames", 1...10000), ("width", 64...4096), ("height", 64...4096), ("internal", 32...4096), ("samples", 1...4096), ("bounces", 1...32), ("spp", 1...16)] {
             if let value = values[key] { guard let n = Int(value), range.contains(n) else { throw LabError.message("Invalid --\(key)") } }
         }
@@ -29,6 +30,13 @@ struct Options {
     func int(_ key: String, _ fallback: Int) -> Int { Int(values[key] ?? "") ?? fallback }
     var output: URL { URL(fileURLWithPath: values["output"]!, isDirectory: true) }
     var size: CGSize { CGSize(width: int("width", 1280), height: int("height", 720)) }
+    // A controlled benchmark look shared by both transport paths; never inherit divergent defaults.
+    var displaySettings: SceneRenderSettings {
+        SceneRenderSettings(exposure: 0,
+            toneMappingMode: string("tone-map", "aces") == "aces" ? .acesApproximation : .none,
+            bloom: RendererBloomSettings(isEnabled: false),
+            colorGrading: RendererColorGradeSettings(isEnabled: false))
+    }
     var configuration: RenderConfiguration {
         RenderConfiguration(renderMode: string("mode", "pt") == "pt" ? .pathTracer : .realtime,
             pathTracerBackend: RayTracingBackend(rawValue: string("backend", "hardware"))!,
@@ -41,10 +49,23 @@ struct Options {
     }
 }
 enum LabError: Error { case message(String) }
-struct Presented: Codable, Sendable { let tick: Int; let frame: UInt64; let drawableID: UInt64; let time: Double? }
+struct Presented: Codable, Sendable {
+    let tick: Int
+    let frame: UInt64
+    let drawableID: UInt64
+    let time: Double?
+    let requestedAt: Double
+}
 final class Presentations: Sendable {
     let rows = Mutex<[Presented]>([])
-    func append(_ s: RenderPresentationSample, tick: Int) { rows.withLock { if $0.count < 11000 { $0.append(Presented(tick: tick, frame: s.frameIndex, drawableID: s.drawableID, time: s.presentedTimeSeconds)) } } }
+    func append(_ s: RenderPresentationSample, tick: Int, requestedAt: Double) {
+        rows.withLock {
+            if $0.count < 11000 {
+                $0.append(Presented(tick: tick, frame: s.frameIndex, drawableID: s.drawableID,
+                                   time: s.presentedTimeSeconds, requestedAt: requestedAt))
+            }
+        }
+    }
 }
 struct Stat: Codable {
     let frame: UInt64
@@ -59,12 +80,19 @@ struct Stat: Codable {
     let triangles: Int
     let lights: Int
     let atlasBuilds: Int
+    let atlasBytes: Int
+    let atlasDownscaledTextures: Int
+    let rtShadowLights: Int
+    let rtShadowRays: Int
     init(_ s: RendererStats) {
         frame = s.frameIndex; gpuSeconds = s.gpuFrameTimeSeconds > 0 ? s.gpuFrameTimeSeconds : nil
         cpuPreparationSeconds = s.cpuMainPreparationTimeSeconds; cpuEncodeSeconds = s.cpuWorkerEncodeTimeSeconds
         ptWidth = s.pathTracerWidth; ptHeight = s.pathTracerHeight; ptSamples = s.pathTracerSampleCount
         backend = s.pathTracerResolvedBackend.rawValue; upscaler = s.pathTracerAppliedUpscaler.rawValue
         triangles = s.sceneTriangleCount; lights = s.lightCount; atlasBuilds = s.pathTracerTextureAtlasBuildCount
+        atlasBytes = s.pathTracerTextureAtlasByteCount
+        atlasDownscaledTextures = s.pathTracerTextureAtlasDownscaledTextureCount
+        rtShadowLights = s.rayTracedShadowLightCount; rtShadowRays = s.rayTracedShadowRayCount
     }
 }
 
@@ -87,6 +115,8 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
     var cameraStart = Vector3.zero
     var startTime: Double = 0
     var lastTickTime: Double = 0
+    var visibilityObservations: [[String: Any]] = []
+    var remainedVisible = true
     var identity: [String: Any] = [:]
     let warmup = 60
 
@@ -116,6 +146,10 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
         camera.getComponent(CameraComponent.self)?.aspect = Float(options.size.width / options.size.height)
         cameraStart = camera.position
         renderer = try MetalRenderer(configuration: options.configuration)
+        renderer.applySceneRenderSettings(options.displaySettings)
+        guard renderer.pathTracerSettings.resolvedDisplayTransform == renderer.toneMappingMode else {
+            throw LabError.message("Raster/PT display transform mismatch")
+        }
         renderer.collectsDetailedStats = true
         renderer.statisticsHandler = { [weak self] s in self?.stats.append(Stat(s)) }
         var hashes: [String: String] = [:]
@@ -128,6 +162,10 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
         }
         identity = ["schema": "atomic.render-lab@1", "arguments": options.values, "device": renderer.device.name,
             "os": ProcessInfo.processInfo.operatingSystemVersionString, "configuration": String(reflecting: options.configuration),
+            "displaySettings": String(reflecting: options.displaySettings),
+            "effectiveDisplay": ["raster": renderer.toneMappingMode.rawValue,
+                "pt": renderer.pathTracerSettings.resolvedDisplayTransform.rawValue, "exposure": renderer.exposure,
+                "bloom": renderer.bloom.isEnabled, "grading": renderer.colorGrading.isEnabled],
             "projectFilesSHA256": hashes, "engineRevision": ProcessInfo.processInfo.environment["ATOMIC_BENCHMARK_REVISION"] ?? "unrecorded",
             "timestamp": ISO8601DateFormatter().string(from: Date()), "gpuTimingAttribution": "lagged renderer observation; not same-index presentation",
             "rawHDR": "unavailable through public image API; PNG is display transformed RGBA8",
@@ -152,6 +190,9 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
                 guard let self, !self.finishing else { return }
                 let state: [String: Any] = ["tick": self.tick, "busy": self.busy, "viewPaused": self.view?.isPaused ?? true,
                     "windowVisible": self.window?.isVisible ?? false, "occlusionVisible": self.window?.occlusionState.contains(.visible) ?? false]
+                self.visibilityObservations.append(state)
+                self.remainedVisible = self.remainedVisible && (self.window?.isVisible == true)
+                    && (self.window?.occlusionState.contains(.visible) == true)
                 if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
                     try? data.write(to: self.options.output.appendingPathComponent("progress.json"), options: .atomic)
                 }
@@ -207,8 +248,14 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
             mover.position = Vector3(phase < 120 ? sin(t * .pi)*1.5 : 0, 0.55, 0.5)
         }
         let drawable = options.string("images", "no") == "yes" && current >= warmup ? view.currentDrawable : nil
-        busy = options.string("images", "no") == "yes"; tick += 1
-        renderer.presentationHandler = { [presentations] sample in presentations.append(sample, tick: current) }
+        busy = options.string("images", "no") == "yes"
+        // Finish resource preparation before counting the fixed static warmup; material fallback
+        // frames and atlas construction must not leak into the measured trajectory.
+        if tick >= warmup || !renderer.hasPendingRenderResources { tick += 1 }
+        let requestedAt = CACurrentMediaTime()
+        renderer.presentationHandler = { [presentations] sample in
+            presentations.append(sample, tick: current, requestedAt: requestedAt)
+        }
         renderer.render(scene: scene, cameraOverride: camera) { [weak self] outcome in
             guard let self else { return }
             self.outcomes[String(describing: outcome), default: 0] += 1
@@ -245,12 +292,23 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
             let rows = presentations.rows.withLock { $0 }
             let valid = rows.filter { $0.tick >= warmup }.compactMap(\.time).filter { $0 > 0 }.sorted()
             let intervals = zip(valid.dropFirst(), valid).map { ($0-$1)*1000 }.sorted()
+            let latencies = rows.filter { $0.tick >= warmup }.compactMap { row -> Double? in
+                guard let time = row.time, time > row.requestedAt else { return nil }
+                return (time - row.requestedAt) * 1000
+            }.sorted()
             func percentile(_ q: Double) -> Any { intervals.isEmpty ? NSNull() : intervals[min(intervals.count-1, Int(Double(intervals.count-1)*q))] }
+            func latencyPercentile(_ q: Double) -> Any {
+                latencies.isEmpty ? NSNull() : latencies[min(latencies.count-1, Int(Double(latencies.count-1)*q))]
+            }
             let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(rows))
             try saveJSON(["status": status, "nativePresentation": encoded, "warmupTicks": warmup, "requestedTicks": tick,
                 "outcomes": outcomes, "images": imageCount, "measuredPresentationCount": valid.count,
-                "cadenceEvidenceAvailable": valid.count >= max(2, options.int("frames", 300)/2) && options.string("images", "no") != "yes", "imageReadbackPerturbsCadence": options.string("images", "no") == "yes",
+                "cadenceEvidenceAvailable": status == "complete" && remainedVisible && !visibilityObservations.isEmpty
+                    && valid.count >= max(2, options.int("frames", 300)/2) && options.string("images", "no") != "yes",
+                "visibilityObservations": visibilityObservations,
+                "imageReadbackPerturbsCadence": options.string("images", "no") == "yes",
                 "presentedIntervalMS": ["p50": percentile(0.5), "p95": percentile(0.95), "p99": percentile(0.99)],
+                "requestToPresentationMS": ["p50": latencyPercentile(0.5), "p95": latencyPercentile(0.95), "p99": latencyPercentile(0.99)],
                 "presentedFPS": valid.count > 1 && valid.last! > valid.first! ? Double(valid.count-1)/(valid.last!-valid.first!) : NSNull(),
                 "wallSeconds": CACurrentMediaTime()-startTime, "deviceAllocatedBytes": renderer.device.currentAllocatedSize], "result.json")
             try JSONEncoder().encode(stats).write(to: options.output.appendingPathComponent("stats.json"))
