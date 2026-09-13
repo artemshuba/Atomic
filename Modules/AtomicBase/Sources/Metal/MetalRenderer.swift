@@ -2550,12 +2550,6 @@ public final class MetalRenderer: @MainActor Renderer {
             return false
         }
 
-        // Snapshot view/display policy on the main actor; the worker reads only this immutable value.
-        let minimumPresentationDuration = MetalFramePacer.minimumPresentationDuration(
-            preferredFPS: view.preferredFramesPerSecond,
-            maximumFPS: view.window?.screen?.maximumFramesPerSecond ?? 0,
-            displaySyncEnabled: (view.layer as? CAMetalLayer)?.displaySyncEnabled == true)
-
         // Slot first, drawable second — same late-acquisition ordering as the raster path (the PT
         // preview keeps eager drawable acquisition; its chrome depth prelude reads the drawable during
         // build, so there is no separate deferral seam here).
@@ -2799,11 +2793,7 @@ public final class MetalRenderer: @MainActor Renderer {
                         ptStats.didRenderFrame = true
                         ptStats.frameStatus = .rendered
                         presentationObservation?.observe(drawable)
-                        if let minimumPresentationDuration {
-                            cmd.present(drawable, afterMinimumDuration: minimumPresentationDuration)
-                        } else {
-                            cmd.present(drawable)
-                        }
+                        cmd.present(drawable)
                         cmd.commit()
                     }
                 },
@@ -2851,11 +2841,7 @@ public final class MetalRenderer: @MainActor Renderer {
         stats.didRenderFrame = true
         stats.frameStatus = .rendered
         presentationObservation?.observe(drawable)
-        if let minimumPresentationDuration {
-            cmd.present(drawable, afterMinimumDuration: minimumPresentationDuration)
-        } else {
-            cmd.present(drawable)
-        }
+        cmd.present(drawable)
         cmd.commit()
         return false
     }
