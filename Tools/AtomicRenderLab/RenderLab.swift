@@ -22,7 +22,7 @@ struct Options {
         for (key, range) in [("frames", 1...10000), ("width", 64...4096), ("height", 64...4096), ("internal", 32...4096), ("samples", 1...4096), ("bounces", 1...32), ("spp", 1...16)] {
             if let value = values[key] { guard let n = Int(value), range.contains(n) else { throw LabError.message("Invalid --\(key)") } }
         }
-        for (key, allowed) in [("capture", ["still", "native"]), ("mode", ["pt", "rt"]), ("motion", ["static", "camera", "object"]), ("denoise", ["off", "resolve", "svgf"]), ("upscaler", ["native", "spatial", "temporal"]), ("backend", ["auto", "compute", "hardware"]), ("images", ["yes", "no"])] {
+        for (key, allowed) in [("capture", ["still", "native"]), ("mode", ["pt", "rt"]), ("motion", ["static", "camera", "object"]), ("denoise", ["off", "resolve", "svgf"]), ("upscaler", ["native", "spatial", "temporal", "temporalDenoised"]), ("backend", ["auto", "compute", "hardware"]), ("images", ["yes", "no"])] {
             if let v = values[key], !allowed.contains(v) { throw LabError.message("Invalid --\(key)") }
         }
     }

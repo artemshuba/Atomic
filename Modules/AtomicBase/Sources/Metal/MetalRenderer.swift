@@ -3777,7 +3777,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// view/drawable and no editor chrome, so the preview driver is headless-testable. Not a production
     /// entry point; the live preview goes through ``renderPathTracerPreview``. Requires `renderMode` to be
     /// `.pathTracer` at the call site so the collector gathers scene items.
-    func renderPathTracerPreviewImageForTesting(scene: Scene, camera cameraNode: Node, size: CGSize) -> RenderedImage? {
+    func renderPathTracerPreviewImageForTesting(scene: Scene, camera cameraNode: Node, size: CGSize, observeStats: ((RendererStats) -> Void)? = nil) -> RenderedImage? {
         guard let camera = cameraNode.getComponent(CameraComponent.self),
               (try? loadCoreResourcesIfNeeded()) != nil,
               let downsamplePipeline else {
@@ -3807,7 +3807,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 clearColor: clearColor(for: submission.environment.background)
             )
             var stats = RendererStats()
-            return pathTracerPreviewDriver.encode(
+            let encoded = pathTracerPreviewDriver.encode(
                 snapshot: snapshot,
                 input: input,
                 downsamplePipeline: downsamplePipeline,
@@ -3816,6 +3816,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: commandBuffer,
                 stats: &stats
             )
+            observeStats?(stats)
+            return encoded
         }
     }
 

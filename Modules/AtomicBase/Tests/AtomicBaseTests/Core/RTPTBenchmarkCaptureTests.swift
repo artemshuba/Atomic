@@ -27,9 +27,11 @@ final class RTPTBenchmarkCaptureTests: XCTestCase {
         guard ["camera", "object"].contains(motion) else { throw CocoaError(.coderInvalidValue) }
         let samplesPerFrame = Int(env["ATOMIC_RTPT_CAPTURE_SPP"] ?? "1") ?? 0
         guard (1...4).contains(samplesPerFrame) else { throw CocoaError(.coderInvalidValue) }
+        let upscaler = RendererUpscalerMode(rawValue: env["ATOMIC_RTPT_CAPTURE_UPSCALER"] ?? "temporal")
+        guard let upscaler, [.temporal, .temporalDenoised].contains(upscaler) else { throw CocoaError(.coderInvalidValue) }
         let config = RenderConfiguration(renderMode: .pathTracer, pathTracerBackend: .hardware,
             pathTracerMaximumDimension: 640, pathTracerSettings: RendererPathTracerSettings(maxBounces: 6,
-                denoiseStrength: 1, denoiser: .svgfFallback, upscalerMode: .temporal,
+                denoiseStrength: 1, denoiser: .svgfFallback, upscalerMode: upscaler,
                 samplingBudget: .convergeTo(samples: 256), temporalSamplesPerFrame: samplesPerFrame))
         let renderer = try MetalRenderer(configuration: config)
         // Match the still/native host's controlled look, including the live preview resolve.
@@ -50,6 +52,7 @@ final class RTPTBenchmarkCaptureTests: XCTestCase {
         XCTAssertFalse(renderer.hasPendingRenderResources, "Texture atlas did not settle")
         guard !renderer.hasPendingRenderResources else { throw CocoaError(.coderInvalidValue) }
         var imageHashes: [String: String] = [:]
+        var appliedModes = Set<String>()
         for tick in 0..<240 {
             await Task.yield()
             let phase = max(0, tick-60), t = Float(phase)/60
@@ -57,7 +60,11 @@ final class RTPTBenchmarkCaptureTests: XCTestCase {
             else if let mover = scene.root.children.first(where: { $0.name == "Mover" }) {
                 mover.position = Vector3(phase < 120 ? sin(t * .pi)*1.5 : 0, 0.55, 0.5)
             }
-            let image = try XCTUnwrap(renderer.renderPathTracerPreviewImageForTesting(scene: scene, camera: camera, size: size))
+            let image = try XCTUnwrap(renderer.renderPathTracerPreviewImageForTesting(scene: scene, camera: camera, size: size,
+                observeStats: { stats in
+                    XCTAssertEqual(stats.pathTracerAppliedUpscaler, upscaler, "Capture must not silently fall back")
+                    appliedModes.insert(stats.pathTracerAppliedUpscaler.rawValue)
+                }))
             guard tick >= 60 else { continue }
             let name = String(format: "frame-%04d.png", phase)
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: image.width, pixelsHigh: image.height,
@@ -85,7 +92,7 @@ final class RTPTBenchmarkCaptureTests: XCTestCase {
             "engineRevision": env["ATOMIC_BENCHMARK_REVISION"] ?? "unrecorded", "rawHDR": "unavailable; display RGBA8"]
         let result: [String: Any] = ["status": "complete", "frames": 180, "warmup": 60, "cadenceEvidenceAvailable": false,
             "source": "headless live PT preview driver, temporal history preserved; no native presentation or renderer orchestration coverage",
-            "pixelSHA256": imageHashes]
+            "pixelSHA256": imageHashes, "appliedUpscalers": appliedModes.sorted()]
         for (name, value) in [("identity.json", identity), ("result.json", result)] {
             try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .prettyPrinted]).write(to: output.appendingPathComponent(name), options: .withoutOverwriting)
         }
