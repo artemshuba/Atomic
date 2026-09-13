@@ -118,9 +118,14 @@ static inline float3 pt_trace_path(float3 origin,
                 outPrimaryRoughness = 1.0;
             } else {
                 outPrimaryNormal = normalize(material.normal);
-                // Standard split: diffuse reflectance, and Fresnel F0 (0.04 dielectric, base colour metal).
+                // Noise-free base-lobe reflectance guides: use the transport's authored F0 and include
+                // view Fresnel, as required by MetalFX specular demodulation. These primary-surface
+                // guides still cannot describe radiance/motion behind transmission or in reflections.
                 outPrimaryDiffuseAlbedo = material.baseColor * (1.0 - material.metallic);
-                outPrimarySpecularAlbedo = mix(float3(0.04), material.baseColor, material.metallic);
+                float3 guideF0 = mix(float3(0.08 * material.specularStrength),
+                                    material.baseColor, material.metallic);
+                float guideNdotV = max(dot(outPrimaryNormal, -rayDir), 1e-4);
+                outPrimarySpecularAlbedo = fresnel_schlick(guideNdotV, guideF0);
                 outPrimaryRoughness = material.roughness;
             }
         }
@@ -820,7 +825,7 @@ static inline void preview_accumulate_pixel(thread const Scene& scene,
     motion.write(float4(motionVector, 0.0, 0.0), tid);
     depth.write(float4(deviceDepth, 0.0, 0.0, 0.0), tid);
 
-    // Albedo AOVs for the MetalFX denoiser's demodulation (diffuse reflectance + Fresnel F0).
+    // Albedo AOVs for the MetalFX denoiser's demodulation (diffuse reflectance + view-dependent specular reflectance).
     diffuseAlbedo.write(float4(primaryDiffuseAlbedo, 1.0), tid);
     specularAlbedo.write(float4(primarySpecularAlbedo, 1.0), tid);
     roughness.write(float4(primaryRoughness, 0.0, 0.0, 0.0), tid);

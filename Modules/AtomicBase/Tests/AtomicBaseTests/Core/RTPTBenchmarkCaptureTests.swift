@@ -87,11 +87,13 @@ final class RTPTBenchmarkCaptureTests: XCTestCase {
         guard ["camera", "object"].contains(motion) else { throw CocoaError(.coderInvalidValue) }
         let samplesPerFrame = Int(env["ATOMIC_RTPT_CAPTURE_SPP"] ?? "1") ?? 0
         guard (1...4).contains(samplesPerFrame) else { throw CocoaError(.coderInvalidValue) }
+        let denoiseStrength = Float(env["ATOMIC_RTPT_CAPTURE_DENOISE"] ?? "1") ?? -1
+        guard (0...1).contains(denoiseStrength) else { throw CocoaError(.coderInvalidValue) }
         let upscaler = RendererUpscalerMode(rawValue: env["ATOMIC_RTPT_CAPTURE_UPSCALER"] ?? "temporal")
         guard let upscaler, [.temporal, .temporalDenoised].contains(upscaler) else { throw CocoaError(.coderInvalidValue) }
         let config = RenderConfiguration(renderMode: .pathTracer, pathTracerBackend: .hardware,
             pathTracerMaximumDimension: 640, pathTracerSettings: RendererPathTracerSettings(maxBounces: 6,
-                denoiseStrength: 1, denoiser: .svgfFallback, upscalerMode: upscaler,
+                denoiseStrength: denoiseStrength, denoiser: .svgfFallback, upscalerMode: upscaler,
                 samplingBudget: .convergeTo(samples: 256), temporalSamplesPerFrame: samplesPerFrame))
         let renderer = try MetalRenderer(configuration: config)
         // Match the still/native host's controlled look, including the live preview resolve.

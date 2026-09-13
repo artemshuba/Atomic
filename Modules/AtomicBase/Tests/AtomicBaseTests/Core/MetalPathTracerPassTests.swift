@@ -2657,6 +2657,67 @@ final class MetalPathTracerPassTests: XCTestCase {
         throw XCTSkip("AtomicBase Metal library unavailable")
     }
 
+    /// Denoiser specular guides must follow the authored dielectric strength and viewing angle,
+    /// including metallic color. Read the actual GPU AOV on both traversal backends.
+    @MainActor
+    func testSpecularGuideMatchesAuthoredReflectanceAndViewFresnel() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let base = SIMD3<Float>(0.2, 0.4, 0.7)
+        for hardware in device.supportsRaytracing ? [false, true] : [false] {
+            for metallic: Float in [0, 1] {
+                for strength: Float in [0, 0.25, 1] {
+                    for angle: Float in [0, .pi / 3] {
+                        let scene = Scene()
+                        let cameraNode = scene.addCamera(
+                            position: Vector3(sin(angle) * 6, 0, cos(angle) * 6),
+                            lookAt: .zero, fov: 45, far: 50)
+                        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+                        let material = BasicMaterial(color: Vector3(base.x, base.y, base.z),
+                            colorEncoding: .linear, specularStrength: strength, roughness: 0.4)
+                        material.metallic = metallic
+                        let plane = scene.addMesh(name: "Surface", mesh: Primitives.plane(width: 8, depth: 8),
+                                                  material: material)
+                        plane.rotation = Vector3(-Float.pi / 2, 0, 0)
+                        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+                        let pass = MetalPathTracerPass(device: device, maximumDimension: 33, frameSlotCount: 1)
+                        try pass.configure(library: library)
+                        let command = try XCTUnwrap(queue.makeCommandBuffer())
+                        let cache = MetalResourceCache(device: device)
+                        var stats = RendererStats()
+                        let frame: MetalPathTracerFrame
+                        if hardware {
+                            let builder = MetalRTAccelerationStructureBuilder(device: device)
+                            let acceleration = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: command))
+                            frame = try XCTUnwrap(pass.renderMetalRT(snapshot: snapshot,
+                                requestedWidth: 33, requestedHeight: 33,
+                                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                                commandBuffer: command, resourceCache: cache, accelerationFrame: acceleration, stats: &stats))
+                        } else {
+                            frame = try XCTUnwrap(pass.render(snapshot: snapshot, requestedWidth: 33, requestedHeight: 33,
+                                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                                commandBuffer: command, resourceCache: cache, stats: &stats))
+                        }
+                        let texture = try XCTUnwrap(frame.specularAlbedoTexture)
+                        let readback = try makeReadbackBuffer(for: texture, device: device)
+                        encodeReadback(from: texture, into: readback, commandBuffer: command)
+                        command.commit()
+                        command.waitUntilCompleted()
+                        XCTAssertNil(command.error)
+                        let value = unpackRGBA16FloatPixels(from: readback, width: 33, height: 33)[16 * 33 + 16]
+                        let f0 = metallic == 1 ? base : SIMD3<Float>(repeating: 0.08 * strength)
+                        let expected = f0 + (SIMD3<Float>(repeating: 1) - f0) * pow(1 - cos(angle), 5)
+                        for channel in 0..<3 {
+                            XCTAssertEqual(value[channel], expected[channel], accuracy: 0.001,
+                                "hardware=\(hardware), metallic=\(metallic), strength=\(strength), angle=\(angle)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func makeReadbackBuffer(for texture: MTLTexture, device: MTLDevice) throws -> MTLBuffer {
         XCTAssertEqual(texture.pixelFormat, .rgba16Float)
         let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride

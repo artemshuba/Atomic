@@ -786,6 +786,9 @@ final class MetalPathTracerPass {
         accumulationKey = nextAccumulationKey
         presentationKey = nextPresentationKey
         materialTextureAtlasContentRevision = textureAtlasFrame.contentRevision
+        // Publish camera history once per completed frame, after every inner sample has read the same
+        // previous displayed view. Advancing it in makeUniforms erased motion in the final sample's AOV.
+        previousViewProjectionMatrix = uniforms.viewProjection
         return MetalPathTracerFrame(
             texture: output,
             attributesTexture: attributes,
@@ -1508,7 +1511,6 @@ final class MetalPathTracerPass {
         // First frame (or after a reset) reprojects onto itself → zero motion; afterwards we carry the
         // prior frame's matrix forward so a moving camera produces real screen-space motion vectors.
         let previousViewProjection = previousViewProjectionMatrix ?? currentViewProjection
-        previousViewProjectionMatrix = currentViewProjection
         return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
