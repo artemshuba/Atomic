@@ -10,6 +10,7 @@ let package = Package(
     ],
     products: [
         .library(name: "AtomicAssets", targets: ["AtomicAssets"]),
+        .library(name: "AtomicAssetPreviews", targets: ["AtomicAssetPreviews"]),
         .executable(name: "atomic-render-lab", targets: ["AtomicRenderLab"]),
         .library(
             name: "AtomicBase",
@@ -37,6 +38,8 @@ let package = Package(
     ],
     targets: [
         .target(name: "AtomicAssets", path: "Modules/AtomicAssets/Sources/AtomicAssets"),
+        .target(name: "AtomicAssetPreviews", dependencies: ["AtomicAssets", "AtomicBase"], path: "Modules/AtomicAssetPreviews/Sources"),
+        .testTarget(name: "AtomicAssetPreviewsTests", dependencies: ["AtomicAssetPreviews"], path: "Modules/AtomicAssetPreviews/Tests"),
         .testTarget(name: "AtomicAssetsTests", dependencies: ["AtomicAssets"], path: "Modules/AtomicAssets/Tests/AtomicAssetsTests"),
         .executableTarget(name: "AtomicRenderLab", dependencies: ["AtomicBase"], path: "Tools/AtomicRenderLab"),
         .target(
