@@ -9,6 +9,7 @@ let package = Package(
         .macOS(.v27)
     ],
     products: [
+        .library(name: "AtomicAssets", targets: ["AtomicAssets"]),
         .executable(name: "atomic-render-lab", targets: ["AtomicRenderLab"]),
         .library(
             name: "AtomicBase",
@@ -35,6 +36,8 @@ let package = Package(
         )
     ],
     targets: [
+        .target(name: "AtomicAssets", path: "Modules/AtomicAssets/Sources/AtomicAssets"),
+        .testTarget(name: "AtomicAssetsTests", dependencies: ["AtomicAssets"], path: "Modules/AtomicAssets/Tests/AtomicAssetsTests"),
         .executableTarget(name: "AtomicRenderLab", dependencies: ["AtomicBase"], path: "Tools/AtomicRenderLab"),
         .target(
             name: "AtomicBase",
@@ -87,7 +90,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AtomicBaseTests",
-            dependencies: ["AtomicBase"],
+            dependencies: ["AtomicBase", "AtomicAssets"],
             path: "Modules/AtomicBase/Tests/AtomicBaseTests",
             resources: [
                 .process("Resources")

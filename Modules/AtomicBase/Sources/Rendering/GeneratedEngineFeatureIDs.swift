@@ -47,6 +47,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case shadowMaps = "lighting.shadows"
     case skyEnvironment = "environment.sky_environment"
     case streamingGeometry = "geometry.streaming_meshes"
+    case swiftAssetAuthoring = "assets.swift_authoring"
     case temporalAntiAliasing = "environment.temporal_anti_aliasing"
     case temporalReconstruction = "path_tracing.temporal_reconstruction"
     case textureMaps = "materials.texture_maps"
