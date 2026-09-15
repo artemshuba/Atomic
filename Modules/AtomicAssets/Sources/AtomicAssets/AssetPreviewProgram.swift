@@ -20,7 +20,17 @@ public struct AssetRecipe: Codable, Sendable, Equatable {
     public var version: Int = 1
     public var nodes: [AssetNode]
     public init<A: Asset>(_ asset: A) { nodes = asset.assetNodes() }
+    /// Reports deferred layout errors before a consumer can publish the generated tree.
+    public func validate() throws {
+        func visit(_ node: AssetNode) throws {
+            if let error = node.authoringError { throw AssetPreviewError.invalid(error) }
+            for child in node.children ?? [] { try visit(child) }
+        }
+        for node in nodes { try visit(node) }
+    }
+
     public func encoded() throws -> Data {
+        try validate()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         return try encoder.encode(self)
@@ -32,11 +42,39 @@ public struct AssetDefinition {
     public let id: String
     public let title: String
     public let parameters: [AssetParameter]
-    private let generate: ([String: Float], Int) -> AssetRecipe
+    private let generate: ([String: Float], Int) throws -> AssetRecipe
     public init<A: Asset>(_ id: String, title: String, parameters: [AssetParameter] = [],
                           @AssetBuilder content: @escaping ([String: Float], Int) -> A) {
         self.id = id; self.title = title; self.parameters = parameters
         generate = { values, seed in AssetRecipe(content(values, seed)) }
+    }
+
+    /// Exposes editable properties of a value-type asset. Defaults come from `asset`; key paths
+    /// apply validated controls to a fresh copy on each evaluation. The seed is an optional Int
+    /// property. Use a struct: reference-type assets would share their mutable state across runs.
+    public init<A: Asset>(_ id: String, title: String, asset: A,
+                          seed: WritableKeyPath<A, Int>? = nil, controls: [AssetControl<A>] = []) {
+        self.init(id, title: title, asset: asset, seed: seed, controls: controls) { $0 }
+    }
+
+    /// Binds controls before composing the final output, for example `{ $0.grounded() }`.
+    public init<A: Asset, Output: Asset>(_ id: String, title: String, asset: A,
+                          seed: WritableKeyPath<A, Int>? = nil, controls: [AssetControl<A>] = [],
+                          @AssetBuilder content: @escaping (A) -> Output) {
+        self.id = id; self.title = title
+        parameters = controls.map { $0.parameter(asset) }
+        generate = { values, seedValue in
+            var instance = asset
+            for control in controls {
+                let parameter = control.parameter(asset)
+                guard let value = values[parameter.id] else {
+                    throw AssetPreviewError.invalid("Missing control: \(parameter.id)")
+                }
+                try control.apply(&instance, value)
+            }
+            if let seed { instance[keyPath: seed] = seedValue }
+            return AssetRecipe(content(instance))
+        }
     }
 
     /// Evaluates a fresh concrete recipe. Unknown/non-finite overrides fail; declared ranges clamp.
@@ -58,7 +96,9 @@ public struct AssetDefinition {
             }
             values[p.id] = min(p.maximum, max(p.minimum, overrides[p.id] ?? p.defaultValue))
         }
-        return generate(values, seed)
+        let recipe = try generate(values, seed)
+        try recipe.validate()
+        return recipe
     }
 }
 

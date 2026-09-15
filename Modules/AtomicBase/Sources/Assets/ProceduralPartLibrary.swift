@@ -44,7 +44,7 @@ public enum ProceduralPartLibrary {
     }
 
     private static let parts: [Part] = [
-        box(), cylinder(), cone(), wedge(), sphere(),
+        box(), cylinder(), disk(), cone(), wedge(), sphere(),
         torusArc(), lathe(), extrude(), sweep(),
         plane(), catenarySheet()
     ]
@@ -161,6 +161,17 @@ public enum ProceduralPartLibrary {
                 segments: payload.int("segments"),
                 capped: payload.bool("capped")
             )
+        }
+    }
+
+    private static func disk() -> Part {
+        Part(schema: ProceduralPartSchema(
+            type: "disk", title: "Disk", category: "Surfaces",
+            summary: "A flat circular surface facing +Y, with no thickness.",
+            fields: [size("radius", title: "Radius", default: 0.5),
+                     count("segments", title: "Sides", default: 24, minimum: 3, maximum: 256)]
+        )) { payload in
+            Primitives.disk(radius: payload.float("radius"), segments: payload.int("segments"))
         }
     }
 

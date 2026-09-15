@@ -45,6 +45,29 @@ final class ProceduralPartTests: XCTestCase {
         }
     }
 
+    func testDiskIsFlatFacesUpAndMatchesCylinderRim() throws {
+        let disk = Primitives.disk(radius: 0.8, segments: 14)
+        let shell = Primitives.cylinder(radius: 0.8, height: 2, segments: 14, capped: false)
+        for vertex in disk.vertices {
+            XCTAssertEqual(vertex.position.y, 0)
+            XCTAssertEqual(vertex.normal, Vector3(0, 1, 0))
+            XCTAssertEqual(vertex.uv, vertex.uv1)
+        }
+        for vertex in disk.vertices.dropFirst() {
+            XCTAssertTrue(shell.vertices.contains {
+                abs($0.position.x - vertex.position.x) < 0.0001 && abs($0.position.z - vertex.position.z) < 0.0001
+            })
+        }
+        for triangle in stride(from: 0, to: disk.indices.count, by: 3) {
+            let a = disk.vertices[Int(disk.indices[triangle])].position
+            let b = disk.vertices[Int(disk.indices[triangle + 1])].position
+            let c = disk.vertices[Int(disk.indices[triangle + 2])].position
+            XCTAssertGreaterThan(Vector3.cross(b - a, c - a).y, 0)
+        }
+        let schema = try XCTUnwrap(ProceduralPartLibrary.schema(for: "disk"))
+        XCTAssertNotNil(try ProceduralPartLibrary.makeMesh(from: schema.defaultSource))
+    }
+
     func testConeTapersToAnApex() {
         let mesh = Primitives.cone(bottomRadius: 0.5, topRadius: 0, height: 2, segments: 64)
 

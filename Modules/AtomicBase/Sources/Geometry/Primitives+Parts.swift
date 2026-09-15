@@ -100,6 +100,27 @@ public extension Primitives {
         )
     }
 
+    /// A one-sided disk in the XZ plane, centred on the origin with its normal along +Y.
+    /// Radius must be positive; subdivisions clamp to 3...256. Rim samples match `cylinder`.
+    /// UV0 and UV1 map the circle into the unit square; winding is counter-clockwise from +Y.
+    static func disk(radius: Float = 0.5, segments: Int = 24,
+                     color: Vector3 = Primitives.partColor) -> Mesh {
+        let radius = max(radius, .leastNormalMagnitude)
+        let segments = max(3, min(256, segments))
+        var vertices = [Vertex(position: .zero, color: color, normal: Vector3(0, 1, 0),
+                               uv: Vector2(0.5, 0.5), uv1: Vector2(0.5, 0.5))]
+        var indices: [UInt32] = []
+        for index in 0..<segments {
+            let angle = Float(index) / Float(segments) * 2 * .pi
+            let x = cos(angle), z = sin(angle)
+            let uv = Vector2(0.5 + x * 0.5, 0.5 + z * 0.5)
+            vertices.append(Vertex(position: Vector3(radius * x, 0, radius * z), color: color,
+                                   normal: Vector3(0, 1, 0), uv: uv, uv1: uv))
+            indices += [0, UInt32((index + 1) % segments + 1), UInt32(index + 1)]
+        }
+        return Mesh(vertices: vertices, indices: indices)
+    }
+
     /// A cone or truncated cone (frustum) around the Y axis, centred on the origin.
     ///
     /// A zero `topRadius` gives a plain cone; equal radii give a cylinder — which is exactly how
