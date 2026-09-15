@@ -2077,7 +2077,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Settle window: re-arm while history is converging (camera or object motion, or a
             // restart above), decrement once per rendered static frame. Compared on the
             // *unjittered* matrix so jitter itself never re-arms the window.
-            let cameraMoved = taaPreviousViewProjection.map { $0.m != viewProjectionMatrix.m } ?? true
+            let cameraMoved = taaPreviousViewProjection.map { $0.simdMatrix != viewProjectionMatrix.simdMatrix } ?? true
             if cameraMoved || velocityPass.hadObjectMotionLastEncode {
                 taaSettleFramesRemaining = Self.taaSettleFrameCount
             } else if taaSettleFramesRemaining > 0 {

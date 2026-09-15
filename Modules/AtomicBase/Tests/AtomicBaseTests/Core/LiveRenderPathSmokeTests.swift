@@ -396,6 +396,47 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertLessThanOrEqual(activeSum, stats.cpuFrameTimeSeconds)
     }
 
+    func testRasterReviewPointShadowInvalidatesActualSceneEdits() throws {
+        let view = try makeHostedView(size: 128)
+        var settings = RendererShadowSettings()
+        settings.maxPointShadowLights = 1
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(rasterSampleCount: 1, shadowSettings: settings))
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 1, 5), lookAt: .zero)
+        let light = scene.addLight(type: .point, range: 10, position: Vector3(2, 2, 2))
+        try XCTUnwrap(light.getComponent(LightComponent.self)).castsShadows = true
+        let pixels = DynamicTextureAsset(width: 1, height: 1, mipmapped: false,
+                                         initialBytes: [255, 255, 255, 255])
+        let material = TextureMaterial(diffuse: .dynamic(pixels), opacityThreshold: 0.5)
+        let node = scene.addMesh(name: "Caster", mesh: Primitives.cube(), material: material)
+        let mesh = try XCTUnwrap(node.getComponent(MeshComponent.self))
+        func frame() -> RendererStats {
+            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            XCTAssertEqual(stats.frameStatus, .rendered)
+            return stats
+        }
+        XCTAssertEqual(frame().pointShadowRerenderCount, 1)
+        XCTAssertEqual(frame().pointShadowRerenderCount, 0)
+        func edit(_ name: String, _ change: () -> Void) {
+            change()
+            XCTAssertEqual(frame().pointShadowRerenderCount, 1, name)
+            XCTAssertEqual(frame().pointShadowRerenderCount, 0, "warm after \(name)")
+        }
+        edit("clip") { scene.clipPlane = ClipPlane(normal: Vector3(1, 0, 0), distance: 0) }
+        edit("participation") { mesh.ignoresClipPlane = true }
+        edit("geometry") { mesh.mesh.mutateVertices { vertices in
+            for i in vertices.indices { vertices[i].position.x *= 0.5 }
+        } }
+        edit("cutoff") { material.opacityThreshold = 0.8 }
+        edit("UV") { material.uvTransform.offset.x = 0.25 }
+        edit("pixels") { XCTAssertTrue(pixels.replaceSlice([255, 255, 255, 0])) }
+    }
+
     func testLiveRasterFramePathSettlesOnStaticScene() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()

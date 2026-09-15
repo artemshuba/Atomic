@@ -215,7 +215,6 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 descriptor.depthAttachment.clearDepth = 1.0
 
                 guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-                encoder.setRenderPipelineState(pipeline)
                 encoder.setDepthStencilState(depthState)
                 encoder.setFrontFacing(.counterClockwise)
                 // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
@@ -236,7 +235,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
                 let hasClipPlane = snapshot.clipPlane != nil
 
-                var boundPipeline = ObjectIdentifier(pipeline)
+                var boundPipeline: ObjectIdentifier?
                 // One memo per encoder: each cube face opens its own.
                 var cutoutState = MetalAlphaCutoutEncoderState()
                 for item in snapshot.shadowItems.hot where item.castsShadow {
@@ -370,7 +369,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         for item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
-        boundPipeline: inout ObjectIdentifier,
+        boundPipeline: inout ObjectIdentifier?,
         cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,

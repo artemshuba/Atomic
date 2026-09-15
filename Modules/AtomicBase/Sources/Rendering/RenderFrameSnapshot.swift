@@ -507,12 +507,29 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
     /// depth policy does.
     var rasterDepthPolicyHash: Int {
         switch self {
-        case .basic:
-            return 0
+        case .basic(let material):
+            var hasher = Hasher()
+            hasher.combine(0)
+            hasher.combine(material.surface.opacityThreshold)
+            return hasher.finalize()
         case .grid:
             return 1
-        case .texture:
-            return 2
+        case .texture(let material):
+            var hasher = Hasher()
+            hasher.combine(2)
+            hasher.combine(material.surface.opacityThreshold)
+            if material.surface.opacityThreshold > 0 {
+                // Match alpha-cutout source precedence. Content identity includes pinned dynamic
+                // pixels and animation selection; allocation-stable TextureReference alone does not.
+                let source = material.opacityTexture ?? material.diffuseTexture
+                hasher.combine(source?.contentKey)
+                hasher.combine(material.opacityTexture != nil)
+                hasher.combine(material.uvTransform.offset.x)
+                hasher.combine(material.uvTransform.offset.y)
+                hasher.combine(material.uvTransform.scale.x)
+                hasher.combine(material.uvTransform.scale.y)
+            }
+            return hasher.finalize()
         case .portalBackdrop:
             return 3
         case .shader(let material):

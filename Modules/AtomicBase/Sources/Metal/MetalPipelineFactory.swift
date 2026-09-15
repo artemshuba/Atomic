@@ -120,12 +120,16 @@ enum MetalPipelineFactory {
     static func makeVelocityPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        instanced: Bool = false
+        instanced: Bool = false,
+        sectionClipping: Bool = false
     ) throws -> MTLRenderPipelineState {
+        let constants = MTLFunctionConstantValues()
+        var clips = sectionClipping
+        constants.setConstantValue(&clips, type: .bool, index: 0)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_velocity")
+        descriptor.vertexFunction = try library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity", constantValues: constants)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
         descriptor.rasterSampleCount = 1
@@ -139,19 +143,17 @@ enum MetalPipelineFactory {
     static func makeVelocityCutoutPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        instanced: Bool = false
+        instanced: Bool = false,
+        sectionClipping: Bool = false
     ) throws -> MTLRenderPipelineState {
         let vertexName = instanced ? "v_velocity_instanced_cutout" : "v_velocity_cutout"
-        guard let vertexFunction = library.makeFunction(name: vertexName) else {
-            throw MetalRendererError.functionNotFound(vertexName)
-        }
-        guard let fragmentFunction = library.makeFunction(name: "f_velocity_cutout") else {
-            throw MetalRendererError.functionNotFound("f_velocity_cutout")
-        }
+        let constants = MTLFunctionConstantValues()
+        var clips = sectionClipping
+        constants.setConstantValue(&clips, type: .bool, index: 0)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
-        descriptor.vertexFunction = vertexFunction
-        descriptor.fragmentFunction = fragmentFunction
+        descriptor.vertexFunction = try library.makeFunction(name: vertexName, constantValues: constants)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity_cutout", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
         descriptor.rasterSampleCount = 1
