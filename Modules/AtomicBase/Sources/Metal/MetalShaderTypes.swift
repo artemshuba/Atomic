@@ -187,6 +187,9 @@ struct GPUVelocityDrawUniforms {
     /// Previous-frame object-to-world transform — `model` unless the object is a tracked rigid
     /// mover (see ``ObjectMotionTracker``), in which case `delta * model` reconstructs it.
     var prevModel: simd_float4x4
+    /// World-space section equation; zero for no cut or an exempt object. Appended to the
+    /// velocity-only ABI; both scalar and instanced shaders evaluate it before writing depth.
+    var clipPlane: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL

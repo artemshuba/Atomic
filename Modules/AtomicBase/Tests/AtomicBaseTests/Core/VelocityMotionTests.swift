@@ -14,6 +14,128 @@ import simd
 @MainActor
 final class VelocityMotionTests: XCTestCase {
 
+    func testRasterReviewFilteredVelocityKeepsInstancingAndScalarPixelParity() throws {
+        let harness = try makeHarness()
+        let scalar = try makeHarness()
+        let (scene, camera) = makeInstancedScene(cubeCount: 15)
+        for node in scene.root.children {
+            (node.getComponent(MeshComponent.self)?.material as? BasicMaterial)?.cullMode = .none
+        }
+        let glass = BasicMaterial(transmission: 1)
+        scene.addMesh(name: "Glass", mesh: Primitives.cube(size: 0.4), material: glass)
+        uploadBuffers(harness, scene: scene)
+        uploadBuffers(scalar, scene: scene)
+        var captured = snapshot(scene: scene, camera: camera)
+        let forward = MetalForwardRenderPass(device: harness.device,
+            materialBinder: MetalMaterialBinder(resourceCache: harness.resourceCache), resourceCache: harness.resourceCache)
+        var items = forward.velocityOpaqueItems(in: captured)
+        XCTAssertEqual(items.count, 15)
+        XCTAssertEqual(items.first?.instanceBufferIndex, 1)
+        func encode(instanced: Bool) throws -> Int {
+            let target = instanced ? harness : scalar
+            let cmd = try XCTUnwrap(target.queue.makeCommandBuffer())
+            var stats = RendererStats()
+            XCTAssertTrue(target.pass.encode(items: items, cold: captured.visibleItems.cold,
+                viewProjection: captured.camera.viewProjectionMatrix, width: targetSize, height: targetSize,
+                resourceCache: target.resourceCache, usesInstancing: instanced, commandBuffer: cmd, stats: &stats))
+            cmd.commit(); cmd.waitUntilCompleted()
+            XCTAssertEqual(cmd.status, .completed)
+            return stats.drawCallCount
+        }
+        XCTAssertEqual(try encode(instanced: false), 15)
+        XCTAssertEqual(try encode(instanced: true), 1)
+        let previous = captured.camera.viewProjectionMatrix
+        camera.node?.position.x = 0.2
+        captured = snapshot(scene: scene, camera: camera)
+        items = forward.velocityOpaqueItems(in: captured)
+        XCTAssertEqual(try encode(instanced: false), 15)
+        let reference = try readFullMotion(scalar)
+        XCTAssertEqual(try encode(instanced: true), 1)
+        XCTAssertEqual(try readFullMotion(harness), reference)
+        let surface = Vector3(0, 0, 0.3)
+        let currentPixel = pixel(of: surface, viewProjection: captured.camera.viewProjectionMatrix)
+        let expected = pixel(of: surface, viewProjection: previous) - currentPixel
+        let actual = try readMotion(harness, x: Int(currentPixel.x.rounded()), y: Int(currentPixel.y.rounded()))
+        XCTAssertGreaterThan(expected.x, 1)
+        XCTAssertEqual(actual.x, expected.x, accuracy: 0.01, "filtered instance must retain its own transform")
+    }
+
+    func testRasterReviewVelocityHonorsSectionCutAndExemption() throws {
+        let harness = try makeHarness()
+        let (scene, camera, cube) = makeScene()
+        uploadBuffers(harness, scene: scene)
+        scene.clipPlane = ClipPlane(normal: Vector3(1, 0, 0), distance: 2)
+        for instanced in [false, true] {
+            try encodeFrame(harness, snapshot: snapshot(scene: scene, camera: camera), usesInstancing: instanced)
+            XCTAssertEqual(try readCenterDepth(harness), 1, "fully cut mesh must leave depth clear")
+        }
+        try XCTUnwrap(cube.getComponent(MeshComponent.self)).ignoresClipPlane = true
+        try encodeFrame(harness, snapshot: snapshot(scene: scene, camera: camera), usesInstancing: true)
+        let projected = camera.projectionMatrix.metalSIMD * camera.viewMatrix.metalSIMD * SIMD4<Float>(0, 0, 0.5, 1)
+        XCTAssertEqual(try readCenterDepth(harness), projected.z / projected.w, accuracy: 1e-5)
+    }
+
+    func testRasterReviewVelocityCapMatchesForwardBackFaceDepth() throws {
+        let harness = try makeHarness()
+        let (scene, camera, cube) = makeScene()
+        let component = try XCTUnwrap(cube.getComponent(MeshComponent.self))
+        scene.addMesh(name: "SharedMesh", mesh: component.mesh, material: component.material,
+                      position: Vector3(1.5, 0, 0))
+        uploadBuffers(harness, scene: scene)
+        // Remove the front faces. The forward cap fills with the kept interior back face at z=-0.5.
+        scene.clipPlane = ClipPlane(normal: Vector3(0, 0, -1), distance: 0)
+        let captured = snapshot(scene: scene, camera: camera)
+        XCTAssertEqual(captured.visibleItems.hot.count, 2)
+        let projected = captured.camera.viewProjectionMatrix.metalSIMD * SIMD4<Float>(0, 0, -0.5, 1)
+        for instanced in [false, true] {
+            XCTAssertEqual(try encodeFrame(harness, snapshot: captured, usesInstancing: instanced), instanced ? 2 : 4)
+            XCTAssertEqual(try readCenterDepth(harness), projected.z / projected.w, accuracy: 1e-5)
+        }
+    }
+
+    func testRasterReviewClippedCutoutKeepsSolidCapInBothDrawPaths() throws {
+        let harness = try makeHarness()
+        let (scene, camera, cube) = makeScene()
+        let component = try XCTUnwrap(cube.getComponent(MeshComponent.self))
+        let pixels = DynamicTextureAsset(width: 1, height: 1, mipmapped: false,
+                                         initialBytes: [255, 255, 255, 0])
+        component.material = TextureMaterial(diffuse: .dynamic(pixels), opacityThreshold: 0.5)
+        scene.addMesh(name: "SharedCutout", mesh: component.mesh, material: component.material,
+                      position: Vector3(1.5, 0, 0))
+        uploadBuffers(harness, scene: scene)
+        for instanced in [false, true] {
+            scene.clipPlane = nil
+            try encodeFrame(harness, snapshot: snapshot(scene: scene, camera: camera), usesInstancing: instanced)
+            XCTAssertEqual(try readCenterDepth(harness), 1, "alpha hole must leave depth clear")
+            scene.clipPlane = ClipPlane(normal: Vector3(0, 0, -1), distance: 0)
+            let captured = snapshot(scene: scene, camera: camera)
+            let projected = captured.camera.viewProjectionMatrix.metalSIMD * SIMD4<Float>(0, 0, -0.5, 1)
+            XCTAssertEqual(try encodeFrame(harness, snapshot: captured, usesInstancing: instanced), instanced ? 2 : 4)
+            XCTAssertEqual(try readCenterDepth(harness), projected.z / projected.w, accuracy: 1e-5,
+                           "forward cap must remain solid through an alpha hole")
+        }
+        XCTAssertTrue(pixels.replaceSlice([255, 255, 255, 255]))
+        scene.clipPlane = ClipPlane(normal: Vector3(1, 0, 0), distance: 3)
+        for instanced in [false, true] {
+            try encodeFrame(harness, snapshot: snapshot(scene: scene, camera: camera), usesInstancing: instanced)
+            XCTAssertEqual(try readCenterDepth(harness), 1, "cutout shader must also respect the section plane")
+        }
+    }
+
+    private func readCenterDepth(_ harness: Harness) throws -> Float {
+        let texture = try XCTUnwrap(harness.pass.depthTexture)
+        let row = texture.width * 4
+        let buffer = try XCTUnwrap(harness.device.makeBuffer(length: row * texture.height, options: .storageModeShared))
+        let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1), to: buffer,
+            destinationOffset: 0, destinationBytesPerRow: row, destinationBytesPerImage: row * texture.height)
+        blit.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+        XCTAssertEqual(cmd.status, .completed)
+        return buffer.contents().bindMemory(to: Float.self, capacity: texture.width * texture.height)[texture.width * (texture.height / 2) + texture.width / 2]
+    }
+
     // MARK: - ObjectMotionTracker policy
 
     private final class IdentityToken {}
@@ -107,7 +229,7 @@ final class VelocityMotionTests: XCTestCase {
     func testVelocityUniformLayouts() {
         XCTAssertEqual(MemoryLayout<GPUVelocityFrameUniforms>.stride, 144, "float4x4 ×2 + float4 (MSL layout)")
         XCTAssertEqual(MemoryLayout<GPUVelocityFrameUniforms>.alignment, 16)
-        XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.stride, 128, "float4x4 ×2 (MSL layout)")
+        XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.stride, 144, "float4x4 ×2 + section float4 (MSL layout)")
         XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.alignment, 16)
     }
 
@@ -155,6 +277,8 @@ final class VelocityMotionTests: XCTestCase {
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
         let encoded = harness.pass.encode(
             items: snapshot.visibleItems.hot,
+            cold: snapshot.visibleItems.cold,
+            clipPlane: snapshot.clipPlane,
             viewProjection: snapshot.camera.viewProjectionMatrix,
             width: targetSize,
             height: targetSize,
@@ -333,6 +457,8 @@ final class VelocityMotionTests: XCTestCase {
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
         let encoded = harness.pass.encode(
             items: snapshot.visibleItems.hot,
+            cold: snapshot.visibleItems.cold,
+            clipPlane: snapshot.clipPlane,
             viewProjection: snapshot.camera.viewProjectionMatrix,
             width: targetSize, height: targetSize,
             resourceCache: harness.resourceCache,

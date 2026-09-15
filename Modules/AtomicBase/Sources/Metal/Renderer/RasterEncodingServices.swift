@@ -258,35 +258,15 @@ extension RasterPassBundle {
         // Point-light cube shadows. Slice bindings are carried by RasterShadowStagePlan, not renderer state.
         pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows
         pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights,
-                               casterGeneration: shadowCasterGeneration(snapshot),
+                               casterGeneration: shadowStage.cacheStaticShadows && !shadowStage.pointLights.isEmpty
+                                   ? shadowCasterGeneration(snapshot) : 0,
                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
     }
 
     private func shadowCasterGeneration(_ snapshot: RenderFrameSnapshot) -> UInt64 {
-        let prime: UInt64 = 1099511628211
-        // Fold a 4-component column straight from the SIMD storage. The Matrix4x4 subscript bounds-checks
-        // and does index math per element, which dominated this loop over every caster's 16 elements.
-        func fold(_ hash: UInt64, _ column: SIMD4<Float>) -> UInt64 {
-            var value = hash
-            value = (value ^ UInt64(column.x.bitPattern)) &* prime
-            value = (value ^ UInt64(column.y.bitPattern)) &* prime
-            value = (value ^ UInt64(column.z.bitPattern)) &* prime
-            value = (value ^ UInt64(column.w.bitPattern)) &* prime
-            return value
-        }
-        var generation = UInt64(snapshot.shadowItems.hot.count)
-        for item in snapshot.shadowItems.hot {
-            var hash: UInt64 = 14695981039346656037
-            hash = (hash ^ item.visibilityObjectID) &* prime
-            let columns = item.worldMatrix.simdMatrix.columns
-            hash = fold(hash, columns.0)
-            hash = fold(hash, columns.1)
-            hash = fold(hash, columns.2)
-            hash = fold(hash, columns.3)
-            generation = generation &+ hash
-        }
-        return generation
+        UInt64(truncatingIfNeeded: RasterDepthContentSignature.hash(
+            items: snapshot.shadowItems.hot, clipPlane: snapshot.clipPlane))
     }
 
     /// Draws selection and overlays over resolved color/depth from captured settings. Wire resources

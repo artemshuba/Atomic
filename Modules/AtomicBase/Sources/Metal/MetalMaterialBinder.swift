@@ -32,7 +32,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
     /// Lays a 2D placeholder over every standard material texture slot so a texture a previous pass
     /// left bound (e.g. the sky's environment *cube* at slot 1) cannot leak into `f_main`/`f_main_oit`,
     /// whose material slots are declared `texture2d` — a type mismatch trips Metal API validation.
-    /// Materials overwrite these with their real maps; an absent map keeps the placeholder — or a
+    /// Slots already populated by the current texture material are skipped; an absent map keeps the placeholder — or a
     /// previous item's 2D map, which is equally type-safe — because the shader never samples a slot
     /// its `has*Texture` uniform gates off. Runs once per encoder via the state cache's claim.
     ///
@@ -44,11 +44,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private func sanitizeStandardMaterialTextureSlots(
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
-        usage: RenderPipelineBindingUsage = .all
+        usage: RenderPipelineBindingUsage = .all,
+        populatedSlots: UInt32 = 0
     ) {
         if usage == .all {
             guard state.claimStandardMaterialSanitize(on: encoder) else { return }
-            for index in Self.standardMaterialTextureSlots {
+            for index in Self.standardMaterialTextureSlots where populatedSlots & (1 << index) == 0 {
                 state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
             }
         } else {
@@ -226,7 +227,6 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
         let diffuseTexture = resourceCache.resolveTexture(material.diffuseTexture, stats: &stats)
         let specularTexture = resourceCache.resolveTexture(material.specularTexture, stats: &stats)
         let normalTexture = resourceCache.resolveTexture(material.normalTexture, stats: &stats)
@@ -246,52 +246,60 @@ final class MetalMaterialBinder: @unchecked Sendable {
             ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
             : nil
 
+        // Bind real maps first, then sanitize only the remaining slots. A placeholder immediately
+        // overwritten before the first draw is an unused binding under strict Metal validation.
+        var populatedSlots: UInt32 = 0
+        func bindTexture(_ texture: MTLTexture, index: Int) {
+            state.setFragmentTexture(texture, index: index, on: encoder)
+            populatedSlots |= 1 << index
+        }
         if let diffuseTexture {
-            state.setFragmentTexture(diffuseTexture, index: 0, on: encoder)
+            bindTexture(diffuseTexture, index: 0)
         }
         if let specularTexture {
-            state.setFragmentTexture(specularTexture, index: 1, on: encoder)
+            bindTexture(specularTexture, index: 1)
         }
         if let normalTexture {
-            state.setFragmentTexture(normalTexture, index: 2, on: encoder)
+            bindTexture(normalTexture, index: 2)
         }
         if let roughnessTexture {
-            state.setFragmentTexture(roughnessTexture, index: 4, on: encoder)
+            bindTexture(roughnessTexture, index: 4)
         }
         if let metallicTexture {
-            state.setFragmentTexture(metallicTexture, index: 5, on: encoder)
+            bindTexture(metallicTexture, index: 5)
         }
         if let ambientOcclusionTexture {
-            state.setFragmentTexture(ambientOcclusionTexture, index: 6, on: encoder)
+            bindTexture(ambientOcclusionTexture, index: 6)
         }
         if let occlusionRoughnessMetallicTexture {
-            state.setFragmentTexture(occlusionRoughnessMetallicTexture, index: 7, on: encoder)
+            bindTexture(occlusionRoughnessMetallicTexture, index: 7)
         }
         if let displacementTexture {
-            state.setFragmentTexture(displacementTexture, index: 13, on: encoder)
+            bindTexture(displacementTexture, index: 13)
         }
         if let emissionTexture {
-            state.setFragmentTexture(emissionTexture, index: 17, on: encoder)
+            bindTexture(emissionTexture, index: 17)
         }
         if let opacityTexture {
-            state.setFragmentTexture(opacityTexture, index: Self.opacityTextureSlot, on: encoder)
+            bindTexture(opacityTexture, index: Self.opacityTextureSlot)
         }
         // Baked-lighting layers: layer 0 is `lightmapTexture` at the base slot; extra layers follow.
         // Absent layers keep the sanitize placeholder, which the shader never samples (the layer loop
         // is bounded by `lightmapLayerCount`).
         var boundLightLayerCount = 0
         if let lightmapTexture {
-            state.setFragmentTexture(lightmapTexture, index: Self.lightLayerTextureBaseSlot, on: encoder)
+            bindTexture(lightmapTexture, index: Self.lightLayerTextureBaseSlot)
             boundLightLayerCount = 1
             for (offset, layerReference) in material.lightmapLayerTextures.enumerated()
             where boundLightLayerCount < MaterialUniforms.maximumLightLayerCount {
                 if let layerTexture = resourceCache.resolveTexture(layerReference, stats: &stats) {
-                    state.setFragmentTexture(layerTexture, index: Self.lightLayerTextureBaseSlot + 1 + offset, on: encoder)
+                    bindTexture(layerTexture, index: Self.lightLayerTextureBaseSlot + 1 + offset)
                     boundLightLayerCount += 1
                 }
             }
         }
 
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, populatedSlots: populatedSlots)
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,

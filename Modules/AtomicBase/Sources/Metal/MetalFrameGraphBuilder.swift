@@ -1033,6 +1033,7 @@ struct MetalFrameGraphBuilder {
                         // `coldIndex` indexes the owning store, so the unfiltered cold array is the
                         // right companion for the filtered hot subset above.
                         cold: rasterFrameSnapshot.visibleItems.cold,
+                        clipPlane: rasterFrameSnapshot.clipPlane,
                         viewProjection: inputs.unjitteredViewProjectionMatrix,
                         width: graphWidth,
                         height: graphHeight,

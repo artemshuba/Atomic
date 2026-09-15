@@ -21,7 +21,8 @@ enum MetalHiZVisibilityCullingGate {
         snapshot: RenderFrameSnapshot,
         viewProjectionMatrix: Matrix4x4
     ) -> MetalHiZVisibilityCullingSignature {
-        let itemHash = renderItemPolicyHash(for: snapshot)
+        let itemHash = RasterDepthContentSignature.hash(items: snapshot.visibleItems.hot,
+                                                       clipPlane: snapshot.clipPlane)
         return makeSignature(
             viewProjectionMatrix: viewProjectionMatrix,
             drawableWidth: snapshot.target.width,
@@ -50,37 +51,6 @@ enum MetalHiZVisibilityCullingGate {
             viewProjectionHash: viewHasher.finalize(),
             renderItemPolicyHash: renderItemPolicyHash
         )
-    }
-
-    private static func renderItemPolicyHash(for snapshot: RenderFrameSnapshot) -> Int {
-        // Reads only the hot POD array: the derived cull/transmission/depth-policy fields are
-        // snapshot-time projections of the cold material, so this per-frame hash never walks the
-        // material enum. The combine order and values match the pre-split hash exactly, so the
-        // signature still changes precisely when these inputs change.
-        var itemHasher = Hasher()
-        let items = snapshot.visibleItems.hot
-        itemHasher.combine(items.count)
-        for item in items {
-            itemHasher.combine(item.visibilityObjectID)
-            itemHasher.combine(item.mesh.meshID)
-            itemHasher.combine(item.mesh.contentVersion)
-            itemHasher.combine(item.renderLayer.rawValue)
-            itemHasher.combine(item.cullMode.rawValue)
-            itemHasher.combine(item.rasterTransmission > 0.001)
-            itemHasher.combine(item.depthPolicyHash)
-            itemHasher.combine(item.worldBounds != nil)
-            if let bounds = item.worldBounds {
-                combine(bounds.min, into: &itemHasher)
-                combine(bounds.max, into: &itemHasher)
-            }
-        }
-        return itemHasher.finalize()
-    }
-
-    private static func combine(_ vector: Vector3, into hasher: inout Hasher) {
-        hasher.combine(vector.x.bitPattern)
-        hasher.combine(vector.y.bitPattern)
-        hasher.combine(vector.z.bitPattern)
     }
 
     static func canConsumePreviousFrame(

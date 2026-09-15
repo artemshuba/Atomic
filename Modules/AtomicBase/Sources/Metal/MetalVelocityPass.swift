@@ -57,6 +57,11 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// position-only vertex input.
     private var cutoutPipeline: MTLRenderPipelineState?
     private var instancedCutoutPipeline: MTLRenderPipelineState?
+    /// Section-specialized companions keep discard out of the ordinary opaque pipeline.
+    private var clippedPipeline: MTLRenderPipelineState?
+    private var clippedInstancedPipeline: MTLRenderPipelineState?
+    private var clippedCutoutPipeline: MTLRenderPipelineState?
+    private var clippedInstancedCutoutPipeline: MTLRenderPipelineState?
     private var motionTracker = ObjectMotionTracker()
     private let motionFlagLock = NSLock()
     private var hadObjectMotionStorage = false
@@ -80,6 +85,14 @@ final class MetalVelocityPass: @unchecked Sendable {
             device: device, library: library)
         instancedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
             device: device, library: library, instanced: true)
+        clippedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
+            device: device, library: library, sectionClipping: true)
+        clippedInstancedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
+            device: device, library: library, instanced: true, sectionClipping: true)
+        clippedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
+            device: device, library: library, sectionClipping: true)
+        clippedInstancedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
+            device: device, library: library, instanced: true, sectionClipping: true)
         uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
@@ -154,6 +167,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// - Parameters:
     ///   - items: The **opaque** items to draw (the caller applies the same layer/transparency
     ///     split as the forward pass; transparent surfaces carry no meaningful single-layer motion).
+    ///   - clipPlane: Captured section plane. Main-layer participants match the forward cut and
+    ///     kept back-face cap; background and opted-out objects remain whole.
     ///   - viewProjection: This frame's **jitter-free** view-projection (see the type docs).
     ///   - width:/height: Motion target size in pixels (the render — not drawable — resolution).
     ///   - resourceCache: Mesh buffer cache shared with the forward pass (read-only here; the
@@ -166,6 +181,7 @@ final class MetalVelocityPass: @unchecked Sendable {
     func encode(
         items: [RasterRenderItemHot],
         cold: [RasterRenderItemCold] = [],
+        clipPlane: ClipPlane? = nil,
         viewProjection: Matrix4x4,
         width: Int,
         height: Int,
@@ -176,7 +192,8 @@ final class MetalVelocityPass: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
-        guard let pipeline, let depthState,
+        let cutoutPipeline = clipPlane == nil ? self.cutoutPipeline : clippedCutoutPipeline
+        guard let pipeline = clipPlane == nil ? self.pipeline : clippedPipeline, let depthState,
               let targets = targets(width: width, height: height) else {
             return false
         }
@@ -229,11 +246,11 @@ final class MetalVelocityPass: @unchecked Sendable {
 
         // Instanced path (mirrors the forward encoder): pack the per-object uniforms once, plan
         // maximal same-mesh runs, and draw each run as one instanced call. Any precondition failure
-        // (no ring, corrupt snapshot index, over-limit upload) falls through to the scalar loop, so
+        // (no ring, no eligible item, over-limit upload) falls through to the scalar loop, so
         // motion is never dropped — the output is byte-identical either way (same per-vertex math).
         if usesInstancing,
            encodeInstancedRuns(
-               items: items, cold: cold, deltas: deltas, frameSlot: frameSlot,
+               items: items, cold: cold, deltas: deltas, frameSlot: frameSlot, clipPlane: clipPlane,
                cutoutState: &cutoutState,
                encoder: encoder, resourceCache: resourceCache,
                hiZCulledObjectIDs: hiZCulledObjectIDs, stats: &stats) {
@@ -241,51 +258,66 @@ final class MetalVelocityPass: @unchecked Sendable {
             return true
         }
 
-        encoder.setRenderPipelineState(pipeline)
-        var boundPipelineID: ObjectIdentifier? = ObjectIdentifier(pipeline)
+        var boundPipelineID: ObjectIdentifier?
+        var boundVertexBufferID: ObjectIdentifier?
         var encodedCullMode: MTLCullMode?
-        for (index, item) in items.enumerated() {
-            if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
-            guard item.vertexCount > 0,
-                  let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+        // The forward cap is the kept back-face surface, not an analytic plane intersection.
+        // Reuse its clipping and front-cull policy, without applying the material's alpha mask.
+        for phase in 0 ..< (clipPlane == nil ? 1 : 2) {
+            let isCap = phase == 1
+            for (index, item) in items.enumerated() {
+                if isCap && !participatesInClip(item) { continue }
+                if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
+                guard item.vertexCount > 0,
+                      let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
 
-            selectPipeline(
-                for: item,
-                cold: cold,
-                opaquePipeline: pipeline,
-                cutoutVariant: cutoutPipeline,
-                boundPipelineID: &boundPipelineID,
-                cutoutState: &cutoutState,
-                encoder: encoder,
-                resourceCache: resourceCache,
-                stats: &stats
-            )
-            let cullMode = MetalMaterialBinder.metalCullMode(for: item.cullMode)
-            if cullMode != encodedCullMode {
-                encoder.setCullMode(cullMode)
-                encodedCullMode = cullMode
+                selectPipeline(
+                    for: item,
+                    cold: cold,
+                    opaquePipeline: pipeline,
+                    cutoutVariant: isCap ? nil : cutoutPipeline,
+                    boundPipelineID: &boundPipelineID,
+                    cutoutState: &cutoutState,
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+                let cullMode: MTLCullMode = isCap ? .front : MetalMaterialBinder.metalCullMode(for: item.cullMode)
+                if cullMode != encodedCullMode {
+                    encoder.setCullMode(cullMode)
+                    encodedCullMode = cullMode
+                }
+                // prevModel = delta * model reconstructs the previous world transform for tracked
+                // rigid movers; everything else reprojects with its current transform (camera-only).
+                let model = item.worldMatrix
+                let prevModel = deltas[index].map { $0 * model } ?? model
+                var drawUniforms = GPUVelocityDrawUniforms(
+                    model: model.metalSIMD,
+                    prevModel: prevModel.metalSIMD,
+                    clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero
+                )
+                encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
+                if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
+                    encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                    boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
+                }
+                if let indexBuffer = buffers.indexBuffer {
+                    encoder.drawIndexedPrimitives(
+                        type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                        indexBuffer: indexBuffer, indexBufferOffset: 0)
+                } else {
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+                }
+                stats.drawCallCount += 1
             }
-            // prevModel = delta * model reconstructs the previous world transform for tracked
-            // rigid movers; everything else reprojects with its current transform (camera-only).
-            let model = item.worldMatrix
-            let prevModel = deltas[index].map { $0 * model } ?? model
-            var drawUniforms = GPUVelocityDrawUniforms(
-                model: model.metalSIMD,
-                prevModel: prevModel.metalSIMD
-            )
-            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
-            encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-            if let indexBuffer = buffers.indexBuffer {
-                encoder.drawIndexedPrimitives(
-                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                    indexBuffer: indexBuffer, indexBufferOffset: 0)
-            } else {
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
-            }
-            stats.drawCallCount += 1
         }
         encoder.endEncoding()
         return true
+    }
+
+    /// Background geometry is never section-clipped; main-layer opt-outs match forward drawing.
+    private func participatesInClip(_ item: RasterRenderItemHot) -> Bool {
+        item.renderLayer == .main && !item.ignoresClipPlane
     }
 
     /// Points the encoder at the alpha-tested velocity pipeline (binding the mask) for a masked item
@@ -323,8 +355,8 @@ final class MetalVelocityPass: @unchecked Sendable {
 
     /// Packs the per-object velocity uniforms once and draws the planner's runs (instanced runs as
     /// one call, ineligible/singleton runs scalar). Returns `false` — having drawn nothing — when a
-    /// precondition fails (no ring/pipeline, a snapshot whose `instanceBufferIndex != position`, no
-    /// eligible item, or an over-limit upload), so the caller runs the scalar loop; `true` after
+    /// precondition fails (no ring/pipeline, no eligible item, or an over-limit upload), so the
+    /// caller runs the scalar loop; `true` after
     /// drawing every non-culled item. The per-vertex math is identical to the scalar path, so the
     /// motion output is byte-identical.
     private func encodeInstancedRuns(
@@ -332,21 +364,23 @@ final class MetalVelocityPass: @unchecked Sendable {
         cold: [RasterRenderItemCold],
         deltas: [Int: Matrix4x4],
         frameSlot: Int,
+        clipPlane: ClipPlane?,
         cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         hiZCulledObjectIDs: Set<UInt64>?,
         stats: inout RendererStats
     ) -> Bool {
-        guard let instancedPipeline, let pipeline, let uniformRing, !items.isEmpty else { return false }
-        // One dense upload can serve every run's `firstInstance` as its `baseInstance` only if the
-        // immutable `instanceBufferIndex == position` invariant holds (the forward encoder's
-        // contract). Bail to scalar otherwise.
+        let cutoutPipeline = clipPlane == nil ? self.cutoutPipeline : clippedCutoutPipeline
+        let instancedCutoutPipeline = clipPlane == nil ? self.instancedCutoutPipeline : clippedInstancedCutoutPipeline
+        guard let instancedPipeline = clipPlane == nil ? self.instancedPipeline : clippedInstancedPipeline,
+              let pipeline = clipPlane == nil ? self.pipeline : clippedPipeline,
+              let uniformRing, !items.isEmpty else { return false }
+        // This pass owns a compact uniform store: run.itemRange indexes that store, while
+        // coldIndex and instanceBufferIndex keep their original snapshot identities. Filtering
+        // transparent items must not turn a valid subset into a scalar-only frame.
         var hasEligibleItem = false
-        for (index, item) in items.enumerated() {
-            guard item.instanceBufferIndex == index else { return false }
-            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible
-        }
+        for item in items { hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible }
         guard hasEligibleItem else { return false }
 
         uniformScratch.removeAll(keepingCapacity: true)
@@ -354,7 +388,8 @@ final class MetalVelocityPass: @unchecked Sendable {
         for (index, item) in items.enumerated() {
             let model = item.worldMatrix
             let prevModel = deltas[index].map { $0 * model } ?? model
-            uniformScratch.append(GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD))
+            uniformScratch.append(GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD,
+                clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero))
         }
         guard let binding = uniformRing.upload(uniformScratch, frameSlot: frameSlot) else { return false }
 
@@ -362,71 +397,87 @@ final class MetalVelocityPass: @unchecked Sendable {
 
         var encodedCullMode: MTLCullMode?
         var boundPipelineID: ObjectIdentifier?
-        for run in runsScratch {
-            let firstItem = items[run.itemRange.lowerBound]
-            let cullMode = MetalMaterialBinder.metalCullMode(for: firstItem.cullMode)
-            if cullMode != encodedCullMode {
-                encoder.setCullMode(cullMode)
-                encodedCullMode = cullMode
-            }
-            switch run.mode {
-            case .instanced:
-                guard firstItem.vertexCount > 0,
-                      let buffers = resourceCache.cachedBuffers(for: firstItem.mesh) else { continue }
-                // Runs are material-homogeneous, so the first item decides the run's pipeline.
-                selectPipeline(
-                    for: firstItem,
-                    cold: cold,
-                    opaquePipeline: instancedPipeline,
-                    cutoutVariant: instancedCutoutPipeline,
-                    boundPipelineID: &boundPipelineID,
-                    cutoutState: &cutoutState,
-                    encoder: encoder,
-                    resourceCache: resourceCache,
-                    stats: &stats
-                )
-                // Whole-buffer bind + `baseInstance` (Metal's `instance_id` includes it), matching
-                // the forward encoder — no per-run offset, so one upload serves the frame.
-                encoder.setVertexBuffer(binding.buffer, offset: 0, index: 2)
-                encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-                if let indexBuffer = buffers.indexBuffer {
-                    encoder.drawIndexedPrimitives(
-                        type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                        indexBuffer: indexBuffer, indexBufferOffset: 0,
-                        instanceCount: run.instanceCount, baseVertex: 0, baseInstance: run.firstInstance)
-                } else {
-                    encoder.drawPrimitives(
-                        type: .triangle, vertexStart: 0, vertexCount: firstItem.vertexCount,
-                        instanceCount: run.instanceCount, baseInstance: run.firstInstance)
+        var boundVertexBufferID: ObjectIdentifier?
+        var instanceUniformsBound = false
+        for phase in 0 ..< (clipPlane == nil ? 1 : 2) {
+            let isCap = phase == 1
+            for run in runsScratch {
+                let firstItem = items[run.itemRange.lowerBound]
+                if isCap && !participatesInClip(firstItem) { continue }
+                let cullMode: MTLCullMode = isCap ? .front : MetalMaterialBinder.metalCullMode(for: firstItem.cullMode)
+                if cullMode != encodedCullMode {
+                    encoder.setCullMode(cullMode)
+                    encodedCullMode = cullMode
                 }
-                stats.drawCallCount += 1
-            case .scalar:
-                for index in run.itemRange {
-                    let item = items[index]
-                    guard item.vertexCount > 0,
-                          let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                switch run.mode {
+                case .instanced:
+                    guard firstItem.vertexCount > 0,
+                          let buffers = resourceCache.cachedBuffers(for: firstItem.mesh) else { continue }
+                    // Runs are material-homogeneous, so the first item decides the run's pipeline.
                     selectPipeline(
-                        for: item,
+                        for: firstItem,
                         cold: cold,
-                        opaquePipeline: pipeline,
-                        cutoutVariant: cutoutPipeline,
+                        opaquePipeline: instancedPipeline,
+                        cutoutVariant: isCap ? nil : instancedCutoutPipeline,
                         boundPipelineID: &boundPipelineID,
                         cutoutState: &cutoutState,
                         encoder: encoder,
                         resourceCache: resourceCache,
                         stats: &stats
                     )
-                    var draw = uniformScratch[index]
-                    encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
-                    encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                    // instance_id indexes this pass's compact upload, not the owning snapshot.
+                    // The planner still splits source-index holes to preserve deterministic runs.
+                    if !instanceUniformsBound {
+                        encoder.setVertexBuffer(binding.buffer, offset: 0, index: 2)
+                        instanceUniformsBound = true
+                    }
+                    if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
+                        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                        boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
+                    }
                     if let indexBuffer = buffers.indexBuffer {
                         encoder.drawIndexedPrimitives(
                             type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                            indexBuffer: indexBuffer, indexBufferOffset: 0)
+                            indexBuffer: indexBuffer, indexBufferOffset: 0,
+                            instanceCount: run.instanceCount, baseVertex: 0, baseInstance: run.itemRange.lowerBound)
                     } else {
-                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.vertexCount)
+                        encoder.drawPrimitives(
+                            type: .triangle, vertexStart: 0, vertexCount: firstItem.vertexCount,
+                            instanceCount: run.instanceCount, baseInstance: run.itemRange.lowerBound)
                     }
                     stats.drawCallCount += 1
+                case .scalar:
+                    for index in run.itemRange {
+                        let item = items[index]
+                        guard item.vertexCount > 0,
+                              let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                        selectPipeline(
+                            for: item,
+                            cold: cold,
+                            opaquePipeline: pipeline,
+                            cutoutVariant: isCap ? nil : cutoutPipeline,
+                            boundPipelineID: &boundPipelineID,
+                            cutoutState: &cutoutState,
+                            encoder: encoder,
+                            resourceCache: resourceCache,
+                            stats: &stats
+                        )
+                        var draw = uniformScratch[index]
+                        encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
+                        instanceUniformsBound = false
+                        if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
+                            encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
+                            boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
+                        }
+                        if let indexBuffer = buffers.indexBuffer {
+                            encoder.drawIndexedPrimitives(
+                                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                                indexBuffer: indexBuffer, indexBufferOffset: 0)
+                        } else {
+                            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.vertexCount)
+                        }
+                        stats.drawCallCount += 1
+                    }
                 }
             }
         }
