@@ -386,6 +386,7 @@ public extension Scene {
             ))
         }
 
+        applyAssetEffects(asset, to: node)
         applySceneComponentBag(asset.components, to: node, componentBuilders: componentBuilders)
 
         for child in asset.children {
@@ -471,6 +472,7 @@ public extension Scene {
             ))
         }
 
+        applyAssetEffects(asset, to: node)
         applySceneComponentBag(asset.components, to: node, componentBuilders: componentBuilders)
 
         await commitState.didMaterializeUnit(message: "Committing hierarchy")
@@ -487,6 +489,17 @@ public extension Scene {
         }
 
         return node
+    }
+
+    private func applyAssetEffects(_ asset: SceneNodeAsset, to node: Node) {
+        do {
+            if let particles = asset.particles { node.addComponent(try particles.makeEmitter()) }
+            if let animation = asset.lightAnimation, let light = node.getComponent(LightComponent.self) {
+                node.addComponent(try LightIntensityAnimationComponent(light: light, source: animation))
+            }
+        } catch {
+            AtomicLog.logger("SceneAsset").warning("Invalid effect on node \(node.name): \(String(describing: error))")
+        }
     }
 
     /// Resolves the live material for a mesh, sharing a single instance across content-equal inline

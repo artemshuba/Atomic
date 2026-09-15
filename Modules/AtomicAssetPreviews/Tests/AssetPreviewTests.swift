@@ -6,6 +6,30 @@ import XCTest
 
 final class AssetPreviewTests: XCTestCase {
     @MainActor
+    func testEffectsAutoplayPauseAndReplacementReleaseOldSimulation() async throws {
+        let session = AssetPreviewSession()
+        defer { session.close() }
+        await session.update(.recipe(try AssetRecipe(ParticleEmitter()).encoded()))
+        XCTAssertNil(session.error)
+        XCTAssertTrue(session.hasEffects)
+        XCTAssertTrue(session.isAnimationPlaying)
+        weak let emitter = session.content?.children.first?.getComponent(ParticleEmitterComponent.self)
+        XCTAssertNotNil(emitter)
+        session.isAnimationPlaying = false
+        XCTAssertEqual(emitter?.isSimulationPaused, true)
+        await session.update(.recipe(Data("bad recipe".utf8)))
+        XCTAssertTrue(session.hasEffects)
+        XCTAssertEqual(emitter?.isSimulationPaused, true)
+        await session.update(.recipe(try AssetRecipe(Box(width: 1, height: 1, depth: 1)).encoded()))
+        XCTAssertFalse(session.hasEffects)
+        // Scene's cached update/render indices may retain detached components until their next refresh.
+        session.runtime?.renderLoop.scene?.update(1 / 60)
+        XCTAssertNil(emitter)
+        session.close()
+        XCTAssertFalse(session.hasEffects)
+    }
+
+    @MainActor
     func testPreviewDragWorksWithoutAKeyWindowAndGeometryUpdatesPreserveCamera() async throws {
         let session = AssetPreviewSession()
         defer { session.close() }

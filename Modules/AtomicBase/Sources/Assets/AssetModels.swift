@@ -1103,6 +1103,10 @@ public struct SceneNodeAsset: Sendable {
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
     public var light: SceneNodeLightAsset?
+    /// Optional portable runtime particle configuration.
+    public var particles: SceneParticleEmitterAsset?
+    /// Optional intensity modulation for this node's light.
+    public var lightAnimation: SceneLightAnimationAsset?
     /// Opaque, namespaced host component payloads preserved verbatim from the scene file. Empty
     /// when the node declared no `components` field. The loader never interprets these; a host
     /// reconstructs live components via a ``SceneComponentBuilderRegistry`` during assembly, and any
@@ -1146,6 +1150,8 @@ public struct SceneNodeAsset: Sendable {
         isGeneratedContent: Bool = false,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
+        particles: SceneParticleEmitterAsset? = nil,
+        lightAnimation: SceneLightAnimationAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
         children: [SceneNodeAsset] = [],
         proceduralSource: ProceduralMeshSource? = nil,
@@ -1174,6 +1180,8 @@ public struct SceneNodeAsset: Sendable {
         self.repeatSource = repeatSource
         self.choiceSource = choiceSource
         self.scatterSource = scatterSource
+        self.particles = particles
+        self.lightAnimation = lightAnimation
     }
 }
 

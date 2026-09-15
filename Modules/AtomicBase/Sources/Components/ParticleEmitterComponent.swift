@@ -23,6 +23,12 @@ public final class ParticleEmitterComponent: Component, ParticleSource {
     /// The node this component is attached to; particles spawn at its world position.
     public weak var node: Node?
 
+    /// Authored configuration retained for native scene/recipe save; nil for manually configured emitters.
+    public internal(set) var assetSource: SceneParticleEmitterAsset?
+    /// Freezes simulation, including pending warmup, while still rendering current particles.
+    public var isSimulationPaused = false
+    internal var pendingPrewarmSteps = 0
+
     // MARK: Emission
 
     /// Whether the emitter spawns new particles. Existing particles keep simulating when `false`.
@@ -161,7 +167,16 @@ public final class ParticleEmitterComponent: Component, ParticleSource {
     /// Advances the simulation: ages and integrates existing particles, then spawns new ones at
     /// ``emissionRate`` while ``isEmitting``.
     public func update(deltaTime: Float) {
-        guard deltaTime > 0 else { return }
+        guard !isSimulationPaused, deltaTime.isFinite, deltaTime > 0 else { return }
+        if pendingPrewarmSteps > 0, node != nil {
+            let steps = pendingPrewarmSteps
+            pendingPrewarmSteps = 0
+            for _ in 0..<steps { advance(deltaTime: 1 / 60) }
+        }
+        advance(deltaTime: deltaTime)
+    }
+
+    private func advance(deltaTime: Float) {
         integrate(deltaTime: deltaTime)
 
         guard isEmitting, emissionRate > 0, let origin = node?.worldPosition else { return }

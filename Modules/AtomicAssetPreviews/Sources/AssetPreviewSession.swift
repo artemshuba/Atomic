@@ -9,6 +9,10 @@ import Observation
 @Observable
 final class AssetPreviewSession {
     private(set) var runtime: SceneRuntime?
+    private(set) var hasEffects = false
+    var isAnimationPlaying = true {
+        didSet { content?.setAssetEffectsPaused(!isAnimationPlaying); runtime?.requestRender() }
+    }
     private(set) var content: Node?
     private(set) var error: String?
     private(set) var isLoading = false
@@ -42,6 +46,8 @@ final class AssetPreviewSession {
             content?.removeFromParent()
             scene.root.addChild(replacement)
             content = replacement
+            hasEffects = replacement.hasAssetEffects
+            replacement.setAssetEffectsPaused(!isAnimationPlaying)
             error = nil
             if first { frame() }
             runtime?.requestRender()
@@ -53,6 +59,7 @@ final class AssetPreviewSession {
 
     func close() {
         revision += 1
+        hasEffects = false
         runtime?.teardown()
         runtime = nil; scene = nil; content = nil; orbit = nil
         isLoading = false

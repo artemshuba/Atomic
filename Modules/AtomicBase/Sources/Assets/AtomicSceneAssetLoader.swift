@@ -1303,6 +1303,8 @@ struct SceneNodeFile: Decodable, Sendable {
     private var material: SceneMaterialFile?
     private var camera: SceneNodeCameraFile?
     private var light: SceneNodeLightFile?
+    private var particles: SceneParticleEmitterAsset?
+    private var lightAnimation: SceneLightAnimationAsset?
     private var position: Vector3Value?
     private var rotation: Vector3Value?
     private var scale: Vector3Value?
@@ -1312,7 +1314,7 @@ struct SceneNodeFile: Decodable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case name, visible, selectable, mesh, primitive, procedural, recipe, material
-        case camera, light, position, rotation, scale, components, children
+        case camera, light, position, rotation, scale, components, children, particles, lightAnimation
         case choice, scatter
         case repeatSource = "repeat"
     }
@@ -1332,6 +1334,11 @@ struct SceneNodeFile: Decodable, Sendable {
         material = try container.decodeIfPresent(SceneMaterialFile.self, forKey: .material)
         camera = try container.decodeIfPresent(SceneNodeCameraFile.self, forKey: .camera)
         light = try container.decodeIfPresent(SceneNodeLightFile.self, forKey: .light)
+        particles = try container.decodeIfPresent(SceneParticleEmitterAsset.self, forKey: .particles)
+        lightAnimation = try container.decodeIfPresent(SceneLightAnimationAsset.self, forKey: .lightAnimation)
+        try particles?.validate()
+        try lightAnimation?.validate()
+        if lightAnimation != nil && light == nil { throw EffectAssetError.invalid }
         position = try container.decodeIfPresent(Vector3Value.self, forKey: .position)
         rotation = try container.decodeIfPresent(Vector3Value.self, forKey: .rotation)
         scale = try container.decodeIfPresent(Vector3Value.self, forKey: .scale)
@@ -1500,6 +1507,8 @@ struct SceneNodeFile: Decodable, Sendable {
             recipeSeed: recipe?.seed ?? 0,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
+            particles: particles,
+            lightAnimation: lightAnimation,
             components: components,
             children: childNodes,
             // Unresolved on purpose: inside a recipe the payload may hold `{ param: … }` references,
@@ -1756,6 +1765,8 @@ struct SceneNodeFile: Decodable, Sendable {
             recipeSeed: recipe?.seed ?? 0,
             camera: camera?.makeCamera(path: "\(path).camera"),
             light: light?.makeLight(path: "\(path).light", name: name),
+            particles: particles,
+            lightAnimation: lightAnimation,
             components: components,
             children: childNodes,
             proceduralSource: meshAsset == nil ? nil : proceduralSource?.source,

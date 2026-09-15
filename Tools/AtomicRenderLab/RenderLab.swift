@@ -11,7 +11,7 @@ struct Options {
     init() throws {
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.count.isMultiple(of: 2) else { throw LabError.message("Expected --name value pairs") }
-        let allowed: Set<String> = ["scene", "output", "capture", "mode", "camera", "motion", "frames", "width", "height", "internal", "samples", "bounces", "denoise", "upscaler", "spp", "backend", "images", "tone-map"]
+        let allowed: Set<String> = ["scene", "output", "capture", "mode", "camera", "motion", "frames", "width", "height", "internal", "samples", "bounces", "denoise", "upscaler", "spp", "backend", "images", "tone-map", "simulation-steps", "simulate"]
         for i in stride(from: 0, to: args.count, by: 2) {
             let key = String(args[i].dropFirst(2))
             guard args[i].hasPrefix("--"), allowed.contains(key), values[key] == nil else { throw LabError.message("Unknown/duplicate option: \(args[i])") }
@@ -19,10 +19,10 @@ struct Options {
         }
         guard values["scene"] != nil, values["output"] != nil else { throw LabError.message("Required: --scene FILE.ascene --output NEW_DIRECTORY") }
         guard ["aces", "none"].contains(string("tone-map", "aces")) else { throw LabError.message("Invalid --tone-map") }
-        for (key, range) in [("frames", 1...10000), ("width", 64...4096), ("height", 64...4096), ("internal", 32...4096), ("samples", 1...4096), ("bounces", 1...32), ("spp", 1...16)] {
+        for (key, range) in [("simulation-steps", 0...600), ("frames", 1...10000), ("width", 64...4096), ("height", 64...4096), ("internal", 32...4096), ("samples", 1...4096), ("bounces", 1...32), ("spp", 1...16)] {
             if let value = values[key] { guard let n = Int(value), range.contains(n) else { throw LabError.message("Invalid --\(key)") } }
         }
-        for (key, allowed) in [("capture", ["still", "native"]), ("mode", ["pt", "rt"]), ("motion", ["static", "camera", "object"]), ("denoise", ["off", "resolve", "svgf"]), ("upscaler", ["native", "spatial", "temporal", "temporalDenoised"]), ("backend", ["auto", "compute", "hardware"]), ("images", ["yes", "no"])] {
+        for (key, allowed) in [("simulate", ["yes", "no"]), ("capture", ["still", "native"]), ("mode", ["pt", "rt"]), ("motion", ["static", "camera", "object"]), ("denoise", ["off", "resolve", "svgf"]), ("upscaler", ["native", "spatial", "temporal", "temporalDenoised"]), ("backend", ["auto", "compute", "hardware"]), ("images", ["yes", "no"])] {
             if let v = values[key], !allowed.contains(v) { throw LabError.message("Invalid --\(key)") }
         }
     }
@@ -141,6 +141,7 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
         let loaded = try await registry.load(AssetLoadRequest(url: url, requestedKind: .scene), context: AssetLoadingContext(registry: registry))
         guard case .scene(let asset) = loaded, asset.issues.isEmpty else { throw LabError.message("Scene load failed or reported issues") }
         scene.addSceneAsset(asset, deduplicateInlineMaterials: true)
+        for _ in 0..<options.int("simulation-steps", 0) { scene.update(1 / 60) }
         camera = scene.root.children.first { $0.name == options.string("camera", "Overview") && $0.getComponent(CameraComponent.self) != nil }
         guard camera != nil else { throw LabError.message("Unknown camera") }
         camera.getComponent(CameraComponent.self)?.aspect = Float(options.size.width / options.size.height)
@@ -238,6 +239,7 @@ final class RenderLab: NSObject, NSApplicationDelegate, MTKViewDelegate {
             return
         }
         lastTickTime = CACurrentMediaTime()
+        if options.string("simulate", "no") == "yes" { scene.update(1 / 60) }
         let current = tick
         let phase = max(0, current-warmup)
         // Logical 60 Hz trajectory gives exactly the same poses across machines and future versions.

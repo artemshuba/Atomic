@@ -70,11 +70,14 @@ public struct AssetNode: Codable, Sendable, Equatable {
     public var rotation: [Float]?
     public var procedural: AssetPartSource?
     public var material: AssetMaterial?
+    public var particles: AssetParticleSettings?
+    public var light: AssetPointLight?
+    public var lightAnimation: AssetLightAnimation?
     public var children: [AssetNode]?
     // Kept in memory until recipe validation; never emitted as native geometry.
     var authoringError: String?
     private enum CodingKeys: String, CodingKey {
-        case name, position, rotation, procedural, material, children
+        case name, position, rotation, procedural, material, children, particles, light, lightAnimation
     }
 
     /// Encoding also rejects deferred authoring failures when a caller uses JSONEncoder directly.
@@ -86,13 +89,19 @@ public struct AssetNode: Codable, Sendable, Equatable {
         try container.encodeIfPresent(rotation, forKey: .rotation)
         try container.encodeIfPresent(procedural, forKey: .procedural)
         try container.encodeIfPresent(material, forKey: .material)
+        try particles?.validate()
+        try container.encodeIfPresent(particles, forKey: .particles)
+        try container.encodeIfPresent(light, forKey: .light)
+        try container.encodeIfPresent(lightAnimation, forKey: .lightAnimation)
         try container.encodeIfPresent(children, forKey: .children)
     }
 
     public init(name: String? = nil, position: [Float]? = nil, rotation: [Float]? = nil,
-                procedural: AssetPartSource? = nil, material: AssetMaterial? = nil, children: [AssetNode]? = nil) {
+                procedural: AssetPartSource? = nil, material: AssetMaterial? = nil, children: [AssetNode]? = nil,
+                particles: AssetParticleSettings? = nil, light: AssetPointLight? = nil, lightAnimation: AssetLightAnimation? = nil) {
         self.name = name; self.position = position; self.rotation = rotation
         self.procedural = procedural; self.material = material; self.children = children
+        self.particles = particles; self.light = light; self.lightAnimation = lightAnimation
     }
 }
 

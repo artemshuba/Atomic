@@ -24,7 +24,7 @@ public struct AssetPreview: View {
     public var body: some View {
         ZStack {
             if let runtime = session.runtime {
-                SceneView(runtime: runtime, renderingMode: .onDemand)
+                SceneView(runtime: runtime, renderingMode: session.hasEffects && session.isAnimationPlaying ? .continuous : .onDemand)
                 PreviewNavigationView(session: session)
             } else {
                 Color(white: 0.07)
@@ -40,6 +40,9 @@ public struct AssetPreview: View {
                 HStack {
                     Text("Drag to orbit · Shift-drag to pan · Scroll to zoom").font(.caption)
                     Spacer()
+                    if session.hasEffects {
+                        Button(session.isAnimationPlaying ? "Pause" : "Play") { session.isAnimationPlaying.toggle() }
+                    }
                     Button("Frame") { session.frame() }.disabled(session.content == nil)
                 }
             }
