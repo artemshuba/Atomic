@@ -1757,9 +1757,13 @@ final class MetalPathTracerPass {
                 continue
             }
             // An animated reference contributes its whole frame set, so selecting a frame later is a
-            // slot change rather than an atlas repack or a texture upload.
+            // slot change rather than an atlas repack or a texture upload. External GPU textures are
+            // raster-only: they never enter the atlas (no CPU pixels, per-frame content), so the slot
+            // resolves to -1 and the shader falls back to the material's scalar factor.
             for reference in candidates.flatMap(\.residentFrames)
-                where !referenceSet.contains(reference) && references.count < sanitizedTextureLimit {
+                where reference.externalTexture == nil
+                    && !referenceSet.contains(reference)
+                    && references.count < sanitizedTextureLimit {
                 references.append(reference)
                 referenceSet.insert(reference)
             }

@@ -3,8 +3,9 @@ import Metal
 
 /// Persistent Metal target for an interactive secondary camera view.
 ///
-/// The public surface is intentionally opaque: hosts can observe its dimensions, revision, and
-/// in-flight state, while native textures and queues stay inside the Metal implementation.
+/// The public surface is deliberately small: hosts can observe its dimensions, revision, and
+/// in-flight state, and sample its colour output through ``colorTexture``; the depth target, queue
+/// and presentation pipeline stay inside the Metal implementation.
 @MainActor
 public final class RenderViewSurface {
     /// Physical texture width in pixels.
@@ -16,7 +17,19 @@ public final class RenderViewSurface {
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    let colorTexture: MTLTexture
+    /// The surface's colour output, read-only for hosts.
+    ///
+    /// A private-storage, shader-readable 2D texture in the renderer's colour pixel format, allocated
+    /// once for the surface's lifetime (the object never changes across renders). It holds the last
+    /// completed `renderView` result: before the first submission its contents are undefined, and
+    /// while ``isRenderInFlight`` is true the GPU may still be writing it.
+    ///
+    /// Owned by the surface — hosts must not release, resize or write it. It can be sampled by
+    /// materials in the same renderer through ``TextureReference/external(_:colorEncoding:)`` with an
+    /// `ExternalTextureHandle`, which needs no CPU readback: the renderer encodes every frame on the
+    /// queue that wrote this texture, so a `renderView` submission is complete before the next frame
+    /// that samples it. Reading it from another command queue needs host-side synchronization.
+    public let colorTexture: MTLTexture
     let depthTexture: MTLTexture
     let presentationPipeline: MTLRenderPipelineState
     let dynamicTextureResourceScopeID = UUID()

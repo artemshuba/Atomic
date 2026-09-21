@@ -1340,6 +1340,11 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             // Animated references are expanded into their frames before they reach the atlas, so every
             // frame is packed once and selecting one is a slot change.
             return describeSource(reference: reference.resolvedFrame, sourceIndex: sourceIndex)
+        case .external:
+            // Raster-only: a host GPU texture has no CPU pixels to pack, and its content can change
+            // every frame without a revision. `materialTextureReferences` already excludes it; an
+            // absent descriptor keeps the region invalid so the sampler uses the material's scalar factor.
+            return nil
         }
         guard let extent, extent.width > 0, extent.height > 0 else { return nil }
         return SourceDescriptor(
@@ -1373,6 +1378,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             return loadImage(asset: snapshot, colorEncoding: reference.colorEncoding, descriptor: descriptor, width: width, height: height)
         case .animated:
             return loadImage(reference: reference.resolvedFrame, descriptor: descriptor, width: width, height: height)
+        case .external:
+            return nil
         }
     }
 

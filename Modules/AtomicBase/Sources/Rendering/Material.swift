@@ -1202,6 +1202,19 @@ public struct TextureAsset: Sendable {
     }
 }
 
+/// A GPU-resident texture owned by the host and sampled by materials as-is: no CPU pixels, no upload,
+/// no renderer cache entry. The backend supplies the concrete type (`ExternalTextureHandle` wraps an
+/// `MTLTexture` for the Metal backend); this layer only needs its identity, which is the object itself.
+///
+/// - Important: Raster-only and runtime-only: the path tracer's material atlas skips external
+///   references (the slot falls back to the material's scalar factor) and `.amaterial`/`.ascene`
+///   serialization drops them like every other non-file source. A backend that cannot sample the
+///   concrete object treats the slot as unbound.
+public protocol ExternalTexture: AnyObject, Sendable {
+    /// Optional diagnostic name used in renderer logs.
+    var sourceLabel: String? { get }
+}
+
 /// Texture input with explicit color-space intent.
 ///
 /// Base-color/diffuse maps should normally use `.sRGB`; data maps such as normal, roughness,
@@ -1219,6 +1232,9 @@ public struct TextureReference: Hashable, Sendable {
         /// A fixed frame set with a mutable selection, resolved at texture-resolution time so cycling
         /// frames is a binding change rather than a material reassignment. See ``AnimatedTextureAsset``.
         case animated(AnimatedTextureAsset)
+        /// A host-owned GPU texture sampled directly (raster-only, runtime-only, identity-keyed).
+        /// See ``ExternalTexture``.
+        case external(any ExternalTexture)
     }
 
     /// Current source used to resolve texture data.
@@ -1263,6 +1279,8 @@ public struct TextureReference: Hashable, Sendable {
                 return Self.dynamicURL(for: asset)
             case .animated(let asset):
                 return asset.currentFrame.url
+            case .external(let texture):
+                return Self.externalURL(for: texture)
             }
         }
         set {
@@ -1292,6 +1310,12 @@ public struct TextureReference: Hashable, Sendable {
     public var animatedTextureAsset: AnimatedTextureAsset? {
         guard case .animated(let asset) = source else { return nil }
         return asset
+    }
+
+    /// Host-owned GPU texture when this reference samples one directly. See ``ExternalTexture``.
+    public var externalTexture: (any ExternalTexture)? {
+        guard case .external(let texture) = source else { return nil }
+        return texture
     }
 
     /// The reference a sampler should actually read: an animated reference resolves to its currently
@@ -1359,6 +1383,23 @@ public struct TextureReference: Hashable, Sendable {
         TextureReference(source: .dynamic(asset), colorEncoding: colorEncoding)
     }
 
+    /// Creates a reference that samples a host-owned GPU texture directly — for the Metal backend an
+    /// `ExternalTextureHandle`, typically wrapping a `RenderViewSurface.colorTexture`.
+    ///
+    /// The reference's identity is the handle object: rebinding the same handle is a cache-neutral
+    /// no-op, while a new handle (even around the same texture) reads as a new texture reference.
+    /// `colorEncoding` is informational for this source — the sampler decodes according to the
+    /// texture's own pixel format.
+    ///
+    /// - Important: Raster-only and runtime-only. The path tracer's atlas skips this slot (scalar
+    ///   factor fallback), and `.amaterial`/`.ascene` serialization drops it.
+    public static func external(
+        _ texture: any ExternalTexture,
+        colorEncoding: ColorEncoding = .sRGB
+    ) -> TextureReference {
+        TextureReference(source: .external(texture), colorEncoding: colorEncoding)
+    }
+
     /// Pins a dynamic reference to the revision visible while its owning render snapshot is captured.
     /// An already pinned reference stays pinned so composing snapshots cannot silently advance it.
     func pinDynamicTextureForRenderFrame() -> TextureReference {
@@ -1373,7 +1414,7 @@ public struct TextureReference: Hashable, Sendable {
             var pinned = self
             pinned.animatedFrameIndexPin = asset.frameIndex
             return pinned
-        case .file, .generated:
+        case .file, .generated, .external:
             return self
         }
     }
@@ -1418,6 +1459,10 @@ public struct TextureReference: Hashable, Sendable {
             // Deliberately excludes the selected frame: identity must stay stable while the animation
             // runs, or advancing a frame would read as a material replacement.
             comparisonKey = "a:\(asset.id.uuidString):\(asset.frameCount)"
+        case .external(let texture):
+            // Identity of the handle object, never of its pixels: the GPU content may change every
+            // frame without any CPU-visible revision, and sampling reads it live.
+            comparisonKey = "x:" + Self.externalIdentity(for: texture)
         }
         var hasher = Hasher()
         hasher.combine(comparisonKey)
@@ -1431,6 +1476,15 @@ public struct TextureReference: Hashable, Sendable {
 
     private static func dynamicURL(for asset: DynamicTextureAsset) -> URL {
         URL(string: "atomic-dynamic-texture://\(asset.id.uuidString)")!
+    }
+
+    private static func externalURL(for texture: any ExternalTexture) -> URL {
+        URL(string: "atomic-external-texture://\(externalIdentity(for: texture))")!
+    }
+
+    /// Stable, process-local hexadecimal identity of a handle object.
+    private static func externalIdentity(for texture: any ExternalTexture) -> String {
+        String(UInt(bitPattern: Int(bitPattern: ObjectIdentifier(texture))), radix: 16)
     }
 }
 
@@ -1455,7 +1509,7 @@ struct TextureReferenceContentKey: Hashable, Sendable {
         case .animated(let asset):
             self.dynamicRevision = nil
             self.animationFrameIndex = reference.animatedFrameIndexPin ?? asset.frameIndex
-        case .file, .generated:
+        case .file, .generated, .external:
             self.dynamicRevision = nil
             self.animationFrameIndex = nil
         }
