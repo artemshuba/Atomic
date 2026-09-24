@@ -24,6 +24,9 @@ public struct InputCaptureView: View {
     private let onPasteCommand: (() -> Void)?
     private let canCopy: (() -> Bool)?
     private let canPaste: (() -> Bool)?
+    #if os(macOS)
+    private var externalDrags: ExternalDragHandlers?
+    #endif
 
     /// Creates a capture view for the legacy single-viewport ``Input/shared`` scope.
     /// The original callback order is preserved, including an unlabeled `onInputEvent` trailing closure.
@@ -123,12 +126,49 @@ public struct InputCaptureView: View {
             onCopyCommand: onCopyCommand,
             onPasteCommand: onPasteCommand,
             canCopy: canCopy,
-            canPaste: canPaste
+            canPaste: canPaste,
+            externalDrags: platformExternalDrags
         )
     }
+
+    #if os(macOS)
+    private var platformExternalDrags: ExternalDragHandlers? { externalDrags }
+    #else
+    private var platformExternalDrags: Void? { nil }
+    #endif
 }
 
 #if os(macOS)
+/// A drag from elsewhere in the app (a library panel) over an ``InputCaptureView``. `position` and
+/// `viewportSize` are in viewport points, origin top-left — the same space as ``PointerDrag``.
+public struct ExternalDragEvent {
+    public let position: Vector2
+    public let viewportSize: Vector2
+    public let pasteboard: NSPasteboard
+}
+
+struct ExternalDragHandlers {
+    let types: [NSPasteboard.PasteboardType]
+    let onUpdate: (ExternalDragEvent) -> Bool
+    let onExit: () -> Void
+    let onDrop: (ExternalDragEvent) -> Bool
+}
+
+public extension InputCaptureView {
+    /// Accepts drags of `types` from elsewhere in the app. `onUpdate` answers whether a drop at that
+    /// point would be taken; while it would, the host previews the drop itself (the object in the
+    /// scene) and the dragging image is hidden — AppKit restores it when the drag leaves. `onExit`
+    /// fires when the drag leaves or ends without a drop here; `onDrop` takes the drop.
+    func acceptingExternalDrags(of types: [NSPasteboard.PasteboardType],
+                                onUpdate: @escaping (ExternalDragEvent) -> Bool,
+                                onExit: @escaping () -> Void,
+                                onDrop: @escaping (ExternalDragEvent) -> Bool) -> InputCaptureView {
+        var view = self
+        view.externalDrags = ExternalDragHandlers(types: types, onUpdate: onUpdate, onExit: onExit, onDrop: onDrop)
+        return view
+    }
+}
+
 private struct PlatformInputCaptureView: NSViewRepresentable {
     let input: Input
     let onFocusLost: (() -> Void)?
@@ -146,9 +186,10 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     let onPasteCommand: (() -> Void)?
     let canCopy: (() -> Bool)?
     let canPaste: (() -> Bool)?
+    let externalDrags: ExternalDragHandlers?
 
     func makeNSView(context: Context) -> NSView {
-        InputCaptureNSView(
+        let view = InputCaptureNSView(
             input: input,
             onFocusLost: onFocusLost,
             onInputEvent: onInputEvent,
@@ -166,6 +207,8 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
             canCopy: canCopy,
             canPaste: canPaste
         )
+        view.externalDrags = externalDrags
+        return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
@@ -185,6 +228,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
         (nsView as? InputCaptureNSView)?.onPasteCommand = onPasteCommand
         (nsView as? InputCaptureNSView)?.canCopy = canCopy
         (nsView as? InputCaptureNSView)?.canPaste = canPaste
+        (nsView as? InputCaptureNSView)?.externalDrags = externalDrags
     }
 }
 
@@ -219,6 +263,17 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     var onPasteCommand: (() -> Void)?
     var canCopy: (() -> Bool)?
     var canPaste: (() -> Bool)?
+    /// Drags from elsewhere this viewport accepts (see ``InputCaptureView/acceptingExternalDrags``).
+    var externalDrags: ExternalDragHandlers? {
+        didSet {
+            let types = externalDrags?.types ?? []
+            guard types != (oldValue?.types ?? []) else { return }
+            unregisterDraggedTypes()
+            if !types.isEmpty {
+                registerForDraggedTypes(types)
+            }
+        }
+    }
 
     init(
         input: Input = .shared,
@@ -689,6 +744,51 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         return modifiers
     }
 
+    // MARK: - External drags
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        updateExternalDrag(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        updateExternalDrag(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        externalDrags?.onExit()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        externalDrags?.onExit()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let externalDrags else { return false }
+        return externalDrags.onDrop(externalDragEvent(for: sender))
+    }
+
+    private func updateExternalDrag(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let externalDrags, externalDrags.onUpdate(externalDragEvent(for: sender)) else { return [] }
+        // The host previews the drop itself, so the dragging image would only be a second copy.
+        // A destination's image changes last while the drag is over it; AppKit restores them after.
+        sender.animatesToDestination = false
+        sender.enumerateDraggingItems(options: [], for: self, classes: [NSPasteboardItem.self],
+                                      searchOptions: [:]) { item, _, _ in
+            let frame = NSRect(origin: item.draggingFrame.origin, size: NSSize(width: 1, height: 1))
+            item.setDraggingFrame(frame, contents: Self.clearDragImage)
+        }
+        return .copy
+    }
+
+    private static let clearDragImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
+
+    private func externalDragEvent(for sender: NSDraggingInfo) -> ExternalDragEvent {
+        let pointer = pointerPosition(from: convert(sender.draggingLocation, from: nil))
+        return ExternalDragEvent(position: pointer.position,
+                                 viewportSize: pointer.viewportSize,
+                                 pasteboard: sender.draggingPasteboard)
+    }
+
     private func pointerPosition(from point: CGPoint) -> (position: Vector2, viewportSize: Vector2) {
         // NSView bounds and converted event locations are logical points. Do not pass these
         // values into Metal drawable-size math without applying the backing scale.
@@ -732,6 +832,7 @@ private struct PlatformInputCaptureView: View {
     let onPasteCommand: (() -> Void)?
     let canCopy: (() -> Bool)?
     let canPaste: (() -> Bool)?
+    let externalDrags: Void?
 
     var body: some View {
         Color.clear
