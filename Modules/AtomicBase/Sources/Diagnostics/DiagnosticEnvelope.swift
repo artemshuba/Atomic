@@ -21,7 +21,7 @@ public enum DiagnosticSource: String, Sendable {
 public enum DiagnosticEngineInfo {
     /// The engine version string reported in the `engine.version` field. Single source of truth for
     /// the diagnostics wire; not a package release tag.
-    public static let version = "0.9.0-dev"
+    public static let version = "1.0"
 
     /// `"debug"` or `"release"` for the build that produced the capture.
     public static var buildConfiguration: String {
