@@ -183,6 +183,12 @@ final class MetalResourceCache: @unchecked Sendable {
         if case .dynamic(let asset) = reference.source {
             return resolveDynamicTexture(reference, asset: asset, stats: &stats)
         }
+        if case .external(let texture) = reference.source {
+            // The host's GPU texture is bound as-is: no load, no cache entry, no upload or memory
+            // accounting, and none of the hit/miss counters (nothing was looked up). A handle this
+            // backend cannot sample leaves the slot unbound, which the binder fills with its placeholder.
+            return (texture as? ExternalTextureHandle)?.texture
+        }
         let identity = reference.unpinnedIdentity
         lock.lock()
         guard !failedTextureReferences.contains(identity) else {
@@ -488,6 +494,8 @@ final class MetalResourceCache: @unchecked Sendable {
             return "dynamic texture \(asset.id.uuidString)"
         case .animated(let asset):
             return "animated texture \(asset.id.uuidString) frame \(asset.frameIndex)"
+        case .external(let texture):
+            return "external texture \(texture.sourceLabel ?? "unlabeled")"
         }
     }
 

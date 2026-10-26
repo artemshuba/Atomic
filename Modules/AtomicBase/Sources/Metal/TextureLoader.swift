@@ -190,6 +190,13 @@ public class TextureLoader {
             // Loads the selected frame; the cache stores it under that frame's own reference, so the
             // whole frame set becomes resident as it is first shown and never reloads.
             return try loadTexture(reference.resolvedFrame)
+        case .external(let texture):
+            // Nothing to load: the host's GPU texture is the texture. A non-Metal handle cannot be
+            // sampled by this backend and is reported like any other unloadable source.
+            guard let handle = texture as? ExternalTextureHandle else {
+                throw TextureLoaderError.textureCreationFailed
+            }
+            return handle.texture
         }
     }
     

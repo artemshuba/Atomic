@@ -256,6 +256,11 @@ public final class MaterialThumbnailRenderer {
             // The selected frame participates: a thumbnail of frame 3 is a different image than frame 0.
             return ["animated", asset.id.uuidString, "\(asset.frameIndex)", tex(reference.resolvedFrame)]
                 .joined(separator: ":")
+        case .external(let texture):
+            // Identity only: a live GPU texture has no revision, so a cached thumbnail shows whatever
+            // the texture held when it was rendered. Thumbnails are not a live view of host textures.
+            let identity = String(UInt(bitPattern: Int(bitPattern: ObjectIdentifier(texture))), radix: 16)
+            return "external:\(identity):\(reference.colorEncoding)"
         }
     }
 
