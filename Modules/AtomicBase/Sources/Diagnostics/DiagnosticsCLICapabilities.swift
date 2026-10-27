@@ -141,7 +141,7 @@ public enum DiagnosticsCLICapabilities {
             "schema": schema,
             "schemaVersion": ["major": 1, "minor": 0],
             "engine": [
-                "version": DiagnosticEngineInfo.version,
+                "version": DiagnosticEngineInfo.revision,
                 "buildConfiguration": DiagnosticEngineInfo.buildConfiguration,
             ],
             "commands": descriptors().map { $0.json() },

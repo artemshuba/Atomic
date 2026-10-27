@@ -48,6 +48,22 @@ final class DiagnosticsCLICapabilitiesTests: XCTestCase {
         }
     }
 
+    func testEngineRevisionComesFromTheHost() throws {
+        let plist: [String: Any] = [DiagnosticEngineInfo.revisionInfoPlistKey: "183f5af8"]
+        XCTAssertEqual(DiagnosticEngineInfo.resolveRevision(environment: [:], infoDictionary: plist), "183f5af8")
+        XCTAssertEqual(
+            DiagnosticEngineInfo.resolveRevision(
+                environment: [DiagnosticEngineInfo.revisionEnvironmentKey: "a1b2c3d4+dirty"], infoDictionary: plist),
+            "a1b2c3d4+dirty", "the environment overrides the bundle")
+        XCTAssertEqual(
+            DiagnosticEngineInfo.resolveRevision(
+                environment: [DiagnosticEngineInfo.revisionEnvironmentKey: " "], infoDictionary: nil),
+            "unknown", "a blank value is no revision")
+
+        let engine = try XCTUnwrap(DiagnosticsCLICapabilities.manifest()["engine"] as? [String: Any])
+        XCTAssertEqual(engine["version"] as? String, DiagnosticEngineInfo.revision)
+    }
+
     func testManifestJSONIsDeterministic() throws {
         let a = try DiagnosticsCLICapabilities.manifestJSON()
         let b = try DiagnosticsCLICapabilities.manifestJSON()
