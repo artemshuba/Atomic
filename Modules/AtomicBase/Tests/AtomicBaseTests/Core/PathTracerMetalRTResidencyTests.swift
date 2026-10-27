@@ -128,6 +128,9 @@ final class PathTracerMetalRTResidencyTests: XCTestCase {
 
     /// The hardware and software backends must converge to the same image; a residency regression makes the
     /// hardware render drop to the near-black background while compute stays correct.
+    ///
+    /// The slowest test in the package (~35 s Debug): `verify_atomic.sh` runs it only in its extended tier
+    /// (`--self-check`, `--clean`, `--extended-tests`); the source guard and the darkening test run everywhere.
     func testHardwareAndComputeBackendsAgree() async throws {
         let computeMeans = try await renderStill(backend: .compute, snapshots: [128])
         let compute = try XCTUnwrap(computeMeans[128])
