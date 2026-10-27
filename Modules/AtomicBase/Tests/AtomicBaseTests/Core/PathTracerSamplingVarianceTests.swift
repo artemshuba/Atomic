@@ -9,6 +9,9 @@ import XCTest
 /// (hash RNG keyed on pixel+sample, fixed seed, `.compute` backend, denoise off), so the numbers are
 /// deterministic run to run. The improvement is asserted with a margin only where it is stable across
 /// the fixture; otherwise it is only printed.
+///
+/// `verify_atomic.sh` runs the measurements only in its extended tier (`--self-check`, `--clean`,
+/// `--extended-tests`); the `…Deterministic` tests run on every verification.
 @MainActor
 final class PathTracerSamplingVarianceTests: XCTestCase {
 
