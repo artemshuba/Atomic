@@ -19,9 +19,33 @@ public enum DiagnosticSource: String, Sendable {
 
 /// Engine identity reported in every diagnostic envelope.
 public enum DiagnosticEngineInfo {
-    /// The engine version string reported in the `engine.version` field. Single source of truth for
-    /// the diagnostics wire; not a package release tag.
-    public static let version = "1.0"
+    /// Environment variable a command-line host sets to the engine revision it was built from.
+    public static let revisionEnvironmentKey = "ATOMIC_ENGINE_REVISION"
+    /// Info.plist key an app host stamps with the engine revision it was built from.
+    public static let revisionInfoPlistKey = "AtomicEngineRevision"
+
+    /// The engine source revision reported in the `engine.version` field: the short commit SHA the
+    /// host was built from (`+dirty` for modified sources), or `"unknown"`. Atomic has no version
+    /// numbers after v1.0 and a package cannot see its own checkout, so the host supplies it — through
+    /// ``revisionEnvironmentKey`` (a launcher script can set it), else the main bundle's
+    /// ``revisionInfoPlistKey`` (an app can stamp it from git at build time).
+    public static let revision = resolveRevision(
+        environment: ProcessInfo.processInfo.environment,
+        infoDictionary: Bundle.main.infoDictionary
+    )
+
+    /// The engine revision; versions are retired.
+    @available(*, deprecated, renamed: "revision")
+    public static var version: String { revision }
+
+    static func resolveRevision(environment: [String: String], infoDictionary: [String: Any]?) -> String {
+        for candidate in [environment[revisionEnvironmentKey], infoDictionary?[revisionInfoPlistKey] as? String] {
+            if let value = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return "unknown"
+    }
 
     /// `"debug"` or `"release"` for the build that produced the capture.
     public static var buildConfiguration: String {
@@ -110,7 +134,7 @@ public struct DiagnosticEnvelope: Sendable {
             "schema": schema,
             "schemaVersion": ["major": schemaMajor, "minor": schemaMinor],
             "engine": [
-                "version": DiagnosticEngineInfo.version,
+                "version": DiagnosticEngineInfo.revision,
                 "buildConfiguration": DiagnosticEngineInfo.buildConfiguration,
             ],
             "capture": capture.json(),
