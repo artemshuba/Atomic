@@ -175,7 +175,7 @@ public extension SceneRuntime {
     private func materializeScene(
         from product: SceneBuildProduct,
         commitOptions: SceneBuildCommitOptions,
-        componentBuilders: SceneComponentBuilderRegistry,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator?,
         progress: SceneBuildProgressHandler?,
         continuingWhile isCurrent: @escaping @MainActor () -> Bool
