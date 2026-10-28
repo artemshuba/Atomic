@@ -24,9 +24,32 @@ final class ScreenSpaceReflectionTests: XCTestCase {
         XCTAssertTrue(RendererScreenSpaceReflectionSettings().sanitized() == RendererScreenSpaceReflectionSettings())
     }
 
+    /// Cone-blur strength clamps to `0...4`; the temporal-stabilization flag round-trips. Defaults:
+    /// blur strength 1 (rough surfaces blur instead of fading), stabilization on (engages only
+    /// while TAA is active, so TAA-off frames are unaffected by the default).
+    func testConeBlurAndTemporalSettingsSanitize() {
+        XCTAssertEqual(RendererScreenSpaceReflectionSettings(coneBlurStrength: 9).coneBlurStrength, 4)
+        XCTAssertEqual(RendererScreenSpaceReflectionSettings(coneBlurStrength: -1).coneBlurStrength, 0)
+        let defaults = RendererScreenSpaceReflectionSettings()
+        XCTAssertEqual(defaults.coneBlurStrength, 1)
+        XCTAssertTrue(defaults.isTemporalStabilizationEnabled)
+        XCTAssertFalse(
+            RendererScreenSpaceReflectionSettings(isTemporalStabilizationEnabled: false)
+                .sanitized().isTemporalStabilizationEnabled)
+    }
+
     /// SSR is off by default — enabling it is an explicit opt-in (it adds passes).
     func testDisabledByDefault() {
         XCTAssertFalse(RendererScreenSpaceReflectionSettings().isEnabled)
+    }
+
+    /// An SSR settings change defers a history reset to the next frame top (the race-free scheme the
+    /// SSGI toggle uses), so parameter edits never blend two looks across the temporal history.
+    func testSettingsChangeDefersHistoryInvalidation() throws {
+        let renderer = try MetalRenderer()
+        XCTAssertFalse(renderer.ssrHistoryInvalidationIsPendingForTesting)
+        renderer.screenSpaceReflection.coneBlurStrength = 2
+        XCTAssertTrue(renderer.ssrHistoryInvalidationIsPendingForTesting)
     }
 
     /// Direct member mutation of the renderer's SSR settings is re-sanitized, so out-of-range values

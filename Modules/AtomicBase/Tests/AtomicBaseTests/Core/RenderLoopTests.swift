@@ -4,6 +4,92 @@ import XCTest
 
 final class RenderLoopTests: XCTestCase {
     @MainActor
+    func testInvalidTickDeltasDoNotPoisonLaterSimulation() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let loop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        loop.setScene(scene)
+        for delta: Float in [.nan, -.infinity, -1] { loop.tick(delta) }
+        loop.tick(loop.fixedDelta)
+        XCTAssertEqual(component.updateDeltas, [loop.fixedDelta])
+    }
+
+    @MainActor
+    func testNaNFixedDeltaPreservesLastValidStep() throws {
+        let loop = RenderLoop(renderer: try RenderLoopSpyRenderer())
+        loop.fixedDelta = 1 / 120
+        loop.fixedDelta = .nan
+        XCTAssertEqual(loop.fixedDelta, 1 / 120)
+    }
+
+    @MainActor
+    func testInvalidHeadlessStepsDoNotAdvanceSceneOrComponents() throws {
+        let loop = RenderLoop(renderer: try RenderLoopSpyRenderer())
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        loop.setScene(scene)
+        for delta: Float in [.nan, .infinity, -.infinity, -1, 0] {
+            loop.step(fixedDeltaTime: delta)
+        }
+        XCTAssertEqual(component.updateDeltas, [])
+        loop.step(fixedDeltaTime: 1 / 60)
+        XCTAssertEqual(component.updateDeltas, [1 / 60])
+    }
+
+    /// Samples the exact state handed to Renderer. This uses synthetic time and proves sampling
+    /// quantization, not display cadence, frame pacing or GPU throughput.
+    @MainActor
+    func testFixedStepMovementSamplingEnvelope() throws {
+        var rows: [[String: Any]] = []
+        for refresh in [60, 90, 120, 144] {
+            for rate in [60, refresh, 240] {
+                for jitter in [false, true] {
+                    let renderer = try RenderLoopSpyRenderer()
+                    let loop = RenderLoop(renderer: renderer)
+                    loop.fixedDelta = 1 / Float(rate)
+                    let scene = Scene()
+                    let mover = Node()
+                    mover.addComponent(ConstantVelocitySamplingComponent())
+                    scene.root.addChild(mover)
+                    renderer.sampledNode = mover
+                    loop.setScene(scene)
+                    var elapsed = 0.0
+                    var lags: [Double] = []
+                    for frame in 0..<600 {
+                        let factor: Float = jitter ? (frame.isMultiple(of: 2) ? 0.97 : 1.03) : 1
+                        let delta = factor / Float(refresh)
+                        elapsed += Double(delta)
+                        loop.tick(delta)
+                        let position = try XCTUnwrap(renderer.sampledPositions.last)
+                        let lag = elapsed - Double(position)
+                        XCTAssertGreaterThanOrEqual(lag, -0.0002)
+                        XCTAssertLessThanOrEqual(lag, Double(loop.fixedDelta) + 0.0002)
+                        lags.append(lag)
+                    }
+                    let positions = renderer.sampledPositions
+                    let increments = zip(positions.dropFirst(), positions).map { $0 - $1 }
+                    if !jitter && rate == refresh {
+                        for delta in increments { XCTAssertEqual(delta, loop.fixedDelta, accuracy: 0.000002) }
+                    }
+                    if !jitter && refresh == 120 && rate == 60 {
+                        XCTAssertEqual(increments.filter { $0 == 0 }.count, 299)
+                    }
+                    rows.append(["refresh_hz":refresh,"fixed_hz":rate,"jittered_input":jitter,
+                                 "rendered_positions":positions,"simulation_lag_seconds":lags])
+                }
+            }
+        }
+        if let prefix = ProcessInfo.processInfo.environment["ATOMIC_RUNTIME_LIMITS_OUTPUT"] {
+            try JSONSerialization.data(withJSONObject: ["measurement":"synthetic_movement", "samples":rows],
+                                       options: [.prettyPrinted, .sortedKeys])
+                .write(to: URL(fileURLWithPath: "\(prefix)-synthetic_movement.json"))
+        }
+    }
+
+    @MainActor
     func testTickWithoutSceneDoesNotRender() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)
@@ -283,6 +369,27 @@ final class RenderLoopTests: XCTestCase {
         renderer.completePendingRender()
 
         XCTAssertEqual(frameRenderedCount, 1)
+
+        // Coalesced and skipped ticks are not presented frames: the observer must not fire for
+        // them, or the viewport FPS readout reports the display-link rate instead of the real
+        // frame rate (120 instead of 30 FPS).
+        renderer.hasPendingRenderResources = false   // keep the continuous-render expectation exact
+        renderer.nextFrameOutcome = .coalesced
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a coalesced tick must not count as a presented frame")
+        renderer.nextFrameOutcome = .failed(RenderFailure(stage: "GPU", message: "Injected failure"))
+        renderLoop.tick(1 / 60)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a failed GPU command must not notify frameRendered")
+        renderer.nextFrameOutcome = .skipped
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 1, "a skipped tick must not count as a presented frame")
+        renderer.nextFrameOutcome = .presented
+        renderLoop.tick(1.0 / 60.0)
+        renderer.completePendingRender()
+        XCTAssertEqual(frameRenderedCount, 2)
         XCTAssertEqual(requestedDurations, [RenderLoop.defaultContinuousRenderDuration])
         withExtendedLifetime(subscription) {}
     }
@@ -310,6 +417,71 @@ final class RenderLoopTests: XCTestCase {
         XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 60.0])
         let renderedCameraOverride = try XCTUnwrap(renderer.renderedCameraOverrides.first ?? nil)
         XCTAssertTrue(renderedCameraOverride === cameraNode)
+    }
+
+    @MainActor
+    func testStepAdvancesSceneOneFixedStepWithoutRendering() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(component.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(renderer.renderCallCount, 0, "step must not submit a render frame")
+    }
+
+    @MainActor
+    func testStepUsesExactDeltaWithNoAccumulatorQuantization() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+
+        // Unlike tick(), each step advances exactly the given delta — deterministic, no draining
+        // and no sub-step remainder carried across calls.
+        renderLoop.step(fixedDeltaTime: 1.0 / 120.0)
+        renderLoop.step(fixedDeltaTime: 1.0 / 120.0)
+
+        XCTAssertEqual(component.updateDeltas, [1.0 / 120.0, 1.0 / 120.0])
+    }
+
+    @MainActor
+    func testStepAdvancesRenderCameraOverrideBySameFixedDelta() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let sceneUpdate = UpdateSpyComponent()
+        scene.root.addComponent(sceneUpdate)
+        let cameraNode = Node(name: "Viewport Camera")
+        let cameraUpdate = UpdateSpyComponent()
+        cameraNode.addComponent(CameraComponent())
+        cameraNode.addComponent(cameraUpdate)
+        renderLoop.renderCameraOverride = cameraNode
+        renderLoop.setScene(scene)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        // Deterministic drive: scene and override advance by the identical step (contrast the
+        // real-frame-delta override update in the tick() path below).
+        XCTAssertEqual(sceneUpdate.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(cameraUpdate.updateDeltas, [1.0 / 60.0])
+        XCTAssertEqual(renderer.renderCallCount, 0)
+    }
+
+    @MainActor
+    func testStepWithoutSceneIsNoOp() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+
+        renderLoop.step(fixedDeltaTime: 1.0 / 60.0)
+
+        XCTAssertEqual(renderer.renderCallCount, 0)
     }
 
     @MainActor
@@ -341,6 +513,8 @@ final class RenderLoopTests: XCTestCase {
 private final class RenderLoopSpyRenderer: Renderer {
     let device: MTLDevice
     var isWireframeModeEnabled = false
+    weak var sampledNode: Node?
+    var sampledPositions: [Float] = []
     var hasPendingRenderResources = false
     var wantsContinuousRendering = false
     var defersRenderCompletion = false
@@ -375,16 +549,21 @@ private final class RenderLoopSpyRenderer: Renderer {
     }
 
     func render(scene: Scene, cameraOverride: Node?) {
+        if let sampledNode { sampledPositions.append(sampledNode.worldPosition.x) }
         renderedScenes.append(scene)
         renderedCameraOverrides.append(cameraOverride)
     }
 
-    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping () -> Void) {
+    /// Outcome the stub reports for each completed frame (tests flip it to `.coalesced`).
+    var nextFrameOutcome: RenderFrameOutcome = .presented
+
+    func render(scene: Scene, cameraOverride: Node?, completion: @MainActor @escaping (RenderFrameOutcome) -> Void) {
         render(scene: scene, cameraOverride: cameraOverride)
+        let outcome = nextFrameOutcome
         if defersRenderCompletion {
-            pendingRenderCompletions.append(completion)
+            pendingRenderCompletions.append { completion(outcome) }
         } else {
-            completion()
+            completion(outcome)
         }
     }
 
@@ -403,4 +582,10 @@ private final class UpdateSpyComponent: Component {
     func update(deltaTime: Float) {
         updateDeltas.append(deltaTime)
     }
+}
+
+@MainActor
+private final class ConstantVelocitySamplingComponent: Component {
+    weak var node: Node?
+    func update(deltaTime: Float) { node?.position.x += deltaTime }
 }

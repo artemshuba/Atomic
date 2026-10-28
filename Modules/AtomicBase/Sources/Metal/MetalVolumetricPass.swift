@@ -1,3 +1,5 @@
+// atomic-feature: environment.volumetrics sweep
+
 import Metal
 import simd
 

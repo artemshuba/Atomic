@@ -1,4 +1,3 @@
-import MetalKit
 import SwiftUI
 import XCTest
 import AtomicBase
@@ -6,7 +5,7 @@ import AtomicBase
 final class ExternalHostIntegrationTests: XCTestCase {
     @MainActor
     func testSwiftUIHostCanBuildAndTickMinimalRuntimeThroughPublicAPI() throws {
-        let renderer = try HostRenderer()
+        let renderer = HostRenderer()
         let runtime = try SceneRuntime(renderer: renderer) { _ in
             let scene = AtomicBase.Scene()
             scene.addCamera(position: Vector3(0, 2, 5), lookAt: Vector3(0, 0, 0))
@@ -34,20 +33,10 @@ final class ExternalHostIntegrationTests: XCTestCase {
 
 @MainActor
 private final class HostRenderer: Renderer {
-    let device: MTLDevice
     var isWireframeModeEnabled = false
     private(set) var clearResourceCacheCallCount = 0
     private(set) var renderCallCount = 0
     private(set) var renderedScene: AtomicBase.Scene?
-
-    init() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("Metal device is unavailable on this host.")
-        }
-        self.device = device
-    }
-
-    func attachTo(view: MTKView) throws {}
 
     func updateDrawableSize(to size: CGSize) {}
 

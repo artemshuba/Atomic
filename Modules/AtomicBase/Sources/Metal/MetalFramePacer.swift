@@ -67,27 +67,47 @@ final class MetalFramePacer {
         self.usesWorkerDrawableAcquisition = usesWorkerDrawableAcquisition
     }
 
+    /// Exact lower-divisor rates need a display hold to avoid alternating refresh counts. Unknown
+    /// or non-divisor rates retain immediate presentation rather than guessing MetalKit's rounding.
+    nonisolated static func minimumPresentationDuration(preferredFPS: Int, maximumFPS: Int,
+                                                        displaySyncEnabled: Bool) -> TimeInterval? {
+        guard displaySyncEnabled, preferredFPS > 0, maximumFPS > preferredFPS,
+              maximumFPS % preferredFPS == 0 else { return nil }
+        return 1 / Double(preferredFPS)
+    }
+
     // MARK: Frames-in-flight slot
 
     /// Waits for a free frames-in-flight slot and returns its index. Every `beginSlot()` must be paired
-    /// with exactly one release: either ``abandonSlot()`` (frame dropped before a committed command
-    /// buffer) or the completion handler installed by ``installSlotCompletionHandler(on:gpuFrameTime:)``.
+    /// with exactly one release: either ``abandonSlot(_:)`` (frame dropped before a committed command
+    /// buffer) or the completion handler installed by
+    /// ``installSlotCompletionHandler(on:frameSlot:)``.
     func beginSlot() -> Int {
         framesInFlight.beginFrame()
     }
 
     /// Releases a slot for a frame abandoned before any command buffer was committed.
-    func abandonSlot() {
-        framesInFlight.signalFrameCompleted()
+    func abandonSlot(_ frameSlot: Int) {
+        framesInFlight.signalFrameCompleted(slot: frameSlot)
     }
 
-    /// Installs the command-buffer completion handler that records GPU frame time and releases the
-    /// frame's slot. Every committed live-frame command buffer must carry this so the slot is returned.
-    func installSlotCompletionHandler(on commandBuffer: MTLCommandBuffer, gpuFrameTime: MetalGPUFrameTimeStore) {
+    /// Installs the command-buffer completion handler that releases the frame's slot.
+    /// Frame timing belongs to the group that validates all of its GPU commands. Every committed
+    /// live-frame command buffer must carry this handler so the slot is returned. Optional readback
+    /// runs before slot release; scalar publication runs after release. Callbacks must remain short.
+    func installSlotCompletionHandler(
+        on commandBuffer: MTLCommandBuffer,
+        frameSlot: Int,
+        beforeSlotRelease: (@Sendable (MTLCommandBuffer) -> Void)? = nil,
+        afterSlotRelease: (@Sendable () -> Void)? = nil
+    ) {
         let framesInFlight = self.framesInFlight
-        commandBuffer.addCompletedHandler { completedBuffer in
-            gpuFrameTime.record(seconds: completedBuffer.gpuEndTime - completedBuffer.gpuStartTime)
-            framesInFlight.signalFrameCompleted()
+        commandBuffer.addCompletedHandler { command in
+            // Read leased buffers before the next frame can rewrite them; publish only scalar
+            // observations after returning the slot. Do not rely on inter-handler ordering.
+            beforeSlotRelease?(command)
+            framesInFlight.signalFrameCompleted(slot: frameSlot)
+            afterSlotRelease?()
         }
     }
 
@@ -125,6 +145,14 @@ final class MetalFramePacer {
         /// Submit asynchronously on the worker when true; synchronously (encode on worker, present on
         /// the caller thread) when false.
         let async: Bool
+        /// The frame renders into a renderer-owned offscreen texture instead of a view drawable (the
+        /// accumulated-still path): there is no drawable to acquire and nothing to present, so the
+        /// synchronous path commits the rendered frame directly. Only meaningful with `async == false`.
+        var rendersOffscreenTarget = false
+        /// Optional immutable diagnostics captured before the worker is admitted.
+        var presentationObservation: MetalPresentationObservation? = nil
+        /// Captured on main; the worker never reads mutable view/screen settings.
+        var minimumPresentationDuration: TimeInterval? = nil
         /// Uploads pending mesh buffers (worker thread, before graph execution).
         let uploadBuffers: () -> Void
         /// Executes the compiled graph.
@@ -133,7 +161,9 @@ final class MetalFramePacer {
         let prune: () -> Void
         /// Finalizes + publishes stats for an async frame (called on the main-actor completion hop).
         let finalizeAsyncStats: () -> Void
-        /// Host completion callback.
+        /// Marks successful encoding before commit so the GPU result group may record frame timing.
+        let markEncodedFrame: () -> Void
+        /// Host CPU-completion callback; the renderer joins GPU completion before notifying its host.
         let completion: @MainActor () -> Void
     }
 
@@ -179,7 +209,13 @@ final class MetalFramePacer {
                     // is already set and the graph's drawable texture was bound on main.
                     let presentable: (any CAMetalDrawable)?
                     if let acquireOnWorker = request.acquireDrawableOnWorker {
-                        guard let workerDrawable = acquireOnWorker() else {
+                        let drawableWaitStart = CACurrentMediaTime()
+                        let workerDrawable = acquireOnWorker()
+                        statsBox.stats.cpuWorkerDrawableWaitTimeSeconds += max(
+                            0,
+                            CACurrentMediaTime() - drawableWaitStart
+                        )
+                        guard let workerDrawable else {
                             statsBox.stats.frameStatus = .skippedDrawableUnavailable
                             cmd.commit()
                             return
@@ -188,19 +224,31 @@ final class MetalFramePacer {
                     } else {
                         presentable = request.drawable
                     }
+                    let workerEncodeStart = CACurrentMediaTime()
                     request.uploadBuffers()
-                    request.runGraph()
+                    if context.pipelineFailure == nil { request.runGraph() }
                     if context.pipelineFailure == nil, let presentable {
                         statsBox.stats.usedRenderGraph = true
                         statsBox.stats.didRenderFrame = true
                         statsBox.stats.frameStatus = .rendered
-                        cmd.present(presentable)
+                        request.markEncodedFrame()
+                        request.presentationObservation?.observe(presentable)
+                        if let duration = request.minimumPresentationDuration {
+                            cmd.present(presentable, afterMinimumDuration: duration)
+                        } else {
+                            cmd.present(presentable)
+                        }
                         cmd.commit()
                     } else {
                         cmd.commit()
                     }
+                    statsBox.stats.cpuWorkerEncodeTimeSeconds += max(
+                        0,
+                        CACurrentMediaTime() - workerEncodeStart
+                    )
                 },
                 completion: {
+                    let mainCompletionStart = CACurrentMediaTime()
                     if let pipelineFailure = context.pipelineFailure {
                         statsBox.stats.frameStatus = pipelineFailure
                     } else if statsBox.stats.frameStatus == .skippedDrawableUnavailable {
@@ -208,6 +256,10 @@ final class MetalFramePacer {
                     } else {
                         request.prune()
                     }
+                    statsBox.stats.cpuMainCompletionTimeSeconds += max(
+                        0,
+                        CACurrentMediaTime() - mainCompletionStart
+                    )
                     request.finalizeAsyncStats()
                     request.completion()
                 }
@@ -220,11 +272,34 @@ final class MetalFramePacer {
         }
 
         renderWorker.encodeFrame(for: request.framePlan) {
+            let workerEncodeStart = CACurrentMediaTime()
             request.uploadBuffers()
-            request.runGraph()
+            if context.pipelineFailure == nil { request.runGraph() }
+            statsBox.stats.cpuWorkerEncodeTimeSeconds += max(
+                0,
+                CACurrentMediaTime() - workerEncodeStart
+            )
+        }
+        let mainCompletionStart = CACurrentMediaTime()
+        defer {
+            statsBox.stats.cpuMainCompletionTimeSeconds += max(
+                0,
+                CACurrentMediaTime() - mainCompletionStart
+            )
         }
         if let pipelineFailure = context.pipelineFailure {
             statsBox.stats.frameStatus = pipelineFailure
+            cmd.commit()
+            return .submittedSynchronously
+        }
+        if request.rendersOffscreenTarget {
+            // Offscreen-target frame (accumulated still): the graph already wrote the renderer-bound
+            // offscreen texture; commit without presenting.
+            request.prune()
+            statsBox.stats.usedRenderGraph = true
+            statsBox.stats.didRenderFrame = true
+            statsBox.stats.frameStatus = .rendered
+            request.markEncodedFrame()
             cmd.commit()
             return .submittedSynchronously
         }
@@ -239,7 +314,13 @@ final class MetalFramePacer {
         statsBox.stats.usedRenderGraph = true
         statsBox.stats.didRenderFrame = true
         statsBox.stats.frameStatus = .rendered
-        cmd.present(drawable)
+        request.markEncodedFrame()
+        request.presentationObservation?.observe(drawable)
+        if let duration = request.minimumPresentationDuration {
+            cmd.present(drawable, afterMinimumDuration: duration)
+        } else {
+            cmd.present(drawable)
+        }
         cmd.commit()
         return .submittedSynchronously
     }

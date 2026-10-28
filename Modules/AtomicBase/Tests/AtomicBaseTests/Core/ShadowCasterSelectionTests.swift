@@ -32,9 +32,19 @@ final class ShadowCasterSelectionTests: XCTestCase {
         assignments.first(where: { $0.lightIndex == lightIndex })?.slice
     }
 
-    func testRasterForwardAndPathTracerKeepSeparateLightBudgets() {
-        XCTAssertEqual(MetalRenderer.maxShaderLights, 8)
-        XCTAssertEqual(MetalRenderer.maxRasterForwardLights, 64)
+    /// The two backends' analytic-light budgets are deliberately *different*, and each number has a
+    /// reason — so pin both rather than their relationship.
+    ///
+    /// History: the tracer once evaluated 8 while raster collected 64, so a scene went dark on switching
+    /// backends; that was fixed by sharing one budget. Raster then moved to 512, which the tracer cannot
+    /// follow: raster's per-fragment cost is bounded by the per-tile list, while the tracer evaluates
+    /// every analytic light per bounce with no tiling. Holding the tracer at 64 keeps traced output and
+    /// cost unchanged; the divergence is reported through `RendererStats.droppedLightCount`, never silent.
+    func testAnalyticLightBudgetsAreTiledForRasterAndBoundedForPathTracer() {
+        XCTAssertEqual(MetalRenderer.maxRasterForwardLights, 512)
+        XCTAssertEqual(MetalRenderer.maxPathTracerAnalyticLights, 64)
+        XCTAssertEqual(MetalRenderer.maxRasterForwardLights, RendererShadowSettings.maxAnalyticLights,
+                       "The raster forward budget is the public analytic-light budget; they must not drift.")
     }
 
     // MARK: Directional

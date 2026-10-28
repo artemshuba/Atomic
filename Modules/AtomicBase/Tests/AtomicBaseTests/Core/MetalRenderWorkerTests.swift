@@ -109,6 +109,10 @@ final class MetalRenderWorkerTests: XCTestCase {
         }
 
         XCTAssertFalse(encodedOnMainThread)
+        let absent: Int? = worker.encodeFrame(for: plan) { nil }
+        XCTAssertNil(absent, "A nil payload is a published result, not an unfinished job")
+        let nested = worker.encodeFrame(for: plan) { worker.encodeFrame(for: plan) { 42 } }
+        XCTAssertEqual(nested, 42, "Worker reentry must execute directly without waiting on itself")
     }
 
     @MainActor
@@ -172,6 +176,55 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(completionInFlightResult)
     }
 
+    @MainActor
+    func testWaitUntilIdleEncodingReturnsAfterSubmittedBodyFinishes() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(
+            position: Vector3(0, 0, 5),
+            lookAt: Vector3(0, 0, 0),
+            fov: 90,
+            far: 20
+        )
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        let worker = MetalRenderWorker(maxFramesInFlight: 3)
+        let frame = worker.beginFrame(MetalRenderWorker.FrameInput(
+            snapshot: snapshot,
+            frameSlot: 0,
+            buildsHiZPyramid: false,
+            usesHiZVisibilityCulling: false
+        ))
+        let plan = worker.makeFramePlan(
+            for: frame,
+            capabilities: MetalRenderWorker.FrameCapabilities(
+                postProcessReady: false,
+                hasRasterTransparentMainItems: false,
+                hasWeightedOITPipeline: false,
+                usesMSAA: false
+            )
+        )
+        let completion = expectation(description: "async completion delivered")
+        let lock = NSLock()
+        var bodyFinished = false
+
+        XCTAssertTrue(worker.submitFrameIfIdle(for: plan) {
+            Thread.sleep(forTimeInterval: 0.05)
+            lock.lock()
+            bodyFinished = true
+            lock.unlock()
+        } completion: {
+            completion.fulfill()
+        })
+
+        worker.waitUntilIdleEncoding()
+
+        lock.lock()
+        let didFinishBeforeBarrierReturned = bodyFinished
+        lock.unlock()
+        XCTAssertTrue(didFinishBeforeBarrierReturned)
+        wait(for: [completion], timeout: 1)
+    }
+
     func testWorkerSourceAvoidsUIAndLiveSceneContracts() throws {
         let source = try String(contentsOf: metalRenderWorkerSourceURL(), encoding: .utf8)
 
@@ -188,6 +241,7 @@ final class MetalRenderWorkerTests: XCTestCase {
         XCTAssertTrue(source.contains("func encodeFrame<T>(for plan: FramePlan"))
         XCTAssertTrue(source.contains("runOnWorkerQueue(body)"))
         XCTAssertTrue(source.contains("func submitFrameIfIdle("))
+        XCTAssertTrue(source.contains("func waitUntilIdleEncoding()"))
         XCTAssertTrue(source.contains("guard !asyncFrameInFlight"))
         XCTAssertTrue(source.contains("defer { didFinishOnMain() }"))
     }

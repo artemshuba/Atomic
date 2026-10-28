@@ -1,3 +1,5 @@
+// atomic-feature: runtime.hierarchy_timing
+
 //
 //  RenderLoop.swift
 //  AtomicBase
@@ -61,20 +63,25 @@ public final class RenderLoop {
     ///
     /// - The scene advances in whole steps of this size; ``tick(_:)`` accumulates elapsed
     ///   real time and drains it one fixed step at a time. Rendering always shows the latest
-    ///   completed simulation state — there is no render-state interpolation in 0.8.
+    ///   completed simulation state — there is no render-state interpolation.
     /// - The value is clamped to the range ``minimumFixedDelta`` … ``maximumFixedDelta``
-    ///   (1000 Hz … 10 Hz) on assignment. Reads return the clamped value.
+    ///   (1000 Hz … 10 Hz) on assignment. Reads return the clamped value. NaN assignments leave
+    ///   the current step unchanged; infinities clamp to the corresponding endpoint.
     /// - Assigning mid-run is safe: only the step size changes. The accumulator (elapsed but
-    ///   un-simulated time) is left untouched, so there is no time jump and no burst of
-    ///   catch-up steps — the next ``tick(_:)`` simply drains the accumulator at the new step.
+    ///   un-simulated time) is left untouched. The next ``tick(_:)`` drains it at the new step;
+    ///   choosing a smaller step can therefore run more updates for the already-accrued time.
     ///
     /// - Important: On displays refreshing faster than `1 / fixedDelta`, component-driven
-    ///   motion advances unevenly (e.g. 2-1-2-1 steps per frame at 120 Hz for a 60 Hz step),
+    ///   motion advances unevenly (e.g. 0-1-0-1 steps per frame at 120 Hz for a 60 Hz step),
     ///   because rendering shows the latest state without interpolation. This is the documented
-    ///   0.8 tradeoff; render-state interpolation is deferred (audit F8 / Scalability Phase IV).
+    ///   latest-state policy. Matching a stable display rate reduces quantization; it does not
+    ///   remove variable-cadence jitter. Rendering and simulation frequency are independent.
     public var fixedDelta: Float {
         get { _fixedDelta }
-        set { _fixedDelta = min(max(newValue, Self.minimumFixedDelta), Self.maximumFixedDelta) }
+        set {
+            guard !newValue.isNaN else { return }
+            _fixedDelta = min(max(newValue, Self.minimumFixedDelta), Self.maximumFixedDelta)
+        }
     }
 
     private var deltaAccumulator: Float = 0
@@ -162,12 +169,17 @@ public final class RenderLoop {
     /// every frame-rendered observer. Tells the renderer to release its resources too. After this the
     /// loop is inert and must not be ticked again. Idempotent.
     public func teardown() {
+        teardownHostState()
+        renderer.teardown()
+    }
+
+    /// Drops loop/host state while leaving renderer teardown to the owning backend lifecycle.
+    package func teardownHostState() {
         renderRequestHandler = nil
         continuousRenderingRequestHandler = nil
         renderCameraOverride = nil
         scene = nil
         frameRendered.removeAllObservers()
-        renderer.teardown()
     }
 
     /// Requests one host-view redraw when the attached `SceneView` is in on-demand mode.
@@ -183,6 +195,8 @@ public final class RenderLoop {
     }
 
     /// Advances simulation and submits one render frame.
+    /// Negative or non-finite elapsed time contributes zero simulation/camera time; rendering still
+    /// proceeds. Finite stalls are capped at 100 ms, so a resumed host does not simulate the whole pause.
     public func tick(_ deltaTime: Float) {
         guard let scene = scene else { return }
 
@@ -200,13 +214,13 @@ public final class RenderLoop {
         // latest completed state without interpolating by that remainder (audit F8 tradeoff,
         // documented in `fixedDelta` and ENGINE_CONTRACTS "Tick Contract").
         let step = _fixedDelta
-        let clampedDelta = min(deltaTime, maxFrameDelta)
+        let clampedDelta = deltaTime.isFinite ? min(max(0, deltaTime), maxFrameDelta) : 0
         deltaAccumulator += clampedDelta
         while deltaAccumulator >= step {
             scene.update(step)
             deltaAccumulator -= step
         }
-        renderCameraOverride?.update(deltaTime: clampedDelta)
+        renderCameraOverride?.updateDetachedSubtree(deltaTime: clampedDelta)
 
         if renderCameraOverride == nil && scene.activeCamera == nil && !didLogMissingRenderCamera {
             Self.logger.warning("Rendering scene without viewport override or scene active camera")
@@ -215,7 +229,7 @@ public final class RenderLoop {
             didLogMissingRenderCamera = false
         }
         
-        renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] in
+        renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] outcome in
             guard let self else { return }
             // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
             // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
@@ -224,8 +238,33 @@ public final class RenderLoop {
                 requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
             }
 
-            frameRendered.send()
+            // Only frames that actually reached presentation count as "rendered": coalesced ticks
+            // (display link running ahead of the render worker) used to fire this too, which made
+            // the viewport FPS readout show the display refresh rate instead of the frame rate.
+            if outcome == .presented {
+                frameRendered.send()
+            }
         }
+    }
+
+    /// Advances the scene by exactly one fixed step, without rendering, for headless and scripted
+    /// (scenario) driving where each tick must be deterministic and no drawable is present.
+    ///
+    /// Unlike ``tick(_:)`` — which accumulates wall-clock time, drains it in whole fixed steps, and
+    /// updates ``renderCameraOverride`` by the real frame delta — this advances both the scene and
+    /// the camera override by the same `fixedDeltaTime` and submits no render frame. The caller owns
+    /// the tick cadence and any ``Input`` state applied before each step.
+    ///
+    /// - Parameter fixedDeltaTime: The simulation step in seconds; pass a positive value. Callers
+    ///   wanting timing parity with live playback use ``fixedDelta``. The value is used as given and
+    ///   is not clamped or quantized, so identical step sequences produce identical simulation.
+    /// - Note: Does not render, request a redraw, or fire the frame-rendered event, and reads or
+    ///   clears no ``Input`` transient state — the caller (e.g. a scenario runner) manages input
+    ///   each tick. No-op when no scene is set or the supplied step is non-finite or non-positive.
+    public func step(fixedDeltaTime: Float) {
+        guard let scene = scene, fixedDeltaTime.isFinite, fixedDeltaTime > 0 else { return }
+        scene.update(fixedDeltaTime)
+        renderCameraOverride?.updateDetachedSubtree(deltaTime: fixedDeltaTime)
     }
 
     /// Re-applies aspect + safe-area framing to every camera the loop may render through.

@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.temporal_reconstruction
+
 import Metal
 
 #if canImport(MetalFX)
@@ -24,13 +26,10 @@ private struct MetalTemporalUpscalerKey: Equatable {
 /// Wraps Apple's temporal scaler (`MTLFXTemporalScaler`): one pass reprojects the previous frame via the
 /// motion-vector AOV, temporally integrates, and upscales low-res→native, using only color+depth+motion.
 ///
-/// We deliberately use the *plain* temporal scaler, not the neural-denoised `MTLFXTemporalDenoisedScaler`:
-/// on macOS 27 (beta) the denoised scaler crashes intermittently inside its own neural kernels
-/// (`brnetv3_flow_splat_init`, `brnetv3_update_sample_statistics`, `BFNet_v1_Filter` nil pipeline) — bugs
-/// in MetalFX's internal resources, not our inputs. The plain scaler is stable. The path tracer still
-/// exports the full demodulation G-buffer (normal + diffuse/specular albedo), so re-enabling the denoised
-/// scaler is a one-line swap once MetalFX stabilizes. Feeding it a cleaner signal (more samples per frame)
-/// is the lever that keeps the plain scaler from smearing. Mirrors ``MetalSpatialUpscaler``.
+/// This stable path stays separate from ``MetalTemporalDenoisedUpscaler``. The neural variant previously
+/// crashed inside MetalFX's private `brnetv3_*` / `BFNet` kernels on macOS 27 betas and is now available
+/// only through an explicit experimental mode. Feeding this scaler a cleaner signal (more samples per
+/// frame) is the main lever that keeps the plain reconstruction from smearing.
 final class MetalTemporalUpscaler {
     private let device: MTLDevice
     private var key: MetalTemporalUpscalerKey?
@@ -84,7 +83,7 @@ final class MetalTemporalUpscaler {
         return outputWidth >= sourceWidth && outputHeight >= sourceHeight
     }
 
-    /// Encodes one temporal upscale. `colorTexture` is the resolved, tone-mapped (`rgba16Float`) preview,
+    /// Encodes one temporal upscale. `colorTexture` is scene-linear HDR (`rgba16Float`) before the display transform,
     /// `depthTexture` the device-depth AOV, `motionTexture` the screen-space motion AOV (prev−cur pixels).
     /// `jitterOffset` is the current frame's sub-pixel jitter; `resetHistory` is true on a content cut.
     ///
@@ -100,8 +99,8 @@ final class MetalTemporalUpscaler {
     ///   matrices, so the MVs are jitter-free as required; `jitterOffset` is that same sub-pixel offset.
     /// - **Depth** (`depthReversed = false`): the depth AOV is `clip.z/clip.w` in `[0,1]` from the standard
     ///   right-handed projection (near = 0, far = 1) — not reverse-Z.
-    /// - **Exposure**: unset (`preExposure = 1`, no exposure texture, auto-exposure off). The color texture
-    ///   is already exposed + tone-mapped by the resolve pass, so a second exposure would double-apply.
+    /// - **Exposure**: scene-referred input (`preExposure = 1`); a 1×1 immutable exposure texture hints
+    ///   at the final authored EV. The presentation draw applies the actual display transform.
     /// - **Reactive mask**: not wired (nil). Acceptable for the current scenes; a reactive mask would only
     ///   help fast-moving transparents/particles favour the current frame — a documented follow-up.
     func encode(
@@ -117,7 +116,8 @@ final class MetalTemporalUpscaler {
         resetHistory: Bool,
         depthReversed: Bool,
         mode: RendererUpscalerMode,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        exposureTexture: MTLTexture? = nil
     ) -> MetalTemporalUpscaledFrame? {
         guard Self.shouldAttempt(
             mode: mode,
@@ -153,10 +153,18 @@ final class MetalTemporalUpscaler {
             outputFormat: colorTexture.pixelFormat
         )
         guard let scaler = scaler(for: nextKey),
+              Self.hasRequiredInputUsage(
+                  colorTexture: colorTexture,
+                  depthTexture: depthTexture,
+                  motionTexture: motionTexture,
+                  scaler: scaler
+              ),
               let outputTexture = outputTexture(for: nextKey, scaler: scaler) else {
             return nil
         }
 
+        scaler.exposureTexture = exposureTexture
+        scaler.preExposure = 1
         scaler.colorTexture = colorTexture
         scaler.depthTexture = depthTexture
         scaler.motionTexture = motionTexture
@@ -178,6 +186,17 @@ final class MetalTemporalUpscaler {
     }
 
     #if canImport(MetalFX)
+    private static func hasRequiredInputUsage(
+        colorTexture: MTLTexture,
+        depthTexture: MTLTexture,
+        motionTexture: MTLTexture,
+        scaler: any MTLFXTemporalScaler
+    ) -> Bool {
+        colorTexture.usage.isSuperset(of: scaler.colorTextureUsage)
+            && depthTexture.usage.isSuperset(of: scaler.depthTextureUsage)
+            && motionTexture.usage.isSuperset(of: scaler.motionTextureUsage)
+    }
+
     private func scaler(for nextKey: MetalTemporalUpscalerKey) -> (any MTLFXTemporalScaler)? {
         if key == nextKey, let scaler {
             return scaler

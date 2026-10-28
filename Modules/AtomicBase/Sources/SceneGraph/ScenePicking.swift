@@ -1,3 +1,5 @@
+// atomic-feature: editor.picking
+
 import Foundation
 import simd
 
@@ -147,7 +149,8 @@ public enum ScenePicker {
     ///
     /// - Performance: triangles mode is a linear scan over the accepted meshes' triangles on the CPU.
     ///   It suits interactive click picking; it is not intended for per-frame ray casts over dense
-    ///   scenes.
+    ///   scenes. Release stress tests cover up to eight overlapping 524,288-triangle meshes on the
+    ///   reference Mac; this is a measured click envelope, not a per-frame or universal device bound.
     public static func pick(
         inRoot root: Node,
         ray: Ray,

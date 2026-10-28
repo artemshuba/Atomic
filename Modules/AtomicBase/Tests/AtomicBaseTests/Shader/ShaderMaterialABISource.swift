@@ -28,4 +28,31 @@ enum ShaderMaterialABISource {
             of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
         return source
     }
+
+    /// `AtomicVertexShader.h` with its includes inlined, ready to prepend to a host vertex function.
+    /// Includes the shader-material header it depends on, so this alone is a complete prefix.
+    static func vertexHeader(file: StaticString = #filePath) throws -> String {
+        let dir = metalDirectory(file: file)
+        let source = try String(
+            contentsOf: dir.appendingPathComponent("AtomicVertexShader.h"), encoding: .utf8)
+        return source.replacingOccurrences(
+            of: "#include \"AtomicShaderMaterial.h\"", with: try header(file: file))
+    }
+
+    /// `AtomicSurfaceShader.h` with its includes inlined (the lighting ABI, the shader-material header,
+    /// the shared forward-shading composition, and the aerial-perspective header they both pull in —
+    /// its include guard makes the repeated textual inclusion a no-op), ready to prepend to a host
+    /// surface-shader fragment that declares `ATOMIC_SURFACE_LIGHTING_BINDINGS`.
+    static func surfaceHeader(file: StaticString = #filePath) throws -> String {
+        let dir = metalDirectory(file: file)
+        func read(_ name: String) throws -> String {
+            try String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)
+        }
+        var source = try read("AtomicSurfaceShader.h")
+        source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
+        source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
+        source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
+        source = source.replacingOccurrences(of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
+        return source
+    }
 }

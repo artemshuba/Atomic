@@ -25,7 +25,8 @@ public struct SceneRenderSnapshot: Sendable {
     public let clipPlane: ClipPlane?
     /// Cap fill material captured for this snapshot, paired with ``clipPlane``.
     public let clipCapMaterial: ClipCapMaterial
-    /// Volumetric settings captured for this snapshot.
+    /// Sanitized volumetric settings. Their consumed transport vectors participate in progressive
+    /// accumulation and temporal-history identity; raster reconstruction controls do not.
     public let volumetric: RendererVolumetricSettings
     /// Number of nodes visited while collecting this snapshot.
     public let visitedNodeCount: Int
@@ -43,10 +44,20 @@ public struct SceneRenderSnapshot: Sendable {
         camera: CameraComponent,
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
     ) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        // One memo across all three sets: they are three views of one scene, so an item appearing in
+        // the pre-cull, visible, and caster sets captures its material once rather than three times.
+        var materialMemo = RenderMaterialSnapshotMemo()
         self.camera = RenderCameraSnapshot(camera: camera)
-        self.items = submission.sceneItems.map(RenderGeometrySnapshot.init(item:))
-        self.visibleItems = submission.renderItems.map(RenderGeometrySnapshot.init(item:))
-        self.shadowItems = submission.shadowItems.map(RenderGeometrySnapshot.init(item:))
+        self.items = submission.sceneItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        }
+        self.visibleItems = submission.renderItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        }
+        self.shadowItems = submission.shadowItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        }
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
@@ -62,16 +73,64 @@ public struct SceneRenderSnapshot: Sendable {
     /// Captures a render submission using an already-captured camera snapshot. Lets the (main-actor)
     /// raster frame-graph assembly build the geometry snapshot the RT-shadow acceleration builder
     /// needs from a ``RenderFrameSnapshot``'s camera without a live ``CameraComponent``.
+    /// - Parameter capturesViewDependentSets: When `false`, ``visibleItems`` and ``shadowItems`` are
+    ///   left empty and only ``items`` — the pre-cull set an acceleration structure is built from — is
+    ///   captured. The ray-traced-shadow-on-raster path needs only that set, and capturing all three
+    ///   made it capture the same scene three times per frame. Defaults to `true` so existing callers
+    ///   are unaffected.
     @MainActor
     public init(
         submission: SceneRenderSubmission,
         camera: RenderCameraSnapshot,
-        volumetric: RendererVolumetricSettings = RendererVolumetricSettings()
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        capturesViewDependentSets: Bool = true
     ) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(submission: submission, camera: camera, volumetric: volumetric,
+                  capturesViewDependentSets: capturesViewDependentSets, pinningWith: &texturePins)
+    }
+
+    /// Shares the owning raster frame's texture revision choices with its hybrid RT capture.
+    @MainActor
+    init(
+        submission: SceneRenderSubmission,
+        camera: RenderCameraSnapshot,
+        volumetric: RendererVolumetricSettings,
+        capturesViewDependentSets: Bool,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
+        var materialMemo = RenderMaterialSnapshotMemo()
         self.camera = camera
-        self.items = submission.sceneItems.map(RenderGeometrySnapshot.init(item:))
-        self.visibleItems = submission.renderItems.map(RenderGeometrySnapshot.init(item:))
-        self.shadowItems = submission.shadowItems.map(RenderGeometrySnapshot.init(item:))
+        self.items = submission.sceneItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        }
+        self.visibleItems = capturesViewDependentSets ? submission.renderItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        } : []
+        self.shadowItems = capturesViewDependentSets ? submission.shadowItems.map {
+            RenderGeometrySnapshot(item: $0, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+        } : []
+        self.lights = submission.lights
+        self.environment = submission.environment
+        self.ambientLight = submission.ambientLight
+        self.clipPlane = submission.clipPlane
+        self.clipCapMaterial = submission.clipCapMaterial
+        self.volumetric = volumetric.sanitized()
+        self.visitedNodeCount = submission.visitedNodeCount
+        self.culledMeshCount = submission.culledMeshCount
+        self.sceneVertexCount = submission.sceneVertexCount
+        self.sceneTriangleCount = submission.sceneTriangleCount
+    }
+
+    /// Geometry/material compatibility was established by the owning raster snapshot. Refresh all
+    /// frame scalars while retaining immutable geometry arrays; never retain stale light/camera state.
+    @MainActor
+    init(reusingGeometryFrom previous: SceneRenderSnapshot, submission: SceneRenderSubmission,
+         camera: RenderCameraSnapshot, volumetric: RendererVolumetricSettings) {
+        self.camera = camera
+        self.items = previous.items
+        self.visibleItems = previous.visibleItems
+        self.shadowItems = previous.shadowItems
         self.lights = submission.lights
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
@@ -157,6 +216,37 @@ public struct RenderCameraSnapshot: Sendable {
 
 /// A `Sendable` per-object capture (geometry, transforms, bounds, material) used to build
 /// acceleration structures and shade hits off the main actor.
+/// Reuses one ``RenderMaterialSnapshot`` per collector-assigned material slot while a scene capture
+/// runs. The non-raster capture builds three views of the same scene — the pre-cull set for
+/// acceleration structures, the visible set, and the caster set — so without this an item present in
+/// all three captured its material three times, on top of once per item sharing that material.
+///
+/// Slot `0` is never shared, for the same reason as the raster memo: it means "no material" for a
+/// collector item but is also what a manually assembled item carries whatever its material.
+struct RenderMaterialSnapshotMemo {
+    private var snapshots: [RenderMaterialSnapshot?] = []
+
+    @MainActor
+    mutating func snapshot(
+        for item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> RenderMaterialSnapshot {
+        let slot = Int(item.materialIdentitySlot)
+        guard slot > 0 else {
+            return RenderMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        }
+        if slot < snapshots.count, let cached = snapshots[slot] {
+            return cached
+        }
+        let snapshot = RenderMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        if slot >= snapshots.count {
+            snapshots.append(contentsOf: repeatElement(nil, count: slot - snapshots.count + 1))
+        }
+        snapshots[slot] = snapshot
+        return snapshot
+    }
+}
+
 public struct RenderGeometrySnapshot: Sendable {
     /// Stable renderer object identity.
     public let objectID: RendererObjectID
@@ -164,8 +254,16 @@ public struct RenderGeometrySnapshot: Sendable {
     public let nodeName: String
     /// Mesh identity.
     public let meshID: UUID
-    /// Mesh content version captured with the geometry.
+    /// Mesh content version captured with the geometry. Bumps on any vertex or topology mutation.
     public let meshContentVersion: UInt64
+    /// Opaque index-content generation captured with the geometry. Vertex-position edits preserve it;
+    /// consumers additionally compare vertex count when deciding whether correspondence survives.
+    ///
+    /// The pair is what lets a consumer tell **animation** from a **cut**: a keyframed or deforming mesh
+    /// advancing a frame bumps ``meshContentVersion`` while topology holds, so per-vertex correspondence
+    /// survives and a temporal history can be reprojected across it. A topology change has no
+    /// correspondence and is a genuine discontinuity.
+    public let meshTopologyVersion: UInt64
     /// Vertex data copied for non-raster acceleration/shading.
     public let vertices: [Vertex]
     /// UInt32 triangle index data copied for non-raster acceleration/shading.
@@ -191,10 +289,30 @@ public struct RenderGeometrySnapshot: Sendable {
     /// Captures one live render item, copying mesh geometry for non-raster use.
     @MainActor
     public init(item: RenderItem) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(item: item, pinningWith: &texturePins)
+    }
+
+    /// Captures one render item using the owning scene snapshot's shared dynamic revision choice.
+    @MainActor
+    init(item: RenderItem, pinningWith texturePins: inout DynamicTextureFramePinRegistry) {
+        var memo = RenderMaterialSnapshotMemo()
+        self.init(item: item, pinningWith: &texturePins, reusingMaterialsWith: &memo)
+    }
+
+    /// Captures one render item, sharing both the frame's dynamic-texture registry and its per-material
+    /// snapshot memo with the rest of the scene capture.
+    @MainActor
+    init(
+        item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry,
+        reusingMaterialsWith memo: inout RenderMaterialSnapshotMemo
+    ) {
         self.objectID = RendererObjectID(node: item.node)
         self.nodeName = item.node.name
         self.meshID = item.mesh.id
         self.meshContentVersion = item.mesh.contentVersion
+        self.meshTopologyVersion = item.mesh.topologyContentVersion
         self.vertices = item.mesh.vertices
         self.indices = item.mesh.indices
         self.localBounds = item.mesh.bounds
@@ -204,7 +322,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
-        self.material = RenderMaterialSnapshot(material: item.material)
+        self.material = memo.snapshot(for: item, pinningWith: &texturePins)
     }
 
     /// Triangle count (indexed or sequential).
@@ -222,6 +340,11 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
     case grid(RenderGridMaterialSnapshot)
     /// Snapshot of a ``TextureMaterial``.
     case texture(RenderTextureMaterialSnapshot)
+    /// Snapshot of a ``PortalBackdropMaterial``. The path tracer presents the projected, animated
+    /// backdrop layers at portal hits (its animation phase resolves at accumulation start — see
+    /// ``PortalBackdropMaterial/animationPhase``); other non-raster paths may keep the flat
+    /// ``RasterPortalBackdropMaterialSnapshot/fallbackColor``.
+    case portalBackdrop(RasterPortalBackdropMaterialSnapshot)
     /// Conservative fallback for unsupported or missing material types.
     case fallback(cullMode: MaterialCullMode)
 
@@ -234,6 +357,8 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
             return material.cullMode
         case .texture(let material):
             return material.cullMode
+        case .portalBackdrop(let material):
+            return material.cullMode
         case .fallback(let cullMode):
             return cullMode
         }
@@ -241,15 +366,29 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
 
     /// Captures supported runtime material types into non-raster value data.
     public init(material: (any Material)?) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    /// Captures supported runtime material types using the owning scene snapshot's shared dynamic
+    /// revision registry.
+    init(
+        material: (any Material)?,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
         switch material {
         case let material as BasicMaterial:
             self = .basic(RenderBasicMaterialSnapshot(material: material))
         case let material as GridMaterial:
             self = .grid(RenderGridMaterialSnapshot(material: material))
         case let material as TextureMaterial:
-            self = .texture(RenderTextureMaterialSnapshot(material: material))
+            self = .texture(RenderTextureMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as PortalBackdropMaterial:
-            self = .basic(RenderBasicMaterialSnapshot(portalBackdrop: material))
+            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as ShaderMaterial:
             self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
         case .some(let material):
@@ -280,22 +419,6 @@ public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
             isEmissive: material.isEmissive,
             lightingEnabled: material.lightingEnabled,
             usesVertexColor: material.usesVertexColor,
-            cullMode: material.cullMode
-        )
-    }
-
-    init(portalBackdrop material: PortalBackdropMaterial) {
-        self.init(
-            surface: SurfaceProperties(
-                baseColor: material.fallbackColor,
-                colorEncoding: material.colorEncoding,
-                roughness: 1,
-                metallic: 0,
-                specularStrength: 0
-            ),
-            isEmissive: true,
-            lightingEnabled: false,
-            usesVertexColor: false,
             cullMode: material.cullMode
         )
     }
@@ -379,6 +502,10 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let lightmapLayerCount: Int
     /// Height/displacement texture.
     public let displacementTexture: TextureReference?
+    /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` means the cutout
+    /// reads the base-colour texture's alpha. Only consulted when the surface has a positive
+    /// ``SurfaceProperties/opacityThreshold``.
+    public let opacityTexture: TextureReference?
     /// UV transform applied to texture lookups.
     public let uvTransform: MaterialUVTransform
     /// Scalar texture factors.
@@ -392,25 +519,82 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
 
     /// Captures a live texture material.
     public init(material: TextureMaterial) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    /// Captures a live texture material using the owning raster frame's shared revision choice.
+    init(
+        material: TextureMaterial,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
         self.surface = material.surface
-        self.diffuseTexture = material.diffuseTexture
-        self.specularTexture = material.specularTexture
-        self.normalTexture = material.normalTexture
-        self.roughnessTexture = material.roughnessTexture
-        self.metallicTexture = material.metallicTexture
-        self.ambientOcclusionTexture = material.ambientOcclusionTexture
-        self.occlusionRoughnessMetallicTexture = material.occlusionRoughnessMetallicTexture
-        self.emissionTexture = material.emissionTexture
-        self.lightmapTexture = material.lightmapTexture
+        self.diffuseTexture = texturePins.pin(material.diffuseTexture)
+        self.specularTexture = texturePins.pin(material.specularTexture)
+        self.normalTexture = texturePins.pin(material.normalTexture)
+        self.roughnessTexture = texturePins.pin(material.roughnessTexture)
+        self.metallicTexture = texturePins.pin(material.metallicTexture)
+        self.ambientOcclusionTexture = texturePins.pin(material.ambientOcclusionTexture)
+        self.occlusionRoughnessMetallicTexture = texturePins.pin(
+            material.occlusionRoughnessMetallicTexture)
+        self.emissionTexture = texturePins.pin(material.emissionTexture)
+        self.lightmapTexture = texturePins.pin(material.lightmapTexture)
         let resolvedLayers = material.resolvedLightLayers()
-        self.lightmapLayerTextures = resolvedLayers.extraTextures
+        self.lightmapLayerTextures = resolvedLayers.extraTextures.map {
+            texturePins.pin($0)
+        }
         self.lightLayerWeights = resolvedLayers.weights
         self.lightmapLayerCount = resolvedLayers.count
-        self.displacementTexture = material.displacementTexture
+        self.displacementTexture = texturePins.pin(material.displacementTexture)
+        self.opacityTexture = texturePins.pin(material.opacityTexture)
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors
         self.lightingEnabled = material.lightingEnabled
         self.usesVertexColor = material.usesVertexColor
         self.cullMode = material.cullMode
+    }
+
+    /// Cache-key projection that preserves material equality while dropping frame-owned historical
+    /// pixel arrays. Dynamic revisions travel separately in ``TextureReferenceContentKey``.
+    var unpinnedIdentity: RenderTextureMaterialSnapshot {
+        RenderTextureMaterialSnapshot(unpinnedIdentityOf: self)
+    }
+
+    private init(unpinnedIdentityOf snapshot: RenderTextureMaterialSnapshot) {
+        self.surface = snapshot.surface
+        self.diffuseTexture = snapshot.diffuseTexture?.unpinnedIdentity
+        self.specularTexture = snapshot.specularTexture?.unpinnedIdentity
+        self.normalTexture = snapshot.normalTexture?.unpinnedIdentity
+        self.roughnessTexture = snapshot.roughnessTexture?.unpinnedIdentity
+        self.metallicTexture = snapshot.metallicTexture?.unpinnedIdentity
+        self.ambientOcclusionTexture = snapshot.ambientOcclusionTexture?.unpinnedIdentity
+        self.occlusionRoughnessMetallicTexture =
+            snapshot.occlusionRoughnessMetallicTexture?.unpinnedIdentity
+        self.emissionTexture = snapshot.emissionTexture?.unpinnedIdentity
+        self.lightmapTexture = snapshot.lightmapTexture?.unpinnedIdentity
+        self.lightmapLayerTextures = snapshot.lightmapLayerTextures.map(\.unpinnedIdentity)
+        self.lightLayerWeights = snapshot.lightLayerWeights
+        self.lightmapLayerCount = snapshot.lightmapLayerCount
+        self.displacementTexture = snapshot.displacementTexture?.unpinnedIdentity
+        self.opacityTexture = snapshot.opacityTexture?.unpinnedIdentity
+        self.uvTransform = snapshot.uvTransform
+        self.textureFactors = snapshot.textureFactors
+        self.lightingEnabled = snapshot.lightingEnabled
+        self.usesVertexColor = snapshot.usesVertexColor
+        self.cullMode = snapshot.cullMode
+    }
+}
+
+extension RenderMaterialSnapshot {
+    /// Equality-equivalent material payload suitable for long-lived renderer keys.
+    var unpinnedTextureIdentity: RenderMaterialSnapshot {
+        switch self {
+        case .texture(let texture):
+            return .texture(texture.unpinnedIdentity)
+        case .portalBackdrop(let backdrop):
+            return .portalBackdrop(backdrop.unpinnedIdentity)
+        case .basic, .grid, .fallback:
+            return self
+        }
     }
 }

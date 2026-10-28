@@ -1,8 +1,6 @@
 import Foundation
-import Metal
 
-/// The services a ``SceneRuntimeBuilder`` can use while constructing a scene: the active
-/// ``Renderer`` and the ``AssetRegistry`` to load meshes, materials, and textures from.
+/// The services a ``SceneRuntimeBuilder`` can use while constructing a scene.
 @MainActor
 public struct SceneRuntimeContext {
     /// The renderer that will draw scenes built in this context.
@@ -10,15 +8,6 @@ public struct SceneRuntimeContext {
     /// The registry used to resolve and load assets referenced by the scene.
     public let resources: AssetRegistry
 
-    /// The Metal device backing the renderer, for callers that need to create GPU resources.
-    public var device: MTLDevice {
-        renderer.device
-    }
-
-    /// A texture loader bound to the renderer's device.
-    public var textureLoader: TextureLoader {
-        TextureLoader(device: device)
-    }
 }
 
 /// Builds the initial ``Scene`` for a ``SceneRuntime``, given access to the renderer and assets.
@@ -29,6 +18,8 @@ public typealias SceneRuntimeBuilder = @MainActor (SceneRuntimeContext) throws -
 /// with a ``SceneView``.
 @MainActor
 public final class SceneRuntime {
+    private let backend: any RenderBackend
+    var sceneInstallationID = UUID()
     /// Drives per-frame updates and rendering of the current scene.
     public let renderLoop: RenderLoop
     /// The renderer the loop submits frames to.
@@ -37,25 +28,26 @@ public final class SceneRuntime {
     public let resources: AssetRegistry
     /// Background-safe registry for URL-backed scene build products.
     public let sceneBuildProducts: SceneBuildProductLoaderRegistry
+    /// Stable identity of the backend selected when this runtime was created.
+    public let backendID: RenderBackendID
+    /// Backend features hosts can use without importing a native GPU API.
+    public let rendererCapabilities: RendererCapabilities
 
-    /// Creates a runtime.
-    /// - Parameters:
-    ///   - renderer: The renderer to use; a default ``MetalRenderer`` is created when `nil`.
-    ///   - resources: The asset registry for loading meshes/materials/textures.
-    ///   - sceneBuildProducts: The registry for background-safe scene build product loaders. By
-    ///     default this contains the engine's self-contained `.ascene` / `.hscene` loader.
-    ///   - sceneBuilder: Optional builder invoked immediately to produce the initial scene.
-    /// - Throws: Rethrows failures from creating the default renderer or running the builder.
-    public init(
-        renderer: (any Renderer)? = nil,
+    /// Backend-injected designated initializer. Public Apple-platform conveniences live with the
+    /// Metal adapter so this neutral runtime source does not select a concrete GPU implementation.
+    package init(
+        backend: any RenderBackend,
         resources: AssetRegistry = AssetRegistry(),
         sceneBuildProducts: SceneBuildProductLoaderRegistry = .engineDefaults(),
         sceneBuilder: SceneRuntimeBuilder? = nil
     ) throws {
-        let renderer = try renderer ?? MetalRenderer()
+        let renderer = backend.compatibilityRenderer
+        self.backend = backend
         self.renderer = renderer
         self.resources = resources
         self.sceneBuildProducts = sceneBuildProducts
+        self.backendID = backend.id
+        self.rendererCapabilities = backend.capabilities
         self.renderLoop = RenderLoop(renderer: renderer)
 
         if let sceneBuilder {
@@ -63,9 +55,21 @@ public final class SceneRuntime {
         }
     }
 
-    /// Creates a runtime with a default renderer and an empty asset registry.
-    public convenience init(sceneBuilder: SceneRuntimeBuilder? = nil) throws {
-        try self.init(renderer: nil, resources: AssetRegistry(), sceneBuilder: sceneBuilder)
+    /// Package construction seam used by built-in backends and backend lifecycle tests.
+    package convenience init(
+        backendFactory: any RenderBackendFactory,
+        configuration: RenderConfiguration = RenderConfiguration(),
+        resources: AssetRegistry = AssetRegistry(),
+        sceneBuildProducts: SceneBuildProductLoaderRegistry = .engineDefaults(),
+        sceneBuilder: SceneRuntimeBuilder? = nil
+    ) throws {
+        let backend = try backendFactory.makeBackend(configuration: configuration)
+        try self.init(
+            backend: backend,
+            resources: resources,
+            sceneBuildProducts: sceneBuildProducts,
+            sceneBuilder: sceneBuilder
+        )
     }
 
     /// The context passed to scene builders, bundling the renderer and asset registry.
@@ -73,11 +77,12 @@ public final class SceneRuntime {
         SceneRuntimeContext(renderer: renderer, resources: resources)
     }
 
-    /// Makes `scene` the scene the loop updates and renders.
+    /// Makes `scene` the scene the loop updates and renders, superseding pending async installations.
     ///
     /// - Performance: This clears the renderer's GPU resource cache, so meshes and textures are
     ///   re-uploaded on the next frame. Swap scenes when needed, not every frame.
     public func setScene(_ scene: Scene) {
+        sceneInstallationID = UUID()
         renderLoop.setScene(scene)
     }
 
@@ -120,6 +125,7 @@ public final class SceneRuntime {
     /// it holds — can deallocate instead of outliving the closed document. After this the runtime is
     /// inert and must not be rendered again. Idempotent.
     public func teardown() {
-        renderLoop.teardown()
+        renderLoop.teardownHostState()
+        backend.teardown()
     }
 }

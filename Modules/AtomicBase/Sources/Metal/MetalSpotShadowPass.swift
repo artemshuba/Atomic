@@ -29,6 +29,8 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     private let device: MTLDevice
     private var mapSize: Int
     private var pipeline: MTLRenderPipelineState?
+    /// Alpha-tested variant used only for masked casters.
+    private var cutoutPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private(set) var depthArray: MTLTexture?
 
@@ -54,6 +56,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         // The spot map is depth-only from a single perspective frustum — the directional shadow's
         // depth pipeline (`v_shadow`, depth32Float, no fragment shader) is exactly what it needs.
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
+        cutoutPipeline = try MetalPipelineFactory.makeShadowCutoutPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
     }
 
@@ -189,7 +192,25 @@ final class MetalSpotShadowPass: @unchecked Sendable {
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
             let hasClipPlane = snapshot.clipPlane != nil
 
-            for item in snapshot.shadowItems where castsShadow(item) {
+            // Spot casters are filtered by lighting/emissive policy, which lives in the cold material;
+            // iterate the hot array and consult the parallel cold entry by index.
+            let shadowItems = snapshot.shadowItems
+            // Masked casters swap to the alpha-tested pipeline; the tracker keeps an all-opaque slice
+            // at its single original pipeline bind.
+            var boundPipeline = ObjectIdentifier(pipeline)
+            // One memo per encoder: a fresh slice encoder starts with nothing bound.
+            var cutoutState = MetalAlphaCutoutEncoderState()
+            for item in shadowItems.hot where castsShadow(shadowItems.cold[item.coldIndex].material) {
+                selectPipeline(
+                    for: item,
+                    cold: shadowItems.cold,
+                    opaquePipeline: pipeline,
+                    boundPipeline: &boundPipeline,
+                    cutoutState: &cutoutState,
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
                 drawMesh(
                     item: item,
                     participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
@@ -269,11 +290,11 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         }
     }
 
-    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.material.rasterTransmission > 0.001 {
+    private func castsShadow(_ material: RasterMaterialSnapshot) -> Bool {
+        if material.rasterTransmission > 0.001 {
             return false
         }
-        switch item.material {
+        switch material {
         case .basic(let material):
             return material.lightingEnabled && !material.isEmissive
         case .texture(let material):
@@ -295,7 +316,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
-    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+    private func participatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
@@ -329,8 +350,37 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Selects the opaque or alpha-tested caster pipeline for one item (see `MetalShadowPass`).
+    private func selectPipeline(
+        for item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
+        opaquePipeline: MTLRenderPipelineState,
+        boundPipeline: inout ObjectIdentifier,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        var cutout: MetalAlphaCutoutBinding?
+        if item.isAlphaCutout, cutoutPipeline != nil, cold.indices.contains(item.coldIndex) {
+            cutout = MetalAlphaCutout.binding(
+                for: cold[item.coldIndex].material,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        }
+        let pipelineForItem = cutout != nil ? (cutoutPipeline ?? opaquePipeline) : opaquePipeline
+        if boundPipeline != ObjectIdentifier(pipelineForItem) {
+            encoder.setRenderPipelineState(pipelineForItem)
+            boundPipeline = ObjectIdentifier(pipelineForItem)
+        }
+        if let cutout {
+            cutoutState.bind(cutout, on: encoder)
+        }
+    }
+
     private func drawMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,

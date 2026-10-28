@@ -2,7 +2,7 @@ import Metal
 import XCTest
 @testable import AtomicBase
 
-/// the generic noise/coverage helpers in the public ShaderMaterial
+/// Cloud layers: the generic noise/coverage helpers in the public ShaderMaterial
 /// header. Evaluated end-to-end through the public compute harness — exactly how a host compiles
 /// shader source — checking range, that the coverage parameter drives cloud density, and determinism.
 final class CloudNoiseHelpersTests: XCTestCase {

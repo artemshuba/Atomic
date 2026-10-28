@@ -22,13 +22,16 @@ final class ShaderAlignmentTests: XCTestCase {
         source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicForwardShading.h"), encoding: .utf8))
         if includeCommon {
             source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("ShaderCommon.h"), encoding: .utf8))
+            // ShaderCommon.h now single-sources the shared ABI structs (MaterialUniforms/FrameUniforms)
+            // from AtomicLightingABI.h; include it too so the raw-text field-layout checks resolve.
+            source += "\n" + (try String(contentsOf: metalDirectory.appendingPathComponent("AtomicLightingABI.h"), encoding: .utf8))
         }
         return source
     }
 
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 448)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 448)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 464)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 464)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -59,11 +62,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.backdropLayer1ScrollOpacity), 400)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.emissionTextureOptions), 416)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.lightLayerWeights), 432)
+        // Appended for the alpha-cutout channel; the block is append-only across releases, so every
+        // offset above must stay where it is.
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.alphaMask), 448)
     }
 
     func testShaderMaterialParametersAlignment() {
-        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 128)
-        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.size, 256)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.stride, 256)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector0), 0)
@@ -74,6 +80,14 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector5), 80)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector6), 96)
         XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector7), 112)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector8), 128)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector9), 144)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector10), 160)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector11), 176)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector12), 192)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector13), 208)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector14), 224)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialParameters>.offset(of: \.vector15), 240)
     }
 
     func testMaterialUniformsSurfaceEncoding() {
@@ -219,9 +233,20 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {
-        let source = try forwardShadingSource()
+        // `includeCommon` pulls in AtomicLightingABI.h, which now single-sources the light budgets that
+        // used to be declared in Shaders.metal (and, divergently, in the public AtomicSurfaceShader.h).
+        let source = try forwardShadingSource(includeCommon: true)
 
-        XCTAssertTrue(source.contains("maxForwardLights = 64"))
+        // The submitted-light budget is large, but per-fragment cost is bounded by the per-tile list —
+        // that pairing is the whole point, so pin both numbers together.
+        XCTAssertTrue(source.contains("maxForwardLights = 512"))
+        XCTAssertTrue(source.contains("maxForwardLightsPerTile = 512"))
+        // The untiled fallback walks the submitted array directly, so it must stay clamped to its own
+        // budget; without this the raised submitted budget would cost 8x per fragment wherever the tile
+        // grid is absent.
+        XCTAssertTrue(source.contains("min(submittedLightCount, maxForwardLightsWithoutTiles)"))
+        // Volumetrics evaluates lights per raymarch step and reads no tile list, so it keeps its own bound.
+        XCTAssertTrue(source.contains("min((uint)frame.ambientColorAndLightCount.w, maxVolumetricLights)"))
         XCTAssertTrue(source.contains("lightTileHeaders"))
         XCTAssertTrue(source.contains("lightTileIndices"))
         XCTAssertTrue(source.contains("frame.forwardTileOptions"))
@@ -261,9 +286,10 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testRasterRefractionCopiesOpaqueSceneBeforeTransparentPass() throws {
+        // The forward/transparent graph passes moved into MetalFrameGraphBuilder.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
         let opaqueRange = try XCTUnwrap(rendererSource.range(of: "layerMode: usesRefractionSplit ? .opaqueOnly : .all"))
@@ -315,9 +341,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(factorySource.contains("descriptor.colorAttachments[1].pixelFormat = .r8Unorm"))
         XCTAssertTrue(factorySource.contains("destinationRGBBlendFactor = .oneMinusSourceColor"))
 
+        // The weighted-OIT graph passes moved into MetalFrameGraphBuilder.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
 
@@ -343,13 +370,16 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("post.bloomParams.z"))
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
 
+        // The post + editor-chrome graph passes moved into MetalFrameGraphBuilder;
+        // the invariant is unchanged — the `post` node is added before the `editorChrome`
+        // node, so post-processing runs before the editor overlays composited on top.
         let rendererSourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
-            .appendingPathComponent("../../../Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("../../../Sources/Metal/MetalFrameGraphBuilder.swift")
             .standardizedFileURL
         let rendererSource = try String(contentsOf: rendererSourceURL, encoding: .utf8)
-        let postRange = try XCTUnwrap(rendererSource.range(of: "rasterPostProcessPass.render"))
-        let selectionRange = try XCTUnwrap(rendererSource.range(of: "selectionOutlinePass.render"))
+        let postRange = try XCTUnwrap(rendererSource.range(of: "graph.addPass(\"post\""))
+        let selectionRange = try XCTUnwrap(rendererSource.range(of: "graph.addPass(\"editorChrome\""))
         XCTAssertLessThan(
             rendererSource.distance(from: rendererSource.startIndex, to: postRange.lowerBound),
             rendererSource.distance(from: rendererSource.startIndex, to: selectionRange.lowerBound)
@@ -396,11 +426,13 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let shaders = try String(contentsOf: shadersURL, encoding: .utf8)
         // The deferred pass marches the same integral against the resolved opaque depth, writing
-        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) stay untouched.
+        // premultiplied in-scatter + coverage; sky pixels (depth >= 1) unproject at the far plane
+        // and march to the medium's maxDistance so shafts/haze read against openings.
         XCTAssertTrue(shaders.contains("fragment VolumetricFragmentOut f_volumetric("))
         XCTAssertTrue(shaders.contains("integrate_volumetric_medium(worldPos,"))
         XCTAssertTrue(shaders.contains("volumetric_step_offset(in.position.xy, frame)"))
-        XCTAssertTrue(shaders.contains("if (depth >= 1.0 || frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("if (frame.volumetricParams.x < 0.5)"))
+        XCTAssertTrue(shaders.contains("float unprojectedDepth = min(depth, 0.99999)"))
         XCTAssertTrue(shaders.contains("float4(medium.rgb, saturate(1.0 - medium.a))"))
     }
 
@@ -426,10 +458,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("float raster_ssao_factor("))
         XCTAssertTrue(metalSource.contains("depth2d<float> sceneDepth [[texture(3)]]"))
         XCTAssertTrue(metalSource.contains("post.aoParams.x <= 0.5"))
-        // World-radius AO mode branches off the appended aoWorldParams flag and projects the
-        // metre radius through the depth terms in aoDepthParams.
+        // World-radius AO mode branches off the appended aoWorldParams flag and routes to the
+        // horizon-slice kernel (the paired-sample world heuristic failed view-distance invariance
+        // and was removed; pixel mode keeps the legacy estimator for byte identity).
         XCTAssertTrue(metalSource.contains("post.aoWorldParams.x > 0.5"))
-        XCTAssertTrue(metalSource.contains("float raster_ssao_factor_world("))
+        XCTAssertTrue(metalSource.contains("float raster_gtao_factor("))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
         // AO is applied before the bloom-composited color is optionally graded.
@@ -483,8 +516,11 @@ final class ShaderAlignmentTests: XCTestCase {
         // render-space ordering flag; `.zero` default keeps display-referred callers byte-identical.
         // 1024 → 1040: `ssgiOptions` appended for the screen-space GI injection;
         // `.zero` default keeps SSGI-off frames byte-identical.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1040)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1040)
+        // 1040 → 1056 (area-light PCSS): `spotShadowAreaRadii` appended for the
+        // shadow-map fallback; `.zero` keeps ordinary spot shadows byte-identical.
+        // Ozone absorption/shell thickness is append-only after every established frame field.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1072)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1072)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -528,6 +564,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewTransformOptions), 1008)
         // SSGI appended slot: after viewTransformOptions, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.ssgiOptions), 1024)
+        // Area-light PCSS appended slot: after ssgiOptions, never reordered.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii), 1040)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereOzone), 1056)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -551,9 +590,15 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereRayleigh), 896)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereMie), 912)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii), 1040)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereOzone), 1056)
         XCTAssertEqual(
             MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
             MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
+        )
+        XCTAssertEqual(
+            MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii),
+            MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii)
         )
     }
 
@@ -574,7 +619,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(abiHeader.contains("float4 atmosphereRayleigh"))
         XCTAssertTrue(abiHeader.contains("float4 atmosphereMie"))
         XCTAssertTrue(abiHeader.contains("float4 atmospherePlanetCenter"))
+        XCTAssertTrue(abiHeader.contains("float4 atmosphereOzone"))
         XCTAssertTrue(abiHeader.contains("_reservedForwardBlock[49]"))
+        XCTAssertTrue(abiHeader.contains("float4 spotShadowAreaRadii"))
+        XCTAssertTrue(abiHeader.contains("texture(29)"))
 
         // Public helper is declared and delegates to the shared core (no copy-pasted march).
         XCTAssertTrue(abiHeader.contains("constant ShaderMaterialFrame& frame"))
@@ -584,13 +632,22 @@ final class ShaderAlignmentTests: XCTestCase {
         // The march lives once, in the shared struct-free header, and the engine path delegates to it too.
         XCTAssertTrue(sharedHeader.contains("atomic_aerial_perspective_core("))
         XCTAssertTrue(sharedHeader.contains("for (int i = 0; i < kSteps"))
-        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_core("))
+        XCTAssertTrue(sharedHeader.contains("ozoneAbsorption * dO"))
+        XCTAssertTrue(sharedHeader.contains("multipleScatteringLUT.sample"))
+        XCTAssertTrue(sharedHeader.contains("multipleDaylight"))
+        let environmentSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("Environment.metal"), encoding: .utf8)
+        XCTAssertTrue(environmentSource.contains("float multipleDaylight = smoothstep(-0.08, 0.08"))
+        // V2 LUT transport (ad616393): the engine delegates to the froxel-LUT core, which itself
+        // falls back to the inline march core when the LUTs are 1x1x1 placeholders — same math, no
+        // drift. The guard tracks the delegation, not the pre-V2 core name.
+        XCTAssertTrue(engineHeader.contains("return atomic_aerial_perspective_lut_core("))
         XCTAssertFalse(engineHeader.contains("float phaseR = (3.0 / (16.0 * pi))"))
     }
 
     func testSkyUniformsAlignmentAndProceduralLayerShader() throws {
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 368)
-        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 368)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.size, 384)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.stride, 384)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.inverseViewProj), 0)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.cameraPosition), 64)
@@ -612,6 +669,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereRayleigh), 320)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereMie), 336)
         XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmospherePlanetCenter), 352)
+        XCTAssertEqual(MemoryLayout<GPUSkyUniforms>.offset(of: \.atmosphereOzone), 368)
 
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -623,6 +681,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("float3 procedural_sky_noise_layer"))
         XCTAssertTrue(source.contains("sky_fbm(animatedUV * max(params.y, 0.1)"))
         XCTAssertTrue(source.contains("color += procedural_sky_stars(skyUV, sky)"))
+        XCTAssertTrue(source.contains("float4 atmosphereOzone;"))
+        XCTAssertTrue(source.contains("atmosphereMultipleScatteringLUT [[texture(4)]]"))
+        XCTAssertTrue(source.contains("float multipleDaylight = smoothstep(-0.08, 0.08, muSun)"))
     }
 
     func testRasterPostUniformsAlignment() {
@@ -630,8 +691,10 @@ final class ShaderAlignmentTests: XCTestCase {
         // technique selector; `.zero` default keeps pre-item-25 callers byte-identical.
         // 144 → 160: `viewTransformParams` appended for the deferred view transform
         // (HDR ordering); `.zero` default keeps the display-referred composite byte-identical.
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 160)
-        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 160)
+        // 160 → 176: `vignette` appended (shared raster + PT still); `.zero` (intensity 0)
+        // default is a shader no-op, so the raster path is byte-identical.
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.size, 176)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.stride, 176)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.tintAndSaturation), 0)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.gradeParams), 16)
@@ -643,6 +706,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoUpsampleParams), 112)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.aoTechniqueParams), 128)
         XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.viewTransformParams), 144)
+        XCTAssertEqual(MemoryLayout<GPURasterPostUniforms>.offset(of: \.vignette), 160)
     }
 
     func testSSGIUniformsAlignmentAndShaderMirror() throws {
@@ -669,7 +733,11 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_gather"))
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_temporal"))
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_upsample"))
-        XCTAssertTrue(source.contains("sqrt(u2)"), "cosine-weighted hemisphere sampling")
+        XCTAssertTrue(source.contains("float sinTheta = sqrt(xi.y);"), "cosine-weighted hemisphere sampling")
+        XCTAssertTrue(source.contains("float2 xi = fract(float2(0.7548776662, 0.5698402910)"),
+                      "decorrelated R2 sample pair (one noise value for both dimensions banded)")
+        XCTAssertTrue(source.contains("uv = (floor(in.uv * depthDims) + 0.5) / depthDims;"),
+                      "half-resolution depth-lattice snap")
         XCTAssertTrue(source.contains("motion / float2(motionTexture.get_width()"), "velocity reprojection")
         XCTAssertTrue(source.contains("clamp(reprojected, minBox, maxBox)"), "temporal rectification")
         XCTAssertTrue(source.contains("1.0 + ssgi_luminance"), "Karis-weighted HDR feedback")
@@ -721,11 +789,48 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUDrawUniforms>.stride, MemoryLayout<RasterDrawUniformsLayout>.stride)
     }
 
+    func testForwardAndClipCapShadersIndexDrawUniformArrayByInstanceID() throws {
+        let metalDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal")
+            .standardizedFileURL
+        let shaderSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("Shaders.metal"), encoding: .utf8)
+
+        // Both geometry entry points use the same array ABI. A legacy one-instance draw made with
+        // `setVertexBytes` remains valid because its sole vertex invocation reads `draws[0]`.
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "device const DrawUniforms* draws [[buffer(2)]]").count - 1,
+            2
+        )
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "uint instanceID [[instance_id]]").count - 1,
+            2
+        )
+        XCTAssertEqual(
+            shaderSource.components(separatedBy: "device const DrawUniforms& D = draws[instanceID];").count - 1,
+            2
+        )
+
+        let encoderSource = try String(
+            contentsOf: metalDirectory.appendingPathComponent("MetalForwardDrawEncoder.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            encoderSource.contains(
+                "setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)"
+            ),
+            "the scalar allocation-failure/unbatchable fallback must retain its buffer(2) binding"
+        )
+    }
+
 
     func testPathTracerShaderLayouts() {
-        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352.
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 352)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 352)
+        // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352;
+        // +4 float4 baked-lighting layers (secondary UV set, layer slots, weights — appended) = 416;
+        // +3 float4 world-space vertex normals (smooth shading normal — appended) = 464.
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 464)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -750,6 +855,16 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow0), 304)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow1), 320)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.motionRow2), 336)
+        // Baked-lighting layers: secondary UV set per corner, layer atlas slots, per-layer weights
+        // (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapUV01), 352)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapUV2AndCount), 368)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightmapSlots), 384)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.lightLayerWeights), 400)
+        // Vertex normals for the interpolated shading normal (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal0), 416)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal1), 432)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal2), 448)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)
@@ -758,8 +873,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 432)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 432)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 448)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 448)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
         // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
@@ -768,6 +883,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.restirReuse), 400)
         // Appended (GPU-struct append-only) for the thin-lens depth-of-field aperture/focus.
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraLens), 416)
+        // Environment lighting as light transport sees it (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.environmentLighting), 432)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)
@@ -787,7 +904,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricOptions), 304)
     }
 
-    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracer.metal`; the ping-pong buffers are
+    /// The ReSTIR DI reservoir mirrors `PathTracerReservoir` in `PathTracerTypes.h`; the ping-pong buffers are
     /// sized by `MemoryLayout<GPUReservoir>.stride`, so a drift here silently corrupts reuse. 48 bytes since
     /// the format gained the store-time geometry (`geometry`) for the spatial-reuse validity guard.
     func testPathTracerReservoirLayout() {
@@ -857,6 +974,8 @@ private struct RasterFrameUniformsLayout {
     var rtShadowOptions: SIMD4<Float>
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
+    var spotShadowAreaRadii: SIMD4<Float>
+    var atmosphereOzone: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -885,6 +1004,8 @@ private struct ShaderMaterialFrameLayout {
     var rtShadowOptions: SIMD4<Float>
     var viewTransformOptions: SIMD4<Float>
     var ssgiOptions: SIMD4<Float>
+    var spotShadowAreaRadii: SIMD4<Float>
+    var atmosphereOzone: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

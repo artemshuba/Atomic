@@ -300,7 +300,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         let lights = [
             RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0), color: Vector3(1, 0.9, 0.8), intensity: 3, range: 10, castsShadows: true),
             RenderLight(type: .point, position: Vector3(1, 2, 3), direction: Vector3(0, -1, 0), color: Vector3(0.2, 0.3, 0.4), intensity: 5, range: 6, sourceRadius: 0.25),
-            RenderLight(type: .spot, position: Vector3(4, 5, 6), direction: Vector3(0, 0, -1), color: Vector3(0.7, 0.8, 0.9), intensity: 2, range: 8, sourceRadius: 0.5, castsShadows: true),
+            RenderLight(type: .spot, position: Vector3(4, 5, 6), direction: Vector3(0, 0, -1), color: Vector3(0.7, 0.8, 0.9), intensity: 2, range: 8, sourceRadius: 0.5, castsShadows: true, volumetricMultiplier: 0.4),
             RenderLight(type: .ambient, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
             RenderLight(type: .point, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
             RenderLight(type: .point, position: .zero, direction: Vector3(0, -1, 0), color: .zero, intensity: 0, range: 1),
@@ -311,7 +311,7 @@ final class MetalPathTracerPassTests: XCTestCase {
 
         let packed = MetalPathTracerPass.packLights(lights)
 
-        XCTAssertEqual(packed.count, MetalRenderer.maxShaderLights)
+        XCTAssertEqual(packed.count, MetalRenderer.maxPathTracerAnalyticLights)
         XCTAssertEqual(packed[0].positionAndType.w, 1)
         XCTAssertEqual(packed[0].shadowData.x, 1)
         XCTAssertEqual(packed[1].positionAndType, SIMD4<Float>(1, 2, 3, 0))
@@ -320,6 +320,7 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(packed[1].shadowData.y, 0.25, accuracy: 0.0001)
         XCTAssertEqual(packed[2].positionAndType, SIMD4<Float>(4, 5, 6, 2))
         XCTAssertEqual(packed[2].colorAndIntensity, SIMD4<Float>(0.7, 0.8, 0.9, 2))
+        XCTAssertEqual(packed[2].volumetricData, SIMD4<Float>(1, 0.4, 0, 0))
         XCTAssertEqual(packed[2].shadowData.x, 1)
         XCTAssertEqual(packed[2].shadowData.y, 0.5, accuracy: 0.0001)
         XCTAssertEqual(packed[3].positionAndType.w, 3)
@@ -459,6 +460,50 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertGreaterThan(center.x, 0.75)
         XCTAssertLessThan(center.y, 0.08)
         XCTAssertLessThan(center.z, 0.08)
+    }
+
+    /// An 8-bit sRGB source is stored as authored bytes on the `.rgba8Unorm_srgb` page and decoded by the
+    /// sampler, so the traced radiance must equal the sRGB EOTF of the byte — and the same bytes read as
+    /// `.linear` must come back undecoded. Pins the page routing end to end through the kernel.
+    @MainActor
+    func testGPUPathTracerDecodesSRGBAtlasPageInHardware() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicTextureAtlasSRGBPageTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("gray.png")
+        // sRGB 188 decodes to linear 0.503; read as linear data it is 0.737.
+        try writeRGBA8PNG(
+            to: textureURL,
+            width: 2,
+            height: 2,
+            pixels: [
+                188, 188, 188, 255, 188, 188, 188, 255,
+                188, 188, 188, 255, 188, 188, 188, 255
+            ]
+        )
+
+        for (encoding, expected) in [(ColorEncoding.sRGB, ColorEncoding.sRGB.decodeToLinear(188 / 255)), (.linear, 188 / 255)] {
+            let snapshot = try makeUnlitTexturedSnapshot(
+                textureReference: TextureReference.file(textureURL, colorEncoding: encoding))
+            let pixels = try renderPreviewPixels(
+                backend: .compute,
+                snapshot: snapshot,
+                width: 16,
+                height: 16,
+                device: device,
+                library: library,
+                waitForMaterialTextureAtlas: true
+            )
+            let center = pixels[8 + 8 * 16]
+            XCTAssertEqual(center.x, expected, accuracy: 0.03, "\(encoding) red")
+            XCTAssertEqual(center.y, expected, accuracy: 0.03, "\(encoding) green")
+            XCTAssertEqual(center.z, expected, accuracy: 0.03, "\(encoding) blue")
+        }
     }
 
     @MainActor
@@ -617,6 +662,155 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testDeferredDisplayResolvePreservesHDRBeforeExposureAndToneMapping() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(4, 2, 1), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Offscreen geometry", mesh: Primitives.cube(), material: BasicMaterial(),
+                      position: Vector3(100, 0, 0))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let backends: [PreviewParityBackend] = device.supportsRaytracing ? [.compute, .hardware] : [.compute]
+        for backend in backends {
+            let raw = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16, height: 16,
+                device: device, library: library, exposure: 2, toneMappingMode: .reinhard, defersDisplayTransform: true)
+            let display = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16, height: 16,
+                device: device, library: library, exposure: 2, toneMappingMode: .reinhard)
+            let center = raw[8 + 8 * 16]
+            XCTAssertEqual(center.x, 4, accuracy: 0.001, "Reconstruction receives unexposed, unbloomed HDR")
+            XCTAssertEqual(center.y, 2, accuracy: 0.001)
+            XCTAssertEqual(center.z, 1, accuracy: 0.001)
+            XCTAssertLessThan(display[8 + 8 * 16].x, 1, "Legacy resolve still applies Reinhard")
+        }
+    }
+
+    @MainActor
+    func testTemporalPreviewAppliesAuthoredExposureExactlyOnce() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.25, 0.125, 0.0625), colorEncoding: .linear), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, far: 20)
+        scene.addMesh(name: "Offscreen geometry", mesh: Primitives.cube(), material: BasicMaterial(),
+                      position: Vector3(100, 0, 0))
+        var modes: [RendererUpscalerMode] = [.temporal]
+        if MetalTemporalDenoisedUpscaler.supportsDevice(device) { modes.append(.temporalDenoised) }
+        for mode in modes {
+            let renderer = try MetalRenderer(configuration: RenderConfiguration(renderMode: .pathTracer,
+                pathTracerBackend: .hardware, pathTracerMaximumDimension: 64,
+                pathTracerSettings: RendererPathTracerSettings(denoiseStrength: 0, upscalerMode: mode,
+                    pathTracerDisplayTransform: .reinhard)))
+            defer { renderer.teardown() }
+            for exposure: Float in [-2, 0, 2] {
+                renderer.exposure = exposure
+                var image: RenderedImage?
+                for _ in 0..<12 {
+                    image = renderer.renderPathTracerPreviewImageForTesting(scene: scene, camera: camera,
+                        size: CGSize(width: 128, height: 128), observeStats: { stats in
+                            XCTAssertEqual(stats.pathTracerAppliedUpscaler, mode)
+                        })
+                    XCTAssertNotNil(image)
+                }
+                let pixels = try XCTUnwrap(image).rgba8Pixels
+                for (channel, input) in [Float(0.25), 0.125, 0.0625].enumerated() {
+                    let exposed = input * exp2(exposure)
+                    let linear = exposed / (1 + exposed)
+                    let srgb = linear <= 0.0031308 ? linear * 12.92 : 1.055 * pow(linear, 1 / 2.4) - 0.055
+                    XCTAssertEqual(Float(pixels[(64 * 128 + 64) * 4 + channel]), srgb * 255, accuracy: 3,
+                        "\(mode), EV \(exposure): flat reference must retain its authored display brightness")
+                }
+            }
+        }
+    }
+
+    func testTemporalExposureHintsRemainImmutableForEarlierReaders() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let hints = MetalTemporalExposure(device: device)
+        let first = try XCTUnwrap(hints.texture(exposureEV: 0))
+        XCTAssertTrue(first === hints.texture(exposureEV: 0))
+        let second = try XCTUnwrap(hints.texture(exposureEV: 2))
+        XCTAssertFalse(first === second)
+        func value(_ texture: MTLTexture) -> Float {
+            var pixel = Float16(0)
+            texture.getBytes(&pixel, bytesPerRow: 2, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0)
+            return Float(pixel)
+        }
+        XCTAssertEqual(value(first), 1, "New exposure must not overwrite an earlier command's texture")
+        XCTAssertEqual(value(second), 4)
+        hints.reset()
+        XCTAssertFalse(second === hints.texture(exposureEV: 2))
+        XCTAssertEqual(value(first), 1)
+    }
+
+    @MainActor
+    func testComputeAnalyticLightsBeyondEightIlluminateSurfaces() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .compute, medium: false)
+    }
+
+    @MainActor
+    func testHardwareAnalyticLightsBeyondEightIlluminateSurfaces() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .hardware, medium: false)
+    }
+
+    @MainActor
+    func testComputeAnalyticLightsBeyondEightIlluminateMedium() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .compute, medium: true)
+    }
+
+    @MainActor
+    func testHardwareAnalyticLightsBeyondEightIlluminateMedium() throws {
+        try assertLastAdmittedLightMatchesFirst(backend: .hardware, medium: true)
+    }
+
+    /// Padding is inserted after collection so ranking cannot move the one illuminant back into the
+    /// first eight slots. Compare the same red light at both the old boundary and the admitted limit.
+    @MainActor
+    private func assertLastAdmittedLightMatchesFirst(backend: PreviewParityBackend, medium: Bool) throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        if case .hardware = backend, !device.supportsRaytracing { throw XCTSkip("Metal RT unavailable") }
+        let library = try makeAtomicBaseLibrary(device: device)
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(.zero, colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 3, 4), lookAt: .zero, fov: 45, far: 30)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(name: "Receiver", mesh: Primitives.plane(width: 8, depth: 8),
+            material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear),
+            position: medium ? Vector3(100, 0, 0) : .zero)
+        var volume = RendererVolumetricSettings()
+        volume.isEnabled = medium
+        volume.scattering = 0.4
+        volume.absorption = 0
+        volume.anisotropy = 0
+        volume.ambientIntensity = 0
+        volume.maxDistance = 8
+        volume.sampleCount = 16
+        var submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        let red = RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0),
+                              color: Vector3(1, 0, 0), intensity: 1, range: 0, castsShadows: false)
+        var dark = red
+        dark.intensity = 0
+        var reference: SIMD4<Float>?
+        for slot in [0, 8, MetalRenderer.maxPathTracerAnalyticLights - 1] {
+            submission.lights = Array(repeating: dark, count: slot) + [red]
+            let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volume)
+            XCTAssertEqual(snapshot.lights.count, slot + 1)
+            let pixels = try renderPreviewPixels(backend: backend, snapshot: snapshot, width: 16,
+                height: 16, device: device, library: library)
+            let center = pixels[8 + 8 * 16]
+            XCTAssertGreaterThan(center.x, 0.01, "Red light at slot \(slot + 1) must illuminate the receiver")
+            XCTAssertEqual(center.y, 0, accuracy: 0.0001)
+            XCTAssertEqual(center.z, 0, accuracy: 0.0001)
+            if let reference {
+                XCTAssertEqual(center.x, reference.x, accuracy: 0.001,
+                    "Moving the same light to slot \(slot + 1) must preserve radiance")
+            } else {
+                reference = center
+            }
+        }
+    }
+
+    @MainActor
     func testGPUPreviewNextEventEstimationLightsDiffuseFromEmitter() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
@@ -663,6 +857,66 @@ final class MetalPathTracerPassTests: XCTestCase {
         let center = pixels[12 + 12 * 24]
         let luminance = center.x * 0.2126 + center.y * 0.7152 + center.z * 0.0722
         XCTAssertGreaterThan(luminance, 0.05, "NEE must light the diffuse floor from the emitter in a single sample")
+    }
+
+    @MainActor
+    func testGPUPreviewVolumetricInScatterIsShadowedByGeometry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let library = try makeAtomicBaseLibrary(device: device)
+
+        // A directional light shining straight down through a participating medium, with a wide roof
+        // above the horizontal camera ray. Every march sample under the roof is occluded, so the
+        // volumetric in-scatter there must vanish; sliding the same roof far to the side restores it.
+        // Black background + zero volumetric ambient means the center pixel is pure per-light
+        // in-scatter. Regression guard for path-traced light shafts (shadow rays from the medium march).
+        @MainActor
+        func inScatterLuminance(roofOffsetX: Float) throws -> Float {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+                ambientLight: .none
+            ))
+            let cameraNode = scene.addCamera(position: Vector3(0, 1, 0), lookAt: Vector3(0, 1, -10), fov: 50, far: 50)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            scene.addMesh(
+                name: "Roof",
+                mesh: Primitives.plane(width: 40, depth: 40),
+                material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear),
+                position: Vector3(roofOffsetX, 3, 0)
+            )
+            scene.addLight(
+                type: .directional,
+                color: Vector3(1, 1, 1),
+                intensity: 4,
+                castsShadows: true,
+                rotation: Vector3(-.pi / 2, 0, 0)
+            )
+            var volumetric = RendererVolumetricSettings()
+            volumetric.isEnabled = true
+            volumetric.scattering = 0.4
+            volumetric.absorption = 0
+            volumetric.anisotropy = 0
+            volumetric.ambientIntensity = 0
+            volumetric.maxDistance = 8
+            volumetric.sampleCount = 16
+            let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera, volumetric: volumetric)
+            let pixels = try renderPreviewPixels(
+                backend: .compute,
+                snapshot: snapshot,
+                width: 16,
+                height: 16,
+                device: device,
+                library: library
+            )
+            let center = pixels[8 + 8 * 16]
+            return center.x * 0.2126 + center.y * 0.7152 + center.z * 0.0722
+        }
+
+        let occluded = try inScatterLuminance(roofOffsetX: 0)
+        let open = try inScatterLuminance(roofOffsetX: 200)
+        XCTAssertGreaterThan(open, 0.01, "the medium must in-scatter the unoccluded directional light")
+        XCTAssertLessThan(occluded, open * 0.05, "geometry between the medium and the light must shadow the in-scatter")
     }
 
     @MainActor
@@ -790,6 +1044,93 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
+    func testTextureAtlasCoalescesDynamicRevisionBurstToActiveAndLatestBuild() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let width = 64
+        let height = 64
+        let byteCount = width * height * 4
+        let asset = DynamicTextureAsset(
+            width: width,
+            height: height,
+            mipmapped: false,
+            initialBytes: [UInt8](repeating: 0, count: byteCount))
+        let liveReference = TextureReference.dynamic(asset, colorEncoding: .linear)
+        let atlas = MetalPathTracerTextureAtlas(device: device)
+
+        var latestReference = liveReference.pinDynamicTextureForRenderFrame()
+        XCTAssertNotNil(atlas.frame(for: [latestReference]))
+        for revision in 1...48 {
+            XCTAssertTrue(asset.replaceSlice(
+                [UInt8](repeating: UInt8(revision), count: byteCount)))
+            latestReference = liveReference.pinDynamicTextureForRenderFrame()
+            XCTAssertNotNil(atlas.frame(for: [latestReference]))
+            XCTAssertLessThanOrEqual(
+                atlas.retainedAsyncBuildRequestCount,
+                2,
+                "only the active build and one latest waiter may retain pinned pixels")
+        }
+
+        // Main-queue completions cannot run during the synchronous burst above. Exactly one build is
+        // active and all 48 superseded requests have collapsed into the one latest waiter.
+        XCTAssertEqual(atlas.rebuildCount, 1)
+        XCTAssertEqual(atlas.retainedAsyncBuildRequestCount, 2)
+        try waitForTextureAtlasReady(atlas, references: [latestReference])
+        XCTAssertEqual(atlas.rebuildCount, 2)
+        XCTAssertEqual(atlas.retainedAsyncBuildRequestCount, 0)
+        XCTAssertTrue(atlas.isReady(for: [latestReference]))
+    }
+
+    func testTextureAtlasResetCannotBeOverwrittenByConcurrentAcceptedCompletion() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let completionEntered = DispatchSemaphore(value: 0)
+        let releaseCompletion = DispatchSemaphore(value: 0)
+        let resetStarted = DispatchSemaphore(value: 0)
+        let resetFinished = DispatchSemaphore(value: 0)
+        let completionQueue = DispatchQueue(
+            label: "AtomicTests.MetalPathTracerTextureAtlasCompletion")
+        let atlas = MetalPathTracerTextureAtlas(
+            device: device,
+            completionQueue: completionQueue,
+            testHooks: MetalPathTracerTextureAtlasTestHooks {
+                completionEntered.signal()
+                releaseCompletion.wait()
+            })
+        let reference = TextureReference.generated(
+            .rgba8Unorm(
+                width: 2,
+                height: 2,
+                bytes: [
+                    255, 0, 0, 255, 0, 255, 0, 255,
+                    0, 0, 255, 255, 255, 255, 255, 255,
+                ]),
+            colorEncoding: .linear)
+
+        XCTAssertNotNil(atlas.frame(for: [reference]))
+        XCTAssertEqual(completionEntered.wait(timeout: .now() + 5), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            resetStarted.signal()
+            atlas.reset()
+            resetFinished.signal()
+        }
+        XCTAssertEqual(resetStarted.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(
+            resetFinished.wait(timeout: .now() + 0.1),
+            .timedOut,
+            "reset must serialize behind an accepted completion's state publication")
+
+        releaseCompletion.signal()
+        XCTAssertEqual(resetFinished.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(atlas.isReady(for: [reference]))
+        XCTAssertFalse(atlas.hasScheduledBuild)
+        XCTAssertEqual(atlas.rebuildCount, 0)
+    }
+
+    @MainActor
     func testTextureAtlasReusesReadyPrefixWhileAppendingReferences() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
@@ -828,10 +1169,13 @@ final class MetalPathTracerPassTests: XCTestCase {
         let pendingFrame = try XCTUnwrap(atlas.frame(for: [firstReference, secondReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference, secondReference]))
-        XCTAssertEqual(ObjectIdentifier(pendingFrame.texture as AnyObject), ObjectIdentifier(firstFrame.texture as AnyObject))
         XCTAssertEqual(pendingFrame.regionCount, 2)
         XCTAssertEqual(pendingFrame.contentRevision, firstFrame.contentRevision)
         let pendingRegions = atlasRegions(in: pendingFrame)
+        XCTAssertEqual(
+            ObjectIdentifier(pendingFrame.texture(for: pendingRegions[0]) as AnyObject),
+            ObjectIdentifier(firstFrame.texture(for: pendingRegions[0]) as AnyObject),
+            "the ready prefix is served from the resident page while the append is pending")
         XCTAssertTrue(isValidAtlasRegion(pendingRegions[0]))
         XCTAssertFalse(isValidAtlasRegion(pendingRegions[1]))
 
@@ -894,18 +1238,23 @@ final class MetalPathTracerPassTests: XCTestCase {
         let replacementFrame = try XCTUnwrap(atlas.frame(for: [firstReference, thirdReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference, thirdReference]))
-        XCTAssertEqual(ObjectIdentifier(replacementFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
         XCTAssertEqual(replacementFrame.contentRevision, readyFrame.contentRevision)
         let replacementRegions = atlasRegions(in: replacementFrame)
+        XCTAssertEqual(
+            ObjectIdentifier(replacementFrame.texture(for: replacementRegions[0]) as AnyObject),
+            ObjectIdentifier(readyFrame.texture(for: replacementRegions[0]) as AnyObject))
         XCTAssertTrue(isValidAtlasRegion(replacementRegions[0]))
         XCTAssertFalse(isValidAtlasRegion(replacementRegions[1]))
 
         let removalFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
         XCTAssertTrue(atlas.hasPendingBuild)
         XCTAssertFalse(atlas.isReady(for: [firstReference]))
-        XCTAssertEqual(ObjectIdentifier(removalFrame.texture as AnyObject), ObjectIdentifier(readyFrame.texture as AnyObject))
         XCTAssertEqual(removalFrame.regionCount, 1)
-        XCTAssertTrue(isValidAtlasRegion(atlasRegions(in: removalFrame)[0]))
+        let removalRegions = atlasRegions(in: removalFrame)
+        XCTAssertTrue(isValidAtlasRegion(removalRegions[0]))
+        XCTAssertEqual(
+            ObjectIdentifier(removalFrame.texture(for: removalRegions[0]) as AnyObject),
+            ObjectIdentifier(readyFrame.texture(for: removalRegions[0]) as AnyObject))
 
         try waitForTextureAtlasReady(atlas, references: [firstReference])
         let completeFrame = try XCTUnwrap(atlas.frame(for: [firstReference]))
@@ -975,14 +1324,63 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(atlas.rebuildCount, 1)
     }
 
+    @MainActor
+    func testTextureAtlasBuildsGeneratedAndDynamicRGBA16FloatReferences() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        func bytes(_ values: [Float16]) -> [UInt8] {
+            values.withUnsafeBytes { Array($0) }
+        }
+
+        let generatedAsset = TextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            bytes: bytes([2, 0.5, 0.25, 1]))
+        let dynamicAsset = DynamicTextureAsset(
+            width: 1,
+            height: 1,
+            pixelFormat: .rgba16Float,
+            mipmapped: false,
+            initialBytes: bytes([0.5, 1, 2, 0.75]))
+        let references: [TextureReference] = [
+            .generated(generatedAsset, colorEncoding: .linear),
+            .dynamic(dynamicAsset, colorEncoding: .sRGB).pinDynamicTextureForRenderFrame(),
+        ]
+        let atlas = MetalPathTracerTextureAtlas(device: device)
+        let frame = try XCTUnwrap(atlas.frame(
+            for: references,
+            allowsSynchronousBuild: true))
+
+        let linearHDR = atlasPixel(in: frame, referenceIndex: 0)
+        XCTAssertEqual(linearHDR.x, 2, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.y, 0.5, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.z, 0.25, accuracy: 0.001)
+        XCTAssertEqual(linearHDR.w, 1, accuracy: 0.001)
+
+        let decodedSRGB = atlasPixel(in: frame, referenceIndex: 1)
+        XCTAssertEqual(decodedSRGB.x, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.y, 1, accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.z, 1, accuracy: 0.001)
+        XCTAssertEqual(decodedSRGB.w, 0.75, accuracy: 0.001)
+
+        XCTAssertTrue(dynamicAsset.replaceSlice(bytes([0.25, 0.5, 0.75, 0.125])))
+        let updatedReference = TextureReference.dynamic(
+            dynamicAsset,
+            colorEncoding: .sRGB).pinDynamicTextureForRenderFrame()
+        let updatedFrame = try XCTUnwrap(atlas.frame(
+            for: [updatedReference],
+            allowsSynchronousBuild: true))
+        let updatedSRGB = atlasPixel(in: updatedFrame, referenceIndex: 0)
+        XCTAssertEqual(updatedSRGB.x, ColorEncoding.sRGB.decodeToLinear(0.25), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.y, ColorEncoding.sRGB.decodeToLinear(0.5), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.z, ColorEncoding.sRGB.decodeToLinear(0.75), accuracy: 0.001)
+        XCTAssertEqual(updatedSRGB.w, 0.125, accuracy: 0.001)
+    }
+
     func testPathTracerShaderUsesTextureAtlasInsteadOfStaticTextureArray() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         XCTAssertTrue(source.contains("PathTracerTextureRegion"))
         XCTAssertFalse(source.contains("array<texture2d<float>"))
@@ -1010,13 +1408,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderClampsFirefliesAndAddsSmallBloom() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         XCTAssertTrue(source.contains("preview_firefly_clamp"))
         // Both backends accumulate through the shared `preview_accumulate_pixel`, so the sample-path
@@ -1027,13 +1419,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderWritesMotionVectorAOV() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // The shared sample path exports the motion-vector AOV (keystone for temporal/MetalFX). Both
         // kernels bind it at texture index 4, and the write appears once in `preview_accumulate_pixel`.
@@ -1042,13 +1428,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderReadsRussianRouletteStartFromUniforms() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // RR start is configured via RendererPathTracerSettings and packed into viewOptions.w; the shader
         // must read it from the uniform, not the old hardcoded constant.
@@ -1123,13 +1503,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderUsesPowerWeightedEmissiveSelection() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // NEE must select emitters power-proportionally: the O(1) Walker alias table
         // (pt_sample_emitter_alias) and weight by the stored selection pdf (light.v1.w), not uniformly.
@@ -1234,7 +1608,8 @@ final class MetalPathTracerPassTests: XCTestCase {
             previousViewProjection: matrix_identity_float4x4,
             samplingParams: .zero,
             restirReuse: .zero,
-            cameraLens: .zero
+            cameraLens: .zero,
+            environmentLighting: .zero
         )
 
         let descriptor = MTLRenderPassDescriptor()
@@ -1270,7 +1645,12 @@ final class MetalPathTracerPassTests: XCTestCase {
         let width = 8
         let height = 8
 
-        let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
+        let pass = MetalPathTracerPass(
+            device: device,
+            maximumDimension: max(width, height),
+            frameSlotCount: 1,
+            qualitySettings: RendererPathTracerSettings(upscalerMode: .temporalDenoised)
+        )
         try pass.configure(library: library)
 
         // First render allocates and populates the motion-vector AOV.
@@ -1426,13 +1806,7 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     func testPathTracerShaderReprojectsMotionAndDepthFromPreviousViewProjection() throws {
-        let sourceURL = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/PathTracer.metal")
-        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let source = try pathTracerShaderSource()
 
         // Motion vectors must be reprojected through the previous frame's matrix (real, not the zero
         // stub), and the device-depth AOV must be written — both inputs to the MetalFX temporal scaler.
@@ -1442,12 +1816,12 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testMetalFXTemporalDenoisedUpscalerEncodesOnDevice() throws {
+    func testMetalFXPlainTemporalUpscalerEncodesOnDevice() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         guard MetalTemporalUpscaler.supportsDevice(device) else {
-            throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
+            throw XCTSkip("MetalFX plain temporal scaler unsupported on this device")
         }
 
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -1483,7 +1857,7 @@ final class MetalPathTracerPassTests: XCTestCase {
                 depthReversed: false,
                 mode: .temporal,
                 commandBuffer: commandBuffer),
-            "MetalFX denoised temporal must encode color+depth+motion on this hardware (the keystone signal)")
+            "MetalFX plain temporal must encode color+depth+motion on this hardware")
         // Output is clamped to 3x the input so the >3x request does not trip the runtime assertion.
         XCTAssertEqual(upscaled.texture.width, sourceWidth * 3)
         XCTAssertEqual(upscaled.texture.height, sourceHeight * 3)
@@ -1497,11 +1871,11 @@ final class MetalPathTracerPassTests: XCTestCase {
     }
 
     @MainActor
-    func testTemporalDenoiserEncodesRealRenderedFrameOnDevice() throws {
+    func testTemporalDenoisedUpscalerEncodesRealRenderedFramesOnDevice() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
-        guard MetalTemporalUpscaler.supportsDevice(device) else {
+        guard MetalTemporalDenoisedUpscaler.supportsDevice(device) else {
             throw XCTSkip("MetalFX denoised temporal scaler unsupported on this device")
         }
         let library = try makeAtomicBaseLibrary(device: device)
@@ -1510,13 +1884,22 @@ final class MetalPathTracerPassTests: XCTestCase {
         let width = 720, height = 536 // match the live path-tracer render size (the app's failing case)
         // A camera that translates each frame so the motion-vector AOV is non-zero — the failing kernel is
         // `flow_splat`, which only exercises the real-motion path (a static snapshot never triggered it).
-        func movingSnapshot(cameraX: Float) throws -> SceneRenderSnapshot {
-            let scene = Scene(environment: SceneEnvironment(
-                background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
-            let cameraNode = scene.addCamera(position: Vector3(cameraX, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
-            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
-            scene.addMesh(name: "Cube", mesh: Primitives.cube(size: 1.4),
-                          material: BasicMaterial(color: Vector3(1, 0.3, 0.1)))
+        // Keep one scene and one mesh identity across all frames. Rebuilding them per iteration changes
+        // PathTracerFrameKey.accelerationKey and forces resetHistory=true forever, which would skip the
+        // exact temporal-history flow/reprojection path this regression test exists to exercise.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let cameraNode = scene.addCamera(
+            position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 42, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Cube",
+            mesh: Primitives.cube(size: 1.4),
+            material: BasicMaterial(color: Vector3(1, 0.3, 0.1))
+        )
+        func movingSnapshot(cameraX: Float) -> SceneRenderSnapshot {
+            cameraNode.position = Vector3(cameraX, 0, 5)
+            cameraNode.lookAt(target: Vector3(0, 0, 0))
             return SceneRenderSnapshot.make(scene: scene, camera: camera)
         }
 
@@ -1528,29 +1911,40 @@ final class MetalPathTracerPassTests: XCTestCase {
         // Run several frames, each rendering AND denoising on ONE command buffer (exactly like the live
         // renderer). The first frame resets history; from the second on the denoiser runs its temporal
         // flow/reprojection passes — which is where the app failed. A single frame did not reproduce it.
-        let upscaler = MetalTemporalUpscaler(device: device)
+        let upscaler = MetalTemporalDenoisedUpscaler(device: device)
         var stats = RendererStats()
         for frameIndex in 0..<3 {
             let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
             commandBuffer.addCompletedHandler { _ in } // mirror the renderer's frame command buffer
-            let frameSnapshot = try movingSnapshot(cameraX: Float(frameIndex) * 0.4)
+            let frameSnapshot = movingSnapshot(cameraX: Float(frameIndex) * 0.4)
             let frame = try XCTUnwrap(pass.render(
                 snapshot: frameSnapshot, requestedWidth: width, requestedHeight: height,
                 exposure: 0, toneMappingMode: .none, frameSlot: 0,
-                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats, defersDisplayTransform: true))
+            if frameIndex > 0 {
+                XCTAssertFalse(
+                    frame.resetHistory,
+                    "camera-only motion must preserve neural temporal history on frame \(frameIndex)")
+            }
             let upscaled = try XCTUnwrap(upscaler.encode(
                 colorTexture: frame.texture,
                 depthTexture: try XCTUnwrap(frame.depthTexture),
                 motionTexture: try XCTUnwrap(frame.motionTexture),
+                normalTexture: frame.attributesTexture,
+                diffuseAlbedoTexture: try XCTUnwrap(frame.diffuseAlbedoTexture),
+                specularAlbedoTexture: try XCTUnwrap(frame.specularAlbedoTexture),
+                roughnessTexture: try XCTUnwrap(frame.roughnessTexture),
                 sourceWidth: frame.width,
                 sourceHeight: frame.height,
                 outputWidth: frame.width * 4,
                 outputHeight: frame.height * 4,
-                jitterOffset: MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: max(0, stats.pathTracerSampleCount - 1)),
+                jitterOffset: MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: Int(frame.jitterIndex)),
                 motionVectorScale: SIMD2<Float>(1, 1),
-                resetHistory: false,
+                resetHistory: frame.resetHistory,
                 depthReversed: false,
-                mode: .temporal,
+                worldToViewMatrix: frameSnapshot.camera.viewMatrix.metalSIMD,
+                viewToClipMatrix: frameSnapshot.camera.projectionMatrix.metalSIMD,
+                mode: .temporalDenoised,
                 commandBuffer: commandBuffer),
                 "Denoised temporal must encode real frame \(frameIndex) on this hardware")
             commandBuffer.commit()
@@ -1630,6 +2024,59 @@ final class MetalPathTracerPassTests: XCTestCase {
             PathTracerAccelerationKey(snapshot: firstSnapshot),
             PathTracerAccelerationKey(snapshot: secondSnapshot)
         )
+    }
+
+    @MainActor
+    func testSharedBLASGenerationsPreserveInstanceTransformsAndMaterialsInBothBackends() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, fov: 45)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let original = Primitives.cube(size: 0.7)
+        var deformed = original
+        deformed.mutateVertices { vertices in
+            for index in vertices.indices { vertices[index].position.y *= 1.25 }
+        }
+        let colors = [Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1), Vector3(1, 1, 0)]
+        for index in 0..<4 {
+            let material = BasicMaterial(color: .zero, colorEncoding: .linear)
+            material.emissionColor = colors[index]
+            material.emissionStrength = 1
+            scene.addMesh(name: "Shared generation \(index)", mesh: index.isMultiple(of: 2) ? original : deformed,
+                material: material, position: Vector3(index % 2 == 0 ? -0.8 : 0.8, index < 2 ? -0.8 : 0.8, 0),
+                rotation: Vector3(0, 0, Float(index) * 0.1))
+        }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        try XCTSkipUnless(device.supportsRaytracing, "Hardware ray tracing unavailable")
+        let library = try makeAtomicBaseLibrary(device: device)
+        let shared = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let hardware = try renderPreviewPixels(backend: .hardware, snapshot: shared, width: 64, height: 64,
+                                              device: device, library: library)
+        let compute = try renderPreviewPixels(backend: .compute, snapshot: shared, width: 64, height: 64,
+                                             device: device, library: library)
+        // The unshared reference forces one distinct BLAS allocation per instance.
+        // Same authored geometry/material/transform and pixel seeds must produce identical HW pixels.
+        for node in scene.root.children {
+            guard let component = node.getComponent(MeshComponent.self) else { continue }
+            component.mesh = Mesh(vertices: component.mesh.vertices, indices: component.mesh.indices)
+        }
+        let unshared = try renderPreviewPixels(backend: .hardware,
+            snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera), width: 64, height: 64,
+            device: device, library: library)
+        XCTAssertEqual(hardware, unshared)
+        // Different traversal backends can disagree at individual silhouette pixels. Keep an image
+        // mean comparison separate from the exact shared/unshared hardware regression above.
+        let meanDifference = zip(compute, hardware).reduce(Float(0)) { sum, pair in
+            sum + abs(pair.0.x - pair.1.x) + abs(pair.0.y - pair.1.y) + abs(pair.0.z - pair.1.z)
+        } / Float(hardware.count)
+        XCTAssertLessThan(meanDifference, 0.025)
+        // Parity alone could pass if both paths were blank: each distinct instance material must appear.
+        for color in colors {
+            let expected = SIMD3<Float>(color.x, color.y, color.z)
+            for image in [compute, hardware] {
+                let matches = image.filter { simd_length(SIMD3<Float>($0.x, $0.y, $0.z) - expected) < 0.1 }.count
+                XCTAssertGreaterThan(matches, 8, "Each placed instance must contribute its emissive color")
+            }
+        }
     }
 
     private enum PreviewParityBackend {
@@ -2006,7 +2453,10 @@ final class MetalPathTracerPassTests: XCTestCase {
         height: Int,
         device: MTLDevice,
         library: MTLLibrary,
-        waitForMaterialTextureAtlas: Bool = false
+        waitForMaterialTextureAtlas: Bool = false,
+        exposure: Float = 0,
+        toneMappingMode: RendererToneMappingMode = .none,
+        defersDisplayTransform: Bool = false
     ) throws -> [SIMD4<Float>] {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
@@ -2027,12 +2477,13 @@ final class MetalPathTracerPassTests: XCTestCase {
                     snapshot: snapshot,
                     requestedWidth: width,
                     requestedHeight: height,
-                    exposure: 0,
-                    toneMappingMode: .none,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
                     frameSlot: 0,
                     commandBuffer: commandBuffer,
                     resourceCache: resourceCache,
-                    stats: &stats
+                    stats: &stats,
+                    defersDisplayTransform: defersDisplayTransform
                 )
             case .hardware:
                 let accelerationFrame = try XCTUnwrap(
@@ -2043,13 +2494,14 @@ final class MetalPathTracerPassTests: XCTestCase {
                     snapshot: snapshot,
                     requestedWidth: width,
                     requestedHeight: height,
-                    exposure: 0,
-                    toneMappingMode: .none,
+                    exposure: exposure,
+                    toneMappingMode: toneMappingMode,
                     frameSlot: 0,
                     commandBuffer: commandBuffer,
                     resourceCache: resourceCache,
                     accelerationFrame: accelerationFrame,
-                    stats: &stats
+                    stats: &stats,
+                    defersDisplayTransform: defersDisplayTransform
                 )
             }
 
@@ -2165,6 +2617,30 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTFail("Texture atlas did not become ready", file: file, line: line)
     }
 
+    private func pathTracerShaderSource() throws -> String {
+        let metalSourcesURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal")
+        var sourceURLs = try FileManager.default.contentsOfDirectory(
+            at: metalSourcesURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            .filter { $0.pathExtension == "metal" && $0.lastPathComponent.hasPrefix("PathTracer") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let splitDirectory = metalSourcesURL.appendingPathComponent("PathTracer", isDirectory: true)
+        if FileManager.default.fileExists(atPath: splitDirectory.path) {
+            let splitSources = try FileManager.default.contentsOfDirectory(
+                at: splitDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                .filter { $0.pathExtension == "h" || $0.pathExtension == "metal" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            sourceURLs.append(contentsOf: splitSources)
+        }
+        return try sourceURLs
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+    }
+
     private func makeAtomicBaseLibrary(device: MTLDevice) throws -> MTLLibrary {
         let testBundle = Bundle(for: MetalPathTracerPassTests.self)
         let candidateBundles = [testBundle, Bundle.main]
@@ -2179,6 +2655,67 @@ final class MetalPathTracerPassTests: XCTestCase {
             }
         }
         throw XCTSkip("AtomicBase Metal library unavailable")
+    }
+
+    /// Denoiser specular guides must follow the authored dielectric strength and viewing angle,
+    /// including metallic color. Read the actual GPU AOV on both traversal backends.
+    @MainActor
+    func testSpecularGuideMatchesAuthoredReflectanceAndViewFresnel() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let base = SIMD3<Float>(0.2, 0.4, 0.7)
+        for hardware in device.supportsRaytracing ? [false, true] : [false] {
+            for metallic: Float in [0, 1] {
+                for strength: Float in [0, 0.25, 1] {
+                    for angle: Float in [0, .pi / 3] {
+                        let scene = Scene()
+                        let cameraNode = scene.addCamera(
+                            position: Vector3(sin(angle) * 6, 0, cos(angle) * 6),
+                            lookAt: .zero, fov: 45, far: 50)
+                        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+                        let material = BasicMaterial(color: Vector3(base.x, base.y, base.z),
+                            colorEncoding: .linear, specularStrength: strength, roughness: 0.4)
+                        material.metallic = metallic
+                        let plane = scene.addMesh(name: "Surface", mesh: Primitives.plane(width: 8, depth: 8),
+                                                  material: material)
+                        plane.rotation = Vector3(-Float.pi / 2, 0, 0)
+                        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+                        let pass = MetalPathTracerPass(device: device, maximumDimension: 33, frameSlotCount: 1)
+                        try pass.configure(library: library)
+                        let command = try XCTUnwrap(queue.makeCommandBuffer())
+                        let cache = MetalResourceCache(device: device)
+                        var stats = RendererStats()
+                        let frame: MetalPathTracerFrame
+                        if hardware {
+                            let builder = MetalRTAccelerationStructureBuilder(device: device)
+                            let acceleration = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: command))
+                            frame = try XCTUnwrap(pass.renderMetalRT(snapshot: snapshot,
+                                requestedWidth: 33, requestedHeight: 33,
+                                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                                commandBuffer: command, resourceCache: cache, accelerationFrame: acceleration, stats: &stats))
+                        } else {
+                            frame = try XCTUnwrap(pass.render(snapshot: snapshot, requestedWidth: 33, requestedHeight: 33,
+                                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                                commandBuffer: command, resourceCache: cache, stats: &stats))
+                        }
+                        let texture = try XCTUnwrap(frame.specularAlbedoTexture)
+                        let readback = try makeReadbackBuffer(for: texture, device: device)
+                        encodeReadback(from: texture, into: readback, commandBuffer: command)
+                        command.commit()
+                        command.waitUntilCompleted()
+                        XCTAssertNil(command.error)
+                        let value = unpackRGBA16FloatPixels(from: readback, width: 33, height: 33)[16 * 33 + 16]
+                        let f0 = metallic == 1 ? base : SIMD3<Float>(repeating: 0.08 * strength)
+                        let expected = f0 + (SIMD3<Float>(repeating: 1) - f0) * pow(1 - cos(angle), 5)
+                        for channel in 0..<3 {
+                            XCTAssertEqual(value[channel], expected[channel], accuracy: 0.001,
+                                "hardware=\(hardware), metallic=\(metallic), strength=\(strength), angle=\(angle)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func makeReadbackBuffer(for texture: MTLTexture, device: MTLDevice) throws -> MTLBuffer {
@@ -2261,8 +2798,13 @@ final class MetalPathTracerPassTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: regions, count: max(frame.regionCount, 1)))
     }
 
-    private func isValidAtlasRegion(_ region: GPUPathTracerTextureRegion) -> Bool {
-        region.originAndScale.z > 0 && region.originAndScale.w > 0
+    /// The linear value the sampler returns at a reference's tile origin, whichever page holds it.
+    @MainActor
+    private func atlasPixel(
+        in frame: MetalPathTracerTextureAtlasFrame,
+        referenceIndex: Int
+    ) -> SIMD4<Float> {
+        frame.linearTexel(of: atlasRegions(in: frame)[referenceIndex])
     }
 
     private func decodeSRGB(_ value: Float) -> Float {

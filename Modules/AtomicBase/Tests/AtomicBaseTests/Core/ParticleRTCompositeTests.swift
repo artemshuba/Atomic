@@ -49,9 +49,9 @@ final class ParticleRTCompositeTests: XCTestCase {
     }
 
     private final class DrawDriver: NSObject, MTKViewDelegate {
-        var onDraw: (() -> Void)?
+        var onDraw: ((MTKView) -> Void)?
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-        func draw(in view: MTKView) { onDraw?() }
+        func draw(in view: MTKView) { onDraw?(view) }
     }
 
     private var window: NSWindow?
@@ -79,6 +79,14 @@ final class ParticleRTCompositeTests: XCTestCase {
         return view
     }
 
+    private struct RenderedFrame {
+        let stats: RendererStats
+        let drawable: any CAMetalDrawable
+    }
+
+    /// Drives one async live frame, retaining the exact drawable acquired during this delegate call.
+    /// The renderer completion means presentation work was queued; the drawable's presented handler is
+    /// the GPU/display completion fence required before a deterministic readback from another queue.
     @discardableResult
     private func renderFrame(
         renderer: MetalRenderer,
@@ -86,23 +94,47 @@ final class ParticleRTCompositeTests: XCTestCase {
         view: MTKView,
         driver: DrawDriver,
         timeout: TimeInterval = 30
-    ) -> RendererStats {
-        let frameDone = expectation(description: "frame completion")
-        driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) {
-                frameDone.fulfill()
+    ) throws -> RenderedFrame {
+        let frameQueued = expectation(description: "frame queued")
+        let framePresented = expectation(description: "frame presented")
+        var renderedDrawable: (any CAMetalDrawable)?
+        driver.onDraw = { [weak renderer] drawingView in
+            guard let renderer else {
+                XCTFail("renderer released before draw")
+                frameQueued.fulfill()
+                framePresented.fulfill()
+                return
+            }
+            guard let drawable = drawingView.currentDrawable else {
+                XCTFail("drawable unavailable during draw")
+                frameQueued.fulfill()
+                framePresented.fulfill()
+                return
+            }
+            renderedDrawable = drawable
+            drawable.addPresentedHandler { _ in
+                framePresented.fulfill()
+            }
+            renderer.render(scene: scene, cameraOverride: nil) { outcome in
+                XCTAssertEqual(outcome, .presented)
+                frameQueued.fulfill()
             }
         }
         view.draw()
-        wait(for: [frameDone], timeout: timeout)
-        return renderer.stats
+        wait(for: [frameQueued, framePresented], timeout: timeout)
+        return RenderedFrame(
+            stats: renderer.stats,
+            drawable: try XCTUnwrap(renderedDrawable, "rendered drawable unavailable")
+        )
     }
 
     /// Reads back the presented drawable into RGBA8 pixels (top-left origin).
-    private func readbackDrawable(view: MTKView) throws -> (pixels: [UInt8], width: Int, height: Int) {
-        guard let device = view.device,
-              let queue = device.makeCommandQueue(),
-              let texture = view.currentDrawable?.texture else {
+    private func readbackDrawable(
+        _ drawable: any CAMetalDrawable
+    ) throws -> (pixels: [UInt8], width: Int, height: Int) {
+        let texture = drawable.texture
+        let device = texture.device
+        guard let queue = device.makeCommandQueue() else {
             throw XCTSkip("no presented drawable to read back")
         }
         let width = texture.width
@@ -190,8 +222,11 @@ final class ParticleRTCompositeTests: XCTestCase {
         // Particles in front of the wall: converge a few PT samples, then read the center pixel. The
         // wall is neutral grey, so a green-dominant center means the (green) particles composited.
         let frontScene = makeScene(particlesBehindWall: false)
-        for _ in 0..<4 { renderFrame(renderer: renderer, scene: frontScene, view: view, driver: driver) }
-        let front = try readbackDrawable(view: view)
+        var frontFrame: RenderedFrame?
+        for _ in 0..<4 {
+            frontFrame = try renderFrame(renderer: renderer, scene: frontScene, view: view, driver: driver)
+        }
+        let front = try readbackDrawable(XCTUnwrap(frontFrame).drawable)
         let frontCenter = pixel(front, x: 64, y: 64)
         XCTAssertGreaterThan(frontCenter.g, 120, "particles in front should tint the center green")
         let frontGreenDominance = frontCenter.g - max(frontCenter.r, frontCenter.b)
@@ -200,8 +235,11 @@ final class ParticleRTCompositeTests: XCTestCase {
         // Same burst moved behind the wall: the wall must occlude it. The wall is neutral grey, so the
         // center should lose its green dominance (it is now wall, not particle).
         let behindScene = makeScene(particlesBehindWall: true)
-        for _ in 0..<4 { renderFrame(renderer: renderer, scene: behindScene, view: view, driver: driver) }
-        let behind = try readbackDrawable(view: view)
+        var behindFrame: RenderedFrame?
+        for _ in 0..<4 {
+            behindFrame = try renderFrame(renderer: renderer, scene: behindScene, view: view, driver: driver)
+        }
+        let behind = try readbackDrawable(XCTUnwrap(behindFrame).drawable)
         let behindCenter = pixel(behind, x: 64, y: 64)
         let behindGreenDominance = behindCenter.g - max(behindCenter.r, behindCenter.b)
         XCTAssertLessThan(behindGreenDominance, 20,
@@ -238,12 +276,12 @@ final class ParticleRTCompositeTests: XCTestCase {
         node.addComponent(burst)
 
         // Warm-up frame (first frame resets by definition), then confirm the sample count climbs.
-        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        try renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         var previousSampleCount = renderer.stats.pathTracerSampleCount
         var sawGrowth = false
         for frame in 1...6 {
             burst.phase = Float(frame) * 0.7 // animate the burst every frame
-            let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            let stats = try renderFrame(renderer: renderer, scene: scene, view: view, driver: driver).stats
             XCTAssertEqual(stats.frameStatus, .rendered, "PT frame \(frame) status: \(stats.frameStatus)")
             XCTAssertGreaterThanOrEqual(
                 stats.pathTracerSampleCount, previousSampleCount,

@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.progressive_stills
+
 import Foundation
 import Metal
 import QuartzCore
@@ -66,6 +68,25 @@ final class MetalPathTracerStillImageRenderer {
     }
 }
 
+/// Beauty post-process for the path-traced still. Bundles the shared
+/// raster post pass together with the resolved post uniforms so ``PathTracerStillSession`` can run the
+/// same bloom + color-grade + vignette composite a raster still gets over the accumulated HDR frame,
+/// before readback. Created only when a still opts into post processing (`nil` otherwise, keeping the
+/// default still tone-map-only and byte-identical). The pass is a dedicated instance configured for the
+/// `rgba16Float` accumulation format and owned by the render actor's session, so it never races the
+/// renderer's live/raster post pass. Reuses ``MetalRasterPostProcessPass`` — no second post
+/// implementation.
+struct PathTracerStillPostProcess {
+    /// A dedicated post pass configured for the still's `rgba16Float` accumulation target.
+    let pass: MetalRasterPostProcessPass
+    /// Bloom + color-grade + vignette controls, packed from the renderer's live `bloom`/`colorGrading`
+    /// settings. AO is disabled (a still has no raster depth) and the deferred view transform is off
+    /// (the accumulation is already tone-mapped).
+    let uniforms: GPURasterPostUniforms
+    /// Whether the renderer's bloom uses the multi-pass mip chain (else the inline fixed kernel).
+    let usesMipChain: Bool
+}
+
 /// Resumable per-sample path-tracer still render. Owns the pass, acceleration structure, and
 /// accumulation state so a caller can drive one sample at a time — yielding the run loop between
 /// samples without any new threading in the engine (the GPU wait stays per-sample, exactly the cadence
@@ -84,6 +105,9 @@ final class PathTracerStillSession {
         case failed
     }
 
+    private(set) var failure: RenderFailure?
+    private let completionPolicy: MetalCommandCompletionPolicy
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let snapshot: SceneRenderSnapshot
@@ -97,6 +121,12 @@ final class PathTracerStillSession {
     private let qualitySettings: RendererPathTracerSettings
     private let resourceCache: MetalResourceCache
     private let pass: MetalPathTracerPass
+    /// Beauty post-process, or `nil` for a tone-map-only still (the default). When set,
+    /// ``makeImage()`` runs the shared raster post composite over the accumulated HDR frame.
+    private let postProcess: PathTracerStillPostProcess?
+    /// Lazily-allocated `rgba16Float` composite target for the post pass, reused across `makeImage()`
+    /// calls (a progressive still reads back its partial image repeatedly).
+    private var postProcessTarget: MTLTexture?
 
     private let builder: MetalRTAccelerationStructureBuilder?
     private var usesHardware: Bool
@@ -119,7 +149,9 @@ final class PathTracerStillSession {
         toneMappingMode: RendererToneMappingMode,
         qualitySettings: RendererPathTracerSettings,
         library: MTLLibrary,
-        resourceCache: MetalResourceCache
+        resourceCache: MetalResourceCache,
+        postProcess: PathTracerStillPostProcess? = nil,
+        completionPolicy: MetalCommandCompletionPolicy = .init()
     ) {
         let factor = max(1, min(supersampleFactor, 4))
         let renderWidth = max(1, targetWidth) * factor
@@ -130,7 +162,8 @@ final class PathTracerStillSession {
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
             qualitySettings: qualitySettings,
-            buildsMaterialTextureAtlasSynchronously: true
+            buildsMaterialTextureAtlasSynchronously: true,
+            keepsResolveDenoiseAfterEarlySamples: true
         )
         do {
             try pass.configure(library: library)
@@ -151,6 +184,8 @@ final class PathTracerStillSession {
         self.qualitySettings = qualitySettings
         self.resourceCache = resourceCache
         self.pass = pass
+        self.postProcess = postProcess
+        self.completionPolicy = completionPolicy
 
         // Hardware MetalRT when the backend allows it and the device supports it; the acceleration
         // structure is built once (first submission) and reused for every sample. A hardware refusal
@@ -179,7 +214,7 @@ final class PathTracerStillSession {
 
     /// Whether the sampling budget still wants another sample (and the safety cap is not reached).
     var wantsMoreSamples: Bool {
-        guard stats.pathTracerSampleCount < Self.safetySampleCap else { return false }
+        guard failure == nil, stats.pathTracerSampleCount < Self.safetySampleCap else { return false }
         guard stats.pathTracerSampleCount >= 1 else { return true }
         // Convergence clock elapsed since the first sample landed, mirroring the live path's
         // `pathTracerConvergenceStartedAt` semantics for `.timeBudget`.
@@ -192,6 +227,17 @@ final class PathTracerStillSession {
 
     /// Accumulates one path-tracer sample into the shared texture (one command buffer, one GPU wait).
     func accumulateSample() -> SampleOutcome {
+        guard failure == nil else { return .failed }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
+            return .failed
+        }
+        var accumulated = false
+        defer {
+            if !accumulated, failure == nil {
+                reject(RenderFailure(stage: "path tracer still sample", message: "Required pipeline, resource or encoder was unavailable."))
+            }
+        }
         guard let commandBuffer = queue.makeCommandBuffer() else {
             return .failed
         }
@@ -234,16 +280,24 @@ final class PathTracerStillSession {
                 // retry on the compute kernel.
                 usesHardware = false
                 accelerationFrame = nil
-                return accumulateSample()
+                let outcome = accumulateSample()
+                accumulated = outcome == .accumulated
+                return outcome
             }
             return .failed
         }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-        guard commandBuffer.status == .completed, commandBuffer.error == nil else {
+        if let cause = completionPolicy.failure(for: commandBuffer, stage: "path tracer still sample") {
+            reject(cause)
+            return .failed
+        }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return .failed
         }
         frame = rendered
+        accumulated = true
         if convergenceStartedAt == nil {
             convergenceStartedAt = CACurrentMediaTime()
         }
@@ -252,16 +306,71 @@ final class PathTracerStillSession {
 
     /// Reads back the current accumulation and produces the display image, or `nil` if no sample
     /// landed yet (or readback failed). Safe to call after any number of accumulated samples.
+    ///
+    /// When the still opted into post processing, the accumulated HDR frame is first run
+    /// through the shared raster post composite (bloom on emissives + color grade + vignette) on this
+    /// same command buffer, and the composited result is read back instead of the raw tone-mapped
+    /// accumulation. The frame is already tone-mapped (display-referred `[0,1]`) by the integrator —
+    /// exactly like a raster still's scene color — so the composite runs with no deferred view
+    /// transform, giving a PT still the same beauty a raster still gets. Post off (the default) reads
+    /// the tone-mapped accumulation straight back, byte-identical to a still without post processing.
     func makeImage() -> RenderedImage? {
-        guard let frame,
-              let readbackBuffer = MetalPathTracerStillImageRenderer.makeReadbackBuffer(for: frame.texture, device: device),
-              let readbackCommandBuffer = queue.makeCommandBuffer() else {
+        guard failure == nil else { return nil }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return nil
         }
-        encodeReadback(from: frame.texture, into: readbackBuffer, commandBuffer: readbackCommandBuffer)
-        readbackCommandBuffer.commit()
-        readbackCommandBuffer.waitUntilCompleted()
-        guard readbackCommandBuffer.status == .completed, readbackCommandBuffer.error == nil else {
+        guard let frame else { return nil }
+        var producedImage = false
+        defer {
+            if !producedImage, failure == nil {
+                reject(RenderFailure(stage: "path tracer still readback", message: "Required post-process or readback resource/encoder was unavailable."))
+            }
+        }
+        guard let commandBuffer = queue.makeCommandBuffer() else { return nil }
+
+        let resolveTexture: MTLTexture
+        if let postProcess {
+            guard let postTarget = postProcessTargetTexture(width: frame.width, height: frame.height) else {
+                return nil
+            }
+            let bloomTexture = postProcess.usesMipChain
+                ? postProcess.pass.encodeBloomMipChain(
+                    sceneColorTexture: frame.texture,
+                    weightedOITTargets: nil,
+                    drawableSize: CGSize(width: frame.width, height: frame.height),
+                    postUniforms: postProcess.uniforms,
+                    commandBuffer: commandBuffer)
+                : nil
+            // No OIT targets and no raster depth: the composite samples inert placeholders (empty OIT,
+            // 1x1 depth), so the transparent compose and SSAO are no-ops — only bloom/grade/vignette apply.
+            guard postProcess.pass.render(
+                sceneColorTexture: frame.texture,
+                drawableTexture: postTarget,
+                depthTexture: nil,
+                bloomTexture: bloomTexture,
+                postUniforms: postProcess.uniforms,
+                commandBuffer: commandBuffer
+            ) else {
+                return nil
+            }
+            resolveTexture = postTarget
+        } else {
+            resolveTexture = frame.texture
+        }
+
+        guard let readbackBuffer = MetalPathTracerStillImageRenderer.makeReadbackBuffer(for: resolveTexture, device: device) else {
+            return nil
+        }
+        guard encodeReadback(from: resolveTexture, into: readbackBuffer, commandBuffer: commandBuffer) else { return nil }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if let cause = completionPolicy.failure(for: commandBuffer, stage: "path tracer still readback") {
+            reject(cause)
+            return nil
+        }
+        guard !Task.isCancelled else {
+            reject(RenderFailure(stage: "path tracer still cancellation", message: "Render task was cancelled."))
             return nil
         }
 
@@ -270,6 +379,7 @@ final class PathTracerStillSession {
             width: frame.width,
             height: frame.height
         )
+        producedImage = true
         guard factor > 1 else {
             return supersampled
         }
@@ -278,10 +388,36 @@ final class PathTracerStillSession {
         )
     }
 
-    private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) {
-        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
-        let blitEncoder = commandBuffer.makeBlitCommandEncoder()
-        blitEncoder?.copy(
+    /// Lazily allocates (and reuses) the `rgba16Float` composite target for the beauty post pass. Sized
+    /// to the accumulation (supersampled) resolution; the CPU downsample in ``makeImage()`` handles the
+    /// final target size afterward, exactly as it does for the tone-map-only path.
+    private func postProcessTargetTexture(width: Int, height: Int) -> MTLTexture? {
+        if let postProcessTarget,
+           postProcessTarget.width == width,
+           postProcessTarget.height == height {
+            return postProcessTarget
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        postProcessTarget = device.makeTexture(descriptor: descriptor)
+        return postProcessTarget
+    }
+
+    private func reject(_ cause: RenderFailure) {
+        failure = cause
+        frame = nil
+        stats.pathTracerSampleCount = 0
+        pass.reset()
+        builder?.reset()
+        accelerationFrame = nil
+    }
+
+    private func encodeReadback(from texture: MTLTexture, into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) -> Bool {
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Half>.stride
+        guard let blitEncoder = commandBuffer.makeBlitCommandEncoder() else { return false }
+        blitEncoder.copy(
             from: texture,
             sourceSlice: 0,
             sourceLevel: 0,
@@ -292,7 +428,8 @@ final class PathTracerStillSession {
             destinationBytesPerRow: bytesPerRow,
             destinationBytesPerImage: bytesPerRow * texture.height
         )
-        blitEncoder?.endEncoding()
+        blitEncoder.endEncoding()
+        return true
     }
 }
 
@@ -301,13 +438,13 @@ extension MetalPathTracerStillImageRenderer {
         guard texture.pixelFormat == .rgba16Float else {
             return nil
         }
-        let bytesPerRow = texture.width * 4 * MemoryLayout<Float16>.stride
+        let bytesPerRow = texture.width * 4 * MemoryLayout<Half>.stride
         return device.makeBuffer(length: bytesPerRow * texture.height, options: .storageModeShared)
     }
 
     static func readRGBA16FloatImage(from buffer: MTLBuffer, width: Int, height: Int) -> RenderedImage {
         let pixelCount = width * height
-        let components = buffer.contents().bindMemory(to: Float16.self, capacity: pixelCount * 4)
+        let components = buffer.contents().bindMemory(to: Half.self, capacity: pixelCount * 4)
         var pixels = [UInt8](repeating: 255, count: pixelCount * 4)
         for index in 0..<pixelCount {
             let source = index * 4

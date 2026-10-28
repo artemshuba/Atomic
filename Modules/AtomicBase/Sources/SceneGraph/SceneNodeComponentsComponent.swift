@@ -12,6 +12,9 @@ import Foundation
 /// The component holds data only and does not render or update.
 @MainActor
 public final class SceneNodeComponentsComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     /// The owning node, managed by ``Node``.
     public weak var node: Node?
 

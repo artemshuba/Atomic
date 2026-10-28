@@ -10,7 +10,7 @@ import XCTest
 /// per-sample progress and cancellation contract.
 ///
 /// All renders use small sizes and the portable `.compute` backend (available on every Metal device)
-/// with denoise off and native presentation, so results are deterministic and cheap.
+/// with native presentation, so results are deterministic and cheap.
 @MainActor
 final class PathTracerStillBudgetTests: XCTestCase {
     // MARK: - Determinism
@@ -56,6 +56,27 @@ final class PathTracerStillBudgetTests: XCTestCase {
         XCTAssertLessThan(
             noiseEstimate(eightSamples), noiseEstimate(oneSample),
             "8 spp should be less noisy than 1 spp")
+    }
+
+    func testStillResolveDenoiseAppliesAfterEarlySampleWindow() async throws {
+        let (scene, camera) = try makeScene()
+
+        let rawRenderer = try makeRenderer(samples: 128, denoiseStrength: 0)
+        let rawImage = await rawRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let raw = try XCTUnwrap(rawImage)
+        let denoisedRenderer = try makeRenderer(samples: 128, denoiseStrength: 1)
+        let denoisedImage = await denoisedRenderer.renderImage(
+            scene: scene, camera: camera, size: size, supersampleFactor: 1)
+        let denoised = try XCTUnwrap(denoisedImage)
+
+        // The legacy resolve filter used to shut itself off after sample index 95, so a high-sample still
+        // with denoiseStrength 1 was byte-identical to denoiseStrength 0. Stills now keep that final
+        // edge-aware resolve active while the live preview retains the early-window policy.
+        XCTAssertNotEqual(
+            raw.rgba8Pixels,
+            denoised.rgba8Pixels,
+            "high-sample still denoiseStrength must affect the final resolve")
     }
 
     // MARK: - Progress callback
@@ -156,7 +177,7 @@ final class PathTracerStillBudgetTests: XCTestCase {
 
     private let size = CGSize(width: 96, height: 72)
 
-    private func makeRenderer(samples: Int) throws -> MetalRenderer {
+    private func makeRenderer(samples: Int, denoiseStrength: Float = 0) throws -> MetalRenderer {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -165,7 +186,7 @@ final class PathTracerStillBudgetTests: XCTestCase {
         renderer.pathTracerBackend = .compute
         renderer.pathTracerSettings = RendererPathTracerSettings(
             maxBounces: 3,
-            denoiseStrength: 0,
+            denoiseStrength: denoiseStrength,
             upscalerMode: .native,
             samplingBudget: .fixedSamples(samples),
             lightSampling: .nee

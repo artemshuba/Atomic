@@ -20,7 +20,7 @@ final class MetalFXTemporalInputAuditTests: XCTestCase {
     func testDriverJitterOffsetMatchesMegakernelHaltonSequence() {
         XCTAssertEqual(MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: 0), .zero,
                        "sample 0 is unjittered in the megakernel (preview_pixel_jitter(0) == 0)")
-        // Halton base 2/3 minus 0.5, matching PathTracer.metal's preview_pixel_jitter exactly.
+        // Halton base 2/3 minus 0.5, matching PathTracerSampling.h's preview_pixel_jitter exactly.
         for index in 1...8 {
             let offset = MetalPathTracerPreviewDriver.jitterOffset(sampleIndex: index)
             XCTAssertEqual(offset.x, halton(index, 2) - 0.5, accuracy: 1e-6)

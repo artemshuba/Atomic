@@ -106,4 +106,94 @@ final class MetalPathTracerCoordinatorTests: XCTestCase {
 
         XCTAssertLessThan(guardRange.lowerBound, encodeRange.lowerBound)
     }
+
+    func testNeuralTemporalUpscalerPolicyIsExplicitAndRejectsDownscaling() {
+        XCTAssertFalse(RendererUpscalerMode.native.usesTemporalReconstruction)
+        XCTAssertFalse(RendererUpscalerMode.spatial.usesTemporalReconstruction)
+        XCTAssertTrue(RendererUpscalerMode.temporal.usesTemporalReconstruction)
+        XCTAssertTrue(RendererUpscalerMode.temporalDenoised.usesTemporalReconstruction)
+
+        XCTAssertFalse(MetalTemporalDenoisedUpscaler.shouldAttempt(
+            mode: .temporal,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+        XCTAssertFalse(MetalTemporalDenoisedUpscaler.shouldAttempt(
+            mode: .temporalDenoised,
+            sourceWidth: 640,
+            sourceHeight: 360,
+            outputWidth: 320,
+            outputHeight: 180
+        ))
+        XCTAssertTrue(MetalTemporalDenoisedUpscaler.shouldAttempt(
+            mode: .temporalDenoised,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+        XCTAssertTrue(MetalTemporalDenoisedUpscaler.shouldAttempt(
+            mode: .temporalDenoised,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 320,
+            outputHeight: 180
+        ))
+        XCTAssertFalse(MetalTemporalUpscaler.shouldAttempt(
+            mode: .temporalDenoised,
+            sourceWidth: 320,
+            sourceHeight: 180,
+            outputWidth: 640,
+            outputHeight: 360
+        ))
+    }
+
+    func testChangingUpscalerModeResetsIndependentTemporalHistories() {
+        XCTAssertTrue(MetalPathTracerPreviewDriver.shouldResetTemporalHistories(
+            previous: nil,
+            next: .temporal
+        ))
+        XCTAssertFalse(MetalPathTracerPreviewDriver.shouldResetTemporalHistories(
+            previous: .temporal,
+            next: .temporal
+        ))
+        XCTAssertTrue(MetalPathTracerPreviewDriver.shouldResetTemporalHistories(
+            previous: .temporal,
+            next: .temporalDenoised
+        ))
+        XCTAssertTrue(MetalPathTracerPreviewDriver.shouldResetTemporalHistories(
+            previous: .temporalDenoised,
+            next: .temporal
+        ))
+    }
+
+    func testPassUpscalerModeUsesSVGFWhenTemporalMetalFXIsUnavailable() {
+        XCTAssertEqual(MetalPathTracerPreviewDriver.passUpscalerMode(
+            requested: .temporalDenoised,
+            neuralSupported: true,
+            plainTemporalSupported: true
+        ), .temporalDenoised)
+        XCTAssertEqual(MetalPathTracerPreviewDriver.passUpscalerMode(
+            requested: .temporalDenoised,
+            neuralSupported: false,
+            plainTemporalSupported: true
+        ), .temporal)
+        XCTAssertEqual(MetalPathTracerPreviewDriver.passUpscalerMode(
+            requested: .temporalDenoised,
+            neuralSupported: false,
+            plainTemporalSupported: false
+        ), .native)
+        XCTAssertEqual(MetalPathTracerPreviewDriver.passUpscalerMode(
+            requested: .temporal,
+            neuralSupported: false,
+            plainTemporalSupported: false
+        ), .native)
+        XCTAssertEqual(MetalPathTracerPreviewDriver.passUpscalerMode(
+            requested: .spatial,
+            neuralSupported: false,
+            plainTemporalSupported: false
+        ), .spatial)
+    }
 }

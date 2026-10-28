@@ -16,8 +16,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             AtomicMeshAssetLoader(),
             AtomicSceneAssetLoader()
         ])
-        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(
             AssetLoadRequest(url: sceneURL, requestedKind: .scene),
@@ -109,7 +108,12 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(scene.environment.imageBasedLighting, sceneAsset.environment.imageBasedLighting)
         XCTAssertEqual(meshNodes.count, 1)
         XCTAssertEqual(meshNodes[0].name, "Scene Cube")
+        XCTAssertEqual(sceneAsset.cameras.first?.aperture ?? -1, 0.12, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.cameras.first?.focusDistance ?? -1, 7.5, accuracy: 0.001)
         XCTAssertNotNil(scene.activeCamera)
+        let camera = try XCTUnwrap(scene.activeCamera?.getComponent(CameraComponent.self))
+        XCTAssertEqual(camera.aperture, 0.12, accuracy: 0.001)
+        XCTAssertEqual(camera.focusDistance, 7.5, accuracy: 0.001)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(LightComponent.self) != nil }.count, 2)
         XCTAssertEqual(scene.root.children.filter { $0.getComponent(CameraComponent.self) != nil }.count, 1)
     }
@@ -206,6 +210,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(sceneAsset.nodes[0].children[0].name, "Nested Camera")
         XCTAssertNotNil(sceneAsset.nodes[0].children[0].camera)
         XCTAssertTrue(sceneAsset.nodes[0].children[0].camera?.isActive ?? false)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].camera?.aperture ?? -1, 0.2, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.nodes[0].children[0].camera?.focusDistance ?? -1, 5.5, accuracy: 0.001)
         XCTAssertEqual(sceneAsset.nodes[0].children[1].name, "Nested Light")
         XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.type, .point)
         XCTAssertEqual(sceneAsset.nodes[0].children[1].light?.range ?? -1, 7, accuracy: 0.001)
@@ -216,7 +222,9 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         let cameraNode = try XCTUnwrap(group.children.first { $0.name == "Nested Camera" })
         let lightNode = try XCTUnwrap(group.children.first { $0.name == "Nested Light" })
 
-        XCTAssertNotNil(cameraNode.getComponent(CameraComponent.self))
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        XCTAssertEqual(camera.aperture, 0.2, accuracy: 0.001)
+        XCTAssertEqual(camera.focusDistance, 5.5, accuracy: 0.001)
         XCTAssertTrue(scene.activeCamera === cameraNode)
         XCTAssertNotNil(lightNode.getComponent(LightComponent.self))
         XCTAssertTrue(cameraNode.parent === group)
@@ -243,6 +251,90 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         XCTAssertTrue(light.castsShadows)
         XCTAssertEqual(light.sourceRadius, 0.35, accuracy: 0.0001)
         XCTAssertEqual(light.outerConeAngle, 30 * .pi / 180, accuracy: 0.0001)
+    }
+
+    /// A scene mixing falloff curves must survive the format. Absent fields
+    /// keep the behavior every archive written before them had, so old scenes decode unchanged.
+    func testLoadsPerLightFalloffShadowTechniqueAndAngularRadius() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.lightFalloffSceneJSON)
+
+        XCTAssertEqual(sceneAsset.lights.count, 3)
+        let linear = sceneAsset.lights[0]
+        XCTAssertEqual(linear.distanceFalloff, .linear)
+        XCTAssertEqual(linear.shadowTechnique, .rayTraced)
+        XCTAssertEqual(linear.angularRadius, 0.02, accuracy: 0.0001)
+
+        let smooth = sceneAsset.lights[1]
+        XCTAssertEqual(smooth.distanceFalloff, .smooth)
+        XCTAssertEqual(smooth.shadowTechnique, .shadowMap, "an explicit shadowMap is a pin and stays one")
+
+        // Third light omits all three fields entirely: the pre-serialization defaults. An absent
+        // technique inherits the scene-wide one (shadow maps by default), which renders exactly as
+        // the old fixed `.shadowMap` did and additionally follows a later scene-wide change.
+        let legacy = sceneAsset.lights[2]
+        XCTAssertEqual(legacy.distanceFalloff, .smooth)
+        XCTAssertEqual(legacy.shadowTechnique, .inherit)
+        XCTAssertEqual(legacy.angularRadius, 0, accuracy: 0.0001)
+
+        // The values must reach the component the renderer actually reads, not stop at the asset.
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let components = scene.root.children.compactMap { $0.getComponent(LightComponent.self) }
+        XCTAssertEqual(components.map(\.distanceFalloff), [.linear, .smooth, .smooth])
+        XCTAssertEqual(components.map(\.shadowTechnique), [.rayTraced, .shadowMap, .inherit])
+        XCTAssertEqual(components[0].angularRadius, 0.02, accuracy: 0.0001)
+    }
+
+    /// Node-attached lights take a different decode path than top-level ones; both must carry it.
+    func testLoadsNodeLightFalloff() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.nodeLightFalloffSceneJSON)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let light = try XCTUnwrap(
+            scene.root.children.compactMap { $0.getComponent(LightComponent.self) }.first)
+        XCTAssertEqual(light.distanceFalloff, .linear)
+        XCTAssertEqual(light.shadowTechnique, .rayTraced)
+        XCTAssertEqual(light.angularRadius, 0.03, accuracy: 0.0001)
+    }
+
+    /// An unknown curve is reported, not silently substituted: rendering a scene with a different
+    /// falloff than it asked for is exactly the mismatch this serialization exists to remove.
+    func testRejectsUnknownDistanceFalloff() async throws {
+        do {
+            _ = try await loadSceneAsset(Self.unknownFalloffSceneJSON)
+            XCTFail("Expected an unsupported-falloff error")
+        } catch let error as AtomicSceneAssetLoaderError {
+            guard case .unsupportedLightDistanceFalloff(_, let falloff, _) = error else {
+                return XCTFail("Unexpected loader error: \(error)")
+            }
+            XCTAssertEqual(falloff, "inverseSquare")
+        }
+    }
+
+    func testLoadsHDRPLikeLightAuthoringFields() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.hdrpLikeLightSceneJSON)
+
+        let topLevel = try XCTUnwrap(sceneAsset.lights.first)
+        XCTAssertEqual(topLevel.type, .point)
+        XCTAssertEqual(topLevel.intensity, 600, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.intensityUnit, .lumen)
+        XCTAssertEqual(topLevel.intensityMultiplier, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.luxAtDistance, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevel.volumetricMultiplier, 0.25, accuracy: 0.0001)
+
+        let nested = try XCTUnwrap(sceneAsset.nodes.first?.light)
+        XCTAssertEqual(nested.type, .directional)
+        XCTAssertEqual(nested.intensity, -2, accuracy: 0.0001)
+        XCTAssertEqual(nested.intensityUnit, .ev100)
+        XCTAssertEqual(nested.intensityMultiplier, 2, accuracy: 0.0001)
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        let topLevelLightNode = try XCTUnwrap(scene.root.children.first { $0.name == "Photometric Point" })
+        let topLevelLight = try XCTUnwrap(topLevelLightNode.getComponent(LightComponent.self))
+        XCTAssertEqual(topLevelLight.rendererIntensity, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(topLevelLight.volumetricMultiplier, 0.25, accuracy: 0.0001)
     }
 
     func testLoadsAreaLightWithExtentAndSidedness() async throws {
@@ -710,6 +802,130 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
         )
     }
 
+    /// Every tone-mapping mode name the editor serializer writes must load back. This is the seam the
+    /// normalized-ACES addition missed: the enum case existed, the editor serialized it, and this loader
+    /// threw `unsupportedRenderSetting` on the scene it had just saved.
+    func testLoadsEveryToneMappingModeName() async throws {
+        let namesByMode: [(String, RendererToneMappingMode)] = [
+            ("none", .none),
+            ("reinhard", .reinhard),
+            ("acesApproximation", .acesApproximation),
+            ("acesApproximationNormalized", .acesApproximationNormalized),
+            ("aces_normalized", .acesApproximationNormalized)
+        ]
+        for (name, expected) in namesByMode {
+            let json = """
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"toneMapping": "\(name)"}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, expected, "name: \(name)")
+        }
+        // The write side must emit only names the read side accepts — allCases keeps this exhaustive
+        // when the enum grows again.
+        for mode in RendererToneMappingMode.allCases {
+            let name: String
+            switch mode {
+            case .none: name = "none"
+            case .reinhard: name = "reinhard"
+            case .acesApproximation: name = "acesApproximation"
+            case .acesApproximationNormalized: name = "acesApproximationNormalized"
+            }
+            let json = """
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"toneMapping": "\(name)"}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, mode)
+        }
+    }
+
+    /// Both reduced-resolution effects spell ``RendererUpsampleFilter`` the same way, and an
+    /// unrecognized spelling is a path-aware load error rather than a silent fallback.
+    func testLoadsEveryUpsampleFilterNameAndRejectsUnknownOnes() async throws {
+        for (name, expected) in [("bilinear", RendererUpsampleFilter.bilinear),
+                                 ("depthAware", .depthAware),
+                                 ("depth_aware", .depthAware)] {
+            let json = """
+            {"formatVersion": 1, "nodes": [], "renderSettings": {
+              "volumetric": {"upsampleFilter": "\(name)"},
+              "ambientOcclusion": {"upsampleFilter": "\(name)"}}}
+            """
+            let sceneAsset = try await loadSceneAsset(json)
+            XCTAssertEqual(sceneAsset.renderSettings.volumetric.upsampleFilter, expected, "name: \(name)")
+            XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.upsampleFilter, expected, "name: \(name)")
+        }
+
+        do {
+            _ = try await loadSceneAsset("""
+            {"formatVersion": 1, "nodes": [],
+             "renderSettings": {"volumetric": {"upsampleFilter": "cubic"}}}
+            """)
+            XCTFail("An unknown upsample filter must fail the load")
+        } catch let error as AtomicSceneAssetLoaderError {
+            guard case let .unsupportedRenderSetting(path, value) = error else {
+                return XCTFail("Unexpected loader error: \(error)")
+            }
+            XCTAssertEqual(path, "renderSettings.volumetric.upsampleFilter")
+            XCTAssertEqual(value, "cubic")
+        }
+    }
+
+    func testLoadsSceneRenderSettings() async throws {
+        let sceneAsset = try await loadSceneAsset(Self.renderSettingsSceneJSON)
+
+        XCTAssertEqual(sceneAsset.renderSettings.includesPostProcessing, true)
+        XCTAssertEqual(sceneAsset.renderSettings.exposure, 0.35, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.toneMappingMode, .acesApproximation)
+        XCTAssertEqual(sceneAsset.renderSettings.bloom.quality, .mipChain)
+        XCTAssertEqual(sceneAsset.renderSettings.bloom.intensity, 1.8, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.tint, Vector3(1, 0.94, 0.86))
+        XCTAssertEqual(sceneAsset.renderSettings.colorGrading.vignetteIntensity, 0.22, accuracy: 0.001)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.technique, .gtao)
+        XCTAssertEqual(sceneAsset.renderSettings.ambientOcclusion.denoiseStrength, 0.6, accuracy: 0.001)
+
+        // World-look blocks (volumetric/fog/shadow) ride along so the editor reproduces the
+        // authored image; omitted fields keep renderer defaults.
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.scattering, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.sampleCount, 32)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.resolutionScale, 1, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.fog.isEnabled, true)
+        XCTAssertEqual(sceneAsset.renderSettings.fog.density, 0.02, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.strength, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.mapSize, 4096)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.cascadeCount, 4)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.softness, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(sceneAsset.renderSettings.volumetric.upsampleFilter, .bilinear)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.spotShadowMapSize, 2048)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.allowsRayTracedShadows, false)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.rayTracedShadowSamplesPerLight, 4)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.rayTracedShadowDenoise, false)
+        // The init-time slice budgets are not scene state: an .ascene never moves them.
+        XCTAssertEqual(
+            sceneAsset.renderSettings.shadow.maxPointShadowLights,
+            RendererShadowSettings().maxPointShadowLights
+        )
+
+        let scene = Scene()
+        scene.addSceneAsset(sceneAsset)
+        XCTAssertEqual(scene.renderSettings, sceneAsset.renderSettings)
+    }
+
+    /// Shadow map sizes are quantized, not free numbers. A hand-edited size loads (it is not an
+    /// error) as the resolution the renderer allocates, so what the scene holds is what it renders.
+    func testUnsupportedShadowMapSizesLoadAsTheResolutionTheRendererAllocates() async throws {
+        let sceneAsset = try await loadSceneAsset("""
+        {"version": 1, "nodes": [],
+         "renderSettings": {"shadow": {"mapSize": 3152, "spotShadowMapSize": 1600}}}
+        """)
+
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.mapSize, 2048)
+        XCTAssertEqual(sceneAsset.renderSettings.shadow.spotShadowMapSize, 1024)
+    }
+
     func testProceduralSkyBackgroundFallsBackToDefaultsForMissingFields() async throws {
         let sceneAsset = try await loadSceneAsset(Self.sparseProceduralSkySceneJSON)
 
@@ -742,8 +958,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             AtomicMeshAssetLoader(),
             AtomicSceneAssetLoader()
         ])
-        let renderer = try XCTUnwrap(SceneLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(
             AssetLoadRequest(url: sceneURL, requestedKind: .scene),
@@ -769,6 +984,54 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
       ]
     }
     """
+
+    func testInlineMaterialColorEncodingInLegacyAndValueLoaders() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("colors.ascene")
+        let progress = AsyncStream<SceneBuildProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { progress.continuation.finish() }
+        for kind in ["basic", "textured"] {
+            for (field, expected) in [("", ColorEncoding.sRGB), (", \"colorEncoding\": \"srgb\"", .sRGB),
+                                      (", \"colorEncoding\": \"sRGB\"", .sRGB), (", \"colorEncoding\": \"linear\"", .linear)] {
+                let json = """
+                { "version": 1, "nodes": [{ "name": "Surface", "procedural": { "type": "cube" },
+                  "material": { "type": "\(kind)", "color": [0.125, 0.25, 0.5]\(field) } }] }
+                """
+                try Data(json.utf8).write(to: url)
+                let legacy = try await loadSceneAsset(json)
+                let product = try await AtomicSceneBuildProductLoader().loadSceneBuildProduct(
+                    SceneBuildProductLoadRequest(url: url), reporter: .init(continuation: progress.continuation))
+                for scene in [legacy, product.sceneAsset] {
+                    let material = try XCTUnwrap(scene.nodes.first?.material)
+                    switch material {
+                    case .basic(let descriptor):
+                        XCTAssertEqual(kind, "basic")
+                        XCTAssertEqual(descriptor.colorEncoding, expected)
+                        XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
+                    case .textured(let descriptor):
+                        XCTAssertEqual(kind, "textured")
+                        XCTAssertEqual(descriptor.colorEncoding, expected)
+                        XCTAssertEqual(descriptor.color, Vector3(0.125, 0.25, 0.5))
+                    }
+                }
+            }
+        }
+    }
+
+    func testUnsupportedInlineMaterialEncodingReportsExactPath() async throws {
+        for kind in ["basic", "textured"] {
+            do {
+                _ = try await loadSceneAsset("""
+                { "version": 1, "nodes": [{ "name": "Surface", "procedural": { "type": "cube" },
+                  "material": { "type": "\(kind)", "colorEncoding": "display-p3" } }] }
+                """)
+                XCTFail("Expected unsupported color encoding")
+            } catch let error as AtomicSceneAssetLoaderError {
+                XCTAssertEqual(error, .unsupportedColorEncoding(path: "nodes[0].material.colorEncoding", encoding: "display-p3"))
+            }
+        }
+    }
 
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
@@ -837,6 +1100,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
           "position": [0, 1.5, 5],
           "lookAt": [0, 0.5, 0],
           "fov": 55,
+          "aperture": 0.12,
+          "focusDistance": 7.5,
           "active": true
         }
       ],
@@ -945,6 +1210,88 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
     }
     """
 
+    private static let lightFalloffSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Torch",
+          "type": "point",
+          "range": 8,
+          "distanceFalloff": "linear",
+          "shadowTechnique": "rayTraced",
+          "angularRadius": 0.02,
+          "castsShadows": true
+        },
+        {
+          "name": "Lamp",
+          "type": "point",
+          "range": 6,
+          "distanceFalloff": "smooth",
+          "shadowTechnique": "shadowMap"
+        },
+        {
+          "name": "Legacy",
+          "type": "point",
+          "range": 4
+        }
+      ]
+    }
+    """
+
+    private static let nodeLightFalloffSceneJSON = """
+    {
+      "nodes": [
+        {
+          "name": "TorchNode",
+          "light": {
+            "type": "point",
+            "range": 8,
+            "distanceFalloff": "linear",
+            "shadowTechnique": "rayTraced",
+            "angularRadius": 0.03,
+            "castsShadows": true
+          }
+        }
+      ]
+    }
+    """
+
+    private static let unknownFalloffSceneJSON = """
+    {
+      "lights": [
+        { "name": "Odd", "type": "point", "distanceFalloff": "inverseSquare" }
+      ]
+    }
+    """
+
+    private static let hdrpLikeLightSceneJSON = """
+    {
+      "lights": [
+        {
+          "name": "Photometric Point",
+          "type": "point",
+          "intensity": 600,
+          "intensityUnit": "lumen",
+          "intensityMultiplier": 0.5,
+          "luxAtDistance": 0.5,
+          "range": 12,
+          "volumetricMultiplier": 0.25
+        }
+      ],
+      "nodes": [
+        {
+          "name": "EV Sun",
+          "light": {
+            "type": "directional",
+            "intensity": -2,
+            "intensityUnit": "ev100",
+            "intensityMultiplier": 2
+          }
+        }
+      ]
+    }
+    """
+
     private static let areaLightSceneJSON = """
     {
       "lights": [
@@ -1030,6 +1377,8 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
                 "fov": 70,
                 "near": 0.2,
                 "far": 300,
+                "aperture": 0.2,
+                "focusDistance": 5.5,
                 "active": true
               }
             },
@@ -1312,6 +1661,78 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
       }
     }
     """
+
+    private static let renderSettingsSceneJSON = """
+    {
+      "renderSettings": {
+        "includesPostProcessing": true,
+        "exposure": 0.35,
+        "toneMapping": "aces",
+        "bloom": {
+          "isEnabled": true,
+          "threshold": 0.65,
+          "intensity": 1.8,
+          "radius": 3.2,
+          "softKnee": 0.3,
+          "quality": "mipChain"
+        },
+        "colorGrading": {
+          "isEnabled": true,
+          "tint": [1.0, 0.94, 0.86],
+          "saturation": 1.15,
+          "contrast": 1.08,
+          "lift": 0.02,
+          "vignetteIntensity": 0.22,
+          "vignetteRadius": 1.1,
+          "vignetteSoftness": 0.55
+        },
+        "ambientOcclusion": {
+          "isEnabled": true,
+          "intensity": 0.5,
+          "radius": 9,
+          "bias": 0.01,
+          "radiusMode": "world",
+          "worldRadius": 0.75,
+          "resolutionScale": 0.5,
+          "denoise": 0.6,
+          "technique": "gtao",
+          "quality": "high"
+        },
+        "volumetric": {
+          "isEnabled": true,
+          "scattering": 0.01,
+          "absorption": 0.0012,
+          "anisotropy": 0.3,
+          "ambientColor": [0.5, 0.56, 0.66],
+          "ambientIntensity": 0.0025,
+          "maxDistance": 120,
+          "sampleCount": 32,
+          "heightFalloff": 0.045,
+          "height": 0,
+          "resolutionScale": 1,
+          "jitterStrength": 1,
+          "upsampleFilter": "bilinear"
+        },
+        "fog": {
+          "isEnabled": true,
+          "color": [0.2, 0.22, 0.25],
+          "density": 0.02,
+          "startDistance": 8,
+          "maxOpacity": 0.9
+        },
+        "shadow": {
+          "mapSize": 4096,
+          "strength": 1.0,
+          "softness": 1.5,
+          "cascadeCount": 4,
+          "spotShadowMapSize": 2048,
+          "allowsRayTracedShadows": false,
+          "rayTracedShadowSamplesPerLight": 4,
+          "rayTracedShadowDenoise": false
+        }
+      }
+    }
+    """
 }
 
 @MainActor
@@ -1349,5 +1770,78 @@ private final class TestPanelMeshGenerator: ProceduralMeshGenerator {
     private struct Parameters: Decodable {
         var width: Float
         var height: Float
+    }
+}
+
+/// The scene-wide shadow technique and the authored anti-aliasing: codec round trips and defaults.
+@MainActor
+final class SceneRenderSettingsAuthoringTests: XCTestCase {
+    private func load(_ json: String) async throws -> SceneAsset {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SceneRenderSettingsAuthoringTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Scene.ascene")
+        try json.data(using: .utf8)!.write(to: url)
+        let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader(), AtomicSceneAssetLoader()])
+        let loaded = try await registry.load(AssetLoadRequest(url: url, requestedKind: .scene), context: AssetLoadingContext(registry: registry))
+        guard case .scene(let asset) = loaded else { throw CocoaError(.coderInvalidValue) }
+        return asset
+    }
+
+    /// An archive with no `renderSettings.shadow.technique` and no `antiAliasing` — every archive
+    /// written before the fields existed — decodes to shadow maps and "not authored".
+    func testArchiveWithoutTheNewFieldsKeepsTodaysDefaults() async throws {
+        let asset = try await load("""
+        { "version": 1, "nodes": [], "lights": [ { "name": "Sun", "type": "directional", "castsShadows": true } ] }
+        """)
+        XCTAssertEqual(asset.renderSettings.shadow.technique, .shadowMap)
+        XCTAssertNil(asset.renderSettings.antiAliasing)
+        XCTAssertEqual(asset.lights.first?.shadowTechnique, .inherit)
+    }
+
+    func testSceneWideTechniqueAndAntiAliasingDecode() async throws {
+        let asset = try await load("""
+        { "version": 1, "nodes": [],
+          "renderSettings": {
+            "shadow": { "technique": "rayTraced" },
+            "antiAliasing": { "mode": "temporal", "temporalFeedback": 0.8 }
+          } }
+        """)
+        XCTAssertEqual(asset.renderSettings.shadow.technique, .rayTraced)
+        XCTAssertEqual(asset.renderSettings.antiAliasing?.mode, .temporal)
+        XCTAssertEqual(asset.renderSettings.antiAliasing?.temporalFeedback ?? 0, 0.8, accuracy: 0.0001)
+
+        let msaa = try await load("""
+        { "version": 1, "nodes": [], "renderSettings": { "antiAliasing": { "mode": "msaa", "samples": 2 } } }
+        """)
+        XCTAssertEqual(msaa.renderSettings.antiAliasing?.mode, .msaa(2))
+    }
+
+    /// `inherit` is not a scene-wide value: the loader reports it instead of substituting.
+    func testSceneWideInheritIsRejected() async throws {
+        do {
+            _ = try await load("""
+            { "version": 1, "nodes": [], "renderSettings": { "shadow": { "technique": "inherit" } } }
+            """)
+            XCTFail("expected the loader to reject a scene-wide 'inherit'")
+        } catch {
+            // expected
+        }
+    }
+
+    /// Applying scene settings pushes an authored anti-aliasing to the renderer and leaves the
+    /// renderer's own choice alone when the scene does not say.
+    func testApplyingSceneSettingsHonoursAuthoredAntiAliasingOnly() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+
+        renderer.applySceneRenderSettings(SceneRenderSettings())
+        XCTAssertEqual(renderer.antiAliasing.mode, .temporal, "an unauthored scene leaves the host's AA")
+
+        renderer.applySceneRenderSettings(SceneRenderSettings(antiAliasing: RendererAntiAliasingSettings(mode: .msaa(2))))
+        XCTAssertEqual(renderer.antiAliasing.mode, .msaa(2))
     }
 }

@@ -3,14 +3,15 @@ import Foundation
 /// Screen-space rectangle ("marquee" / rubber-band) selection query.
 ///
 /// Companion to ``ScenePicker`` (which ray-picks a single node under a point): given a screen rectangle
-/// this returns every selectable mesh node whose screen-projected bounds intersect the rectangle. The
-/// geometry test is a pure function (``rect(_:intersects:)``) so hosts can unit-test hit behavior without
-/// a live scene or renderer.
+/// this returns every selectable node whose screen-projected bounds or helper icon intersect the
+/// rectangle. Meshes use their world bounds; cameras/lights without mesh bounds use a screen-space icon
+/// hit box. The geometry test is a pure function (``rect(_:intersects:)``) so hosts can unit-test hit
+/// behavior without a live scene or renderer.
 ///
 /// Bounds are projected with ``ScreenSpaceProjector`` (Atomic's clip→pixel convention: origin top-left,
 /// y growing downward), so callers must pass the same view-projection and viewport size their pointer
-/// coordinates use. A node whose bounds cross the near plane can't be conservatively bounded on screen and
-/// is treated as *not* selectable by the marquee (consistent with the projector returning `nil`).
+/// coordinates use. A mesh whose bounds cross the near plane can't be conservatively bounded on screen,
+/// so intersect-mode marquee selection falls back to sampled rays through the marquee rectangle.
 @MainActor
 public enum MarqueeSelectionQuery {
     /// How a marquee rectangle decides whether a node's projected bounds are a hit.
@@ -91,12 +92,15 @@ public enum MarqueeSelectionQuery {
             && rect.maxY >= bounds.maxY
     }
 
-    /// Returns every selectable mesh node in `root` whose screen-projected world bounds are a hit for `rect`
-    /// under the given `mode` (intersect by default, enclose for strict box selection).
+    /// Returns every selectable node in `root` whose screen-projected world bounds or helper icon are a
+    /// hit for `rect` under the given `mode` (intersect by default, enclose for strict box selection).
     ///
-    /// Mirrors ``ScenePicker``'s selectability rules: hidden nodes, non-selectable nodes/meshes, and
-    /// meshes without world bounds are skipped. Nodes whose bounds cross the near plane are skipped (they
-    /// can't be conservatively bounded on screen). Result order follows a depth-first traversal.
+    /// Mirrors ``ScenePicker``'s selectability rules for meshes: hidden nodes, non-selectable nodes/meshes,
+    /// and meshes without world bounds are skipped. Camera/light helper icons are selectable by their
+    /// projected node position. Mesh bounds that cross the near plane fall back to sampling rays through
+    /// the marquee rectangle in intersect mode, so large/flat visible geometry (floors/planes) can still
+    /// be selected even when a conservative projected AABB cannot be built. Result order follows a
+    /// depth-first traversal.
     ///
     /// - Parameters:
     ///   - root: subtree to search.
@@ -121,6 +125,7 @@ public enum MarqueeSelectionQuery {
             width: width,
             height: height
         )
+        let inverseViewProjection = viewProjectionMatrix.inverse
 
         var result: [Node] = []
         var stack: [Node] = [root]
@@ -129,12 +134,14 @@ public enum MarqueeSelectionQuery {
             let node = stack.removeLast()
             guard node.isVisible else { continue }
 
-            if node.isSelectable,
-               let mesh = node.getComponent(MeshComponent.self),
-               mesh.isSelectable,
-               let worldBounds = mesh.worldBounds,
-               let projected = projector.projectBounds(worldBounds),
-               isHit(rect: rect, bounds: projected, mode: mode) {
+            if isNodeHit(
+                node,
+                rect: rect,
+                mode: mode,
+                projector: projector,
+                inverseViewProjection: inverseViewProjection,
+                viewportSize: viewportSize
+            ) {
                 result.append(node)
             }
 
@@ -143,6 +150,114 @@ public enum MarqueeSelectionQuery {
         }
 
         return result
+    }
+
+    private static let helperIconHitSize: Float = 32
+
+    private static func isNodeHit(
+        _ node: Node,
+        rect: Rect,
+        mode: Mode,
+        projector: ScreenSpaceProjector,
+        inverseViewProjection: Matrix4x4,
+        viewportSize: Vector2
+    ) -> Bool {
+        guard node.isSelectable else { return false }
+
+        if let mesh = node.getComponent(MeshComponent.self) {
+            guard mesh.isSelectable, let worldBounds = mesh.worldBounds else { return false }
+            if let projected = projector.projectBounds(worldBounds) {
+                return isHit(rect: rect, bounds: projected, mode: mode)
+            }
+            return mode == .intersect && rectRaySamplesHit(
+                rect: rect,
+                worldBounds: worldBounds,
+                inverseViewProjection: inverseViewProjection,
+                viewportSize: viewportSize
+            )
+        }
+
+        guard node.getComponent(CameraComponent.self) != nil || node.getComponent(LightComponent.self) != nil,
+              let bounds = projectedHelperIconBounds(for: node, projector: projector) else {
+            return false
+        }
+        return isHit(rect: rect, bounds: bounds, mode: mode)
+    }
+
+    private static func projectedHelperIconBounds(
+        for node: Node,
+        projector: ScreenSpaceProjector
+    ) -> ScreenSpaceProjector.ProjectedBounds? {
+        guard let projected = projector.project(node.worldPosition) else { return nil }
+        let half = helperIconHitSize * 0.5
+        return ScreenSpaceProjector.ProjectedBounds(
+            minX: projected.x - half,
+            minY: projected.y - half,
+            maxX: projected.x + half,
+            maxY: projected.y + half,
+            nearestDepth: projected.z
+        )
+    }
+
+    private static func rectRaySamplesHit(
+        rect: Rect,
+        worldBounds: AxisAlignedBoundingBox,
+        inverseViewProjection: Matrix4x4,
+        viewportSize: Vector2
+    ) -> Bool {
+        for point in samplePoints(in: rect) {
+            guard let ray = makeRay(
+                screenPoint: point,
+                viewportSize: viewportSize,
+                inverseViewProjection: inverseViewProjection
+            ) else {
+                continue
+            }
+            if worldBounds.intersectionDistance(with: ray) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func samplePoints(in rect: Rect) -> [Vector2] {
+        let midX = (rect.minX + rect.maxX) * 0.5
+        let midY = (rect.minY + rect.maxY) * 0.5
+        return [
+            Vector2(midX, midY),
+            Vector2(rect.minX, rect.minY),
+            Vector2(rect.maxX, rect.minY),
+            Vector2(rect.minX, rect.maxY),
+            Vector2(rect.maxX, rect.maxY),
+            Vector2(midX, rect.minY),
+            Vector2(midX, rect.maxY),
+            Vector2(rect.minX, midY),
+            Vector2(rect.maxX, midY)
+        ]
+    }
+
+    private static func makeRay(
+        screenPoint: Vector2,
+        viewportSize: Vector2,
+        inverseViewProjection: Matrix4x4
+    ) -> Ray? {
+        guard viewportSize.x > 0 && viewportSize.y > 0 else { return nil }
+
+        let ndcX = (screenPoint.x / viewportSize.x) * 2 - 1
+        let ndcY = 1 - (screenPoint.y / viewportSize.y) * 2
+        let near = unproject(Vector4(ndcX, ndcY, 0, 1), using: inverseViewProjection)
+        let far = unproject(Vector4(ndcX, ndcY, 1, 1), using: inverseViewProjection)
+        guard let near, let far else { return nil }
+
+        let direction = far - near
+        guard direction.length() > 0 else { return nil }
+        return Ray(origin: near, direction: direction)
+    }
+
+    private static func unproject(_ point: Vector4, using inverseViewProjection: Matrix4x4) -> Vector3? {
+        let world = inverseViewProjection * point
+        guard abs(world.w) > 0.000001 else { return nil }
+        return Vector3(world.x / world.w, world.y / world.w, world.z / world.w)
     }
 
     private static func isHit(

@@ -60,13 +60,13 @@ final class RasterScreenSpaceGITests: XCTestCase {
         return scene
     }
 
-    private func makeLiveView(device: MTLDevice) -> MTKView {
-        let rect = NSRect(x: 0, y: 0, width: 256, height: 256)
+    private func makeLiveView(device: MTLDevice, size: CGFloat = 256) -> MTKView {
+        let rect = NSRect(x: 0, y: 0, width: size, height: size)
         let view = MTKView(frame: rect, device: device)
         view.isPaused = true
         view.enableSetNeedsDisplay = false
         view.autoResizeDrawable = false
-        view.drawableSize = CGSize(width: 256, height: 256)
+        view.drawableSize = CGSize(width: size, height: size)
         let host = NSWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         host.contentView = view
         window = host
@@ -84,7 +84,7 @@ final class RasterScreenSpaceGITests: XCTestCase {
         for _ in 0..<count {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)
@@ -158,8 +158,7 @@ final class RasterScreenSpaceGITests: XCTestCase {
         XCTAssertTrue(stats.usedTemporalAntiAliasing)
         XCTAssertTrue(stats.usedHDRSceneColor, "SSGI requires the HDR scene-color pipeline")
         XCTAssertTrue(stats.usedScreenSpaceGI, "the SSGI chain must encode on a TAA+SSGI frame")
-        let names = Set(stats.passTimingsMilliseconds.map(\.name))
-        XCTAssertTrue(names.contains("ssgi"), "ssgi pass must be visible in timings; got \(names)")
+        XCTAssertEqual(stats.passTimingsMilliseconds, [], "Pass attribution is unavailable; feature state is checked above")
 
         let injection = try XCTUnwrap(
             renderer.screenSpaceGIInjectionTextureForTesting(),
@@ -228,7 +227,7 @@ final class RasterScreenSpaceGITests: XCTestCase {
         for frame in 0..<24 {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)
@@ -281,6 +280,67 @@ final class RasterScreenSpaceGITests: XCTestCase {
             encoded[p * 4 + 3] = 255
         }
         try assertMatchesGolden(encoded, width: width, height: height, named: "ssgi_bounce_injection")
+    }
+
+    /// A lone flat surface cannot bounce light onto itself: every ray in its hemisphere leaves it, so
+    /// the gather must report no hits over an unoccluded plane seen at a grazing angle.
+    ///
+    /// The SSGI sibling of `ScreenSpaceEstimatorCorrectnessTests.testPlanesDoNotSelfOccludeAtAnyPitch`
+    /// and, like it, an invariant rather than a reproduction: the march now starts a self-hit guard
+    /// away from its own surface and steps in screen-space strides, and this pins that it stays that
+    /// way. (Honest scope: the banding once seen here does *not* fail this test on the pre-fix shader —
+    /// its arcs came from the unsnapped depth lattice and the correlated ray pairs as much as from
+    /// near-surface hits. The guard against that is the `ssgi_bounce_injection` golden below.)
+    func testFlatSurfaceDoesNotIlluminateItself() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let view = makeLiveView(device: device)
+
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        renderer.globalIllumination = RendererGlobalIlluminationSettings(
+            screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, intensity: 1, radius: 3, quality: .balanced)
+        )
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        // One brightly lit floor and nothing else, with the camera low and looking along it, so most
+        // of the frame is the plane at a grazing angle.
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.025)),
+            ambientLight: .color(Vector3(0.1, 0.1, 0.1))
+        ))
+        scene.addCamera(position: Vector3(0, 0.5, 6), lookAt: Vector3(0, 0.25, -6), fov: 60)
+        scene.addLight(type: .directional, intensity: 2.5, rotation: Vector3(-1.1, 0.2, 0))
+        scene.addMesh(
+            name: "Floor",
+            mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)),
+            position: Vector3(0, -0.05, 0),
+            scale: Vector3(120, 0.1, 120),
+            castsShadows: false
+        )
+
+        _ = renderFrames(20, renderer: renderer, view: view, driver: driver, scene: scene)
+        let injection = try XCTUnwrap(renderer.screenSpaceGIInjectionTextureForTesting())
+        let pixels = try readback(injection, device: device, queue: queue)
+
+        // The middle band of the frame is plane only — away from the horizon and from the screen
+        // edges, where a march legitimately runs out of data.
+        let region = regionMean(pixels, width: injection.width, height: injection.height,
+                                x0: 0.2, x1: 0.8, y0: 0.55, y1: 0.9)
+        var peakConfidence: Float = 0
+        for y in Int(Float(injection.height) * 0.55)..<Int(Float(injection.height) * 0.9) {
+            for x in Int(Float(injection.width) * 0.2)..<Int(Float(injection.width) * 0.8) {
+                peakConfidence = max(peakConfidence, pixels[y * injection.width + x].w)
+            }
+        }
+        XCTAssertLessThan(region.w, 0.02,
+                          "an unoccluded plane must gather no bounce from itself (mean confidence \(region.w))")
+        XCTAssertLessThan(peakConfidence, 0.25,
+                          "no pixel of an unoccluded plane may read as a confident self-hit (peak \(peakConfidence))")
     }
 
     // MARK: - Golden helpers (the GoldenImageRegressionTests protocol: same directory + record env var)
@@ -372,6 +432,81 @@ final class RasterScreenSpaceGITests: XCTestCase {
 
     /// Default-off proof on the live path: with SSGI disabled (or with MSAA), the chain never
     /// encodes, no injection texture exists, and no `ssgi` pass appears in the timings.
+    /// The gather must not depend on the output resolution: the same view at half and full size
+    /// must produce the same bounce term once the full-size result is box-filtered down. The depth-
+    /// reconstructed normal used an absolute length threshold on the tangents' cross product; for
+    /// geometry a metre or two away that product is ~1e-6 m², so most of a nearby surface fell back
+    /// to a fixed up-normal, in a region whose extent changed with resolution, and every hemisphere
+    /// there pointed the wrong way.
+    func testNearbySphereGatherIsResolutionIndependent() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        func gather(size: CGFloat) throws -> (pixels: [SIMD4<Float>], width: Int, height: Int) {
+            let view = makeLiveView(device: device, size: size)
+            let renderer = try MetalRenderer()
+            defer { renderer.teardown() }
+            renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+            renderer.globalIllumination = RendererGlobalIlluminationSettings(
+                screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, intensity: 1, radius: 3, quality: .balanced)
+            )
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            let driver = DrawDriver()
+            view.delegate = driver
+            // A grey sphere close to the camera with a brighter neighbour beside it and a floor under
+            // both: bounce reaches the sphere from the neighbour and the floor, and only from the
+            // sides that face them.
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0.0, 0.0, 0.0)),
+                ambientLight: .color(Vector3(0.1, 0.1, 0.1))
+            ))
+            scene.addCamera(position: Vector3(0.4, 0.7, 1.5), lookAt: Vector3(0, 0.4, 0), fov: 45)
+            scene.addLight(type: .directional, intensity: 2.5, rotation: Vector3(-1.0, 0.3, 0))
+            scene.addMesh(name: "Sphere", mesh: Primitives.sphere(radius: 0.4, latitudeSegments: 24, longitudeSegments: 48),
+                          material: BasicMaterial(color: Vector3(0.6, 0.62, 0.68)), position: Vector3(0, 0.4, 0))
+            scene.addMesh(name: "Neighbour", mesh: Primitives.sphere(radius: 0.4, latitudeSegments: 24, longitudeSegments: 48),
+                          material: BasicMaterial(color: Vector3(0.9, 0.9, 0.9)), position: Vector3(0.85, 0.4, 0))
+            scene.addMesh(name: "Floor", mesh: Primitives.cube(size: 1), material: BasicMaterial(color: Vector3(0.7, 0.6, 0.5)),
+                          position: Vector3(0, -0.05, 0), scale: Vector3(10, 0.1, 10), castsShadows: false)
+            _ = renderFrames(24, renderer: renderer, view: view, driver: driver, scene: scene)
+            let injection = try XCTUnwrap(renderer.screenSpaceGIInjectionTextureForTesting())
+            return (try readback(injection, device: device, queue: queue), injection.width, injection.height)
+        }
+
+        // Large enough that adjacent texels a metre and a half away are about a millimetre apart —
+        // the regime where the old absolute threshold rejected the reconstruction.
+        let half = try gather(size: 768)
+        let full = try gather(size: 1536)
+        XCTAssertEqual(full.width, half.width * 2)
+        // Compare confidence over the lower half of the sphere's disc (centre-left of frame), the
+        // part that faces the floor and receives its bounce, after box-filtering the full-size result
+        // to the half size. (The side facing the neighbour is hidden from the camera on the
+        // neighbour's end, so the depth buffer has no surface for those rays to cross — that bounce
+        // is a documented screen-space limitation, not a target here.)
+        var difference: Float = 0
+        var halfMean: Float = 0
+        var count: Float = 0
+        for y in Int(Float(half.height) * 0.5)..<Int(Float(half.height) * 0.75) {
+            for x in Int(Float(half.width) * 0.15)..<Int(Float(half.width) * 0.65) {
+                let h = half.pixels[y * half.width + x].w
+                var f: Float = 0
+                for dy in 0..<2 { for dx in 0..<2 { f += full.pixels[(y * 2 + dy) * full.width + (x * 2 + dx)].w } }
+                f /= 4
+                difference += abs(h - f)
+                halfMean += h
+                count += 1
+            }
+        }
+        difference /= count
+        halfMean /= count
+        // Measured (mean confidence at 768 / mean |Δconfidence| between 768 and 1536): 0.042 / 0.007
+        // with normalized tangents; 0.042 / 0.368 with the absolute cross-product threshold — the 768
+        // render was fine and the 1536 one lost most of its hemispheres to the fallback normal.
+        XCTAssertGreaterThan(halfMean, 0.03, "the sphere's underside must receive floor bounce (mean confidence \(halfMean))")
+        XCTAssertLessThan(difference, 0.06, "the gather must not change with output resolution (mean |Δ| \(difference))")
+    }
+
     func testScreenSpaceGIOffAddsNoPasses() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let view = makeLiveView(device: device)
@@ -390,7 +525,6 @@ final class RasterScreenSpaceGITests: XCTestCase {
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertFalse(stats.usedScreenSpaceGI)
         XCTAssertNil(renderer.screenSpaceGIInjectionTextureForTesting())
-        let names = Set(stats.passTimingsMilliseconds.map(\.name))
-        XCTAssertFalse(names.contains("ssgi"), "SSGI-off frames must not encode an ssgi pass")
+        XCTAssertEqual(stats.passTimingsMilliseconds, [], "Pass attribution is unavailable; feature state is checked above")
     }
 }

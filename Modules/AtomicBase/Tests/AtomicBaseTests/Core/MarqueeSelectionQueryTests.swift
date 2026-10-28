@@ -141,6 +141,34 @@ final class MarqueeSelectionQueryTests: XCTestCase {
         XCTAssertEqual(hits.map(\.name), [visible.name])
     }
 
+    func testMarqueeSelectsLightHelperIconAtScreenCenter() {
+        let (scene, _, camera) = sceneWithCamera()
+        let light = scene.addLight(name: "Key Light", type: .directional, position: .zero)
+        let vp = camera.projectionMatrix * camera.viewMatrix
+
+        // Light/camera helpers do not have mesh bounds; marquee hits their projected 32 px icon bounds.
+        let rect = MarqueeSelectionQuery.Rect(minX: 124, minY: 124, maxX: 132, maxY: 132)
+        let hits = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: Vector2(256, 256)
+        )
+        XCTAssertEqual(hits.map(\.name), [light.name])
+    }
+
+    func testMarqueeSkipsHiddenAndNonSelectableLightHelperIcons() {
+        let (scene, _, camera) = sceneWithCamera()
+        let hidden = scene.addLight(name: "Hidden Light", type: .directional, position: .zero)
+        hidden.isVisible = false
+        let locked = scene.addLight(name: "Locked Light", type: .directional, position: .zero)
+        locked.isSelectable = false
+        let vp = camera.projectionMatrix * camera.viewMatrix
+
+        let rect = MarqueeSelectionQuery.Rect(minX: 0, minY: 0, maxX: 256, maxY: 256)
+        let hits = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root, rect: rect, viewProjectionMatrix: vp, viewportSize: Vector2(256, 256)
+        )
+        XCTAssertTrue(hits.isEmpty)
+    }
+
     func testMarqueeReturnsMultipleHitsInDocumentOrder() {
         let (scene, _, camera) = sceneWithCamera()
         let a = addBox(to: scene.root, at: Vector3(-1.5, 0, 0), name: "A")
@@ -230,6 +258,33 @@ final class MarqueeSelectionQueryTests: XCTestCase {
         )
         XCTAssertEqual(defaulted.map(\.name), explicit.map(\.name))
         XCTAssertTrue(defaulted.contains { $0.name == floor.name })
+    }
+
+    func testIntersectModeSelectsPlaneWhenBoundsCrossNearPlane() throws {
+        let (scene, _, camera) = sceneWithCamera()
+        let plane = scene.addMesh(
+            name: "Plane",
+            mesh: Primitives.plane(width: 8, depth: 24)
+        )
+        let vp = camera.projectionMatrix * camera.viewMatrix
+        let viewportSize = Vector2(256, 256)
+        let projector = ScreenSpaceProjector(
+            viewProjectionMatrix: vp,
+            width: Int(viewportSize.x),
+            height: Int(viewportSize.y)
+        )
+        let worldBounds = try XCTUnwrap(plane.getComponent(MeshComponent.self)?.worldBounds)
+        XCTAssertNil(projector.projectBounds(worldBounds))
+
+        let rect = MarqueeSelectionQuery.Rect(minX: 120, minY: 120, maxX: 136, maxY: 136)
+        let hits = MarqueeSelectionQuery.nodes(
+            inRoot: scene.root,
+            rect: rect,
+            viewProjectionMatrix: vp,
+            viewportSize: viewportSize,
+            mode: .intersect
+        )
+        XCTAssertEqual(hits.map(\.name), [plane.name])
     }
 
     func testDegenerateViewportReturnsNothing() {

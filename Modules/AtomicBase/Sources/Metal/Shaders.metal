@@ -13,8 +13,10 @@
 
 vertex VSOut v_main(VSIn in                  [[stage_in]],
                     constant FrameUniforms& F [[buffer(1)]],
-                    constant DrawUniforms&  D [[buffer(2)]])
+                    device const DrawUniforms* draws [[buffer(2)]],
+                    uint instanceID [[instance_id]])
 {
+    device const DrawUniforms& D = draws[instanceID];
     VSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;
@@ -35,7 +37,8 @@ struct SceneLight {
     float4 colorAndIntensity;   // rgb=color, w=intensity
     float4 shadowData;          // x=point cube slice (-1=none), y=spot map slice (-1=none),
                                 // z=cos(inner cone), w=cos(outer cone)
-    float4 volumetricData;      // x=participates in volumetrics (0/1), yzw=reserved
+    float4 volumetricData;      // x=participates in volumetrics (0/1), y=volumetric multiplier,
+                                // z=distance falloff mode (0=smooth window, 1=linear), w=reserved
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none, uses shadow map), yzw=reserved
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width
     float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1), zw=reserved
@@ -52,9 +55,9 @@ constant uint debugViewSpecular = 8;
 constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
-constant uint maxForwardLights = 64;
-constant uint maxForwardLightsPerTile = 64;
-// `pi` is shared via ShaderCommon.h.
+constant uint toneMappingACESApproximationNormalized = 3;
+// `pi` is shared via ShaderCommon.h; the forward-lighting budgets come from AtomicLightingABI.h (via
+// ShaderCommon.h) so this file and the public AtomicSurfaceShader.h can no longer disagree about them.
 
 // Derivative-based TBN calculation (Perturb Normal)
 // http://www.thetenthplanet.de/archives/1180
@@ -72,7 +75,13 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
     
     // construct a scale-invariant frame
-    float invmax = rsqrt(max(dot(T,T), dot(B,B)));
+    float magnitudeSquared = max(dot(T,T), dot(B,B));
+    // Missing/constant UVs provide no tangent directions. Do not turn zero derivatives into
+    // NaNs via 0 * rsqrt(0); height relief then keeps UVs/geometric normals unchanged.
+    if (!(magnitudeSquared > 0.0) || !isfinite(magnitudeSquared)) {
+        return float3x3(float3(0.0), float3(0.0), N);
+    }
+    float invmax = rsqrt(magnitudeSquared);
     return float3x3(T * invmax, B * invmax, N);
 }
 
@@ -92,6 +101,26 @@ float3 aces_fitted_approximation(float3 color) {
     const float d = 0.59;
     const float e = 0.14;
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
+}
+
+// White-normalized variant of the same Narkowicz rational: the curve is divided by its own value at
+// the ACES white point (11.2) so it reaches display white *there* instead of crossing 1.0 near input
+// 7.2. Without the normalization every value above ~7.2 saturates onto one flat plateau, and a smooth
+// highlight ramp — a specular lobe, a bloom core — grows a hard visible edge at the plateau boundary.
+// After it, the ramp keeps climbing to 11.2 where the curve is nearly flat, so white is approached
+// gradually. Mirrored verbatim in AtomicSurfaceShader.h and PostProcess.metal; keep the three in sync.
+float3 aces_fitted_approximation_normalized(float3 color) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    const float whitePoint = 11.2;
+    // Compile-time constant: curve(11.2) ≈ 1.011630.
+    const float whiteScale = (whitePoint * (a * whitePoint + b))
+                           / (whitePoint * (c * whitePoint + d) + e);
+    float3 mapped = (color * (a * color + b)) / (color * (c * color + d) + e);
+    return saturate(mapped / whiteScale);
 }
 
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
@@ -114,6 +143,10 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
 
     if (toneMappingMode == toneMappingACESApproximation) {
         return aces_fitted_approximation(exposedColor);
+    }
+
+    if (toneMappingMode == toneMappingACESApproximationNormalized) {
+        return aces_fitted_approximation_normalized(exposedColor);
     }
 
     return exposedColor;
@@ -193,11 +226,17 @@ static void apply_procedural_grid(thread float4& baseColor,
     baseColor.rgb = mix(baseColor.rgb, gridSample.rgb, alpha);
 }
 
-static float2 portal_backdrop_uv(float3 direction) {
-    float3 safeDirection = normalize(direction);
-    float u = atan2(safeDirection.z, safeDirection.x) / (2.0 * pi) + 0.5;
-    float v = asin(clamp(safeDirection.y, -1.0, 1.0)) / pi + 0.5;
-    return float2(u, v);
+// Backdrop projection dispatch: backdropOptions.y selects the mapping (0 = equirectangular camera
+// direction, 1 = flattened-direction plane with parameters in the reused `procedural` lane). The
+// projection math itself lives in ShaderCommon.h, shared verbatim with the path tracer.
+static float2 portal_backdrop_project(float3 direction, constant MaterialUniforms& material) {
+    if (material.backdropOptions.y > 0.5) {
+        return portal_backdrop_flattened_uv(direction,
+                                            material.procedural.x,
+                                            material.procedural.y,
+                                            material.procedural.z);
+    }
+    return portal_backdrop_equirect_uv(direction);
 }
 
 static float4 sample_portal_backdrop_layer(texture2d<float> layerTexture,
@@ -227,8 +266,11 @@ static float4 evaluate_portal_backdrop(float3 worldPosition,
         direction = frame.cameraForward.xyz;
     }
 
-    float2 uv = portal_backdrop_uv(direction);
-    float time = frame.cameraPositionAndTime.w;
+    float2 uv = portal_backdrop_project(direction, material);
+    // Animation clock: renderer wall-time by default, or the host-supplied manual phase (reused
+    // gridFade lane) — a pure function of the phase, so a paused host clock renders byte-identical
+    // consecutive frames.
+    float time = material.gridFade.x > 0.5 ? material.gridFade.y : frame.cameraPositionAndTime.w;
     float4 color = material.color;
 
     float4 layer0 = sample_portal_backdrop_layer(layer0Texture,
@@ -333,10 +375,14 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> lightmapLayer2Texture,
                                  texture2d<float> lightmapLayer3Texture,
                                  texture2d<float> atmosphereTransmittanceLUT,
+                                 texture2d<float> atmosphereMultipleScatteringLUT,
+                                 texture3d<float> atmosphereAerialRadianceLUT,
+                                 texture3d<float> atmosphereAerialTransmittanceLUT,
                                  texture2d_array<float> rtShadowMask,
                                  texture2d<float> ltcMatrixLUT,
                                  texture2d<float> ltcMagnitudeLUT,
                                  texture2d<float> ssgiTexture,
+                                 texture2d<float> opacityTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -410,6 +456,12 @@ static float4 shade_forward_main(VSOut in,
     // reduces to `albedo x layer0`, matching the pre-layers behaviour byte-for-byte. The weights are a
     // cheap per-frame uniform (see MaterialUniforms.lightLayerWeights); changing them touches no
     // texture and no scene identity.
+    // Pre-bake diffuse tint for the additive light overlay: the overlay must add the
+    // runtime light UNDER the bake (`albedo × (bake + Σ lights)`), so it is modulated by the tint
+    // without the layers. Tracked from here — the value before the bake folds in — and multiplied by
+    // the same diffuse texture below. When no layers are active it is replaced by the final baseColor
+    // (bit-exact old value, including the procedural grid), so only baked materials change.
+    float3 overlayAlbedo = baseColor.rgb;
     int lightLayerCount = (int)round(material.emissionTextureOptions.y);
     if (lightLayerCount > 0) {
         float3 bakedLighting = material.lightLayerWeights.x * lightmapTexture.sample(textureSampler, in.uv1).rgb;
@@ -440,7 +492,7 @@ static float4 shade_forward_main(VSOut in,
             if (dot(direction, direction) < 1e-8) {
                 direction = frame.cameraForward.xyz;
             }
-            return float4(fract(portal_backdrop_uv(direction)), 0.0, backdropColor.a);
+            return float4(fract(portal_backdrop_project(direction, material)), 0.0, backdropColor.a);
         }
         return float4(apply_view_transform(backdropColor.rgb, frame), backdropColor.a);
     }
@@ -449,9 +501,29 @@ static float4 shade_forward_main(VSOut in,
     if (hasDiffuse) {
         float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
         baseColor *= textureColor;
+        overlayAlbedo *= textureColor.rgb;
+    }
+
+    // Alpha cutout: hard-mask the texel before any lighting work. Runs after the diffuse sample (so
+    // base-colour alpha is resolved) and after parallax (so the mask follows the displaced UV). The
+    // threshold is 0 on every material without the channel, which short-circuits the branch and keeps
+    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — this discards
+    // rather than blends, so depth, early-Z and shadow casting all still behave like an opaque draw.
+    {
+        float opacity = atomic_alpha_cutout_opacity(baseColor.a,
+                                                    material.alphaMask.y > 0.5,
+                                                    opacityTexture,
+                                                    textureSampler,
+                                                    materialUV);
+        if (atomic_alpha_cutout_rejects(opacity, material.alphaMask.x)) {
+            discard_fragment();
+        }
     }
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
+    if (lightLayerCount <= 0) {
+        overlayAlbedo = baseColor.rgb;
+    }
 
     float ambientOcclusion = 1.0;
     if (hasOcclusionRoughnessMetallic) {
@@ -485,7 +557,9 @@ static float4 shade_forward_main(VSOut in,
 
         // Calculate TBN matrix on the fly
         float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
-        N = normalize(TBN * mapNormal);
+        if (dot(TBN[0], TBN[0]) + dot(TBN[1], TBN[1]) > 0.0) {
+            N = normalize(TBN * mapNormal);
+        }
     } else if (hasDisplacement && displacementScale > 0.0) {
         N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
     }
@@ -531,6 +605,7 @@ static float4 shade_forward_main(VSOut in,
 
     ForwardSurface surface;
     surface.baseColor = baseColor;
+    surface.overlayAlbedo = overlayAlbedo;
     surface.N = N;
     surface.viewDir = viewDir;
     surface.NdotV = NdotV;
@@ -574,6 +649,9 @@ static float4 shade_forward_main(VSOut in,
                          spotShadowTexture,
                          refractiveSceneTexture,
                          atmosphereTransmittanceLUT,
+                         atmosphereMultipleScatteringLUT,
+                         atmosphereAerialRadianceLUT,
+                         atmosphereAerialTransmittanceLUT,
                          rtShadowMask,
                          ltcMatrixLUT,
                          ltcMagnitudeLUT,
@@ -634,6 +712,10 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture2d<float> ltcMatrixLUT [[texture(24)]],
                        texture2d<float> ltcMagnitudeLUT [[texture(25)]],
                        texture2d<float> ssgiTexture [[texture(26)]],
+                       texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
+                       texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
+                       texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
+                       texture2d<float> opacityTexture [[texture(30)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -674,10 +756,14 @@ fragment float4 f_main(VSOut in [[stage_in]],
         lightmapLayer2Texture,
         lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
+        atmosphereMultipleScatteringLUT,
+        atmosphereAerialRadianceLUT,
+        atmosphereAerialTransmittanceLUT,
         rtShadowMask,
         ltcMatrixLUT,
         ltcMagnitudeLUT,
         ssgiTexture,
+        opacityTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -717,6 +803,10 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture2d<float> ltcMatrixLUT [[texture(24)]],
                                    texture2d<float> ltcMagnitudeLUT [[texture(25)]],
                                    texture2d<float> ssgiTexture [[texture(26)]],
+                                   texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
+                                   texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
+                                   texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
+                                   texture2d<float> opacityTexture [[texture(30)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -754,10 +844,14 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightmapLayer2Texture,
         lightmapLayer3Texture,
         atmosphereTransmittanceLUT,
+        atmosphereMultipleScatteringLUT,
+        atmosphereAerialRadianceLUT,
+        atmosphereAerialTransmittanceLUT,
         rtShadowMask,
         ltcMatrixLUT,
         ltcMagnitudeLUT,
         ssgiTexture,
+        opacityTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -767,6 +861,24 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightTileIndices
     );
     return encode_weighted_oit(shaded, in.position.z);
+}
+
+// Depth-prepass alpha cutout.
+//
+// The ordinary depth prepass pipeline is deliberately fragment-less (`fragmentFunction = nil`) so
+// opaque geometry keeps the hardware depth-only fast path. A cutout caster cannot use it: it would
+// write depth for masked texels and occlude whatever stands behind the hole. Those items are drawn
+// with this fragment instead — the same `v_main` vertex stage, so no extra vertex work and no second
+// vertex output layout, plus one texture fetch and one compare.
+//
+// Writes no colour (the prepass has no colour attachment); depth comes from the rasterizer.
+fragment void f_depth_cutout(VSOut in [[stage_in]],
+                             constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                             texture2d<float> opacitySource [[texture(0)]])
+{
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
 }
 
 // --- Section-cut cap pass ---
@@ -788,8 +900,10 @@ struct ClipCapVSOut {
 
 vertex ClipCapVSOut v_clip_cap(VSIn in                  [[stage_in]],
                                constant FrameUniforms& F [[buffer(1)]],
-                               constant DrawUniforms&  D [[buffer(2)]])
+                               device const DrawUniforms* draws [[buffer(2)]],
+                               uint instanceID [[instance_id]])
 {
+    device const DrawUniforms& D = draws[instanceID];
     ClipCapVSOut out;
     float4 worldPos = D.model * float4(in.position, 1.0);
     out.position = F.viewProj * worldPos;
@@ -837,9 +951,13 @@ fragment float4 f_atomic_test_shader_material(VSOut in [[stage_in]],
 // pass, SSR, and tone mapping:
 //   color(0) rgba16Float: rgb = premultiplied in-scattered radiance, a = 1 - transmittance
 //   color(1) r32Float:    device depth the pixel marched to (depth-aware upsample weights)
-// Sky/background pixels (device depth >= 1) write (0, 0, 0, 0), matching the inline path where the
-// sky is never volumetric-fogged. The integral itself is `integrate_volumetric_medium` — the same
-// function the inline forward path applies — so deferred and inline output agree per pixel.
+// Sky/background pixels (device depth >= 1) march the camera ray to the medium's `maxDistance`:
+// the air in front of the sky scatters like any other air, and shafts/haze must read against
+// openings, not cut off at the geometry silhouette. (The inline in-fragment path runs only on
+// geometry fragments and cannot reach the sky — a documented residual of that path; this pass is
+// the one place every pixel is covered.) The integral itself is `integrate_volumetric_medium` —
+// the same function the inline forward path applies — so deferred and inline output agree per
+// pixel on geometry.
 
 struct VolumetricVSOut {
     float4 position [[position]];
@@ -880,12 +998,15 @@ fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
     float depth = sceneDepth.sample(pointSampler, in.uv);
     out.marchedDepth = depth;
     out.scatterAndCoverage = float4(0.0);
-    if (depth >= 1.0 || frame.volumetricParams.x < 0.5) {
+    if (frame.volumetricParams.x < 0.5) {
         return out;
     }
 
+    // Sky/background pixels: unproject at the far plane — `integrate_volumetric_medium` clamps the
+    // march to `maxDistance`, so the sky ray gathers exactly the medium in front of it.
+    float unprojectedDepth = min(depth, 0.99999);
     float2 ndc = float2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
-    float4 world = U.invViewProj * float4(ndc, depth, 1.0);
+    float4 world = U.invViewProj * float4(ndc, unprojectedDepth, 1.0);
     if (abs(world.w) <= 0.0000001) {
         return out;
     }
@@ -910,19 +1031,21 @@ fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
 // profiling showed dominates raster CPU time on many-light scenes.
 //
 // Output is fixed-stride (tile * maxLightsPerTile), so the forward fragment shader reads
-// lightTileHeaders[tile] = (indexBase, count, 0, 0) and lightTileIndices[indexBase + slot] exactly as
+// lightTileHeaders[tile] = (indexBase, clampedCount, optionalOverflow, 0) and lightTileIndices[indexBase + slot] exactly as
 // it does for the CPU path — no fragment-shader change. Each tile owns disjoint output slots, so there
-// are no atomics and no races.
+// are no atomics and no races. Optional diagnostics continue counting beyond capacity without
+// changing the retained indices; header z is read only after GPU completion and before slot reuse.
 kernel void forwardLightCulling(
     constant uint4* lightTileBounds [[buffer(0)]],   // per light: (minTileX, minTileY, maxTileX, maxTileY); x = 0xFFFFFFFF means skip
-    constant uint4& params          [[buffer(1)]],   // (tileColumns, tileRows, lightCount, maxLightsPerTile)
-    device uint4* lightTileHeaders  [[buffer(2)]],   // per tile: (indexBase, count, 0, 0)
+    constant uint4& params          [[buffer(1)]],   // (columns, rows, lightCount, capacity | overflowDiagnosticBit31)
+    device uint4* lightTileHeaders  [[buffer(2)]],   // per tile: (indexBase, clampedCount, optionalOverflow, 0)
     device uint* lightTileIndices   [[buffer(3)]],   // fixed stride: tile * maxLightsPerTile + slot
     uint tileIndex                  [[thread_position_in_grid]]
 ) {
     uint columns = params.x;
     uint lightCount = params.z;
-    uint maxPerTile = params.w;
+    uint maxPerTile = params.w & 0x7FFFFFFFu;
+    bool countsOverflow = (params.w & 0x80000000u) != 0;
     uint tileCount = columns * params.y;
     if (tileIndex >= tileCount) {
         return;
@@ -933,13 +1056,14 @@ kernel void forwardLightCulling(
     uint base = tileIndex * maxPerTile;
 
     uint count = 0;
-    for (uint light = 0; light < lightCount && count < maxPerTile; ++light) {
+    for (uint light = 0; light < lightCount && (countsOverflow || count < maxPerTile); ++light) {
         uint4 b = lightTileBounds[light];
         if (tileX >= b.x && tileX <= b.z && tileY >= b.y && tileY <= b.w) {
-            lightTileIndices[base + count] = light;
+            if (count < maxPerTile) { lightTileIndices[base + count] = light; }
             count += 1;
         }
     }
 
-    lightTileHeaders[tileIndex] = uint4(base, count, 0, 0);
+    uint clampedCount = min(count, maxPerTile);
+    lightTileHeaders[tileIndex] = uint4(base, clampedCount, countsOverflow ? count - clampedCount : 0, 0);
 }

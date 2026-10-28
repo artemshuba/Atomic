@@ -76,6 +76,8 @@ enum StressSceneFactory {
     struct FixtureInfo: Equatable {
         var meshInstances: Int = 0
         var uniqueMeshes: Int = 0
+        var uniqueMaterials: Int = 0
+        var meshMaterialCombinations: Int = 0
         var triangles: Int = 0
         var lights: Int = 0
         var nodes: Int = 0
@@ -150,21 +152,140 @@ enum StressSceneFactory {
         return MoverFixture(fixture: built, movers: movers)
     }
 
-    // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, mixed materials
+    /// A built rigged-crowd fixture plus the root of each articulated rig, so a measurement can drive
+    /// the rigs the way a host animates them: move the root, let the hierarchy inherit.
+    struct RiggedCrowdFixture {
+        let fixture: Fixture
+        /// One node per rig — the node a host would drive. Its descendants inherit the transform.
+        let rigRoots: [Node]
+        /// Every joint under every rig root, so a measurement can also drive joints individually.
+        let rigJoints: [Node]
+        /// The shadow-casting sun, so a measurement can switch it between shadow techniques.
+        let sun: Node
+    }
+
+    /// A crowd of small articulated rigs walking through a field of static props, lit by a
+    /// **shadow-casting** directional light.
+    ///
+    /// This exists because `grid10k` cannot see two costs a real animated scene pays. Its instances are
+    /// flat, so it never propagates a transform down a hierarchy — a rig moves one root and dirties
+    /// every joint beneath it. And its directional light does not cast, so the shadow caster set,
+    /// shadow-map fitting, and the scalar per-item shadow encoding never run. A workload of many small
+    /// moving hierarchies under a sun is a distinct shape, not a bigger `grid10k`.
+    ///
+    /// Nominal full size: 2,000 static props plus 300 rigs of 20 joints (6,000 animated nodes).
+    static func makeRiggedCrowd(
+        scale: Scale,
+        rigCount: Int = 300,
+        jointsPerRig: Int = 20,
+        staticPropCount: Int = 2_000
+    ) -> RiggedCrowdFixture {
+        let rigs = max(1, scale.count(rigCount))
+        let joints = max(1, jointsPerRig)
+        let props = max(1, scale.count(staticPropCount))
+        var rng = SplitMix64(seed: 0xC0FFEE_C0FFEE)
+
+        let scene = Scene()
+        scene.addCamera(
+            position: Vector3(0, 26, 60), lookAt: Vector3(0, 0, 0), fov: 65, far: 800)
+        // Casting sun: the caster set, the cascade fit, and the shadow encode all become live work.
+        let sunNode = scene.addLight(
+            type: .directional,
+            intensity: 3,
+            castsShadows: true,
+            rotation: Vector3(-0.85, 0.5, 0))
+        scene.environment = SceneEnvironment(
+            background: .color(Vector3(0.35, 0.45, 0.55)),
+            ambientLight: .color(Vector3(0.08, 0.09, 0.11)))
+
+        // A small shared palette: many small objects over few mesh and material identities is the shape
+        // this workload has, and it keeps the draw path batching rather than measuring mesh variety.
+        let propMeshes = (0..<8).map { index in
+            Primitives.cube(size: 0.6 + Float(index) * 0.12)
+        }
+        let jointMesh = Primitives.cube(size: 0.22)
+        let propMaterials: [any Material] = (0..<4).map { index in
+            BasicMaterial(color: Vector3(0.28 + Float(index) * 0.12, 0.34, 0.24))
+        }
+        let rigMaterial = BasicMaterial(color: Vector3(0.72, 0.58, 0.42))
+
+        let fieldExtent: Float = 90
+        var info = FixtureInfo()
+        for index in 0..<props {
+            let mesh = propMeshes[index % propMeshes.count]
+            scene.addMesh(
+                name: "prop\(index)",
+                mesh: mesh,
+                material: propMaterials[index % propMaterials.count],
+                position: Vector3(
+                    randomFloat(in: -fieldExtent...fieldExtent, using: &rng),
+                    0.3,
+                    randomFloat(in: -fieldExtent...fieldExtent, using: &rng))
+            )
+            info.meshInstances += 1
+            info.triangles += mesh.indices.count / 3
+        }
+
+        // Each rig is a chain: root -> joint0 -> joint1 -> ... Moving the root propagates down the whole
+        // chain, which is the cost a flat fixture cannot express.
+        var rigRoots: [Node] = []
+        var rigJoints: [Node] = []
+        rigRoots.reserveCapacity(rigs)
+        rigJoints.reserveCapacity(rigs * joints)
+        for rigIndex in 0..<rigs {
+            let root = Node(name: "rig\(rigIndex)")
+            root.position = Vector3(
+                randomFloat(in: -fieldExtent...fieldExtent, using: &rng),
+                0,
+                randomFloat(in: -fieldExtent...fieldExtent, using: &rng))
+            scene.root.addChild(root)
+            rigRoots.append(root)
+
+            var parent = root
+            for jointIndex in 0..<joints {
+                let joint = Node(name: "rig\(rigIndex).joint\(jointIndex)")
+                joint.position = Vector3(0, 0.25, 0)
+                let component = MeshComponent(mesh: jointMesh, material: rigMaterial)
+                joint.addComponent(component)
+                parent.addChild(joint)
+                parent = joint
+                rigJoints.append(joint)
+                info.meshInstances += 1
+                info.triangles += jointMesh.indices.count / 3
+            }
+        }
+
+        info.uniqueMeshes = propMeshes.count + 1
+        info.uniqueMaterials = propMaterials.count + 1
+        info.meshMaterialCombinations = propMeshes.count * propMaterials.count + 1
+        info.lights = 1
+        info.nodes = props + rigs * (joints + 1) + 2
+        return RiggedCrowdFixture(
+            fixture: Fixture(scene: scene, info: info),
+            rigRoots: rigRoots,
+            rigJoints: rigJoints,
+            sun: sunNode
+        )
+    }
+
+    // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, 16 shared materials
 
     private static func makeGrid10k(scale: Scale) -> Fixture {
         let instanceCount = scale.count(10_000)
         // Keep ~100 unique meshes at full scale; scale the palette down with the instance count but
         // never below a handful so materials/meshes stay genuinely "mixed".
         let uniqueMeshes = max(4, min(100, scale.count(100)))
+        let uniqueMaterials = min(16, instanceCount)
         var rng = SplitMix64(seed: 0xA70_10_10)
 
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.02, 0.03, 0.05)),
             ambientLight: .color(Vector3(0.05, 0.05, 0.06))
         ))
-        // Camera high and back so most of the grid is in-frustum (the T1 gate is *visible* instances).
-        _ = scene.addCamera(position: Vector3(0, 60, 130), lookAt: Vector3(0, 0, 0), fov: 60, far: 4000)
+        // Camera high and back with enough vertical/horizontal coverage for every grid corner. T1 is
+        // explicitly 10,000 *visible* instances, so the full fixture must not silently benchmark only
+        // the central subset while reporting the total scene count.
+        _ = scene.addCamera(position: Vector3(0, 160, 240), lookAt: Vector3(0, 0, 0), fov: 75, far: 4000)
         scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-0.9, 0.6, 0))
 
         // A small palette of low-poly meshes (cube / sphere / low-res sphere) shared across instances.
@@ -181,17 +302,34 @@ enum StressSceneFactory {
             meshPalette.append(mesh)
         }
 
-        // Lay instances out on a near-square grid so the whole set is on-screen.
-        let columns = Int(Double(instanceCount).squareRoot().rounded(.up))
-        let spacing: Float = 2.0
-        for index in 0..<instanceCount {
-            let mesh = meshPalette[index % uniqueMeshes]
+        // T1 is specifically a draw-submission fixture: material identities are shared deliberately
+        // so the scene contains a fixed, finite render-state vocabulary instead of 10,000 unique
+        // identities that no identity-safe batcher may merge. Material values remain varied, but are
+        // generated once from the fixed seed and then reused by reference.
+        var materialPalette: [BasicMaterial] = []
+        materialPalette.reserveCapacity(uniqueMaterials)
+        for materialIndex in 0..<uniqueMaterials {
             let material = BasicMaterial(color: Vector3(
                 randomFloat(in: 0.2...0.9, using: &rng),
                 randomFloat(in: 0.2...0.9, using: &rng),
                 randomFloat(in: 0.2...0.9, using: &rng)))
             material.roughness = randomFloat(in: 0.1...0.9, using: &rng)
-            material.metallic = (index % 4 == 0) ? 0.9 : 0.0
+            material.metallic = (materialIndex % 4 == 0) ? 0.9 : 0.0
+            materialPalette.append(material)
+        }
+
+        // Lay instances out on a near-square grid so the whole set is on-screen.
+        let columns = Int(Double(instanceCount).squareRoot().rounded(.up))
+        let spacing: Float = 2.0
+        var occupiedCombinations = Set<Int>()
+        for index in 0..<instanceCount {
+            let meshIndex = index % uniqueMeshes
+            // Advance the material once per complete mesh palette so full-size grid10k covers all
+            // 100 x 16 combinations exactly and each combination remains a contiguous sorted run.
+            let materialIndex = (index / uniqueMeshes) % uniqueMaterials
+            let mesh = meshPalette[meshIndex]
+            let material = materialPalette[materialIndex]
+            occupiedCombinations.insert(materialIndex * uniqueMeshes + meshIndex)
 
             let col = index % columns
             let row = index / columns
@@ -208,6 +346,8 @@ enum StressSceneFactory {
 
         let info = FixtureInfo(
             meshInstances: instanceCount, uniqueMeshes: uniqueMeshes,
+            uniqueMaterials: uniqueMaterials,
+            meshMaterialCombinations: occupiedCombinations.count,
             triangles: triangleTotal, lights: 1, nodes: instanceCount + 2)
         return Fixture(scene: scene, info: info)
     }
@@ -268,14 +408,16 @@ enum StressSceneFactory {
             background: .color(Vector3(0.01, 0.01, 0.02)),
             ambientLight: .color(Vector3(0.01, 0.01, 0.01))
         ))
-        _ = scene.addCamera(position: Vector3(0, 25, 60), lookAt: Vector3(0, 0, 0), fov: 60, far: 500)
+        // Include the entire receiver/light field, even at the square CI viewport. A culled light
+        // is not part of the promised 512 submitted-light workload.
+        _ = scene.addCamera(position: Vector3(0, 110, 160), lookAt: Vector3(0, 0, 0), fov: 75, far: 500)
 
         // A large lit floor plus scattered receiver boxes so the lights have surfaces to shade.
         let floor = BasicMaterial(color: Vector3(0.5, 0.5, 0.55))
         floor.roughness = 0.6
         scene.addMesh(
             name: "floor", mesh: Primitives.cube(size: 1), material: floor,
-            position: Vector3(0, -1, 0), scale: Vector3(120, 0.2, 120), castsShadows: false)
+            position: Vector3(0, -1, 0), scale: Vector3(120, 0.2, 120), castsShadows: true)
         let receiverCount = max(8, scale.count(200))
         for index in 0..<receiverCount {
             let material = BasicMaterial(color: Vector3(0.6, 0.6, 0.6))
@@ -286,13 +428,13 @@ enum StressSceneFactory {
                     randomFloat(in: -55...55, using: &rng),
                     randomFloat(in: 0...4, using: &rng),
                     randomFloat(in: -55...55, using: &rng)),
-                castsShadows: false)
+                castsShadows: true)
         }
 
         // Scatter point + spot lights over the floor; a handful shadowed (T3 gate: 16 shadowed).
         let shadowedBudget = max(1, scale.count(16))
         for index in 0..<lightCount {
-            let isSpot = index % 3 == 0
+            let isSpot = index >= shadowedBudget && index % 3 == 0
             scene.addLight(
                 type: isSpot ? .spot : .point,
                 color: Vector3(
@@ -310,8 +452,8 @@ enum StressSceneFactory {
         }
 
         let info = FixtureInfo(
-            meshInstances: receiverCount + 1, uniqueMeshes: 2,
-            triangles: 0, lights: lightCount, nodes: receiverCount + lightCount + 2)
+            meshInstances: receiverCount + 1, uniqueMeshes: receiverCount + 1,
+            triangles: (receiverCount + 1) * 12, lights: lightCount, nodes: receiverCount + lightCount + 2)
         return Fixture(scene: scene, info: info)
     }
 

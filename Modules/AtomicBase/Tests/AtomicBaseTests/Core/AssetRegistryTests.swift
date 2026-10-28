@@ -29,8 +29,7 @@ final class AssetRegistryTests: XCTestCase {
         let registry = AssetRegistry()
         registry.register(StubAssetLoader(extensions: ["mesh"], asset: .mesh(MeshAsset(mesh: Primitives.triangle()))))
 
-        let renderer = try XCTUnwrap(StubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(
             url: URL(fileURLWithPath: "/tmp/chair.mesh"),
             requestedKind: .scene
@@ -61,8 +60,7 @@ final class AssetRegistryTests: XCTestCase {
         let loader = StubAssetLoader(extensions: ["mesh"])
         registry.register(loader)
 
-        let renderer = try XCTUnwrap(StubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(
             url: URL(fileURLWithPath: "/tmp/cached.mesh"),
             requestedKind: .mesh
@@ -80,8 +78,7 @@ final class AssetRegistryTests: XCTestCase {
         let loader = StubAssetLoader(extensions: ["mesh"])
         registry.register(loader)
 
-        let renderer = try XCTUnwrap(StubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let url = URL(fileURLWithPath: "/tmp/reload.mesh")
 
         _ = try await registry.load(
@@ -102,8 +99,7 @@ final class AssetRegistryTests: XCTestCase {
         let loader = StubAssetLoader(extensions: ["mesh"])
         registry.register(loader)
 
-        let renderer = try XCTUnwrap(StubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(
             url: URL(fileURLWithPath: "/tmp/clear.mesh"),
             requestedKind: .mesh
@@ -122,8 +118,7 @@ final class AssetRegistryTests: XCTestCase {
         let loader = StubAssetLoader(extensions: ["mesh"])
         registry.register(loader)
 
-        let renderer = try XCTUnwrap(StubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let url = URL(fileURLWithPath: "/tmp/kind.mesh")
 
         _ = try await registry.load(

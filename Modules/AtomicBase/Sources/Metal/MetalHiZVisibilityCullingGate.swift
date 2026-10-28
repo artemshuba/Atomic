@@ -21,7 +21,8 @@ enum MetalHiZVisibilityCullingGate {
         snapshot: RenderFrameSnapshot,
         viewProjectionMatrix: Matrix4x4
     ) -> MetalHiZVisibilityCullingSignature {
-        let itemHash = renderItemPolicyHash(for: snapshot)
+        let itemHash = RasterDepthContentSignature.hash(items: snapshot.visibleItems.hot,
+                                                       clipPlane: snapshot.clipPlane)
         return makeSignature(
             viewProjectionMatrix: viewProjectionMatrix,
             drawableWidth: snapshot.target.width,
@@ -50,56 +51,6 @@ enum MetalHiZVisibilityCullingGate {
             viewProjectionHash: viewHasher.finalize(),
             renderItemPolicyHash: renderItemPolicyHash
         )
-    }
-
-    private static func renderItemPolicyHash(for snapshot: RenderFrameSnapshot) -> Int {
-        var itemHasher = Hasher()
-        itemHasher.combine(snapshot.visibleItems.count)
-        for item in snapshot.visibleItems {
-            itemHasher.combine(item.visibilityObjectID)
-            itemHasher.combine(item.mesh.meshID)
-            itemHasher.combine(item.mesh.contentVersion)
-            itemHasher.combine(item.renderLayer.rawValue)
-            itemHasher.combine(item.material.cullMode.rawValue)
-            itemHasher.combine(item.material.rasterTransmission > 0.001)
-            itemHasher.combine(materialDepthPolicyHash(item.material))
-            itemHasher.combine(item.worldBounds != nil)
-            if let bounds = item.worldBounds {
-                combine(bounds.min, into: &itemHasher)
-                combine(bounds.max, into: &itemHasher)
-            }
-        }
-        return itemHasher.finalize()
-    }
-
-    private static func materialDepthPolicyHash(_ material: RasterMaterialSnapshot) -> Int {
-        switch material {
-        case .basic:
-            return 0
-        case .grid:
-            return 1
-        case .texture:
-            return 2
-        case .portalBackdrop:
-            return 3
-        case .shader(let material):
-            var hasher = Hasher()
-            hasher.combine(5)
-            hasher.combine(material.shaderID)
-            hasher.combine(material.rasterBlendMode.rawValue)
-            hasher.combine(material.rasterTransmission.bitPattern)
-            hasher.combine(material.fallback.lightingEnabled)
-            hasher.combine(material.fallback.isEmissive)
-            return hasher.finalize()
-        case .fallback:
-            return 4
-        }
-    }
-
-    private static func combine(_ vector: Vector3, into hasher: inout Hasher) {
-        hasher.combine(vector.x.bitPattern)
-        hasher.combine(vector.y.bitPattern)
-        hasher.combine(vector.z.bitPattern)
     }
 
     static func canConsumePreviousFrame(

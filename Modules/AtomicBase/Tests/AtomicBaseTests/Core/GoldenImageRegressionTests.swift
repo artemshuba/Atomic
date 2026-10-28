@@ -5,8 +5,13 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import AtomicBase
 
-/// Pixel-level visual regression for the offscreen raster paths (`renderImage`), replacing the
-/// manual "look at the viewport / compare screenshots by eye" step.
+/// Pixel-level visual regression for the raster image paths, replacing the manual "look at the
+/// viewport / compare screenshots by eye" step. Covers both the offscreen still path (`renderImage`)
+/// and — via ``testGoldenLiveAccumulatedForwardPath`` — the *live* frame path
+/// (`renderAccumulatedImage` drives `renderFrame`/`assembleFrameGraph`/`renderRasterOutput` into a
+/// readable target). The live anchor is the MetalRenderer-decomposition Slice −1 safety net: the
+/// offscreen goldens are a sibling pipeline and would stay green even if a decomposition slice moved
+/// live-path pixels.
 ///
 /// References live in `Tests/AtomicBaseTests/Resources/GoldenImages/`. To (re)record them after an
 /// *intentional* visual change:
@@ -21,6 +26,101 @@ import XCTest
 @MainActor
 final class GoldenImageRegressionTests: XCTestCase {
     // MARK: - Cases
+
+    func testGoldenInteriorThinWallShadow() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, _) = makeThinWallRoom()
+        let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        try assertMatchesGolden(try XCTUnwrap(output), named: "interior_thin_wall_shadow")
+    }
+
+    func testThinWallCastsVisibleShadowWithoutChangingGeometry() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, wall) = makeThinWallRoom()
+        let shadowedValue = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        let shadowed = try XCTUnwrap(shadowedValue)
+        wall.getComponent(MeshComponent.self)?.castsShadows = false
+        let unshadowedValue = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        let unshadowed = try XCTUnwrap(unshadowedValue)
+        let darkening = zip(unshadowed.rgba8Pixels, shadowed.rgba8Pixels).reduce(0) { $0 + Int($1.0) - Int($1.1) }
+        XCTAssertGreaterThan(darkening, 10_000, "The 2 cm wall must visibly shadow the unchanged floor")
+    }
+
+    func testGoldenInteriorGlassAndEightLocalLights() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, _, _) = makeGlassRoom()
+        let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+            size: CGSize(width: 320, height: 240), frames: 3)
+        try assertMatchesGolden(try XCTUnwrap(output), named: "interior_glass_eight_lights")
+    }
+
+    func testInteriorGlassRevealsBackgroundAndLocalLightsAreAdditive() async throws {
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, camera, glass, lights) = makeGlassRoom()
+        func render() async throws -> RenderedImage {
+            let output = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+                size: CGSize(width: 320, height: 240), frames: 3)
+            return try XCTUnwrap(output)
+        }
+        let transparent = try await render()
+        let material = try XCTUnwrap(glass.getComponent(MeshComponent.self)?.material as? BasicMaterial)
+        material.transmission = 0
+        let opaque = try await render()
+        glass.isVisible = false
+        let absent = try await render()
+        func difference(_ a: RenderedImage, _ b: RenderedImage) -> Int {
+            zip(a.rgba8Pixels, b.rgba8Pixels).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        }
+        XCTAssertLessThan(difference(transparent, absent), difference(opaque, absent),
+                          "Transmission must reveal the colored objects behind the divider")
+        for light in lights.dropFirst() { light.getComponent(LightComponent.self)?.intensity = 0 }
+        let oneLight = try await render()
+        let brightening = zip(absent.rgba8Pixels, oneLight.rgba8Pixels).reduce(0) { $0 + Int($1.0) - Int($1.1) }
+        XCTAssertGreaterThan(brightening, 10_000, "The other seven local lights must brighten visible surfaces")
+    }
+
+    private func makeThinWallRoom() -> (Scene, Node, Node) {
+        let scene = Scene(environment: .init(background: .color(Vector3(0.03, 0.03, 0.04)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(4, 4, 7), lookAt: Vector3(0, 0.7, 0), fov: 55)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10),
+                      material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)))
+        let wall = scene.addMesh(name: "2 cm wall", mesh: Primitives.cube(size: 1),
+            material: BasicMaterial(color: Vector3(0.8, 0.7, 0.5), cullMode: .none),
+            position: Vector3(0, 1, 0), scale: Vector3(3, 2, 0.02))
+        scene.addLight(type: .point, intensity: 2, range: 25, castsShadows: true, position: Vector3(-2, 4, -2))
+        return (scene, camera, wall)
+    }
+
+    private func makeGlassRoom() -> (Scene, Node, Node, [Node]) {
+        let scene = Scene(environment: .init(background: .color(Vector3(0.03, 0.03, 0.04)),
+                                            ambientLight: .color(Vector3(0.02, 0.02, 0.02))))
+        let camera = scene.addCamera(position: Vector3(0, 3, 7), lookAt: Vector3(0, 1, 0), fov: 55)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8),
+                      material: BasicMaterial(color: Vector3(0.65, 0.65, 0.65)))
+        for index in 0..<3 {
+            scene.addMesh(name: "Behind glass \(index)", mesh: Primitives.sphere(radius: 0.55),
+                material: BasicMaterial(color: index == 0 ? Vector3(0.8, 0.1, 0.05) : index == 1
+                    ? Vector3(0.1, 0.7, 0.1) : Vector3(0.05, 0.15, 0.8)),
+                position: Vector3(Float(index - 1) * 1.25, 0.7, -0.8))
+        }
+        let glass = scene.addMesh(name: "Glass divider", mesh: Primitives.quad(size: 1),
+            material: BasicMaterial(color: Vector3(0.8, 0.9, 1), roughness: 0.08,
+                                    transmission: 0.9, ior: 1.45, thickness: 0.02, cullMode: .none),
+            position: Vector3(0, 1.2, 0.3), scale: Vector3(4.3, 2.4, 1), castsShadows: false)
+        var lights: [Node] = []
+        for index in 0..<8 {
+            lights.append(scene.addLight(type: .point, intensity: 0.4, range: 10,
+                position: Vector3(Float(index % 4) * 1.7 - 2.55, 3, index < 4 ? -2 : 2)))
+        }
+        return (scene, camera, glass, lights)
+    }
 
     func testGoldenKitchenSinkForward() async throws {
         let renderer = try makeRenderer()
@@ -69,6 +169,28 @@ final class GoldenImageRegressionTests: XCTestCase {
             scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
         let image = try XCTUnwrap(__pt10)
         try assertMatchesGolden(image, named: "procedural_sky_forward")
+    }
+
+    // MARK: - Live raster path anchor (decomposition Slice −1)
+
+    /// Renders the same kitchen-sink scene as ``testGoldenKitchenSinkForward`` but through the *live*
+    /// raster frame path: `renderAccumulatedImage` runs the full `renderFrame` →
+    /// `assembleFrameGraph` → `renderRasterOutput` pipeline N times into a renderer-owned readable
+    /// target (no view, no drawable, no present). That is precisely the ~2400-line hot path the
+    /// MetalRenderer decomposition moves, and which the `renderImage` goldens above
+    /// never touch — so this is the pixel gate that makes "byte-identical" real for it.
+    ///
+    /// Non-temporal (default MSAA, no TAA jitter) so the last accumulated frame is byte-stable across
+    /// runs. Its own golden, distinct from the offscreen kitchen-sink reference (the two pipelines
+    /// resolve differently by design: MSAA vs single-sample supersample).
+    func testGoldenLiveAccumulatedForwardPath() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeKitchenSinkScene()
+        let rendered = await renderer.renderAccumulatedImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), frames: 3)
+        let image = try XCTUnwrap(
+            rendered, "the live accumulated raster path must render into a readable target")
+        try assertMatchesGolden(image, named: "kitchen_sink_live_forward")
     }
 
     // MARK: - Path-tracer goldens
@@ -224,6 +346,86 @@ final class GoldenImageRegressionTests: XCTestCase {
             "Default transform must reduce clipping vs `.none`")
     }
 
+    // MARK: - Post-process beauty stack on the PT still
+
+    /// The path-traced still runs the shared beauty post stack (bloom on emissives + color grade +
+    /// vignette) when `includesPostProcessing` is set, and is tone-map-only otherwise. The emission
+    /// fixture drives a clear difference between the two, proving the opt-in wiring end-to-end; the two
+    /// post-on renders being byte-identical proves it is deterministic under the fixed seed. Post-off is
+    /// the same code path the pinned PT goldens exercise, so their unchanged pass is the byte-identical
+    /// proof for the default.
+    func testPathTracerStillPostProcessingIsOptInAndDeterministic() async throws {
+        let renderer = try makePathTracerRenderer()
+        renderer.bloom = RendererBloomSettings(isEnabled: true, threshold: 0.6, intensity: 2.5)
+        renderer.colorGrading = RendererColorGradeSettings(
+            isEnabled: true,
+            tint: Vector3(1.06, 1.0, 0.9),
+            saturation: 1.25,
+            contrast: 1.12,
+            vignetteIntensity: 0.6,
+            vignetteRadius: 0.9,
+            vignetteSoftness: 0.7)
+        let (scene, camera) = makeTransparencyEmissionScene()
+        let size = CGSize(width: 192, height: 144)
+
+        let offRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        let on1Rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let on2Rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let off = try XCTUnwrap(offRendered)
+        let on1 = try XCTUnwrap(on1Rendered)
+        let on2 = try XCTUnwrap(on2Rendered)
+
+        // Post visibly changes the still (bloom/grade/vignette actually applied), not a rounding wobble.
+        let meanDiff = meanChannelDifference(on1, off)
+        XCTAssertGreaterThan(
+            meanDiff, 3.0,
+            "PT still post stack must visibly change output vs tone-map-only (mean channel diff \(meanDiff))")
+        // Deterministic under the fixed seed: two post-on renders are byte-identical.
+        XCTAssertEqual(on1.rgba8Pixels, on2.rgba8Pixels, "PT still post must be deterministic")
+    }
+
+    /// Vignette: with only the vignette enabled (bloom + grading off), the post-on still is
+    /// darker toward the corners than the tone-map-only still while the center is essentially unchanged —
+    /// a directional check that the shared vignette darkens the edges, and only the edges. Uses the
+    /// bright-interior fixture so every pixel (including the corners) has real brightness for the
+    /// vignette to act on.
+    func testPathTracerStillVignetteDarkensEdgesNotCenter() async throws {
+        let renderer = try makeBrightInteriorRenderer()
+        renderer.bloom = RendererBloomSettings(isEnabled: false)
+        renderer.colorGrading = RendererColorGradeSettings(
+            vignetteIntensity: 0.85, vignetteRadius: 0.85, vignetteSoftness: 0.7)
+        let (scene, camera) = makeBrightInteriorScene()
+        let size = CGSize(width: 192, height: 144)
+
+        let offRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false))
+        let onRendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: size,
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let off = try XCTUnwrap(offRendered)
+        let on = try XCTUnwrap(onRendered)
+
+        let cornerOff = luminanceAt(off, x: 3, y: 3)
+        let cornerOn = luminanceAt(on, x: 3, y: 3)
+        let centerOff = luminanceAt(off, x: off.width / 2, y: off.height / 2)
+        let centerOn = luminanceAt(on, x: on.width / 2, y: on.height / 2)
+
+        // The bright corner is meaningfully darkened by the vignette.
+        XCTAssertGreaterThan(cornerOff, 40, "Fixture corner should be bright enough to test the vignette")
+        XCTAssertLessThan(cornerOn, cornerOff - 20, "Vignette must darken the bright corner")
+        // The center (vignette factor ~1) is essentially unchanged.
+        XCTAssertEqual(
+            centerOn, centerOff, accuracy: 3,
+            "Vignette must leave the center essentially unchanged")
+    }
+
     // MARK: - Weighted baked-lighting layers
 
     /// A quad lit by two baked-lighting layers on UV1: a warm layer at weight 1 and a cool layer at
@@ -258,6 +460,63 @@ final class GoldenImageRegressionTests: XCTestCase {
             lightLayerWeights: [1.0, 0.5],
             lightingEnabled: false)
         scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
+        return (scene, camera)
+    }
+
+    /// The overlay's baked-base model: a dark-baked wall receiving a runtime point light.
+    /// Pins `albedo × (bake + Σ lights)` — under the old `albedo × bake × (1 + Σ)` composition this
+    /// frame is nearly black (the bake scaled the light away), so any regression toward multiplication
+    /// is unmistakable here.
+    func testGoldenOverlayDarkBakePointLight() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeOverlayScene(withAreaLight: false)
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "overlay_dark_bake_point")
+    }
+
+    /// A rect area light illuminating an overlay (unlit baked) wall — the fixture case hosts previously
+    /// had to collapse to point lights because the overlay skipped area lights entirely.
+    func testGoldenOverlayAreaLight() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeOverlayScene(withAreaLight: true)
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 192, height: 144), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "overlay_area_light")
+    }
+
+    /// A near-black-baked unlit wall (bake 0.03 — an ambient-dimmed lightmap) with the additive
+    /// dynamic-light overlay enabled, lit by one runtime light: a point light offset to the upper right,
+    /// or a 1×1 rect area light centered in front (node forward -Z already faces the wall).
+    private func makeOverlayScene(withAreaLight: Bool) -> (Scene, Node) {
+        func layer(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> TextureReference {
+            TextureReference.generated(
+                TextureAsset.rgba8Unorm(id: UUID(), revision: 0, width: 1, height: 1, bytes: [r, g, b, 255]),
+                colorEncoding: .linear)
+        }
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0.02, 0.02, 0.03), colorEncoding: .linear),
+            ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 55)
+        let material = TextureMaterial(
+            color: Vector3(0.6, 0.6, 0.6),
+            colorEncoding: .linear,
+            lightmapTexture: layer(8, 8, 8),
+            lightLayerWeights: [1.0],
+            lightingEnabled: false)
+        material.surface.dynamicLightOverlay = DynamicLightOverlay(isEnabled: true)
+        scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 1.6), material: material)
+        if withAreaLight {
+            scene.addLight(
+                type: .area, color: Vector3(1.0, 0.9, 0.75), intensity: 3, range: 8,
+                areaWidth: 1, areaHeight: 1, position: Vector3(0, 0, 1.9))
+        } else {
+            scene.addLight(
+                type: .point, color: Vector3(1.0, 0.9, 0.75), intensity: 3, range: 8,
+                position: Vector3(0.9, 0.9, 1.6))
+        }
         return (scene, camera)
     }
 
@@ -360,6 +619,22 @@ final class GoldenImageRegressionTests: XCTestCase {
             scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
         let image = try XCTUnwrap(rendered)
         try assertMatchesGolden(image, named: "area_light_softbox")
+    }
+
+    /// The same softbox on the shadow-map fallback: the rect-center projection uses PCSS, so the
+    /// floor shadow has a soft penumbra while still sharing the spot-shadow budget.
+    func testGoldenAreaLightSoftboxShadowMapPCSS() async throws {
+        let renderer = try makeRenderer()
+        let (scene, camera) = makeAreaLightSoftboxScene()
+        if let lightNode = scene.root.children.first(where: { $0.getComponent(LightComponent.self) != nil }),
+           let light = lightNode.getComponent(LightComponent.self) {
+            light.castsShadows = true
+            light.shadowTechnique = .shadowMap
+        }
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 320, height: 240), supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        try assertMatchesGolden(image, named: "area_light_softbox_map_shadow")
     }
 
     /// The same softbox with `.rayTraced` shadows: the sphere's shadow on the floor is soft with a
@@ -808,7 +1083,7 @@ final class GoldenImageRegressionTests: XCTestCase {
 
     /// An enclosed, brightly-lit interior: near-white diffuse walls/floor/ceiling forming a box open on
     /// the camera side, lit by a strong directional light angled in through the opening. The direct sun on
-    /// the white surfaces drives interior radiance well past 1.0 — the exact regime the a host app FR reported,
+    /// the white surfaces drives interior radiance well past 1.0 — the regime
     /// where `.none` clamps a large region of wall to pure white and the walls "vanish" into the bright
     /// background. Procedural + `time = 0`, so deterministic.
     private func makeBrightInteriorScene() -> (Scene, Node) {
@@ -919,6 +1194,29 @@ final class GoldenImageRegressionTests: XCTestCase {
             .deletingLastPathComponent()          // Core
             .deletingLastPathComponent()          // AtomicBaseTests
             .appendingPathComponent("Resources/GoldenImages", isDirectory: true)
+    }
+
+    /// Mean absolute per-channel (RGB) difference between two same-size images, in 0...255 levels.
+    private func meanChannelDifference(_ a: RenderedImage, _ b: RenderedImage) -> Double {
+        precondition(a.width == b.width && a.height == b.height, "size mismatch")
+        var total = 0.0
+        let count = a.width * a.height
+        for pixel in 0..<count {
+            let base = pixel * 4
+            for channel in 0..<3 {
+                total += Double(abs(Int(a.rgba8Pixels[base + channel]) - Int(b.rgba8Pixels[base + channel])))
+            }
+        }
+        return total / Double(count * 3)
+    }
+
+    /// Rec. 709 luminance (0...255) of one pixel.
+    private func luminanceAt(_ image: RenderedImage, x: Int, y: Int) -> Double {
+        let base = (y * image.width + x) * 4
+        let r = Double(image.rgba8Pixels[base])
+        let g = Double(image.rgba8Pixels[base + 1])
+        let b = Double(image.rgba8Pixels[base + 2])
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     private func assertMatchesGolden(

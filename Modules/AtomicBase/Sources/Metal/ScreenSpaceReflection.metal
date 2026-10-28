@@ -1,4 +1,11 @@
 #include "ShaderCommon.h"
+#include "PathTracer/PathTracerTypes.h"
+using namespace raytracing;
+
+// Whether this pipeline variant traces hardware reflection rays for marches that miss.
+// False compiles the fallback (and its bindings) out entirely, so the march-only
+// variant stays byte-identical to the shader without the fallback.
+constant bool kSSRRayTracedFallback [[function_constant(0)]];
 
 // Screen-space reflections.
 //
@@ -41,7 +48,11 @@ struct SSRUniforms {
     float4x4 invViewProj;
     float4 cameraPos;   // xyz = world camera position
     float4 params0;     // x = intensity, y = maxRayDistance, z = thickness, w = maxRoughness
-    float4 params1;     // x = edgeFade, y = stepCount
+    float4 params1;     // x = edgeFade, y = stepCount, z = cone-blur strength (0 = legacy sharp), w = reserved
+    float4 rtOptions;   // x = rt fallback enabled, y = jitter frame (-1 = sharp), z = has diffuse IBL, w = reserved
+    float4 rtSunDirection; // xyz = brightest directional light direction (from the light), w = present
+    float4 rtSunColor;     // rgb = sun color * intensity, w = reserved
+    float4 rtAmbient;      // rgb = constant ambient at RT hit points, w = reserved
 };
 
 struct SSROut {
@@ -66,6 +77,123 @@ static float3 ssr_world_position(float2 uv, float deviceDepth, float4x4 invViewP
     return world.xyz / world.w;
 }
 
+// --- Ray-traced miss fallback ---
+
+// Interleaved gradient noise (the SSGI/GTAO dither), advanced per frame for the cone jitter.
+static float ssr_ign(float2 pixel, float frame) {
+    pixel += frame * 5.588238;
+    return fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+}
+
+// Traces one hardware reflection ray for a march miss and shades the hit approximately:
+// explicit emission + base color × (constant ambient + diffuse IBL + one occlusion-tested
+// directional light). Textures contribute their base-color factor only (no atlas is bound on the
+// raster path — documented residual). The contribution then runs the same reflectivity/roughness/
+// distance fade stack as a march hit, minus the screen-edge fade (an RT hit has no screen edge).
+static float4 ssr_rt_reflection(float3 worldPos,
+                                float3 N,
+                                float3 V,
+                                float3 R,
+                                float roughness,
+                                float metallic,
+                                float2 pixel,
+                                constant SSRUniforms& U,
+                                constant PathTracerTriangle* triangles,
+                                constant uint* instancePrimitiveOffsets,
+                                instance_acceleration_structure accelerationStructure,
+                                texturecube<float> irradianceCube) {
+    float coneBlur = U.params1.z;
+    float jitterFrame = U.rtOptions.y;
+    float3 direction = R;
+    if (coneBlur > 0.0 && jitterFrame >= 0.0 && roughness > 0.0) {
+        // Roughness cone jitter: one stochastic direction per frame inside the same cone the
+        // march's prefiltered mip represents (tan ≈ roughness² × strength); the stage-1b temporal
+        // history averages successive frames into a blurred lobe. Sharp (-1) outside the temporal
+        // chain, where an unaveraged jitter would just shimmer.
+        float tanHalfAngle = roughness * roughness * coneBlur;
+        float angle = ssr_ign(pixel, jitterFrame) * 2.0 * M_PI_F;
+        float radius = sqrt(ssr_ign(pixel + 17.0, jitterFrame)) * tanHalfAngle;
+        float3 tangent = normalize(cross(R, abs(R.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+        float3 bitangent = cross(R, tangent);
+        direction = normalize(R + (tangent * cos(angle) + bitangent * sin(angle)) * radius);
+    }
+
+    ray reflectionRay;
+    reflectionRay.origin = worldPos + N * 0.02;
+    reflectionRay.direction = direction;
+    reflectionRay.min_distance = 0.0001;
+    reflectionRay.max_distance = U.params0.y;
+
+    intersector<triangle_data, instancing> reflectionIntersector;
+    reflectionIntersector.assume_geometry_type(geometry_type::triangle);
+    auto result = reflectionIntersector.intersect(reflectionRay, accelerationStructure);
+    if (result.type != intersection_type::triangle) {
+        return float4(0.0);
+    }
+
+    uint triangleIndex = instancePrimitiveOffsets[result.instance_id] + result.primitive_id;
+    PathTracerTriangle tri = triangles[triangleIndex];
+
+    // Approximate hit radiance. Explicit emission mirrors the path tracer's convention
+    // (emission color × strength); emissive-flag surfaces radiate their base color; unlit
+    // surfaces show it flat; lit surfaces get ambient + diffuse IBL + the sun's N·L with one
+    // any-hit occlusion ray.
+    float3 baseColor = max(tri.baseColorAndRoughness.rgb, float3(0.0));
+    float3 radiance = max(tri.emissionColorAndStrength.rgb, float3(0.0))
+        * max(tri.emissionColorAndStrength.w, 0.0);
+    bool emissiveFlag = tri.material.z > 0.5;
+    bool lit = tri.normalAndLighting.w > 0.5;
+    if (emissiveFlag || !lit) {
+        radiance += baseColor;
+    } else {
+        float3 hitNormal = normalize(tri.normalAndLighting.xyz);
+        if (dot(hitNormal, direction) > 0.0) {
+            hitNormal = -hitNormal;
+        }
+        constexpr sampler cubeSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float3 indirect = U.rtAmbient.rgb;
+        if (U.rtOptions.z > 0.5) {
+            indirect += max(irradianceCube.sample(cubeSampler, hitNormal).rgb, float3(0.0));
+        }
+        float3 diffuse = baseColor * indirect;
+        if (U.rtSunDirection.w > 0.5) {
+            float3 toLight = -normalize(U.rtSunDirection.xyz);
+            float ndotl = max(dot(hitNormal, toLight), 0.0);
+            if (ndotl > 0.0) {
+                float3 hitPosition = reflectionRay.origin + direction * result.distance;
+                ray shadowRay;
+                shadowRay.origin = hitPosition + hitNormal * 0.01;
+                shadowRay.direction = toLight;
+                shadowRay.min_distance = 0.0001;
+                shadowRay.max_distance = U.params0.y;
+                intersector<triangle_data, instancing> shadowIntersector;
+                shadowIntersector.assume_geometry_type(geometry_type::triangle);
+                shadowIntersector.accept_any_intersection(true);
+                auto blocked = shadowIntersector.intersect(shadowRay, accelerationStructure);
+                if (blocked.type == intersection_type::none) {
+                    diffuse += baseColor * U.rtSunColor.rgb * ndotl * (1.0 / M_PI_F);
+                }
+            }
+        }
+        radiance += diffuse;
+    }
+
+    // The march hit's strength stack, minus the screen-edge fade; distance fade uses the real ray
+    // length against the shared max distance so RT and march contributions fall off consistently.
+    float maxRoughness = U.params0.w;
+    float fresnel = pow(saturate(1.0 - max(dot(-V, N), 0.0)), 5.0);
+    float reflectivity = mix(fresnel, 1.0, metallic);
+    float roughnessFade;
+    if (coneBlur > 0.0) {
+        roughnessFade = 1.0 - smoothstep(0.8 * maxRoughness, maxRoughness, roughness);
+    } else {
+        roughnessFade = 1.0 - saturate(roughness / max(maxRoughness, 0.0001));
+    }
+    float distanceFade = 1.0 - saturate(result.distance / max(U.params0.y, 0.0001));
+    float strength = U.params0.x * reflectivity * roughnessFade * distanceFade;
+    return float4(radiance * strength, strength);
+}
+
 // Screen-space reflections. Marches the reflected view ray through the depth buffer and returns the
 // reflected scene color scaled by reflectivity (Fresnel for dielectrics, full for metals) and faded at
 // screen edges / on a miss. Output is additively blended onto the scene color.
@@ -73,7 +201,11 @@ fragment float4 f_ssr(SSROut in [[stage_in]],
                       texture2d<float> sceneColor [[texture(0)]],
                       texture2d<float> gbuffer [[texture(1)]],
                       depth2d<float> sceneDepth [[texture(2)]],
-                      constant SSRUniforms& U [[buffer(0)]]) {
+                      texturecube<float> rtIrradiance [[texture(3), function_constant(kSSRRayTracedFallback)]],
+                      constant SSRUniforms& U [[buffer(0)]],
+                      constant PathTracerTriangle* rtTriangles [[buffer(1), function_constant(kSSRRayTracedFallback)]],
+                      constant uint* rtInstanceOffsets [[buffer(2), function_constant(kSSRRayTracedFallback)]],
+                      instance_acceleration_structure rtAccelerationStructure [[buffer(3), function_constant(kSSRRayTracedFallback)]]) {
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
 
@@ -126,15 +258,41 @@ fragment float4 f_ssr(SSROut in [[stage_in]],
 
         // Hit: the ray has passed behind the scene surface within the thickness tolerance.
         if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < thickness) {
-            float3 reflected = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0));
+            float coneBlur = U.params1.z;
+            float3 reflected;
+            if (coneBlur > 0.0) {
+                // Roughness cone blur: approximate the GGX lobe as a cone whose
+                // half-angle tangent grows with squared roughness; its screen-space footprint at
+                // the hit picks the prefiltered scene-color mip (the colorSource copy carries a
+                // mip chain regenerated after every blit while the blur is active). The trilinear
+                // sampler blends between mips, so LOD varies smoothly with roughness/distance.
+                constexpr sampler trilinearSampler(coord::normalized, address::clamp_to_edge,
+                                                   filter::linear, mip_filter::linear);
+                float2 screenSize = float2(sceneColor.get_width(), sceneColor.get_height());
+                float pixelDistance = length((sampleUV - in.uv) * screenSize);
+                float tanHalfAngle = roughness * roughness * coneBlur;
+                float radiusPixels = tanHalfAngle * pixelDistance;
+                float maxLod = float(sceneColor.get_num_mip_levels()) - 1.0;
+                float lod = clamp(log2(max(radiusPixels, 1.0)), 0.0, max(maxLod, 0.0));
+                reflected = max(sceneColor.sample(trilinearSampler, sampleUV, level(lod)).rgb, float3(0.0));
+            } else {
+                reflected = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0));
+            }
 
             // Reflectivity: metals reflect fully, dielectrics by Fresnel (Schlick).
             float fresnel = pow(saturate(1.0 - max(dot(-V, N), 0.0)), 5.0);
             float reflectivity = mix(fresnel, 1.0, metallic);
 
-            // Fades: rougher surfaces reflect less, and reflections fade toward screen edges and as the
-            // ray nears its maximum length.
-            float roughnessFade = 1.0 - saturate(roughness / max(maxRoughness, 0.0001));
+            // Fades: reflections fade toward screen edges and as the ray nears its maximum length.
+            // Roughness: with cone blur the mip chain *represents* rough lobes, so strength holds
+            // until near the cutoff and then fades out; the legacy sharp path keeps its linear fade
+            // (rougher surfaces reflect less) so cone blur 0 is byte-identical to the old behavior.
+            float roughnessFade;
+            if (coneBlur > 0.0) {
+                roughnessFade = 1.0 - smoothstep(0.8 * maxRoughness, maxRoughness, roughness);
+            } else {
+                roughnessFade = 1.0 - saturate(roughness / max(maxRoughness, 0.0001));
+            }
             float2 edgeDistance = min(sampleUV, 1.0 - sampleUV);
             float edge = saturate(min(edgeDistance.x, edgeDistance.y) / max(edgeFade, 0.0001));
             float distanceFade = 1.0 - saturate(float(i) / float(stepCount));
@@ -144,5 +302,28 @@ fragment float4 f_ssr(SSROut in [[stage_in]],
         }
     }
 
+    // March miss (ray left the screen, went behind the camera, or found no depth hit): trace the
+    // hardware fallback where enabled — geometry offscreen or occluded on screen still reflects.
+    if (kSSRRayTracedFallback) {
+        if (U.rtOptions.x > 0.5) {
+            float2 pixel = in.uv * float2(sceneColor.get_width(), sceneColor.get_height());
+            return ssr_rt_reflection(
+                worldPos, N, V, R, roughness, metallic, pixel, U,
+                rtTriangles, rtInstanceOffsets, rtAccelerationStructure, rtIrradiance);
+        }
+    }
     return float4(0.0);
+}
+
+// --- Temporal-stabilization composite ---
+//
+// On the live TAA path the ray-march above writes its premultiplied contribution into a dedicated
+// reflection target instead of blending into the scene color; the shared temporal accumulator
+// (`f_ssgi_temporal` — velocity reprojection, 3×3 min-max clamp, Karis feedback) filters it, and
+// this pass additively blends the stabilized result into the scene color — the same one/one blend
+// the direct path uses, so the two paths agree except for the history filtering.
+fragment float4 f_ssr_compose(SSROut in [[stage_in]],
+                              texture2d<float> reflection [[texture(0)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    return reflection.sample(pointSampler, in.uv);
 }

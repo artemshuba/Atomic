@@ -1,5 +1,10 @@
+// atomic-feature: environment.screen_space_reflections sweep
+// atomic-feature: environment.ssr_temporal sweep
+// atomic-feature: environment.ssr_ray_tracing sweep
+
 import Foundation
 import Metal
+import simd
 
 /// Screen-space reflections.
 ///
@@ -13,6 +18,9 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// Packed-surface G-buffer format: `rg` = octahedral world normal, `b` = roughness, `a` = metallic.
     static let gBufferPixelFormat: MTLPixelFormat = .rgba16Float
     static let gBufferDepthFormat: MTLPixelFormat = .depth32Float
+    /// Dedicated reflection-contribution target for the temporally stabilized path:
+    /// premultiplied HDR reflection rgb + strength alpha, the same value the direct path blends.
+    static let reflectionPixelFormat: MTLPixelFormat = .rgba16Float
 
     private let device: MTLDevice
     private var gBufferPipeline: MTLRenderPipelineState?
@@ -22,11 +30,34 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// transient (`rgba16Float`) instead of the configured format. Lazily built, cached per format.
     private var formatMatchedSSRPipeline: MTLRenderPipelineState?
     private var formatMatchedSSRPipelineColorFormat: MTLPixelFormat = .invalid
+    /// Temporal-stabilization pipelines: the trace variant writes the reflection
+    /// target with no blending; the temporal accumulator reuses the SSGI history shader
+    /// (`f_ssgi_temporal` — velocity reprojection + 3×3 clamp + Karis feedback); the composite
+    /// additively blends the stabilized result, format-matched like the direct pipeline.
+    private var tracePipeline: MTLRenderPipelineState?
+    private var temporalPipeline: MTLRenderPipelineState?
+    private var compositePipeline: MTLRenderPipelineState?
+    private var compositePipelineColorFormat: MTLPixelFormat = .invalid
+    /// Ray-traced-fallback pipeline variants (stage 2, function-constant specialization), built
+    /// lazily on the first fallback frame so unsupported devices and fallback-off sessions never
+    /// compile them. Keyed like their non-RT counterparts (color format for the direct variant).
+    private var rtSSRPipeline: MTLRenderPipelineState?
+    private var rtSSRPipelineColorFormat: MTLPixelFormat = .invalid
+    private var rtTracePipeline: MTLRenderPipelineState?
+    /// 1×1 black cube bound at the fallback's irradiance slot when the scene has no diffuse IBL
+    /// (the shader also gates sampling on `rtOptions.z`, but the binding must exist).
+    private var blackCubeTexture: MTLTexture?
     private var library: MTLLibrary?
     private(set) var gBufferTexture: MTLTexture?
     private(set) var gBufferDepthTexture: MTLTexture?
     private var colorSourceTexture: MTLTexture?
     private var colorSourceFormat: MTLPixelFormat = .invalid
+    /// The dedicated reflection target from the temporally stabilized path, or `nil` when the frame
+    /// composited SSR directly. Exposed for the `.screenSpaceReflections` debug buffer view.
+    private(set) var reflectionTexture: MTLTexture?
+    private var historyTextures: [MTLTexture?] = [nil, nil]
+    private var historyIndex = 0
+    private var historyValid = false
 
     init(device: MTLDevice) {
         self.device = device
@@ -48,6 +79,10 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             library: library,
             colorPixelFormat: sceneColorPixelFormat)
         ssrPipelineColorFormat = sceneColorPixelFormat
+        tracePipeline = try MetalPipelineFactory.makeScreenSpaceReflectionTracePipelineState(
+            device: device, library: library)
+        temporalPipeline = try MetalPipelineFactory.makeSSGIPipelineState(
+            device: device, library: library, fragmentFunctionName: "f_ssgi_temporal")
     }
 
     /// The ray-march pipeline whose color format matches `colorFormat`: the configured pipeline when
@@ -70,10 +105,114 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         return variant
     }
 
+    // MARK: - Ray-traced miss fallback (stage 2)
+
+    /// Everything the ray-traced fallback binds for one frame: the shared acceleration frame (TLAS +
+    /// BLAS residency list + per-instance primitive offsets), the world-space material triangles,
+    /// and the environment's diffuse-IBL cube for hit shading (nil = no IBL, ambient only).
+    struct RayTracedFallbackResources {
+        var accelerationFrame: MetalRTAccelerationStructureFrame
+        var triangleBuffer: MTLBuffer
+        var irradianceTexture: MTLTexture?
+    }
+
+    /// The RT-fallback direct pipeline for `colorFormat`, built lazily and cached (single-format
+    /// cache — the scene-color format is stable within a session).
+    private func rtReflectionPipeline(for colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        if let rtSSRPipeline, rtSSRPipelineColorFormat == colorFormat { return rtSSRPipeline }
+        guard let library,
+              let variant = try? MetalPipelineFactory.makeScreenSpaceReflectionPipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat,
+                  rayTracedFallback: true) else {
+            return nil
+        }
+        rtSSRPipeline = variant
+        rtSSRPipelineColorFormat = colorFormat
+        return variant
+    }
+
+    /// The RT-fallback trace-to-target pipeline (temporal path), built lazily.
+    private func rtTracePipelineLazily() -> MTLRenderPipelineState? {
+        if let rtTracePipeline { return rtTracePipeline }
+        guard let library,
+              let variant = try? MetalPipelineFactory.makeScreenSpaceReflectionTracePipelineState(
+                  device: device, library: library, rayTracedFallback: true) else {
+            return nil
+        }
+        rtTracePipeline = variant
+        return variant
+    }
+
+    /// Frame counter for the RT fallback's roughness-cone jitter. Owned by the pass (advanced from
+    /// the encode body on the render worker, like the SSGI gather walk) so the renderer's
+    /// main-actor state stays untouched off-main.
+    private var rtJitterFrameIndex: UInt32 = 0
+
+    /// Advances and returns the jitter frame index for a temporally stabilized fallback frame.
+    func nextRayTracedJitterFrame() -> Float {
+        rtJitterFrameIndex &+= 1
+        return Float(rtJitterFrameIndex % 1024)
+    }
+
+    private func blackCube() -> MTLTexture? {
+        if let blackCubeTexture { return blackCubeTexture }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba8Unorm, size: 1, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        var zero: UInt32 = 0
+        for slice in 0..<6 {
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: slice,
+                withBytes: &zero, bytesPerRow: 4, bytesPerImage: 4)
+        }
+        texture.label = "SSR RT Fallback Black Cube"
+        blackCubeTexture = texture
+        return texture
+    }
+
+    /// Binds the fallback's fragment resources on `encoder` and marks the BLASes resident (binding
+    /// the TLAS alone does not make the instanced bottom levels resident). Returns `false` when the
+    /// placeholder cube cannot be created.
+    private func bindRayTracedFallback(
+        _ rt: RayTracedFallbackResources,
+        encoder: MTLRenderCommandEncoder
+    ) -> Bool {
+        guard let irradiance = rt.irradianceTexture ?? blackCube() else { return false }
+        encoder.setFragmentBuffer(rt.triangleBuffer, offset: 0, index: 1)
+        encoder.setFragmentBuffer(rt.accelerationFrame.instancePrimitiveOffsetBuffer, offset: 0, index: 2)
+        encoder.setFragmentAccelerationStructure(rt.accelerationFrame.topLevelAccelerationStructure, bufferIndex: 3)
+        for blas in rt.accelerationFrame.bottomLevelAccelerationStructures {
+            encoder.useResource(blas, usage: .read, stages: .fragment)
+        }
+        encoder.setFragmentTexture(irradiance, index: 3)
+        return true
+    }
+
     func reset() {
         gBufferTexture = nil
         gBufferDepthTexture = nil
         colorSourceTexture = nil
+        reflectionTexture = nil
+        historyTextures = [nil, nil]
+        invalidateHistory()
+    }
+
+    /// Restarts the temporal reflection accumulation: the next stabilized frame starts from its own
+    /// trace instead of reprojecting stale history. Call on the same content discontinuities that
+    /// invalidate the TAA/SSGI histories (scene swap, camera teleport, mode toggle, TAA bypass) and
+    /// on SSR settings changes (so parameter edits do not blend two looks).
+    func invalidateHistory() {
+        historyValid = false
+    }
+
+    /// The temporally accumulated reflection contribution (premultiplied HDR rgb + strength), or
+    /// `nil` before the stabilized path has produced a frame since the last invalidation. Test seam
+    /// for the stability probe; not used on the render path.
+    var accumulatedReflectionTextureForTesting: MTLTexture? {
+        historyValid ? historyTextures[historyIndex] : nil
     }
 
     /// Ensures the G-buffer color + depth targets exist at `width`×`height`, returning both. Returns
@@ -131,6 +270,9 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
 
     /// A scene-color copy target for the ray-march to sample (it cannot read the color attachment it
     /// blends into). The caller blits the live scene color into this before encoding reflections.
+    /// Allocated with a full mip chain: the cone-blur path regenerates the mips after
+    /// each blit and samples a roughness-scaled level; with cone blur off only level 0 is written
+    /// and sampled, so the sharp path is unaffected by the extra levels.
     func colorSource(width: Int, height: Int, pixelFormat: MTLPixelFormat) -> MTLTexture? {
         guard width > 0, height > 0 else { return nil }
         if let texture = colorSourceTexture,
@@ -138,9 +280,10 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             return texture
         }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
+            pixelFormat: pixelFormat, width: width, height: height, mipmapped: true)
         descriptor.storageMode = .private
-        descriptor.usage = [.shaderRead]
+        // `.renderTarget` so `generateMipmaps` (which renders into the levels) passes validation.
+        descriptor.usage = [.shaderRead, .renderTarget]
         guard let texture = device.makeTexture(descriptor: descriptor) else {
             colorSourceTexture = nil
             return nil
@@ -151,18 +294,192 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         return texture
     }
 
+    /// Ensures the reflection-contribution target and its history ping-pong exist at
+    /// `width`×`height`. A size change reallocates and invalidates the history (the SSGI pattern).
+    private func temporalTargets(width: Int, height: Int) -> (reflection: MTLTexture, history: [MTLTexture])? {
+        guard width > 0, height > 0 else { return nil }
+        if let reflection = reflectionTexture,
+           let a = historyTextures[0], let b = historyTextures[1],
+           reflection.width == width, reflection.height == height {
+            return (reflection, [a, b])
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.reflectionPixelFormat, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        guard let reflection = device.makeTexture(descriptor: descriptor),
+              let a = device.makeTexture(descriptor: descriptor),
+              let b = device.makeTexture(descriptor: descriptor) else {
+            reflectionTexture = nil
+            historyTextures = [nil, nil]
+            return nil
+        }
+        reflection.label = "SSR Reflection"
+        a.label = "SSR History A"
+        b.label = "SSR History B"
+        reflectionTexture = reflection
+        historyTextures = [a, b]
+        historyIndex = 0
+        historyValid = false
+        return (reflection, [a, b])
+    }
+
+    /// The composite pipeline whose color format matches `colorFormat` (the direct pipeline's
+    /// format-matching pattern): built lazily on first use, cached per format.
+    private func compositePipeline(for colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        if let compositePipeline, compositePipelineColorFormat == colorFormat {
+            return compositePipeline
+        }
+        guard let library,
+              let pipeline = try? MetalPipelineFactory.makeScreenSpaceReflectionCompositePipelineState(
+                  device: device, library: library, colorPixelFormat: colorFormat) else {
+            return nil
+        }
+        compositePipeline = pipeline
+        compositePipelineColorFormat = colorFormat
+        return pipeline
+    }
+
+    /// Encodes the temporally stabilized reflection chain: the ray-march writes its
+    /// premultiplied contribution into the dedicated reflection target, the shared temporal
+    /// accumulator (`f_ssgi_temporal`) filters it against the velocity-reprojected history, and the
+    /// composite additively blends the stabilized result into `sceneColor`. Returns `false` when a
+    /// pipeline or target is unavailable — the caller falls back to the direct path, so a failure
+    /// costs stabilization, never the reflections.
+    func encodeTemporalReflections(
+        colorSource: MTLTexture,
+        sceneColor: MTLTexture,
+        motion: MTLTexture,
+        uniforms: GPUSSRUniforms,
+        feedback: Float,
+        rayTracedFallback: RayTracedFallbackResources? = nil,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        // The fallback variant replaces the trace pipeline; a variant-build failure downgrades to
+        // the march-only trace rather than losing reflections.
+        var activeFallback = rayTracedFallback
+        var activeTracePipeline = tracePipeline
+        if activeFallback != nil {
+            if let rtPipeline = rtTracePipelineLazily() {
+                activeTracePipeline = rtPipeline
+            } else {
+                activeFallback = nil
+            }
+        }
+        guard let activeTracePipeline, let temporalPipeline,
+              let compositePipeline = compositePipeline(for: sceneColor.pixelFormat),
+              let gBufferTexture, let gBufferDepthTexture,
+              let targets = temporalTargets(width: sceneColor.width, height: sceneColor.height) else {
+            return false
+        }
+        let readIndex = historyIndex
+        let writeIndex = 1 - historyIndex
+        let readHistory = targets.history[readIndex]
+        let writeHistory = targets.history[writeIndex]
+
+        // 1) Trace: the direct path's fragment, retargeted at the reflection texture (no blending;
+        //    misses write the clear zero, matching the direct path's no-op contribution).
+        let traceDescriptor = MTLRenderPassDescriptor()
+        traceDescriptor.colorAttachments[0].texture = targets.reflection
+        traceDescriptor.colorAttachments[0].loadAction = .clear
+        traceDescriptor.colorAttachments[0].storeAction = .store
+        traceDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        guard let traceEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: traceDescriptor) else {
+            return false
+        }
+        traceEncoder.label = "SSR Trace"
+        var traceUniforms = uniforms
+        if let activeFallback {
+            guard bindRayTracedFallback(activeFallback, encoder: traceEncoder) else {
+                traceEncoder.endEncoding()
+                return false
+            }
+        } else {
+            traceUniforms.rtOptions.x = 0
+        }
+        traceEncoder.setRenderPipelineState(activeTracePipeline)
+        traceEncoder.setFragmentTexture(colorSource, index: 0)
+        traceEncoder.setFragmentTexture(gBufferTexture, index: 1)
+        traceEncoder.setFragmentTexture(gBufferDepthTexture, index: 2)
+        traceEncoder.setFragmentBytes(&traceUniforms, length: MemoryLayout<GPUSSRUniforms>.stride, index: 0)
+        traceEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        traceEncoder.endEncoding()
+
+        // 2) Temporal accumulation: the SSGI history shader — reproject the previous accumulated
+        //    reflections through the velocity target, clamp to the current trace's 3×3 min-max box,
+        //    blend with the Karis luminance-weighted feedback. Only `params1.y/z` (feedback /
+        //    history-valid) are read from the uniforms; the matrices are unused by this stage.
+        var temporalUniforms = GPUSSGIUniforms(
+            viewProj: matrix_identity_float4x4,
+            invViewProj: matrix_identity_float4x4,
+            cameraPos: .zero,
+            params0: .zero,
+            params1: SIMD4<Float>(0, feedback, historyValid ? 1 : 0, 0),
+            depthParams: .zero)
+        let temporalDescriptor = MTLRenderPassDescriptor()
+        temporalDescriptor.colorAttachments[0].texture = writeHistory
+        temporalDescriptor.colorAttachments[0].loadAction = .dontCare
+        temporalDescriptor.colorAttachments[0].storeAction = .store
+        guard let temporalEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: temporalDescriptor) else {
+            return false
+        }
+        temporalEncoder.label = "SSR Temporal"
+        temporalEncoder.setRenderPipelineState(temporalPipeline)
+        temporalEncoder.setFragmentTexture(targets.reflection, index: 0)
+        temporalEncoder.setFragmentTexture(readHistory, index: 1)
+        temporalEncoder.setFragmentTexture(motion, index: 2)
+        temporalEncoder.setFragmentBytes(&temporalUniforms, length: MemoryLayout<GPUSSGIUniforms>.stride, index: 0)
+        temporalEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        temporalEncoder.endEncoding()
+
+        // 3) Composite: additively blend the stabilized contribution into the scene color — the
+        //    direct path's one/one blend, applied after the history filtering.
+        let compositeDescriptor = MTLRenderPassDescriptor()
+        compositeDescriptor.colorAttachments[0].texture = sceneColor
+        compositeDescriptor.colorAttachments[0].loadAction = .load
+        compositeDescriptor.colorAttachments[0].storeAction = .store
+        guard let compositeEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: compositeDescriptor) else {
+            return false
+        }
+        compositeEncoder.label = "SSR Composite"
+        compositeEncoder.setRenderPipelineState(compositePipeline)
+        compositeEncoder.setFragmentTexture(writeHistory, index: 0)
+        compositeEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        compositeEncoder.endEncoding()
+
+        historyIndex = writeIndex
+        historyValid = true
+        return true
+    }
+
     /// Encodes the fullscreen reflection ray-march, additively blending the result into the bound color
     /// attachment. `colorSource` must be a copy of that attachment (see ``colorSource(width:height:pixelFormat:)``).
+    /// With `rayTracedFallback` supplied, marches that miss trace the hardware fallback instead of
+    /// fading to nothing; a variant-build failure downgrades to the march-only pipeline.
     func encodeReflections(
         colorSource: MTLTexture,
         uniforms: GPUSSRUniforms,
+        rayTracedFallback: RayTracedFallbackResources? = nil,
         encoder: MTLRenderCommandEncoder
     ) {
         // The bound color attachment is always the texture `colorSource` was copied from, so the
         // source's format is the target's format — resolve the format-matched pipeline from it.
-        guard let pipeline = reflectionPipeline(for: colorSource.pixelFormat),
-              let gBufferTexture, let gBufferDepthTexture else { return }
+        var activeFallback = rayTracedFallback
+        var pipeline: MTLRenderPipelineState?
+        if activeFallback != nil {
+            pipeline = rtReflectionPipeline(for: colorSource.pixelFormat)
+            if pipeline == nil { activeFallback = nil }
+        }
+        if pipeline == nil {
+            pipeline = reflectionPipeline(for: colorSource.pixelFormat)
+        }
+        guard let pipeline, let gBufferTexture, let gBufferDepthTexture else { return }
         var uniforms = uniforms
+        if let activeFallback {
+            guard bindRayTracedFallback(activeFallback, encoder: encoder) else { return }
+        } else {
+            uniforms.rtOptions.x = 0
+        }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(colorSource, index: 0)
         encoder.setFragmentTexture(gBufferTexture, index: 1)

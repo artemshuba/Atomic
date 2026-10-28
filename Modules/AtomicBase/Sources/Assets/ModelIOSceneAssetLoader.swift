@@ -6,6 +6,9 @@ import simd
 
 /// Errors thrown while importing ModelIO-backed scene files such as `.usdz` or `.obj`.
 public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Sendable {
+    /// ModelIO does not expose a pre-read dependency containment boundary. Import only trusted models
+    /// without a root, or convert in a separately sandboxed importer before loading native assets.
+    case referenceContainmentUnsupported(URL)
     case emptyAsset(URL)
     case noSupportedSceneContent(URL)
     case loadFailed(URL, reason: String)
@@ -19,6 +22,8 @@ public enum ModelIOSceneAssetLoaderError: Error, Equatable, LocalizedError, Send
     /// Human-readable importer failure reason.
     public var errorDescription: String? {
         switch self {
+        case .referenceContainmentUnsupported(let url):
+            return "ModelIO cannot enforce reference containment for \(url.path). Convert trusted content to native Atomic assets before a contained load."
         case .emptyAsset(let url):
             return "ModelIO asset contains no top-level objects: \(url.path)"
         case .noSupportedSceneContent(let url):
@@ -58,12 +63,23 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads a ModelIO-supported model file into immutable scene asset data.
+    /// Loads a ModelIO-supported model file into immutable scene asset data. Throws
+    /// ``ModelIOSceneAssetLoaderError/referenceContainmentUnsupported(_:)`` before import when an
+    /// explicit or inherited root is set; ModelIO performs dependency I/O outside this loader.
+    /// Import uses the shared serial native preparation queue. Cancellation is cooperative at
+    /// boundaries; ModelIO's synchronous importer cannot be interrupted mid-call.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
-        try .scene(loadSceneAsset(at: request.url))
+        guard try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL) == nil else {
+            throw ModelIOSceneAssetLoaderError.referenceContainmentUnsupported(request.url)
+        }
+        let extensions = supportedFileExtensions
+        return try await .scene(NativeAssetPreparation.shared.run {
+            try ModelIOSceneAssetLoader(supportedFileExtensions: extensions).loadSceneAsset(at: request.url)
+        })
     }
 
     nonisolated func loadSceneAsset(at url: URL) throws -> SceneAsset {
+        try Task.checkCancellation()
         let asset = try makeModelIOAsset(for: url)
         guard asset.count > 0 else {
             throw ModelIOSceneAssetLoaderError.emptyAsset(url)
@@ -78,6 +94,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         nodes.reserveCapacity(asset.count)
 
         for index in 0..<asset.count {
+            try Task.checkCancellation()
             let object = asset.object(at: index)
             if let node = try makeSceneNode(
                 from: object,
@@ -94,6 +111,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
 
         return SceneAsset(nodes: nodes)
+    }
+
+    /// Converts a bottom-left-origin texture coordinate (ModelIO/USD/OBJ) to Atomic's top-left origin.
+    /// Only `v` changes; tiling outside `0...1` is preserved because `1 - v` keeps the fractional period.
+    nonisolated static func flippedTextureCoordinate(_ uv: Vector2) -> Vector2 {
+        Vector2(uv.x, 1 - uv.y)
     }
 
     nonisolated private func makeModelIOAsset(for url: URL) throws -> MDLAsset {
@@ -214,11 +237,14 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             }
 
             let indices = try makeIndices(from: submesh, path: submeshPath, meshName: name)
+            let geometry = submeshes.count > 1
+                ? compactVertices(vertices, referencedBy: indices)
+                : (vertices: vertices, indices: indices)
             let meshID = context.meshID(path: submeshPath)
             let submeshName = submesh.name.isEmpty ? "\(name) Submesh \(index)" : submesh.name
             entries.append(ModelIOMeshEntry(
                 name: submeshName,
-                mesh: MeshAsset(id: meshID, vertices: vertices, indices: indices),
+                mesh: MeshAsset(id: meshID, vertices: geometry.vertices, indices: geometry.indices),
                 material: makeMaterialAsset(from: submesh.material, baseURL: context.sourceURL.deletingLastPathComponent())
             ))
         }
@@ -226,12 +252,46 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         return entries
     }
 
+    /// Restricts a shared ModelIO vertex buffer to the vertices one submesh references and remaps
+    /// its indices, preserving triangle order and first-use vertex order.
+    ///
+    /// ModelIO keeps one vertex buffer per `MDLMesh` and one index buffer per material submesh.
+    /// Handing the whole buffer to every split `MeshAsset` multiplied mesh memory by the submesh
+    /// count: a 25-material, 787k-vertex model imported as 19.7M vertices (~1 GB of `.amesh`
+    /// payload) before this compaction. Indices outside the buffer pass through unchanged so the
+    /// existing downstream validation still reports them.
+    nonisolated private func compactVertices(
+        _ vertices: [Vertex],
+        referencedBy indices: [UInt32]
+    ) -> (vertices: [Vertex], indices: [UInt32]) {
+        var remap = [UInt32](repeating: UInt32.max, count: vertices.count)
+        var compacted: [Vertex] = []
+        compacted.reserveCapacity(min(indices.count, vertices.count))
+        var remappedIndices: [UInt32] = []
+        remappedIndices.reserveCapacity(indices.count)
+
+        for index in indices {
+            let source = Int(index)
+            guard source < vertices.count else {
+                remappedIndices.append(index)
+                continue
+            }
+            if remap[source] == UInt32.max {
+                remap[source] = UInt32(compacted.count)
+                compacted.append(vertices[source])
+            }
+            remappedIndices.append(remap[source])
+        }
+
+        return (compacted, remappedIndices)
+    }
+
     nonisolated private func makeVertices(from mesh: MDLMesh, path: String, meshName: String) throws -> [Vertex] {
         guard let positionReader = try ModelIOVertexAttributeReader(
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributePosition,
+            acceptedNames: [MDLVertexAttributePosition],
             required: true
         ) else {
             throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
@@ -241,14 +301,30 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributeNormal,
+            acceptedNames: [MDLVertexAttributeNormal],
             required: false
         )
         let uvReader = try ModelIOVertexAttributeReader(
             mesh: mesh,
             meshName: meshName,
             path: path,
-            attributeName: MDLVertexAttributeTextureCoordinate,
+            acceptedNames: [MDLVertexAttributeTextureCoordinate],
+            required: false
+        )
+        // Second UV set (baked-lighting layers). Importers express it either as a repeated
+        // `MDLVertexAttributeTextureCoordinate` or under a source-format name, so both are accepted.
+        let secondaryUVReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: [MDLVertexAttributeTextureCoordinate],
+            occurrenceIndex: 1,
+            required: false
+        ) ?? ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: ModelIOVertexAttributeReader.secondaryUVAttributeNames,
             required: false
         )
 
@@ -258,8 +334,15 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         for vertexIndex in 0..<mesh.vertexCount {
             let position = try positionReader.vector3(at: vertexIndex)
             let normal = try normalReader?.vector3(at: vertexIndex).normalized() ?? Vector3(0, 1, 0)
-            let uv = try uvReader?.vector2(at: vertexIndex) ?? .zero
-            vertices.append(Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv))
+            // ModelIO formats (USD `st`, OBJ `vt`, Alembic) place texture-coordinate (0, 0) at the
+            // bottom-left of the image, while Atomic samples textures as loaded by Metal, with row 0
+            // (the top of the image) at v = 0. Flip v on import so authored textures appear upright
+            // instead of vertically mirrored (an asymmetric atlas would otherwise sample its wrong half).
+            let uv = Self.flippedTextureCoordinate(try uvReader?.vector2(at: vertexIndex) ?? .zero)
+            let uv1 = Self.flippedTextureCoordinate(try secondaryUVReader?.vector2(at: vertexIndex) ?? .zero)
+            vertices.append(
+                Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv, uv1: uv1)
+            )
         }
 
         return vertices
@@ -316,7 +399,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let baseColor = materialColor(material, semantic: .baseColor) ?? Vector3(1, 1, 1)
         let roughness = materialScalar(material, semantics: [.roughness]) ?? 0.5
         let metallic = materialScalar(material, semantics: [.metallic]) ?? 0
-        let specular = materialScalar(material, semantics: [.specular]) ?? 0.5
+        let specular = materialSpecularStrength(material) ?? 0.5
         let clearcoat = materialScalar(material, semantics: [.clearcoat]) ?? 0
         let clearcoatGloss = materialScalar(material, semantics: [.clearcoatGloss])
         let clearcoatRoughness = clearcoatGloss.map { max(0, min(1, 1 - $0)) } ?? 0.1
@@ -326,7 +409,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             ?? Vector3(1, 1, 1)
         let anisotropy = materialScalar(material, semantics: [.anisotropic]) ?? 0
         let anisotropyRotation = (materialScalar(material, semantics: [.anisotropicRotation]) ?? 0) * 2 * Float.pi
+        // `.opacity` carries two very different authoring intents and ModelIO flattens both onto one
+        // property. A *scalar* opacity is uniform see-through glass and keeps its existing mapping to
+        // transmission. A *texture-valued* opacity is an alpha mask (glTF `alphaMode: MASK`, USD
+        // `opacityThreshold`), which must cut out rather than blend.
         let opacity = materialScalar(material, semantics: [.opacity])
+        let opacityMask = materialTexture(material, semantic: .opacity, baseURL: baseURL, colorEncoding: .linear)
         let transmission = opacity.map { 1 - max(0, min(1, $0)) } ?? 0
         let ior = materialScalar(material, semantics: [.materialIndexOfRefraction]) ?? 1.5
         let subsurface = materialScalar(material, semantics: [.subsurface]) ?? 0
@@ -334,6 +422,19 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         let emissionColor = importedEmissionColor ?? Vector3(0, 0, 0)
         let emissionStrength: Float = importedEmissionColor == nil ? 0 : 1
         let baseColorTexture = materialTexture(material, semantic: .baseColor, baseURL: baseURL, colorEncoding: .sRGB)
+        // ModelIO exposes neither `opacityThreshold`/`alphaCutoff` nor the mesh's `doubleSided` flag
+        // (verified against a Blender-authored USD: `propertyNamed("opacityThreshold")` is nil and
+        // `MDLObject` is not KVC-compliant for `doubleSided`), so both are inferred from the presence
+        // of a mask: the cutoff takes the glTF/USD default of 0.5, and the material becomes two-sided
+        // because masked geometry is authored as thin cards — foliage, chains, grilles — which read as
+        // half-missing under back-face culling. Set the cull mode explicitly afterwards to override.
+        let opacityThreshold: Float = opacityMask != nil ? Self.defaultAlphaCutoff : 0
+        let cullMode: MaterialCullMode = opacityMask != nil ? .none : .back
+        // When the mask is the base-colour file itself — the ordinary case, since both come from the
+        // same PNG's RGB and A — no separate map is bound and the cutout reads base-colour alpha.
+        let opacityTexture = opacityMask.flatMap { mask -> TextureReference? in
+            mask.url == baseColorTexture?.url ? nil : mask
+        }
         let specularTexture = materialTexture(material, semantic: .specular, baseURL: baseURL, colorEncoding: .linear)
         let normalTexture = materialTexture(material, semantic: .tangentSpaceNormal, baseURL: baseURL, colorEncoding: .linear)
         let roughnessTexture = materialTexture(material, semantic: .roughness, baseURL: baseURL, colorEncoding: .linear)
@@ -349,8 +450,9 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             metallicTexture != nil ||
             ambientOcclusionTexture != nil ||
             emissionTexture != nil ||
-            displacementTexture != nil {
-            return .textured(TextureMaterialDescriptor(
+            displacementTexture != nil ||
+            opacityTexture != nil {
+            var descriptor = TextureMaterialDescriptor(
                 color: baseColor,
                 colorEncoding: .sRGB,
                 diffuseTexture: baseColorTexture,
@@ -361,6 +463,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 ambientOcclusionTexture: ambientOcclusionTexture,
                 emissionTexture: emissionTexture,
                 displacementTexture: displacementTexture,
+                opacityTexture: opacityTexture,
                 lightingEnabled: true,
                 specularStrength: specular,
                 roughness: roughness,
@@ -376,8 +479,12 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
                 anisotropyRotation: anisotropyRotation,
                 transmission: transmission,
                 ior: ior,
-                subsurface: subsurface
-            ))
+                subsurface: subsurface,
+                opacityThreshold: opacityThreshold,
+                cullMode: cullMode
+            )
+            adoptPackedRoughnessMetallic(in: &descriptor)
+            return .textured(descriptor)
         }
 
         return .basic(BasicMaterialDescriptor(
@@ -398,9 +505,15 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             anisotropyRotation: anisotropyRotation,
             transmission: transmission,
             ior: ior,
-            subsurface: subsurface
+            subsurface: subsurface,
+            opacityThreshold: opacityThreshold,
+            cullMode: cullMode
         ))
     }
+
+    /// Cutoff assumed for an imported alpha mask. ModelIO does not surface the authored
+    /// `opacityThreshold` / `alphaCutoff`, and both glTF and `UsdPreviewSurface` default to `0.5`.
+    nonisolated static let defaultAlphaCutoff: Float = 0.5
 
     nonisolated private func materialScalar(_ material: MDLMaterial, semantics: [MDLMaterialSemantic]) -> Float? {
         for semantic in semantics {
@@ -453,6 +566,65 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         }
     }
 
+    /// Specular strength as authored, or `nil` when ModelIO only carries its default.
+    ///
+    /// ModelIO materialises the `.specular` semantic on every USD material as a `.float` `0` when the
+    /// stage does not author one (`UsdPreviewSurface` has no scalar specular input at all), so a zero
+    /// float is ModelIO's placeholder rather than an authored "no specular"; reading it literally
+    /// removed every dielectric reflection from USD imports. Authored values arrive as a positive
+    /// float or as a color (OBJ `Ks`, USD `specularColor`) and are honoured.
+    nonisolated private func materialSpecularStrength(_ material: MDLMaterial) -> Float? {
+        guard let property = material.property(with: .specular) else {
+            return nil
+        }
+        switch property.type {
+        case .float:
+            return property.floatValue > 0 ? property.floatValue : nil
+        case .color:
+            return materialColor(property).map { ($0.x + $0.y + $0.z) / 3 }
+        default:
+            return nil
+        }
+    }
+
+    /// Routes a metallic-roughness texture shared by both slots through the packed ORM slot.
+    ///
+    /// USD (and glTF via Blender/ModelIO) packs roughness in G and metallic in B of one image and
+    /// selects channels in the shader network; ModelIO drops that selection and reports the same
+    /// file for both semantics. The separate `roughnessTexture`/`metallicTexture` slots sample `.r`,
+    /// which for such textures is an empty (or occlusion) channel — every surface rendered at the
+    /// minimum roughness. The ORM slot reads G/B correctly; occlusion strength is zeroed unless the
+    /// material authored its own occlusion, because R is not an authored AO map here.
+    nonisolated private func adoptPackedRoughnessMetallic(in descriptor: inout TextureMaterialDescriptor) {
+        guard let roughness = descriptor.roughnessTexture,
+              let metallic = descriptor.metallicTexture,
+              let roughnessURL = roughness.fileURL,
+              roughnessURL == metallic.fileURL,
+              descriptor.occlusionRoughnessMetallicTexture == nil else {
+            return
+        }
+        descriptor.occlusionRoughnessMetallicTexture = TextureReference.file(roughnessURL, colorEncoding: .linear)
+        descriptor.roughnessTexture = nil
+        descriptor.metallicTexture = nil
+        if descriptor.ambientOcclusionTexture == nil {
+            descriptor.textureFactors.ambientOcclusionStrength = 0
+        }
+    }
+
+    /// Resolves a ModelIO string texture reference. For stages loaded from disk ModelIO has already
+    /// resolved `inputs:file` against the layer and reports an absolute path (or a `file:` URL);
+    /// appending that to the model's folder produced `<folder>/Users/...` and lost every texture.
+    /// Only genuinely relative strings are anchored at the model's directory.
+    nonisolated private func resolveTexturePath(_ path: String, baseURL: URL) -> URL {
+        if let fileURL = URL(string: path), fileURL.isFileURL {
+            return fileURL
+        }
+        if path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        return baseURL.appendingPathComponent(path)
+    }
+
     nonisolated private func materialTexture(
         _ material: MDLMaterial,
         semantic: MDLMaterialSemantic,
@@ -468,7 +640,7 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
         case .URL:
             url = property.urlValue
         case .string:
-            url = property.stringValue.map { baseURL.appendingPathComponent($0) }
+            url = property.stringValue.map { resolveTexturePath($0, baseURL: baseURL) }
         case .texture:
             url = nil
         default:
@@ -498,16 +670,24 @@ public final class ModelIOSceneBuildProductLoader: SceneBuildProductLoader, @unc
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Imports one URL-backed ModelIO scene into a background-safe scene-build product.
+    /// Imports one URL-backed ModelIO scene into a background-safe scene-build product. Explicit or
+    /// inherited containment roots fail before import because opaque ModelIO dependency I/O cannot
+    /// enforce this policy; convert trusted content to native assets for contained loading.
+    /// Import shares the bounded native preparation queue with legacy loads. Cancellation is checked
+    /// around the synchronous importer; it cannot be interrupted mid-call.
     public func loadSceneBuildProduct(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
+        guard try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL) == nil else {
+            throw ModelIOSceneAssetLoaderError.referenceContainmentUnsupported(request.url)
+        }
         reporter.report(SceneBuildProgress(phase: .reading, message: request.url.lastPathComponent))
         reporter.report(SceneBuildProgress(phase: .importingAssets, message: "Importing ModelIO scene"))
-        let sceneAsset = try ModelIOSceneAssetLoader(
-            supportedFileExtensions: supportedFileExtensions
-        ).loadSceneAsset(at: request.url)
+        let extensions = supportedFileExtensions
+        let sceneAsset = try await NativeAssetPreparation.shared.run {
+            try ModelIOSceneAssetLoader(supportedFileExtensions: extensions).loadSceneAsset(at: request.url)
+        }
         let totalUnits = sceneAsset.modelIOBuildUnitCount
         reporter.report(SceneBuildProgress(
             phase: .readyToCommit,
@@ -608,22 +788,34 @@ private struct ModelIOVertexAttributeReader {
     private let meshName: String
     private let path: String
 
+    /// Binds one vertex attribute for reading.
+    ///
+    /// - Parameters:
+    ///   - acceptedNames: Attribute names that identify this channel. A second UV set has no single
+    ///     canonical ModelIO name — importers emit either a repeated `MDLVertexAttributeTextureCoordinate`
+    ///     or a source-format name such as `TEXCOORD_1` — so the caller passes the whole accepted set.
+    ///   - occurrenceIndex: Which match to bind, in vertex-descriptor order. `1` picks the *second*
+    ///     texture-coordinate attribute, which is how repeated-name descriptors express UV1.
     init?(
         mesh: MDLMesh,
         meshName: String,
         path: String,
-        attributeName: String,
+        acceptedNames: Set<String>,
+        occurrenceIndex: Int = 0,
         required: Bool
     ) throws {
+        let attributeName = acceptedNames.sorted().joined(separator: "|")
         let descriptor = mesh.vertexDescriptor
-        guard let attribute = descriptor.attributes
-            .compactMap({ $0 as? MDLVertexAttribute })
-            .first(where: { $0.name == attributeName && $0.format != .invalid }) else {
+        let matches = descriptor.attributes
+            .compactMap { $0 as? MDLVertexAttribute }
+            .filter { acceptedNames.contains($0.name) && $0.format != .invalid }
+        guard occurrenceIndex < matches.count else {
             if required {
                 throw ModelIOSceneAssetLoaderError.missingPositionAttribute(path: path, meshName: meshName)
             }
             return nil
         }
+        let attribute = matches[occurrenceIndex]
 
         guard attribute.bufferIndex < mesh.vertexBuffers.count,
               let layout = descriptor.layouts[attribute.bufferIndex] as? MDLVertexBufferLayout else {
@@ -690,6 +882,16 @@ private struct ModelIOVertexAttributeReader {
             .assumingMemoryBound(to: Float.self)
         return (0..<minimumCount).map { pointer[$0] }
     }
+
+    /// Names importers use for a second UV set when the vertex descriptor does not simply repeat
+    /// `MDLVertexAttributeTextureCoordinate`. Checked only after the repeated-name lookup fails.
+    static let secondaryUVAttributeNames: Set<String> = [
+        "textureCoordinate1",
+        "TEXCOORD_1",
+        "st1",
+        "uv1",
+        "map1"
+    ]
 
     private static let supportedFormats: Set<MDLVertexFormat> = [
         .float,

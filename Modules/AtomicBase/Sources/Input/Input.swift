@@ -124,12 +124,12 @@ public enum InputModifier: Sendable, Equatable, Hashable {
     case control
 }
 
-/// The process-wide, main-actor input state: current keys/mouse buttons/position plus transient
+/// Main-actor input state for one viewport: current keys/mouse buttons/position plus transient
 /// per-frame deltas (mouse move, scroll, click). Hosts feed events in; per-frame consumers read the
 /// transient values via the `get…` accessors, which clear them after reading.
 @MainActor
 public final class Input {
-    /// The shared input instance.
+    /// Legacy single-viewport default. Independent viewports must use separate ``Input`` instances.
     public static let shared = Input()
     
     private var keysPressed: Set<UInt16> = []
@@ -146,7 +146,12 @@ public final class Input {
     /// Whether the secondary mouse button is currently held.
     public private(set) var isRightMouseButtonPressed: Bool = false
     
-    private init() {}
+    /// Creates an independent viewport scope. Reuse it for the capture view and its consumers.
+    public init() {}
+
+    // A weak owner prevents an inactive capture from clearing a newer capture using the same scope.
+    weak var captureOwner: AnyObject?
+    private(set) var releaseGeneration: UInt64 = 0
     
     /// Whether the key with the given ``KeyCode`` is currently held.
     public func isKeyPressed(_ keyCode: UInt16) -> Bool {
@@ -205,6 +210,10 @@ public final class Input {
     func addPrimaryClick(position: Vector2, viewportSize: Vector2, clickCount: Int = 1) {
         primaryClick = PointerClick(position: position, viewportSize: viewportSize, clickCount: clickCount)
     }
+
+    func addPrimaryClick(_ click: PointerClick) {
+        primaryClick = click
+    }
     
     /// Returns the accumulated mouse movement since the last call and clears it. Call once per frame.
     public func getMouseDelta() -> Vector2 {
@@ -241,6 +250,18 @@ public final class Input {
         shiftScrollPan = .zero
         primaryClick = nil
     }
+
+    /// Releases everything: held keys, both mouse buttons, and all transient per-frame values.
+    /// Returns this input to a clean baseline — used when a programmatic driver ends or
+    /// aborts (see ``VirtualInputSource/releaseAll()``) and to isolate input state between tests.
+    /// Does not change ``mousePosition``/``viewportSize``, which are last-known-location, not input.
+    func releaseAllInputs() {
+        releaseGeneration &+= 1
+        keysPressed.removeAll(keepingCapacity: true)
+        isLeftMouseButtonPressed = false
+        isRightMouseButtonPressed = false
+        resetTransientState()
+    }
 }
 
 enum AtomicInputDiagnostics {
@@ -271,6 +292,14 @@ public enum KeyCode {
     public static let d: UInt16 = 2
     /// F key.
     public static let f: UInt16 = 3
+    /// C key.
+    public static let c: UInt16 = 8
+    /// V key.
+    public static let v: UInt16 = 9
+    /// R key.
+    public static let r: UInt16 = 15
+    /// M key.
+    public static let m: UInt16 = 46
     /// Space key.
     public static let space: UInt16 = 49
     /// Left Shift key.
@@ -287,4 +316,29 @@ public enum KeyCode {
     public static let delete: UInt16 = 51
     /// Forward delete key (⌦ / Fn+Delete).
     public static let forwardDelete: UInt16 = 117
+
+    /// The key code for a symbolic key name (case-insensitive), or `nil` if unrecognized. Used to
+    /// resolve keys named in scenario scripts (`"w"`, `"space"`, `"shift"`) into platform key codes.
+    public static func named(_ name: String) -> UInt16? {
+        switch name.lowercased() {
+        case "w": return w
+        case "a": return a
+        case "s": return s
+        case "d": return d
+        case "f": return f
+        case "c": return c
+        case "v": return v
+        case "r": return r
+        case "m": return m
+        case "space": return space
+        case "shift": return shift
+        case "command": return command
+        case "option": return option
+        case "control": return control
+        case "escape": return escape
+        case "delete": return delete
+        case "forwarddelete": return forwardDelete
+        default: return nil
+        }
+    }
 }

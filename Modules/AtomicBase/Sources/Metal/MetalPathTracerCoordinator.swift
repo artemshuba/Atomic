@@ -54,6 +54,8 @@ final class MetalPathTracerCoordinator {
     func reset() {
         pass.reset()
         metalRTBuilder.reset()
+        rasterReflectionTriangleBuffer = nil
+        rasterReflectionTriangleKey = nil
     }
 
     /// Releases everything for good on renderer teardown (document/window close): drops the pass's
@@ -79,10 +81,73 @@ final class MetalPathTracerCoordinator {
     ///   single shared builder is correct: whichever path is active this frame owns the cache.
     func prepareRasterRTAccelerationIfNeeded(
         snapshot: SceneRenderSnapshot,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
     ) -> MetalRTAccelerationStructureFrame? {
         guard metalRTBuilder.isSupported else { return nil }
-        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+        // The lifecycle counters are published here too, not only on the path-tracer path: the raster
+        // RT consumers (ray-traced shadows, the SSR miss fallback) share this builder, and without
+        // these a host cannot tell "the structure rebuilds every frame" from "the trace is simply
+        // expensive" — an ambiguity hosts have hit in practice.
+        let result = metalRTBuilder.makeFrameResult(snapshot: snapshot, commandBuffer: commandBuffer)
+        stats.pathTracerAccelerationBuildTimeSeconds = result.buildTimeSeconds
+        stats.pathTracerAccelerationDidReuse = result.didReuseCachedFrame
+        stats.pathTracerBottomLevelBuildCount = result.buildStats.bottomLevelBuilt
+        stats.pathTracerBottomLevelReuseCount = result.buildStats.bottomLevelReused
+        stats.pathTracerTopLevelOnlyRebuild =
+            result.buildStats.topLevelRebuilt && result.buildStats.bottomLevelBuilt == 0
+        if let frame = result.frame {
+            stats.pathTracerAccelerationPrimitiveCount = frame.primitiveCount
+            stats.pathTracerAccelerationInstanceCount = frame.instanceCount
+        }
+        return result.frame
+    }
+
+    /// Everything the SSR ray-traced miss fallback binds per frame: the shared acceleration frame
+    /// plus the world-space material triangles the hit shader indexes with
+    /// `instancePrimitiveOffsets[instance_id] + primitive_id` (the builder appends instances in
+    /// snapshot-item order — the same order ``MetalPathTracerPass/packTriangles(from:)`` flattens,
+    /// so no extra primitive map is needed, unlike the path tracer's BVH-reordered array).
+    struct RasterRTReflectionResources {
+        var accelerationFrame: MetalRTAccelerationStructureFrame
+        var triangleBuffer: MTLBuffer
+        var triangleCount: Int
+    }
+
+    private var rasterReflectionTriangleBuffer: MTLBuffer?
+    private var rasterReflectionTriangleKey: PathTracerAccelerationKey?
+
+    /// Builds (or reuses) the acceleration frame + material-triangle buffer for the SSR ray-traced
+    /// miss fallback. The triangle buffer is content-cached on the same key the path tracer uses
+    /// for its triangle uploads (geometry + transforms + materials), so a static scene pays one
+    /// pack; the acceleration frame shares the builder cache with RT shadows and the path tracer.
+    func prepareRasterRTReflectionResourcesIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> RasterRTReflectionResources? {
+        guard metalRTBuilder.isSupported,
+              let frame = metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer) else {
+            return nil
+        }
+        let key = PathTracerAccelerationKey(snapshot: snapshot)
+        if key != rasterReflectionTriangleKey || rasterReflectionTriangleBuffer == nil {
+            let triangles = MetalPathTracerPass.packTriangles(from: snapshot)
+            guard !triangles.isEmpty else { return nil }
+            let buffer: MTLBuffer? = triangles.withUnsafeBytes { bytes in
+                guard let baseAddress = bytes.baseAddress else { return nil }
+                return device.makeBuffer(bytes: baseAddress, length: bytes.count, options: .storageModeShared)
+            }
+            guard let buffer else { return nil }
+            buffer.label = "SSR RT Fallback Triangles"
+            rasterReflectionTriangleBuffer = buffer
+            rasterReflectionTriangleKey = key
+        }
+        guard let triangleBuffer = rasterReflectionTriangleBuffer else { return nil }
+        return RasterRTReflectionResources(
+            accelerationFrame: frame,
+            triangleBuffer: triangleBuffer,
+            triangleCount: triangleBuffer.length / MemoryLayout<GPUPathTracerTriangle>.stride
+        )
     }
 
     func shouldAttemptMetalRT(for backend: RayTracingBackend) -> Bool {
@@ -102,7 +167,8 @@ final class MetalPathTracerCoordinator {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         pass.render(
             snapshot: snapshot,
@@ -113,7 +179,8 @@ final class MetalPathTracerCoordinator {
             frameSlot: frameSlot,
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 
@@ -127,7 +194,8 @@ final class MetalPathTracerCoordinator {
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         accelerationFrame: MetalRTAccelerationStructureFrame,
-        stats: inout RendererStats
+        stats: inout RendererStats,
+        defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
         pass.renderMetalRT(
             snapshot: snapshot,
@@ -139,7 +207,8 @@ final class MetalPathTracerCoordinator {
             commandBuffer: commandBuffer,
             resourceCache: resourceCache,
             accelerationFrame: accelerationFrame,
-            stats: &stats
+            stats: &stats,
+            defersDisplayTransform: defersDisplayTransform
         )
     }
 

@@ -43,7 +43,8 @@ final class SceneRenderSnapshotTests: XCTestCase {
         meshComponent.mesh = mutatedMesh
 
         XCTAssertEqual(item.vertices[0].position, originalMesh.vertices[0].position)
-        XCTAssertEqual(item.meshContentVersion, 0)
+        XCTAssertEqual(item.meshContentVersion, originalMesh.contentVersion)
+        XCTAssertNotEqual(item.meshContentVersion, mutatedMesh.contentVersion)
         guard case .basic(let materialSnapshot) = item.material else {
             return XCTFail("Expected a basic material snapshot")
         }
@@ -51,31 +52,38 @@ final class SceneRenderSnapshotTests: XCTestCase {
         XCTAssertEqual(materialSnapshot.surface.roughness, 0.7, accuracy: 0.000_001)
     }
 
+    /// Portal materials snapshot as a full `.portalBackdrop` payload for non-raster paths (the path
+    /// tracer presents the projected, animated layers). The
+    /// fallback colour travels in the payload so consumers without backdrop sampling keep a stable
+    /// unlit colour, which was this snapshot's entire behavior before the payload existed.
     @MainActor
-    func testSnapshotUsesStableUnlitFallbackForPortalBackdropMaterials() throws {
+    func testSnapshotCapturesPortalBackdropPayloadForNonRasterPaths() throws {
         let scene = Scene()
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 90, far: 20)
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
         let material = PortalBackdropMaterial(
             layers: [PortalBackdropLayer(texture: TextureReference.file(URL(fileURLWithPath: "/tmp/backdrop.png")))],
+            projection: .flattenedDirection(upAxis: .y, upScale: 3, uvScale: 2.953125),
             fallbackColor: Vector3(0.1, 0.2, 0.3),
-            colorEncoding: .linear
+            colorEncoding: .linear,
+            timeSource: .manual,
+            animationPhase: 2
         )
         scene.addMesh(name: "Backdrop", mesh: Primitives.quad(size: 4), material: material)
 
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
         let item = try XCTUnwrap(snapshot.items.first { $0.nodeName == "Backdrop" })
 
-        guard case .basic(let materialSnapshot) = item.material else {
-            return XCTFail("Expected portal backdrop to snapshot as a basic fallback")
+        guard case .portalBackdrop(let backdrop) = item.material else {
+            return XCTFail("Expected portal backdrop to snapshot as .portalBackdrop, got \(item.material)")
         }
-        XCTAssertEqual(materialSnapshot.surface.baseColor, Vector3(0.1, 0.2, 0.3))
-        XCTAssertEqual(materialSnapshot.surface.colorEncoding, .linear)
-        XCTAssertEqual(materialSnapshot.surface.roughness, 1)
-        XCTAssertEqual(materialSnapshot.surface.specularStrength, 0)
-        XCTAssertTrue(materialSnapshot.isEmissive)
-        XCTAssertFalse(materialSnapshot.lightingEnabled)
-        XCTAssertEqual(materialSnapshot.cullMode, .none)
+        XCTAssertEqual(backdrop.layers.count, 1)
+        XCTAssertEqual(backdrop.projection, .flattenedDirection(upAxis: .y, upScale: 3, uvScale: 2.953125))
+        XCTAssertEqual(backdrop.fallbackColor, Vector3(0.1, 0.2, 0.3))
+        XCTAssertEqual(backdrop.colorEncoding, .linear)
+        XCTAssertEqual(backdrop.timeSource, .manual)
+        XCTAssertEqual(backdrop.animationPhase, 2)
+        XCTAssertEqual(backdrop.cullMode, .none)
     }
 
     @MainActor

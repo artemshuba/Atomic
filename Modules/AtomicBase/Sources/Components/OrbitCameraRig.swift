@@ -1,3 +1,4 @@
+// atomic-feature: editor.orbit_camera_kinematics
 import Foundation
 
 /// How dragging maps to panning the orbit target.
@@ -187,6 +188,66 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
     public static let reduced = OrbitCameraMotionSettings(isEnabled: false)
 }
 
+/// An instantaneous, read-only kinematic description of an orbit camera controller.
+///
+/// Channel velocities are expressed per second and accelerations per second squared. Target and
+/// camera-position channels use world space; yaw and pitch use radians. The log-distance channel is
+/// the natural logarithm of ``distance`` and is useful when handing motion to a scale-independent
+/// camera trajectory.
+///
+/// The snapshot describes the controller-owned continuous continuation after its latest
+/// ``OrbitCameraControllerComponent/update(deltaTime:)``. Input queued but not yet consumed by an
+/// update is intentionally absent. Discrete direct commands, reduced-motion input, cursor zoom, and
+/// motion below the controller's snap thresholds have zero continuation derivatives.
+public struct OrbitCameraMotionSnapshot: Sendable, Equatable {
+    /// Current world-space orbit target.
+    public let target: Vector3
+    /// Current orbit distance in world units.
+    public let distance: Float
+    /// Current horizontal orbit angle in radians.
+    public let yaw: Float
+    /// Current vertical orbit angle in radians.
+    public let pitch: Float
+
+    /// World-space target velocity in units per second.
+    public let targetVelocity: Vector3
+    /// World-space target acceleration in units per second squared.
+    public let targetAcceleration: Vector3
+    /// Distance velocity in world units per second.
+    public let distanceVelocity: Float
+    /// Distance acceleration in world units per second squared.
+    public let distanceAcceleration: Float
+    /// Natural logarithm of the current distance, floored at `1e-6` for a degenerate zero-distance rig.
+    public let logDistance: Float
+    /// First time derivative of ``logDistance``.
+    public let logDistanceVelocity: Float
+    /// Second time derivative of ``logDistance``.
+    public let logDistanceAcceleration: Float
+    /// Yaw velocity in radians per second.
+    public let yawVelocity: Float
+    /// Yaw acceleration in radians per second squared.
+    public let yawAcceleration: Float
+    /// Pitch velocity in radians per second.
+    public let pitchVelocity: Float
+    /// Pitch acceleration in radians per second squared.
+    public let pitchAcceleration: Float
+
+    /// Current world-space camera position implied by the orbit channels.
+    public let cameraPosition: Vector3
+    /// World-space camera velocity in units per second.
+    public let cameraVelocity: Vector3
+    /// World-space camera acceleration in units per second squared.
+    public let cameraAcceleration: Vector3
+
+    /// Whether any reported first- or second-order channel derivative is nonzero.
+    public var hasMotion: Bool {
+        targetVelocity != .zero || targetAcceleration != .zero ||
+            distanceVelocity != 0 || distanceAcceleration != 0 ||
+            yawVelocity != 0 || yawAcceleration != 0 ||
+            pitchVelocity != 0 || pitchAcceleration != 0
+    }
+}
+
 /// A ``Component`` that drives its node as an orbit camera: each ``update(deltaTime:)`` reads
 /// ``Input`` (mouse/scroll/modifiers), applies orbit/pan/zoom to the ``rig`` with inertia per
 /// ``motionSettings``, animates focus changes, and writes the result to the node's transform.
@@ -194,6 +255,9 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
 public final class OrbitCameraControllerComponent: Component {
     /// Node this component is attached to.
     public weak var node: Node?
+    /// Input scope shared with this viewport’s capture and selection. One camera consumes its deltas.
+    public let input: Input
+    private var inputReleaseGeneration: UInt64
     /// The underlying orbit model this controller drives.
     public var rig: OrbitCameraRig
     /// Inertia/glide tuning applied after a drag ends.
@@ -229,7 +293,8 @@ public final class OrbitCameraControllerComponent: Component {
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
-    /// Creates an orbit camera controller from an existing rig.
+    /// Creates an orbit camera controller from an existing rig. Reuse the capture view’s `input`
+    /// scope; the default is the legacy shared scope.
     public init(
         rig: OrbitCameraRig,
         motionSettings: OrbitCameraMotionSettings = .native,
@@ -240,8 +305,11 @@ public final class OrbitCameraControllerComponent: Component {
         panMode: OrbitCameraPanMode = .screenPlane,
         shiftLeftPanMode: OrbitCameraPanMode? = nil,
         zoomToCursor: Bool = false,
-        focusAnimationDuration: Float = 0.3
+        focusAnimationDuration: Float = 0.3,
+        input: Input = .shared
     ) {
+        self.input = input
+        self.inputReleaseGeneration = input.releaseGeneration
         self.rig = rig
         self.motionSettings = motionSettings
         self.orbitRequiresLeftMouse = orbitRequiresLeftMouse
@@ -254,12 +322,13 @@ public final class OrbitCameraControllerComponent: Component {
         self.focusAnimationDuration = focusAnimationDuration
     }
 
-    /// Creates an orbit camera controller from a camera position and target.
+    /// Creates an orbit camera controller from a camera position and target, consuming `input`.
     public convenience init(
         cameraPosition: Vector3,
         target: Vector3,
         minDistance: Float = 0.5,
-        maxDistance: Float = 100
+        maxDistance: Float = 100,
+        input: Input = .shared
     ) {
         self.init(
             rig: OrbitCameraRig(
@@ -267,14 +336,79 @@ public final class OrbitCameraControllerComponent: Component {
                 target: target,
                 minDistance: minDistance,
                 maxDistance: maxDistance
-            )
+            ),
+            input: input
+        )
+    }
+
+    /// The controller's current pose plus analytic first- and second-order motion derivatives.
+    ///
+    /// Read this before ``resetMotion()`` when another camera owner must continue the current motion
+    /// without a position, velocity, or acceleration discontinuity. The value is computed from the
+    /// already-consumed controller state; it neither reads pending ``Input`` nor mutates the rig.
+    /// Pitch derivatives are zero while momentum presses outward against a pitch clamp. A degenerate
+    /// distance at or below `1e-6` has a finite floored log-distance with zero log derivatives.
+    ///
+    /// - Performance: O(1), allocation-free value math suitable for an ownership handoff or
+    ///   diagnostics sample. The property is main-actor isolated with the controller.
+    public var motionSnapshot: OrbitCameraMotionSnapshot {
+        let channelMotion = resolvedChannelMotion()
+        let worldMotion = orbitCameraWorldMotion(
+            target: rig.target,
+            distance: rig.distance,
+            yaw: rig.yaw,
+            pitch: rig.pitch,
+            targetVelocity: channelMotion.targetVelocity,
+            targetAcceleration: channelMotion.targetAcceleration,
+            distanceVelocity: channelMotion.distanceVelocity,
+            distanceAcceleration: channelMotion.distanceAcceleration,
+            yawVelocity: channelMotion.yawVelocity,
+            yawAcceleration: channelMotion.yawAcceleration,
+            pitchVelocity: channelMotion.pitchVelocity,
+            pitchAcceleration: channelMotion.pitchAcceleration
+        )
+
+        let logDistanceFloor: Float = 1e-6
+        let hasPositiveLogDistance = rig.distance > logDistanceFloor
+        let safeDistance = max(rig.distance, logDistanceFloor)
+        let logDistanceVelocity = hasPositiveLogDistance
+            ? channelMotion.distanceVelocity / safeDistance
+            : 0
+        let logDistanceAcceleration = hasPositiveLogDistance
+            ? channelMotion.distanceAcceleration / safeDistance - logDistanceVelocity * logDistanceVelocity
+            : 0
+
+        return OrbitCameraMotionSnapshot(
+            target: rig.target,
+            distance: rig.distance,
+            yaw: rig.yaw,
+            pitch: rig.pitch,
+            targetVelocity: channelMotion.targetVelocity,
+            targetAcceleration: channelMotion.targetAcceleration,
+            distanceVelocity: channelMotion.distanceVelocity,
+            distanceAcceleration: channelMotion.distanceAcceleration,
+            logDistance: log(safeDistance),
+            logDistanceVelocity: logDistanceVelocity,
+            logDistanceAcceleration: logDistanceAcceleration,
+            yawVelocity: channelMotion.yawVelocity,
+            yawAcceleration: channelMotion.yawAcceleration,
+            pitchVelocity: channelMotion.pitchVelocity,
+            pitchAcceleration: channelMotion.pitchAcceleration,
+            cameraPosition: worldMotion.position,
+            cameraVelocity: worldMotion.velocity,
+            cameraAcceleration: worldMotion.acceleration
         )
     }
 
     /// Per-frame update: reads input, applies orbit/pan/zoom + inertia + focus animation, and
     /// writes the resulting transform to the node. Called by the scene's update loop.
+    /// A lifecycle/virtual release of the input scope cancels momentum and focus animation before
+    /// new input is consumed, so returning to the viewport cannot resume an interrupted gesture.
     public func update(deltaTime: Float) {
-        let input = Input.shared
+        if inputReleaseGeneration != input.releaseGeneration {
+            resetMotion()
+            inputReleaseGeneration = input.releaseGeneration
+        }
         let mouseDelta = input.getMouseDelta()
         let scrollDelta = input.getScrollDelta()
         let simulationDeltaTime = normalizedDeltaTime(deltaTime)
@@ -465,6 +599,103 @@ public final class OrbitCameraControllerComponent: Component {
         orbitVelocity != .zero || panVelocity != .zero || zoomTargetDistance != nil || focusAnimation != nil
     }
 
+    private func resolvedChannelMotion() -> OrbitCameraChannelMotion {
+        guard motionSettings.isEnabled else { return .zero }
+
+        var targetVelocity = Vector3.zero
+        var targetAcceleration = Vector3.zero
+        var distanceVelocity: Float = 0
+        var distanceAcceleration: Float = 0
+
+        if let animation = focusAnimation, animation.duration > 0 {
+            let progress = clamped(animation.elapsed / animation.duration, 0, 1)
+            let first = 6 * progress * (1 - progress) / animation.duration
+            let second = 6 * (1 - 2 * progress) / (animation.duration * animation.duration)
+            let targetDelta = animation.target - animation.startTarget
+            let distanceDelta = animation.targetDistance - animation.startDistance
+            targetVelocity = targetDelta * first
+            targetAcceleration = targetDelta * second
+            distanceVelocity = distanceDelta * first
+            distanceAcceleration = distanceDelta * second
+        }
+
+        var yawVelocity: Float = 0
+        var yawAcceleration: Float = 0
+        var pitchVelocity: Float = 0
+        var pitchAcceleration: Float = 0
+        if orbitVelocity.length() > motionSettings.minimumOrbitVelocity {
+            yawVelocity = -orbitVelocity.x * rig.orbitSensitivity
+            pitchVelocity = orbitVelocity.y * rig.orbitSensitivity
+            let orbitDeceleration = max(0, motionSettings.orbitDeceleration)
+            yawAcceleration = -orbitDeceleration * yawVelocity
+            pitchAcceleration = -orbitDeceleration * pitchVelocity
+
+            let pressesPastMaximum = rig.pitch >= rig.maxPitch && pitchVelocity > 0
+            let pressesPastMinimum = rig.pitch <= rig.minPitch && pitchVelocity < 0
+            if pressesPastMaximum || pressesPastMinimum {
+                pitchVelocity = 0
+                pitchAcceleration = 0
+            }
+        }
+
+        if let zoomTargetDistance {
+            let distanceDelta = zoomTargetDistance - rig.distance
+            let zoomDeceleration = max(0, motionSettings.zoomDeceleration)
+            if abs(distanceDelta) > motionSettings.minimumZoomVelocity, zoomDeceleration > 0 {
+                distanceVelocity += zoomDeceleration * distanceDelta
+                distanceAcceleration += -zoomDeceleration * zoomDeceleration * distanceDelta
+            }
+        }
+
+        if panVelocity.length() > motionSettings.minimumPanVelocity {
+            let panDeceleration = max(0, motionSettings.panDeceleration)
+            let panAcceleration = panVelocity * -panDeceleration
+            let mappedVelocity = mappedPanVelocity(panVelocity, mode: panMomentumMode)
+            let mappedAcceleration = mappedPanVelocity(panAcceleration, mode: panMomentumMode)
+            let mappedYawDerivative = mappedPanYawDerivative(panVelocity, mode: panMomentumMode)
+            let panScale = rig.distance * rig.panSensitivity
+            let panScaleVelocity = distanceVelocity * rig.panSensitivity
+
+            targetVelocity = targetVelocity + mappedVelocity * panScale
+            targetAcceleration = targetAcceleration +
+                mappedVelocity * panScaleVelocity +
+                (mappedAcceleration + mappedYawDerivative * yawVelocity) * panScale
+        }
+
+        return OrbitCameraChannelMotion(
+            targetVelocity: targetVelocity,
+            targetAcceleration: targetAcceleration,
+            distanceVelocity: distanceVelocity,
+            distanceAcceleration: distanceAcceleration,
+            yawVelocity: yawVelocity,
+            yawAcceleration: yawAcceleration,
+            pitchVelocity: pitchVelocity,
+            pitchAcceleration: pitchAcceleration
+        )
+    }
+
+    private func mappedPanVelocity(_ velocity: Vector2, mode: OrbitCameraPanMode) -> Vector3 {
+        let right = Vector3(cos(rig.yaw), 0, -sin(rig.yaw))
+        switch mode {
+        case .screenPlane:
+            return -right * velocity.x + Vector3(0, 1, 0) * velocity.y
+        case .groundPlane:
+            let forward = Vector3(sin(rig.yaw), 0, cos(rig.yaw))
+            return -right * velocity.x - forward * velocity.y
+        }
+    }
+
+    private func mappedPanYawDerivative(_ velocity: Vector2, mode: OrbitCameraPanMode) -> Vector3 {
+        let right = Vector3(cos(rig.yaw), 0, -sin(rig.yaw))
+        let forward = Vector3(sin(rig.yaw), 0, cos(rig.yaw))
+        switch mode {
+        case .screenPlane:
+            return forward * velocity.x
+        case .groundPlane:
+            return forward * velocity.x - right * velocity.y
+        }
+    }
+
     private func applyMomentum(deltaTime: Float) {
         guard motionSettings.isEnabled else {
             resetMotion()
@@ -541,8 +772,8 @@ public final class OrbitCameraControllerComponent: Component {
     /// is degenerate. Uses the same unprojection as click-picking, so zoom aligns with selection.
     private func cursorFocusPoint() -> Vector3? {
         guard let node, let camera = node.getComponent(CameraComponent.self) else { return nil }
-        let cursor = Input.shared.mousePosition
-        let viewport = Input.shared.viewportSize
+        let cursor = input.mousePosition
+        let viewport = input.viewportSize
         guard let ray = ScenePicker.makeRay(
             cameraNode: node,
             camera: camera,
@@ -608,4 +839,76 @@ private struct OrbitCameraFocusAnimation: Sendable, Equatable {
     var targetDistance: Float
     var elapsed: Float
     var duration: Float
+}
+
+private struct OrbitCameraChannelMotion {
+    var targetVelocity: Vector3
+    var targetAcceleration: Vector3
+    var distanceVelocity: Float
+    var distanceAcceleration: Float
+    var yawVelocity: Float
+    var yawAcceleration: Float
+    var pitchVelocity: Float
+    var pitchAcceleration: Float
+
+    static let zero = OrbitCameraChannelMotion(
+        targetVelocity: .zero,
+        targetAcceleration: .zero,
+        distanceVelocity: 0,
+        distanceAcceleration: 0,
+        yawVelocity: 0,
+        yawAcceleration: 0,
+        pitchVelocity: 0,
+        pitchAcceleration: 0
+    )
+}
+
+private struct OrbitCameraWorldMotion {
+    var position: Vector3
+    var velocity: Vector3
+    var acceleration: Vector3
+}
+
+private func orbitCameraWorldMotion(
+    target: Vector3,
+    distance: Float,
+    yaw: Float,
+    pitch: Float,
+    targetVelocity: Vector3,
+    targetAcceleration: Vector3,
+    distanceVelocity: Float,
+    distanceAcceleration: Float,
+    yawVelocity: Float,
+    yawAcceleration: Float,
+    pitchVelocity: Float,
+    pitchAcceleration: Float
+) -> OrbitCameraWorldMotion {
+    let sinYaw = sin(yaw)
+    let cosYaw = cos(yaw)
+    let sinPitch = sin(pitch)
+    let cosPitch = cos(pitch)
+
+    let radial = Vector3(sinYaw * cosPitch, sinPitch, cosYaw * cosPitch)
+    let radialYaw = Vector3(cosYaw * cosPitch, 0, -sinYaw * cosPitch)
+    let radialPitch = Vector3(-sinYaw * sinPitch, cosPitch, -cosYaw * sinPitch)
+    let radialYawYaw = Vector3(-sinYaw * cosPitch, 0, -cosYaw * cosPitch)
+    let radialYawPitch = Vector3(-cosYaw * sinPitch, 0, sinYaw * sinPitch)
+    let radialPitchPitch = -radial
+
+    let radialVelocity = radialYaw * yawVelocity + radialPitch * pitchVelocity
+    let radialAcceleration =
+        radialYaw * yawAcceleration +
+        radialPitch * pitchAcceleration +
+        radialYawYaw * (yawVelocity * yawVelocity) +
+        radialYawPitch * (2 * yawVelocity * pitchVelocity) +
+        radialPitchPitch * (pitchVelocity * pitchVelocity)
+
+    return OrbitCameraWorldMotion(
+        position: target + radial * distance,
+        velocity: targetVelocity + radial * distanceVelocity + radialVelocity * distance,
+        acceleration: targetAcceleration +
+            radial * distanceAcceleration +
+            radialVelocity * (2 * distanceVelocity) +
+            radialAcceleration * distance
+    )
 }

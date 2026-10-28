@@ -8,9 +8,8 @@ import XCTest
 /// (``RendererStats/passTimingsMilliseconds`` + the ``Renderer/collectsPassTimings`` opt-in).
 ///
 /// The deterministic checks (shape, defaults, opt-in plumbing, byte-identity of the default-off stats)
-/// run everywhere. The live-frame check that buckets populate and sum near the whole-frame GPU time is
-/// **device-gated**: it needs a real Metal device with timestamp counter sampling at a stage boundary
-/// (skips cleanly on CI without a GPU or on hardware that lacks counter support).
+/// run everywhere. Live frames require a Metal device and verify that requesting diagnostics never
+/// fabricates a per-pass partition from timestamps between asynchronous encoders.
 @MainActor
 final class PassTimingDiagnosticsTests: XCTestCase {
     private final class DrawDriver: NSObject, MTKViewDelegate {
@@ -97,14 +96,9 @@ final class PassTimingDiagnosticsTests: XCTestCase {
         XCTAssertEqual(stats.passTimingsMilliseconds, [], "collection off must publish no pass timings")
     }
 
-    // MARK: - Device-gated: buckets populate, names match executed passes, sum ≈ whole-frame GPU time
+    // MARK: - Device-gated: unavailable attribution remains empty, whole-frame timing survives
 
-    func testCollectedPassTimingsPopulateAndSumNearWholeFrame() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        try XCTSkipUnless(
-            MetalPassTimingSampler.make(device: device) != nil,
-            "device does not support GPU-timestamp counter sampling at a stage boundary")
-
+    func testRequestedPassTimingsRemainUnavailableWithoutValidAttribution() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()
         try renderer.attachTo(view: view)
@@ -115,42 +109,17 @@ final class PassTimingDiagnosticsTests: XCTestCase {
         let scene = makeStaticScene()
 
         // Render several frames so the one-frame-late buckets settle and the completion handler has
-        // resolved a full frame's samples.
+        // published a completed frame's duration.
         var stats = RendererStats()
         for _ in 0..<6 {
             stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         }
         XCTAssertEqual(stats.frameStatus, .rendered)
 
-        let timings = stats.passTimingsMilliseconds
-        XCTAssertFalse(timings.isEmpty, "opted-in supported device must populate per-pass buckets")
-
-        // Bucket names must be render-graph pass names — the static scene always executes shadows +
-        // forward, and the frame ends on the editor-chrome pass writing the drawable.
-        let names = Set(timings.map(\.name))
-        XCTAssertTrue(names.contains("shadows"), "executed passes include shadows; got \(names)")
-        XCTAssertTrue(names.contains("forward"), "executed passes include forward; got \(names)")
-        XCTAssertTrue(names.contains("editorChrome"), "the frame ends on editorChrome; got \(names)")
-
-        for bucket in timings {
-            XCTAssertGreaterThanOrEqual(bucket.gpuMilliseconds, 0, "\(bucket.name) must be non-negative")
-        }
-
-        // The buckets abut, so their sum is the GPU span from the first pass's start to the last pass's
-        // end — at most the whole-frame GPU time, and close to it (only command-buffer setup/teardown
-        // outside the sampled span is excluded). Assert the sum is bounded above by the whole frame with
-        // a small tolerance for timer granularity, and is a meaningful fraction of it.
-        let sumMilliseconds = timings.reduce(0) { $0 + $1.gpuMilliseconds }
-        let wholeFrameMilliseconds = stats.gpuFrameTimeSeconds * 1000
-        XCTAssertGreaterThan(wholeFrameMilliseconds, 0, "whole-frame GPU time should be measured")
-        XCTAssertLessThanOrEqual(
-            sumMilliseconds, wholeFrameMilliseconds + 0.5,
-            "pass-timing sum (\(sumMilliseconds) ms) must not exceed whole-frame GPU time "
-                + "(\(wholeFrameMilliseconds) ms) beyond timer tolerance")
-        XCTAssertGreaterThan(
-            sumMilliseconds, wholeFrameMilliseconds * 0.5,
-            "pass-timing sum (\(sumMilliseconds) ms) should account for most of the whole-frame GPU time "
-                + "(\(wholeFrameMilliseconds) ms)")
+        XCTAssertEqual(stats.passTimingsMilliseconds, [],
+                       "Between-pass blit timestamps cannot attribute overlapping encoder work")
+        XCTAssertGreaterThan(stats.gpuFrameTimeSeconds, 0,
+                             "Suppressing inaccurate buckets must preserve whole-frame GPU timing")
     }
 
     // MARK: - Helpers
@@ -201,7 +170,7 @@ final class PassTimingDiagnosticsTests: XCTestCase {
     ) -> RendererStats {
         let frameDone = expectation(description: "frame completion")
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
         }
         view.draw()
         wait(for: [frameDone], timeout: timeout)

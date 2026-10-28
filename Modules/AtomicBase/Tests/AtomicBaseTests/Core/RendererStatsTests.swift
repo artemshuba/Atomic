@@ -6,7 +6,7 @@ final class RendererStatsTests: XCTestCase {
     func testRenderConfigurationDefaultsToSRGBOutputWithLinearClearColor() {
         let configuration = RenderConfiguration()
 
-        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(configuration.colorFormat, .sdr)
         XCTAssertEqual(configuration.renderMode, .realtime)
         XCTAssertEqual(configuration.pathTracerBackend, .automatic)
         XCTAssertEqual(configuration.pathTracerSettings.upscalerMode, .native)
@@ -30,9 +30,9 @@ final class RendererStatsTests: XCTestCase {
 
     func testRenderConfigurationCanAcceptLinearClearColor() {
         let configuration = RenderConfiguration(
-            clearColor: MTLClearColor(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
+            clearColor: LinearRGBA(red: 0.2, green: 0.3, blue: 0.4, alpha: 1),
             clearColorEncoding: .linear,
-            colorPixelFormat: .bgra8Unorm,
+            colorFormat: .sdrLinear,
             renderMode: .pathTracer,
             pathTracerBackend: .compute,
             debugViewMode: .normals,
@@ -48,7 +48,7 @@ final class RendererStatsTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(configuration.colorPixelFormat, .bgra8Unorm)
+        XCTAssertEqual(configuration.colorFormat, .sdrLinear)
         XCTAssertEqual(configuration.renderMode, .pathTracer)
         XCTAssertEqual(configuration.pathTracerBackend, .compute)
         XCTAssertEqual(configuration.debugViewMode, .normals)
@@ -179,19 +179,27 @@ final class RendererStatsTests: XCTestCase {
         let low = RendererPathTracerSettings(
             denoiseStrength: -1,
             materialTextureBindingLimit: 0,
+            materialTextureAtlasByteBudget: 0,
             upscalerMode: .spatial
         )
         let high = RendererPathTracerSettings(
             denoiseStrength: 2,
-            materialTextureBindingLimit: 10_000
+            materialTextureBindingLimit: 10_000,
+            materialTextureAtlasByteBudget: 64 * 1024 * 1024 * 1024
         )
 
         XCTAssertEqual(low.denoiseStrength, 0)
         XCTAssertEqual(low.materialTextureBindingLimit, 1)
+        XCTAssertEqual(low.materialTextureAtlasByteBudget, RendererPathTracerSettings.minimumMaterialTextureAtlasByteBudget)
         XCTAssertEqual(low.upscalerMode, .spatial)
         XCTAssertEqual(high.denoiseStrength, 1)
         XCTAssertEqual(high.materialTextureBindingLimit, RendererPathTracerSettings.maximumMaterialTextureBindings)
+        XCTAssertEqual(high.materialTextureAtlasByteBudget, RendererPathTracerSettings.maximumMaterialTextureAtlasByteBudget)
         XCTAssertEqual(high.upscalerMode, .native)
+        XCTAssertEqual(
+            RendererPathTracerSettings().materialTextureAtlasByteBudget,
+            RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget)
+        XCTAssertEqual(RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget, 512 * 1024 * 1024)
     }
 
     func testSamplingBudgetSanitizesAndReportsSampleTarget() {
@@ -329,6 +337,8 @@ final class RendererStatsTests: XCTestCase {
     func testRendererUpscalerModeKeepsStableRawValues() {
         XCTAssertEqual(RendererUpscalerMode.native.rawValue, "native")
         XCTAssertEqual(RendererUpscalerMode.spatial.rawValue, "spatial")
+        XCTAssertEqual(RendererUpscalerMode.temporal.rawValue, "temporal")
+        XCTAssertEqual(RendererUpscalerMode.temporalDenoised.rawValue, "temporalDenoised")
     }
 
     func testRendererDebugViewModesKeepShaderRawValues() {
@@ -358,8 +368,19 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(stats.cpuDrawableWaitTimeSeconds, 0)
         XCTAssertEqual(stats.cpuFrameThrottleTimeSeconds, 0)
         XCTAssertEqual(stats.cpuEncodeTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMainPreparationTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuMainCompletionTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuWorkerDrawableWaitTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuWorkerEncodeTimeSeconds, 0)
+        XCTAssertEqual(stats.cpuActiveFrameTimeSeconds, 0)
         XCTAssertEqual(stats.gpuFrameTimeSeconds, 0)
         XCTAssertEqual(stats.drawCallCount, 0)
+        XCTAssertEqual(stats.instancedDrawCallCount, 0)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, 0)
+        XCTAssertEqual(stats.drawnMeshInstanceCount, 0)
+        XCTAssertEqual(stats.largestInstanceBatch, 0)
+        XCTAssertEqual(stats.instanceBufferByteCount, 0)
+        XCTAssertEqual(stats.instancingFallbackCount, 0)
         XCTAssertEqual(stats.culledMeshCount, 0)
         XCTAssertEqual(stats.drawnVertexCount, 0)
         XCTAssertEqual(stats.drawnTriangleCount, 0)
@@ -455,7 +476,12 @@ final class RendererStatsTests: XCTestCase {
         }
 
         let setterSource = source[setterStart.lowerBound..<setterEnd.lowerBound]
-        XCTAssertTrue(setterSource.contains("pathTracerSettings = settings.pathTracerSettings"))
+        // The preset's path-tracer settings are adopted with the current display transform carried over
+        // (a tier is a cost bundle, not a look — see SceneRenderSettingsApplyTests).
+        XCTAssertTrue(setterSource.contains("var pathTracer = settings.pathTracerSettings"))
+        XCTAssertTrue(setterSource.contains(
+            "pathTracer.pathTracerDisplayTransform = pathTracerSettings.pathTracerDisplayTransform"))
+        XCTAssertTrue(setterSource.contains("pathTracerSettings = pathTracer"))
         XCTAssertTrue(setterSource.contains("shadowSettings = settings.shadowSettings"))
     }
 
@@ -577,8 +603,10 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalForwardLightTiling.swift")
         let tiling = try String(contentsOf: tilingURL, encoding: .utf8)
         XCTAssertTrue(tiling.contains("private var forwardLightBuffers: [MTLBuffer?]"))
-        XCTAssertTrue(methodSource.contains("prefix(MetalRenderer.maxRasterForwardLights)"))
-        XCTAssertTrue(methodSource.contains("lightTiling.uploadLights(gpuLights, frameSlot: frameSlot)"))
+        // Packing now lives in the frame-shared helper; the encoder still binds a real light buffer.
+        // ForwardLightUploadReuseTests cover actual write counts and immutable GPU readers.
+        XCTAssertTrue(source.contains("lights.prefix(MetalRenderer.maxRasterForwardLights)"))
+        XCTAssertTrue(methodSource.contains("makeVolumetricLightBuffer(snapshot: snapshot"))
         XCTAssertTrue(methodSource.contains("encoder.setFragmentBuffer(lightBuffer, offset: 0, index: 2)"))
         XCTAssertFalse(methodSource.contains("encoder.setFragmentBytes(baseAddress, length: bytes.count, index: 2)"))
     }
@@ -595,16 +623,24 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("let runsHiZPyramid = framePlan.runsHiZPyramid"))
         XCTAssertTrue(source.contains("let runsHiZVisibility = framePlan.runsHiZVisibility"))
 
-        guard let pyramidStart = source.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
-              let transparentStart = source.range(
+        // The Hi-Z graph block moved into MetalFrameGraphBuilder.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        let builder = try String(contentsOf: builderURL, encoding: .utf8)
+        guard let pyramidStart = builder.range(of: "if runsHiZPyramid, let hizDepth = hiZDepthSource"),
+              let transparentStart = builder.range(
                 of: "if usesRefractionSplit,",
-                range: pyramidStart.upperBound..<source.endIndex
+                range: pyramidStart.upperBound..<builder.endIndex
               ) else {
-            XCTFail("MetalRenderer Hi-Z graph block must stay visible to the source guard")
+            XCTFail("Hi-Z graph block must stay visible to the source guard")
             return
         }
 
-        let pyramidBlock = source[pyramidStart.lowerBound..<transparentStart.lowerBound]
+        let pyramidBlock = builder[pyramidStart.lowerBound..<transparentStart.lowerBound]
         XCTAssertTrue(pyramidBlock.contains("hiZPyramidPass.build(source: hizDepth, commandBuffer: cmd)"))
         XCTAssertTrue(pyramidBlock.contains("if runsHiZVisibility {"))
         // Classification lives in the coordinator now; the renderer must invoke it only inside
@@ -677,19 +713,21 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertFalse(source.contains("updateShadowDiagnostics(submission:"))
         XCTAssertFalse(source.contains("shadowCasterGeneration(_ submission"))
 
-        guard let shadowStart = source.range(
-            of: "private func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
+        let servicesURL = sourceURL.deletingLastPathComponent().appendingPathComponent("Renderer/RasterEncodingServices.swift")
+        let services = try String(contentsOf: servicesURL, encoding: .utf8)
+        guard let shadowStart = services.range(
+            of: "func encodeShadows(\n        snapshot: RenderFrameSnapshot,"
         ),
-              let chromeStart = source.range(
-                of: "/// Editor-chrome composition stage",
-                range: shadowStart.upperBound..<source.endIndex
+              let chromeStart = services.range(
+                of: "func encodeEditorChrome(",
+                range: shadowStart.upperBound..<services.endIndex
               ) else {
-            XCTFail("MetalRenderer shadow stage must keep its snapshot-taking helper visible to this guard")
+            XCTFail("Raster service shadow stage must keep its snapshot-taking helper visible to this guard")
             return
         }
 
-        let shadowStage = source[shadowStart.lowerBound..<chromeStart.lowerBound]
-        XCTAssertTrue(shadowStage.contains("shadowStage: ShadowStagePlan"))
+        let shadowStage = services[shadowStart.lowerBound..<chromeStart.lowerBound]
+        XCTAssertTrue(shadowStage.contains("shadowStage: RasterShadowStagePlan"))
         XCTAssertTrue(shadowStage.contains("let shadowSettings = shadowStage.settings"))
         XCTAssertFalse(shadowStage.contains("frameResourcePreparer.prepareShadowMeshes("))
         XCTAssertTrue(shadowStage.contains("spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights"))
@@ -697,7 +735,7 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(shadowStage.contains("pointShadowPass.cacheStaticShadows = shadowStage.cacheStaticShadows"))
         XCTAssertFalse(shadowStage.contains("pointShadowPass.cacheStaticShadows = cacheStaticShadows"))
         XCTAssertTrue(shadowStage.contains("pointShadowPass.render(snapshot: snapshot, lights: shadowStage.pointLights"))
-        XCTAssertTrue(shadowStage.contains("casterGeneration: shadowCasterGeneration(snapshot)"))
+        XCTAssertTrue(shadowStage.contains("? shadowCasterGeneration(snapshot) : 0"))
         XCTAssertFalse(shadowStage.contains("updateShadowDiagnostics(snapshot: snapshot"))
     }
 
@@ -710,18 +748,20 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        guard let chromeStart = source.range(
-            of: "private func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
+        let servicesURL = sourceURL.deletingLastPathComponent().appendingPathComponent("Renderer/RasterEncodingServices.swift")
+        let services = try String(contentsOf: servicesURL, encoding: .utf8)
+        guard let chromeStart = services.range(
+            of: "func encodeEditorChrome(\n        snapshot: RenderFrameSnapshot,"
         ),
-              let previewStart = source.range(
-                of: "private func renderPathTracerPreview(",
-                range: chromeStart.upperBound..<source.endIndex
+              let previewStart = services.range(
+                of: "nonisolated static func makeDrawableLoadRenderCommandEncoder(",
+                range: chromeStart.upperBound..<services.endIndex
               ) else {
-            XCTFail("MetalRenderer editor chrome helper must keep its snapshot-taking helper visible to this guard")
+            XCTFail("Raster service editor chrome helper must keep its snapshot-taking helper visible to this guard")
             return
         }
 
-        let chromeStage = source[chromeStart.lowerBound..<previewStart.lowerBound]
+        let chromeStage = services[chromeStart.lowerBound..<previewStart.lowerBound]
         XCTAssertTrue(source.contains("frameResourcePreparer.prepareSelectionWireResources(\n            settings: rasterFrameSnapshot.settings.objectOutlines,"))
         XCTAssertTrue(chromeStage.contains("selectionOutlinePass.render(\n            settings: snapshot.settings.objectOutlines,\n            snapshot: snapshot,"))
         XCTAssertFalse(chromeStage.contains("frameResourcePreparer.prepareSelectionWireResources("))
@@ -756,7 +796,10 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(source.contains("private let renderWorker: MetalRenderWorker"))
         XCTAssertTrue(source.contains("private let frameResourcePreparer: MetalFrameResourcePreparer"))
-        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = RenderFrameSnapshot("))
+        // The live snapshot capture is a two-way branch (collect-hit item-store reuse vs full
+        // capture); both assign the same `capturedRasterFrameSnapshot` that feeds the worker.
+        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot: RenderFrameSnapshot"))
+        XCTAssertTrue(source.contains("capturedRasterFrameSnapshot = RenderFrameSnapshot("))
         XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
         XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
         XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
@@ -766,9 +809,21 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertTrue(source.contains("requestedKeys: &meshUploadRequestKeys"))
         // The worker-side mesh upload now accumulates into the shared frame stats box
         // (the graph pass closures, which live in MetalFrameGraphBuilder, cannot capture renderFrame's
-        // `inout` stats). `graph.execute` moved into `assembleFrameGraph` — still in MetalRenderer.swift.
-        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers(for: meshUploadRequests, stats: &statsBox.stats)"))
-        XCTAssertTrue(source.contains("graph.execute(plan)"))
+        // `inout` stats). Slot-keyed streaming upload (perf: reuse streaming mesh buffers by frame
+        // slot): the worker upload passes the frame slot through and still accumulates into the box.
+        XCTAssertTrue(source.contains("self.resourceCache.uploadBuffers("))
+        XCTAssertTrue(source.contains("for: meshUploadRequests,"))
+        XCTAssertTrue(source.contains("frameSlot: frameSlot,"))
+        XCTAssertTrue(source.contains("stats: &statsBox.stats"))
+        // `graph.execute` now lives in the assembled graph's execute closure, moved into
+        // MetalFrameGraphBuilder.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        XCTAssertTrue(try String(contentsOf: builderURL, encoding: .utf8).contains("graph.execute(plan)"))
         XCTAssertTrue(source.contains("let framePlan = renderWorker.makeFramePlan("))
         XCTAssertTrue(source.contains("capabilities: MetalRenderWorker.FrameCapabilities("))
         // The raster path's synchronous worker encode moved into MetalFramePacer.submit.
@@ -791,26 +846,38 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
+        // The foreground graph pass + its depth allocation moved into MetalFrameGraphBuilder;
+        // renderFrame keeps only the `Self.`-qualified eligibility check and
+        // the still-`nonisolated static` helpers. The worker-isolation invariant still holds in the
+        // moved pass — it invokes only those helpers (via the `MetalRenderer.` qualifier the move
+        // introduced) and never the main-actor depth allocator or an instance `self`.
+        let builderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
+        let builder = try String(contentsOf: builderURL, encoding: .utf8)
+
         XCTAssertTrue(source.contains("let drawsForegroundLayer = Self.hasForegroundLayerItems(in: rasterFrameSnapshot)"))
-        XCTAssertTrue(source.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
-        XCTAssertTrue(source.contains("private nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
-        XCTAssertTrue(source.contains("private nonisolated static func encodeForegroundLayer("))
-        XCTAssertTrue(source.contains("private nonisolated static func makeForegroundLayerRenderPassDescriptor("))
-
-        guard let foregroundPassStart = source.range(of: "graph.addPass(\"foreground\"") else {
-            XCTFail("MetalRenderer foreground pass must stay visible to this worker-isolation guard")
+        XCTAssertTrue(builder.contains("let foregroundDepthTexture = drawsForegroundLayer\n            ? rasterTargets.updateForegroundDepthTexture(to: drawableSize)\n            : nil"))
+        XCTAssertTrue(source.contains("nonisolated static func hasForegroundLayerItems(in snapshot: RenderFrameSnapshot) -> Bool"))
+        XCTAssertTrue(source.contains("nonisolated static func encodeForegroundLayer("))
+        XCTAssertTrue(source.contains("nonisolated static func makeForegroundLayerRenderPassDescriptor("))
+        guard let foregroundPassStart = builder.range(of: "graph.addPass(\"foreground\"") else {
+            XCTFail("Foreground pass must stay visible to this worker-isolation guard")
             return
         }
-        guard let chromeInputStart = source.range(
+        guard let chromeInputStart = builder.range(
             of: "let chromeInputResource",
-            range: foregroundPassStart.upperBound..<source.endIndex
+            range: foregroundPassStart.upperBound..<builder.endIndex
         ) else {
-            XCTFail("MetalRenderer editor chrome pass marker must stay visible to this worker-isolation guard")
+            XCTFail("Editor chrome pass marker must stay visible to this worker-isolation guard")
             return
         }
-        let foregroundPass = source[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
+        let foregroundPass = builder[foregroundPassStart.lowerBound..<chromeInputStart.lowerBound]
 
-        XCTAssertTrue(foregroundPass.contains("Self.encodeForegroundLayer("))
+        XCTAssertTrue(foregroundPass.contains("MetalRenderer.encodeForegroundLayer("))
         XCTAssertFalse(foregroundPass.contains("hasForegroundLayerItems(in:"))
         XCTAssertFalse(foregroundPass.contains("updateForegroundDepthTexture(to:"))
         XCTAssertFalse(foregroundPass.contains("[self]"))
@@ -855,7 +922,9 @@ final class RendererStatsTests: XCTestCase {
         // coalesces a busy frame via `skipPublish()`, and defers to the worker completion via
         // `deferToAsyncCompletion()`; the `defer` finalizes+publishes only when the token still opts in.
         XCTAssertTrue(source.contains("var (frameStats, statsRecording) = statsRecorder.begin()"))
-        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            return"))
+        // The coalesced tick also downgrades the completion outcome (the honest-FPS fix) before
+        // returning, so the guard pins the full three-line sequence.
+        XCTAssertTrue(source.contains("statsRecording.skipPublish()\n            frameOutcome = .coalesced\n            return"))
         XCTAssertTrue(source.contains("statsRecording.deferToAsyncCompletion()"))
         XCTAssertTrue(source.contains("statsRecording.finish(&frameStats)"))
         // The async completion finalizes the shared frame stats box (the graph pass
@@ -983,6 +1052,11 @@ final class RendererStatsTests: XCTestCase {
             cpuDrawableWaitTimeSeconds: 0.0002,
             cpuFrameThrottleTimeSeconds: 0.0003,
             cpuEncodeTimeSeconds: 0.0005,
+            cpuMainPreparationTimeSeconds: 0.00025,
+            cpuMainCompletionTimeSeconds: 0.00005,
+            cpuWorkerDrawableWaitTimeSeconds: 0.0004,
+            cpuWorkerEncodeTimeSeconds: 0.00020,
+            cpuActiveFrameTimeSeconds: 0.00050,
             gpuFrameTimeSeconds: 0.003,
             visitedNodeCount: 4,
             drawCallCount: 2,
@@ -1041,6 +1115,11 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.stats.cpuDrawableWaitTimeSeconds, 0.0002)
         XCTAssertEqual(erased.stats.cpuFrameThrottleTimeSeconds, 0.0003)
         XCTAssertEqual(erased.stats.cpuEncodeTimeSeconds, 0.0005)
+        XCTAssertEqual(erased.stats.cpuMainPreparationTimeSeconds, 0.00025)
+        XCTAssertEqual(erased.stats.cpuMainCompletionTimeSeconds, 0.00005)
+        XCTAssertEqual(erased.stats.cpuWorkerDrawableWaitTimeSeconds, 0.0004)
+        XCTAssertEqual(erased.stats.cpuWorkerEncodeTimeSeconds, 0.00020)
+        XCTAssertEqual(erased.stats.cpuActiveFrameTimeSeconds, 0.00050)
         XCTAssertEqual(erased.stats.gpuFrameTimeSeconds, 0.003)
         XCTAssertEqual(erased.stats.drawCallCount, 2)
         XCTAssertEqual(erased.stats.culledMeshCount, 3)

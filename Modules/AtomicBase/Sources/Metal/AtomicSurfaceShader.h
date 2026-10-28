@@ -27,74 +27,12 @@ constant uint debugViewSpecular = 8;
 constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
-constant uint maxForwardLights = 64;
-constant uint maxForwardLightsPerTile = 64;
+constant uint toneMappingACESApproximationNormalized = 3;
 
-struct MaterialUniforms {
-    float4 color;
-    float4 flags; // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
-    float4 extra; // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
-    float4 surface; // x=roughness, y=metallic, z=specularStrength, w=shininess
-    float4 emission; // rgb=linear emission color, w=strength
-    float4 clearcoat; // x=amount, y=roughness, zw=reserved
-    float4 sheen; // rgb=linear tint, w=amount
-    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
-    float4 subsurface; // rgb=linear scattering color, w=amount
-    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
-    float4 attenuation; // rgb=linear attenuation color, w=reserved
-    float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
-    float4 uvTransform; // xy=offset, zw=scale
-    float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
-    float4 procedural; // x=grid enabled, y=spacing, z=major interval, w=reserved
-    float4 gridMinorColorAlpha;
-    float4 gridMajorColorAlpha;
-    float4 gridXAxisColorAlpha;
-    float4 gridZAxisColorAlpha;
-    float4 gridLineOptions; // x=minor px, y=major px, z=axis px, w=reserved
-    float4 gridFade; // x=start distance, y=end distance, zw=reserved
-    float4 backdropOptions; // x=enabled, y=projection, z=depth behavior, w=layer count
-    float4 backdropLayer0Transform; // xy=offset, zw=scale
-    float4 backdropLayer0ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 backdropLayer1Transform; // xy=offset, zw=scale
-    float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
-    float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
-    float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
-};
-
-struct FrameUniforms {
-    float4x4 viewProj;
-    float4 cameraPositionAndTime;
-    float4 ambientColorAndLightCount;
-    float4 rendererOptions; // x=debug view mode, y=exposure stops, z=tone mapping mode, w=shadowed light index
-    float4 environmentLighting; // rgb=linear diffuse irradiance approximation, w=intensity
-    float4 environmentSpecularLighting; // rgb=linear specular radiance approximation, w=intensity
-    float4x4 shadowCascadeViewProj[4]; // one light view-projection per cascade
-    float4 shadowCascadeSplits; // far view-depth of each cascade (x..w)
-    float4 shadowCascadeTexelSizes; // world size of one shadow texel per cascade (x..w)
-    float4 shadowOptions; // x=enabled, y=texel size, z=constant bias, w=slope bias
-    float4 shadowParameters; // x=strength, y=softness texels, z=cascade count, w=normal bias texels
-    float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
-    float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity
-    float4x4 spotShadowViewProj[4]; // one perspective light view-projection per shadow-casting spot
-    float4 spotShadowParams; // x=texel size (1/mapSize), y=spot shadow count, z=world normal offset, w=reserved
-    float4 forwardTileOptions; // x=tile size px, y=tile columns, z=tile rows, w=max lights per tile
-    float4 fogColorAndDensity; // rgb=linear fog color, w=exponential density
-    float4 fogParams; // x=enabled (0/1), y=start distance, z=max opacity, w=reserved
-    float4 volumetricParams; // x=enabled, y=scattering, z=absorption, w=anisotropy
-    float4 volumetricAmbient; // rgb=ambient in-scatter, w=intensity
-    float4 volumetricOptions; // x=max distance, y=sample count, z=height falloff, w=height
-    float4 specularAAOptions; // x=enabled, y=strength, z=max roughness increase, w=reserved
-    float4 atmosphereEnabledRadii;   // x=enabled, y=bottom radius, z=top radius, w=intensity
-    float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
-    float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
-    float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
-    float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), yzw=reserved
-    float4 clipPlane;                // section-cut plane (nx,ny,nz,-distance); .zero = no cut
-    float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
-    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
-    float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR), yzw=reserved
-    float4 ssgiOptions;              // x=SSGI injection active, y=intensity, zw=1/viewport size px (engine forward path; inert in host surface shaders)
-};
+// The forward-lighting budgets (`maxForwardLights`, `maxForwardLightsPerTile`, …) come from
+// AtomicLightingABI.h — they used to be declared here *and* in the engine's own shaders, which is exactly
+// the divergence that header exists to prevent.
+#include "AtomicLightingABI.h"
 
 // -- Leaf helpers: verbatim mirror of the engine forward pass (composition lives in AtomicForwardShading.h) --
 static float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
@@ -130,6 +68,24 @@ static float3 aces_fitted_approximation(float3 color) {
     return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
 }
 
+// White-normalized variant of the same Narkowicz rational: divided by its own value at the ACES white
+// point (11.2) so the curve reaches display white there instead of crossing 1.0 near input 7.2, where
+// the plateau would put a hard visible edge across a smooth highlight ramp. Mirrored verbatim in
+// Shaders.metal and PostProcess.metal; keep the three in sync.
+static float3 aces_fitted_approximation_normalized(float3 color) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    const float whitePoint = 11.2;
+    // Compile-time constant: curve(11.2) ≈ 1.011630.
+    const float whiteScale = (whitePoint * (a * whitePoint + b))
+                           / (whitePoint * (c * whitePoint + d) + e);
+    float3 mapped = (color * (a * color + b)) / (color * (c * color + d) + e);
+    return saturate(mapped / whiteScale);
+}
+
 static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
     // HDR render-space ordering: when the view transform is deferred to the post
     // composite, world-content writers emit scene-referred linear HDR unchanged (exposure + tone
@@ -147,6 +103,10 @@ static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& f
 
     if (toneMappingMode == toneMappingACESApproximation) {
         return aces_fitted_approximation(exposedColor);
+    }
+
+    if (toneMappingMode == toneMappingACESApproximationNormalized) {
+        return aces_fitted_approximation_normalized(exposedColor);
     }
 
     return exposedColor;
@@ -334,6 +294,110 @@ static float sample_spot_shadow(float3 worldPos,
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 
+static float spot_shadow_read_depth(depth2d_array<float> spotShadowTexture,
+                                    float2 uv,
+                                    uint slice) {
+    uint width = max(spotShadowTexture.get_width(), 1u);
+    uint height = max(spotShadowTexture.get_height(), 1u);
+    float2 clampedUV = clamp(uv, float2(0.0), float2(1.0));
+    uint2 coord = uint2(min(clampedUV * float2(float(width), float(height)),
+                           float2(float(width - 1u), float(height - 1u))));
+    return spotShadowTexture.read(coord, slice);
+}
+
+static float sample_spot_shadow_pcss(float3 worldPos,
+                              float3 surfaceNormal,
+                              float3 lightDir,
+                              depth2d_array<float> spotShadowTexture,
+                              sampler shadowSampler,
+                              constant FrameUniforms& frame,
+                              uint slice,
+                              float sourceRadiusCoefficient) {
+    if (sourceRadiusCoefficient <= 0.0) {
+        return sample_spot_shadow(worldPos, surfaceNormal, lightDir, spotShadowTexture,
+                                  shadowSampler, frame, slice);
+    }
+
+    float3 N = normalize(surfaceNormal);
+    float NdotL = dot(N, normalize(lightDir));
+    if (NdotL <= 0.0) {
+        return 1.0;
+    }
+    NdotL = saturate(NdotL);
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+
+    float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
+    float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    float3 projected = shadowPosition.xyz / shadowPosition.w;
+    if (projected.x < -1.0 || projected.x > 1.0 ||
+        projected.y < -1.0 || projected.y > 1.0 ||
+        projected.z < 0.0 || projected.z > 1.0) {
+        return 1.0;
+    }
+
+    float2 uv = projected.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
+    float compareDepth = projected.z - depthBias;
+    if (compareDepth <= 0.0) {
+        return 1.0;
+    }
+
+    float softnessTexels = max(frame.shadowParameters.y, 0.0);
+    float baseRadius = max(softnessTexels, 1.0) * texelSize;
+    float sourceRadiusUV = clamp(sourceRadiusCoefficient / max(shadowPosition.w, 0.001),
+                                 baseRadius, 0.10);
+
+    float searchRadius = max(baseRadius * 2.0, sourceRadiusUV);
+    float blockerDepthSum = 0.0;
+    float blockerCount = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = shadowPoissonDisk[i] * searchRadius;
+        float tapDepth = spot_shadow_read_depth(spotShadowTexture, uv + offset, slice);
+        if (tapDepth < compareDepth) {
+            blockerDepthSum += tapDepth;
+            blockerCount += 1.0;
+        }
+    }
+    for (int i = 0; i < 16; ++i) {
+        float2 rotatedTap = float2(shadowPoissonDisk[i].y, -shadowPoissonDisk[i].x);
+        float2 offset = rotatedTap * (searchRadius * 0.55);
+        float tapDepth = spot_shadow_read_depth(spotShadowTexture, uv + offset, slice);
+        if (tapDepth < compareDepth) {
+            blockerDepthSum += tapDepth;
+            blockerCount += 1.0;
+        }
+    }
+
+    if (blockerCount < 0.5) {
+        return 1.0;
+    }
+
+    float averageBlockerDepth = blockerDepthSum / blockerCount;
+    float receiverBlockerDelta = max(compareDepth - averageBlockerDepth, 0.0);
+    float penumbraRatio = saturate(receiverBlockerDelta / max(1.0 - averageBlockerDepth, 0.02));
+    float radius = clamp(sourceRadiusUV * (0.25 + 1.75 * penumbraRatio), baseRadius, 0.10);
+
+    float visibility = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        float2 offset = shadowPoissonDisk[i] * radius;
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    for (int i = 0; i < 16; ++i) {
+        float2 rotatedTap = float2(shadowPoissonDisk[i].y, -shadowPoissonDisk[i].x);
+        float2 offset = rotatedTap * (radius * 0.55);
+        visibility += spotShadowTexture.sample_compare(shadowSampler, uv + offset, slice, compareDepth);
+    }
+    visibility /= 32.0;
+
+    return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
 constant float pointShadowFaceSize = 1024.0;
 
 static float sample_point_shadow(float3 worldPos,
@@ -372,6 +436,65 @@ static float sample_point_shadow(float3 worldPos,
 
 #include "AtomicForwardShading.h"
 
+// =============================================================================
+// Single source of truth for the engine's forward-lighting resource bindings.
+//
+// The engine binds the same set of textures/uniforms/samplers for every surface-shader draw. Rather
+// than have each host fragment (and the material-graph codegen, and the tests) hand-copy that list —
+// where a wrong slot or a reordered same-typed texture compiles clean and renders wrong — the list
+// lives here once, as an X-macro. A host fragment declares the whole engine block with one token and
+// forwards it with one token; `atomic_shade_surface` builds its own signature and its `shade_surface`
+// call from the same list. Adding a lighting texture is a one-line row here (+ the CHANGELOG line and
+// golden-test update the gate forces); no consumer signature changes, and misordering is impossible
+// because there is exactly one order. This mirrors how Unity URP hosts pull the engine binding set from
+// a shared `#include` rather than re-declaring it — adapted to MSL, whose fragment resource arguments
+// must live on the entry point.
+//
+// Each row is X(metalType, argumentName, textureSlot). Order == `shade_surface`'s texture-argument
+// order, so the forwarding expander below feeds them in the right positions.
+#define ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(X) \
+    X(texture2d<float>,         specularTexture,                  1)  \
+    X(depth2d_array<float>,     shadowTexture,                    3)  \
+    X(texturecube<float>,       irradianceTexture,                8)  \
+    X(texturecube<float>,       prefilteredTexture,               9)  \
+    X(texture2d<float>,         brdfLUT,                          10) \
+    X(texturecube_array<float>, pointShadowTexture,               11) \
+    X(depth2d_array<float>,     spotShadowTexture,                12) \
+    X(texture2d<float>,         refractiveSceneTexture,           16) \
+    X(texture2d<float>,         atmosphereTransmittanceLUT,       22) \
+    X(texture2d<float>,         atmosphereMultipleScatteringLUT,  29) \
+    X(texture3d<float>,         atmosphereAerialRadianceLUT,      27) \
+    X(texture3d<float>,         atmosphereAerialTransmittanceLUT, 28) \
+    X(texture2d_array<float>,   rtShadowMask,                     23)
+
+// Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
+// leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
+#define ATOMIC_FWD_TEX_DECL(type, name, slot)  , type name [[texture(slot)]] // fragment entry-point param
+#define ATOMIC_FWD_TEX_PARAM(type, name, slot) , type name                   // plain-function param (no attr)
+#define ATOMIC_FWD_TEX_ARG(type, name, slot)   , name                        // call-site argument
+
+// The full engine lighting binding block for a host **fragment** entry point: uniform buffers, the
+// texture list (with [[texture(N)]] slots), and the two samplers. Drop it in after your own leading
+// parameters (your params at buffer(5), any custom textures at 18..21):
+//   fragment float4 my_surface(ShaderMaterialVertex in [[stage_in]],
+//                              constant ShaderMaterialParameters& params [[buffer(5)]]
+//                              ATOMIC_SURFACE_LIGHTING_BINDINGS) { … }
+#define ATOMIC_SURFACE_LIGHTING_BINDINGS \
+    , constant MaterialUniforms& material [[buffer(0)]] \
+    , constant FrameUniforms& frame [[buffer(1)]] \
+    , constant SceneLight* lights [[buffer(2)]] \
+    , constant uint4* lightTileHeaders [[buffer(3)]] \
+    , constant uint* lightTileIndices [[buffer(4)]] \
+    ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_DECL) \
+    , sampler textureSampler [[sampler(0)]] \
+    , sampler shadowSampler [[sampler(1)]]
+
+// Forward every bound name into `atomic_shade_surface`, in its parameter order. Use right after `in`:
+//   return atomic_shade_surface(surface, in ATOMIC_SURFACE_LIGHTING_ARGS);
+#define ATOMIC_SURFACE_LIGHTING_ARGS \
+    ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG) \
+    , textureSampler, shadowSampler, material, frame, lights, lightTileHeaders, lightTileIndices
+
 // --- Public procedural surface descriptor + engine lighting entry point ---
 
 /// A host-authored PBR surface. Fill these channels procedurally in your `ShaderMaterial` fragment and
@@ -393,33 +516,31 @@ struct AtomicSurface {
 
 /// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final
 /// shaded color — the surface-output evolution of a final-color `ShaderMaterial`. Declare the lighting set
-/// the engine binds for a surface-shader draw and forward it here (slots documented on `shade_surface`):
+/// the engine binds for a surface-shader draw with `ATOMIC_SURFACE_LIGHTING_BINDINGS` and forward it with
+/// `ATOMIC_SURFACE_LIGHTING_ARGS` — both expand from the single-source list above so you never hand-order
+/// the slots. The bindings, for reference:
 ///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-///   texture(22) atmosphere-transmittance LUT  texture(23) ray-traced shadow mask  sampler(0) texture  sampler(1) shadow
+///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
+///   texture(29) atmosphere multiple scattering
+///   texture(27)/(28) atmosphere aerial radiance/transmittance  sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
-                                          ShaderMaterialVertex in,
-                                          texture2d<float> specularTexture,
-                                          depth2d_array<float> shadowTexture,
-                                          texturecube<float> irradianceTexture,
-                                          texturecube<float> prefilteredTexture,
-                                          texture2d<float> brdfLUT,
-                                          texturecube_array<float> pointShadowTexture,
-                                          depth2d_array<float> spotShadowTexture,
-                                          texture2d<float> refractiveSceneTexture,
-                                          texture2d<float> atmosphereTransmittanceLUT,
-                                          texture2d_array<float> rtShadowMask,
-                                          sampler textureSampler,
-                                          sampler shadowSampler,
-                                          constant MaterialUniforms& material,
-                                          constant FrameUniforms& frame,
-                                          constant SceneLight* lights,
-                                          constant uint4* lightTileHeaders,
-                                          constant uint* lightTileIndices) {
+                                          ShaderMaterialVertex in
+                                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                          , sampler textureSampler
+                                          , sampler shadowSampler
+                                          , constant MaterialUniforms& material
+                                          , constant FrameUniforms& frame
+                                          , constant SceneLight* lights
+                                          , constant uint4* lightTileHeaders
+                                          , constant uint* lightTileIndices) {
     ForwardSurface s;
     s.baseColor = float4(max(surface.baseColor, float3(0.0)), saturate(surface.opacity));
+    // Host surface shaders carry no baked-lighting layers, so the overlay's albedo is the base color
+    // itself — behavior is unchanged for every custom-material path.
+    s.overlayAlbedo = s.baseColor.rgb;
     s.N = normalize(surface.normal);
     s.viewDir = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
     s.NdotV = max(dot(s.N, s.viewDir), 0.0001);
@@ -459,14 +580,12 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // analytic area lights (documented residuals). The refraction texture stands in for the
     // never-sampled `ssgiTexture` argument.
     s.allowsScreenSpaceGI = false;
-    return shade_surface(s, in.worldPos, in.position,
-                         specularTexture, shadowTexture, irradianceTexture, prefilteredTexture,
-                         brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-                         atmosphereTransmittanceLUT, rtShadowMask,
-                         nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false,
-                         refractiveSceneTexture,
-                         textureSampler, shadowSampler,
-                         material, frame, lights, lightTileHeaders, lightTileIndices);
+    return shade_surface(s, in.worldPos, in.position
+                         ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG)
+                         , nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false
+                         , refractiveSceneTexture  // stands in for the never-sampled ssgiTexture (opted out above)
+                         , textureSampler, shadowSampler
+                         , material, frame, lights, lightTileHeaders, lightTileIndices);
 }
 
 #endif // ATOMIC_SURFACE_SHADER_H

@@ -24,6 +24,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             try String(contentsOf: metalDirectory.appendingPathComponent(name), encoding: .utf8)
         }
         var source = try read("AtomicSurfaceShader.h")
+        source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
         // Both of the above pull in the shared aerial-perspective header; inline it too (the include guard
@@ -36,24 +37,8 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
     /// declaring the full lighting binding set the engine binds for a forward draw.
     private static let surfaceFragment = """
     fragment float4 f_surface_test(ShaderMaterialVertex in [[stage_in]],
-        constant ShaderMaterialParameters& params [[buffer(5)]],
-        constant MaterialUniforms& material [[buffer(0)]],
-        constant FrameUniforms& frame [[buffer(1)]],
-        constant SceneLight* lights [[buffer(2)]],
-        constant uint4* lightTileHeaders [[buffer(3)]],
-        constant uint* lightTileIndices [[buffer(4)]],
-        texture2d<float> specularTexture [[texture(1)]],
-        depth2d_array<float> shadowTexture [[texture(3)]],
-        texturecube<float> irradianceTexture [[texture(8)]],
-        texturecube<float> prefilteredTexture [[texture(9)]],
-        texture2d<float> brdfLUT [[texture(10)]],
-        texturecube_array<float> pointShadowTexture [[texture(11)]],
-        depth2d_array<float> spotShadowTexture [[texture(12)]],
-        texture2d<float> refractiveSceneTexture [[texture(16)]],
-        texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
-        texture2d_array<float> rtShadowMask [[texture(23)]],
-        sampler textureSampler [[sampler(0)]],
-        sampler shadowSampler [[sampler(1)]]) {
+        constant ShaderMaterialParameters& params [[buffer(5)]]
+        ATOMIC_SURFACE_LIGHTING_BINDINGS) {
         AtomicSurface s;
         s.baseColor = params.vector0.rgb;
         s.opacity = 1.0;
@@ -65,10 +50,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         s.clearcoatRoughness = 0.1;
         s.ambientOcclusion = 1.0;
         s.emission = float3(0.0);
-        return atomic_shade_surface(s, in, specularTexture, shadowTexture, irradianceTexture,
-            prefilteredTexture, brdfLUT, pointShadowTexture, spotShadowTexture, refractiveSceneTexture,
-            atmosphereTransmittanceLUT, rtShadowMask, textureSampler, shadowSampler, material, frame, lights,
-            lightTileHeaders, lightTileIndices);
+        return atomic_shade_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
     }
     """
 
@@ -81,6 +63,49 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             fragmentFunctionName: "f_surface_test",
             library: library)),
             "a surface-shader fragment that fills AtomicSurface and calls atomic_shade_surface must register")
+    }
+
+    /// The shape the material-graph codegen emits: `params [[buffer(5)]]`, then one or more custom textures
+    /// at 18.., then the `ATOMIC_SURFACE_LIGHTING_BINDINGS` token — reproduced byte-for-byte from
+    /// `MaterialCodeGenerator.assembleSource`. Custom textures precede the token with a *leading* comma, so
+    /// this is the case where the macro's leading-comma convention actually has to compose with preceding
+    /// arguments; the token-less fixtures above never exercise it. See `testGeneratedShapeWithCustomTextureCompiles`.
+    private static let generatedShapeFragment = """
+    fragment float4 f_generated_shape_test(ShaderMaterialVertex in [[stage_in]],
+        constant ShaderMaterialParameters& params [[buffer(5)]]
+        , texture2d<float> customTexture0 [[texture(18)]]
+        ATOMIC_SURFACE_LIGHTING_BINDINGS) {
+        AtomicSurface s;
+        s.baseColor = customTexture0.sample(textureSampler, in.uv).rgb * params.vector0.rgb;
+        s.opacity = 1.0;
+        s.normal = in.normal;
+        s.roughness = material.surface.x;
+        s.metallic = material.surface.y;
+        s.specular = material.surface.z;
+        s.clearcoat = material.clearcoat.x;
+        s.clearcoatRoughness = material.clearcoat.y;
+        s.ambientOcclusion = 1.0;
+        s.emission = material.emission.rgb * material.emission.w;
+        return atomic_shade_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
+    }
+    """
+
+    /// Downstream compile-smoke for the codegen's output shape. `MaterialCodeGeneratorTests` pins that the
+    /// generator *emits* the `ATOMIC_SURFACE_LIGHTING_BINDINGS`/`ATOMIC_SURFACE_LIGHTING_ARGS` tokens with
+    /// custom textures ahead of them; this compiles that exact shape via Metal, closing the loop — a malformed
+    /// binding block (or a macro that breaks when a leading-comma custom texture precedes it) fails the engine's
+    /// own tests instead of only surfacing at runtime in a consuming app. (`MaterialGraphDomain` is deliberately
+    /// Metal-free, so it cannot compile its own output; the full graph→generate→compile integration belongs to
+    /// the app layer that wires both together.)
+    func testGeneratedShapeWithCustomTextureCompiles() throws {
+        let renderer = try MetalRenderer()
+        let source = try surfaceShaderSource(fragmentBody: Self.generatedShapeFragment)
+        let library = try renderer.device.makeLibrary(source: source, options: nil)
+        XCTAssertNoThrow(try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.surface.generated.shape",
+            fragmentFunctionName: "f_generated_shape_test",
+            library: library)),
+            "the codegen-emitted host shape (custom texture + lighting-binding tokens) must compile and register")
     }
 
     /// The core promise: a registered surface-shader fragment is lit by the engine's forward PBR
@@ -162,5 +187,48 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
         }
         XCTAssertTrue(header.contains("float4 atomic_shade_surface("),
                       "the engine lighting entry point must be public")
+    }
+
+    /// Structural gate for the forward-lighting binding ABI. Every surface-shader host (hand-written or
+    /// graph-generated) binds this exact set of textures; the list lives once in the header's
+    /// `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` X-macro, and the fragment signature, `atomic_shade_surface`,
+    /// and its `shade_surface` forward all expand from it. Any change to the list is an ABI change with a
+    /// ~12-app blast radius, so it must land deliberately: update this golden AND add a `CHANGELOG.md` line
+    /// (the signature gate). Pinning order+slot+type also catches the silent-miswire this refactor removes
+    /// — swapping two same-typed textures (e.g. specular ↔ brdfLUT) trips it.
+    func testForwardLightingTextureBindingListIsPinned() throws {
+        let header = try String(contentsOf: metalDirectory.appendingPathComponent("AtomicSurfaceShader.h"), encoding: .utf8)
+        XCTAssertEqual(Self.parseLightingTextureList(header), [
+            "texture2d<float> specularTexture @1",
+            "depth2d_array<float> shadowTexture @3",
+            "texturecube<float> irradianceTexture @8",
+            "texturecube<float> prefilteredTexture @9",
+            "texture2d<float> brdfLUT @10",
+            "texturecube_array<float> pointShadowTexture @11",
+            "depth2d_array<float> spotShadowTexture @12",
+            "texture2d<float> refractiveSceneTexture @16",
+            "texture2d<float> atmosphereTransmittanceLUT @22",
+            "texture2d<float> atmosphereMultipleScatteringLUT @29",
+            "texture3d<float> atmosphereAerialRadianceLUT @27",
+            "texture3d<float> atmosphereAerialTransmittanceLUT @28",
+            "texture2d_array<float> rtShadowMask @23",
+        ], "forward-lighting binding ABI changed — update this golden and add a CHANGELOG.md entry (the signature gate)")
+    }
+
+    /// Extracts the `X(type, name, slot)` rows from the `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` macro block,
+    /// as "type name @slot" in declaration order. Scoped to the macro's continued lines so nothing else in
+    /// the header can contribute rows.
+    private static func parseLightingTextureList(_ header: String) -> [String] {
+        guard let start = header.range(of: "#define ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(X)") else { return [] }
+        var block = ""
+        for line in header[start.lowerBound...].components(separatedBy: "\n") {
+            block += line + "\n"
+            if !line.hasSuffix("\\") { break } // the last continued line ends the macro
+        }
+        let regex = try! NSRegularExpression(pattern: #"X\(\s*([^,]+?)\s*,\s*(\w+)\s*,\s*(\d+)\s*\)"#)
+        let ns = block as NSString
+        return regex.matches(in: block, range: NSRange(location: 0, length: ns.length)).map { match in
+            "\(ns.substring(with: match.range(at: 1))) \(ns.substring(with: match.range(at: 2))) @\(ns.substring(with: match.range(at: 3)))"
+        }
     }
 }

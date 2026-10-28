@@ -82,7 +82,9 @@ enum MetalPipelineFactory {
             descriptor.colorAttachments[0].rgbBlendOperation = .add
             descriptor.colorAttachments[0].alphaBlendOperation = .add
             descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            // Straight-alpha source-over: RGB is premultiplied by source alpha by the blend unit, while
+            // alpha itself contributes once. `.sourceAlpha` here stores a² in reduced side targets.
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
             descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
@@ -117,12 +119,41 @@ enum MetalPipelineFactory {
     /// multisampled forward pass — the same structure as the SSR G-buffer prepass.
     static func makeVelocityPipelineState(
         device: MTLDevice,
-        library: MTLLibrary
+        library: MTLLibrary,
+        instanced: Bool = false,
+        sectionClipping: Bool = false
     ) throws -> MTLRenderPipelineState {
+        let constants = MTLFunctionConstantValues()
+        var clips = sectionClipping
+        constants.setConstantValue(&clips, type: .bool, index: 0)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_velocity")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_velocity")
+        descriptor.vertexFunction = try library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity", constantValues: constants)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity", constantValues: constants)
+        descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
+        descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
+        descriptor.rasterSampleCount = 1
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Alpha-cutout velocity pipeline. A masked texel writes no colour, so it must write no motion
+    /// vector either — otherwise temporal reconstruction reprojects a neighbouring pixel through a
+    /// hole that is not there. Separate from ``makeVelocityPipelineState`` so opaque geometry keeps
+    /// the position-only vertex input.
+    static func makeVelocityCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        instanced: Bool = false,
+        sectionClipping: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        let vertexName = instanced ? "v_velocity_instanced_cutout" : "v_velocity_cutout"
+        let constants = MTLFunctionConstantValues()
+        var clips = sectionClipping
+        constants.setConstantValue(&clips, type: .bool, index: 0)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = try library.makeFunction(name: vertexName, constantValues: constants)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity_cutout", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
         descriptor.rasterSampleCount = 1
@@ -157,16 +188,72 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// The `f_ssr` fragment specialized for `rayTracedFallback` (function constant 0). `f_ssr`
+    /// declares the RT bindings behind the constant, so it must always be built through the
+    /// constant-values form; the `false` variant compiles the fallback out entirely.
+    private static func makeSSRFragmentFunction(
+        library: MTLLibrary,
+        rayTracedFallback: Bool
+    ) throws -> MTLFunction {
+        let constants = MTLFunctionConstantValues()
+        var fallback = rayTracedFallback
+        constants.setConstantValue(&fallback, type: .bool, index: 0)
+        return try library.makeFunction(name: "f_ssr", constantValues: constants)
+    }
+
     /// Screen-space reflection ray-march pipeline: a fullscreen triangle (`v_ssr`) feeds `f_ssr`,
     /// whose reflected color is additively blended onto the resolved scene color.
+    /// `rayTracedFallback` selects the hardware-miss-fallback variant (stage 2).
     static func makeScreenSpaceReflectionPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        rayTracedFallback: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = try makeSSRFragmentFunction(
+            library: library, rayTracedFallback: rayTracedFallback)
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        descriptor.colorAttachments[0].isBlendingEnabled = true
+        descriptor.colorAttachments[0].rgbBlendOperation = .add
+        descriptor.colorAttachments[0].alphaBlendOperation = .add
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// SSR trace-to-target variant: the same fullscreen ray-march (`v_ssr` + `f_ssr`),
+    /// but writing the premultiplied reflection contribution into the dedicated
+    /// ``MetalScreenSpaceReflectionPass/reflectionPixelFormat`` target with no blending, so the
+    /// temporal stabilizer can filter it before the composite.
+    /// `rayTracedFallback` selects the hardware-miss-fallback variant (stage 2).
+    static func makeScreenSpaceReflectionTracePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        rayTracedFallback: Bool = false
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = try makeSSRFragmentFunction(
+            library: library, rayTracedFallback: rayTracedFallback)
+        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// SSR temporal composite: additively blends the temporally stabilized reflection
+    /// texture into the scene color (`f_ssr_compose`), format-matched to the destination like the
+    /// direct ray-march pipeline — the same one/one blend, applied after history filtering.
+    static func makeScreenSpaceReflectionCompositePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_ssr_compose")
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add
@@ -204,18 +291,29 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Forward pipeline for a host shader material, with the slots its functions read.
+    ///
+    /// `vertexFunctionName` is the material's optional host vertex stage (looked up in
+    /// `vertexLibrary`, which the caller points at the host's metallib in that case); `nil` keeps
+    /// Atomic's `v_main`. Either way the vertex descriptor, attachment formats, and blend state are
+    /// the engine's, so a displaced material stays a normal forward draw and keeps instancing.
+    ///
+    /// The pipeline is built with binding reflection so the draw path binds only what the host's
+    /// compiled functions consume (``RenderPipelineBindingUsage``).
     nonisolated static func makeShaderMaterialForwardPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
         fragmentLibrary: MTLLibrary,
+        vertexFunctionName: String? = nil,
         fragmentFunctionName: String,
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false
-    ) throws -> MTLRenderPipelineState {
-        guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
-            throw MetalRendererError.functionNotFound("v_main")
+    ) throws -> ShaderMaterialPipeline {
+        let resolvedVertexName = vertexFunctionName ?? "v_main"
+        guard let vertexFunction = vertexLibrary.makeFunction(name: resolvedVertexName) else {
+            throw MetalRendererError.functionNotFound(resolvedVertexName)
         }
         guard let fragmentFunction = fragmentLibrary.makeFunction(name: fragmentFunctionName) else {
             throw MetalRendererError.functionNotFound(fragmentFunctionName)
@@ -231,26 +329,44 @@ enum MetalPipelineFactory {
             descriptor.colorAttachments[0].rgbBlendOperation = .add
             descriptor.colorAttachments[0].alphaBlendOperation = .add
             descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+            // Straight-alpha source-over. Alpha must contribute once; `.sourceAlpha` here stores a² in
+            // reduced side targets and makes their later premultiplied composite under-cover the source.
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
             descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return try makeShaderMaterialPipeline(device: device, descriptor: descriptor)
+    }
+
+    /// Builds `descriptor` with binding reflection and pairs the state with the slots its functions
+    /// read. Reflection is requested once here, at build time; the result is cached with the pipeline.
+    nonisolated private static func makeShaderMaterialPipeline(
+        device: MTLDevice,
+        descriptor: MTLRenderPipelineDescriptor
+    ) throws -> ShaderMaterialPipeline {
+        var reflection: MTLRenderPipelineReflection?
+        let state = try device.makeRenderPipelineState(
+            descriptor: descriptor, options: [.bindingInfo], reflection: &reflection)
+        // A missing reflection (not expected from a successful build) degrades to the stock
+        // pipelines' conservative "reads everything" — correct, just not minimal.
+        let usage = reflection.map(RenderPipelineBindingUsage.init(reflection:)) ?? .all
+        return ShaderMaterialPipeline(state: state, bindingUsage: usage)
     }
 
     /// Weighted-OIT variant of a host shader-material pipeline: Atomic's `v_main` vertex + the host's
     /// fragment returning `AtomicOITFragmentOut`, with the same accumulation/revealage attachment formats
     /// and blend state as the built-in `f_main_oit` so custom and stock transparent materials composite
-    /// consistently. Single-sampled, matching the engine's weighted-OIT pass.
+    /// consistently. Single-sampled, matching the engine's weighted-OIT pass. Built with binding
+    /// reflection like the forward variant.
     nonisolated static func makeShaderMaterialWeightedOITPipelineState(
         device: MTLDevice,
         vertexLibrary: MTLLibrary,
         fragmentLibrary: MTLLibrary,
         fragmentFunctionName: String,
         depthPixelFormat: MTLPixelFormat
-    ) throws -> MTLRenderPipelineState {
+    ) throws -> ShaderMaterialPipeline {
         guard let vertexFunction = vertexLibrary.makeFunction(name: "v_main") else {
             throw MetalRendererError.functionNotFound("v_main")
         }
@@ -283,7 +399,7 @@ enum MetalPipelineFactory {
 
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = 1
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return try makeShaderMaterialPipeline(device: device, descriptor: descriptor)
     }
 
     static func makeForwardWeightedOITPipelineState(
@@ -324,6 +440,29 @@ enum MetalPipelineFactory {
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_shadow")
         descriptor.fragmentFunction = nil
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Alpha-cutout cascade/spot shadow pipeline (`v_shadow_cutout` + `f_shadow_cutout`).
+    ///
+    /// A separate pipeline rather than a fragment on ``makeShadowPipelineState`` so ordinary casters
+    /// keep the fragment-less depth-only fast path: only the handful of masked casters in a scene pay
+    /// for the UV interpolant and the texel fetch.
+    static func makeShadowCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("v_shadow_cutout")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("f_shadow_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
         descriptor.depthAttachmentPixelFormat = .depth32Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
@@ -374,6 +513,25 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Alpha-cutout depth prepass pipeline: the same `v_main` vertex stage as the depth-only pipeline
+    /// plus `f_depth_cutout`, which discards masked texels so a cutout caster does not write depth
+    /// across its holes and occlude what stands behind them.
+    static func makeForwardDepthOnlyCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        depthPixelFormat: MTLPixelFormat = .depth32Float
+    ) throws -> MTLRenderPipelineState {
+        guard let fragmentFunction = library.makeFunction(name: "f_depth_cutout") else {
+            throw MetalRendererError.functionNotFound("f_depth_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_main")
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.depthAttachmentPixelFormat = depthPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Fullscreen depth reconstruction pipeline for path-tracer attribute buffers.
     ///
     /// The current viewport path uses ``makeForwardDepthOnlyPipelineState`` to give editor chrome a
@@ -397,6 +555,27 @@ enum MetalPipelineFactory {
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_point_shadow")
         descriptor.fragmentFunction = library.makeFunction(name: "f_point_shadow")
+        descriptor.colorAttachments[0].pixelFormat = .r32Float
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Alpha-cutout cube-face shadow pipeline (`v_point_shadow_cutout` + `f_point_shadow_cutout`),
+    /// so a masked caster punches the same hole in the cube map that it does on screen.
+    static func makePointShadowCutoutPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_point_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("v_point_shadow_cutout")
+        }
+        guard let fragmentFunction = library.makeFunction(name: "f_point_shadow_cutout") else {
+            throw MetalRendererError.functionNotFound("f_point_shadow_cutout")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexDescriptor = makeVertexDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
         descriptor.colorAttachments[0].pixelFormat = .r32Float
         descriptor.depthAttachmentPixelFormat = .depth32Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
@@ -609,6 +788,18 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makePathTracerDisplayPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_path_tracer_display")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_path_tracer_display")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeRasterBloomCompositePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
@@ -617,6 +808,23 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
         descriptor.fragmentFunction = library.makeFunction(name: "f_raster_bloom_composite")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Debug buffer visualization: presents an intermediate target instead of
+    /// the composited image. `fragmentFunctionName` selects the plain (`f_debug_buffer_view`) or
+    /// layered (`f_debug_buffer_view_array`) variant, because the shadow mask is a texture array and
+    /// Metal cannot bind one to a `texture2d` slot.
+    static func makeDebugBufferViewPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        fragmentFunctionName: String,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
@@ -691,6 +899,31 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
         descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_reduced")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Fullscreen `r16Float` pipeline for the depth-aware AO denoise blur (runs between the AO
+    /// estimate pass and the composite when `denoiseStrength > 0`).
+    nonisolated static func makeAmbientOcclusionDenoisePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_denoise")
+        descriptor.colorAttachments[0].pixelFormat = .r16Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Fullscreen `r16Float` pipeline for the AO temporal accumulation (TAA frames only).
+    nonisolated static func makeAmbientOcclusionTemporalPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_temporal")
         descriptor.colorAttachments[0].pixelFormat = .r16Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }

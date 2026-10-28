@@ -13,6 +13,7 @@ import MetalKit
 /// Errors produced while decoding or creating Metal textures.
 public enum TextureLoaderError: Error {
     case decodeFailed(URL)
+    /// Metal allocation, transfer, or required software color conversion failed.
     case textureCreationFailed
     /// A file could not be interpreted as a 6-face cubemap (native cube container or 1:6 vertical strip).
     case notACubemap(URL)
@@ -21,6 +22,8 @@ public enum TextureLoaderError: Error {
 }
 
 /// Utility for loading file-backed and generated textures into Metal textures.
+/// Loading throws ``TextureLoaderError/textureCreationFailed`` if required software sRGB
+/// conversion fails; a gamma-encoded texture is never returned as a successful conversion.
 public class TextureLoader {
     private let device: MTLDevice
     private let textureLoader: MTKTextureLoader
@@ -31,6 +34,13 @@ public class TextureLoader {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
         self.commandQueue = device.makeCommandQueue()
+    }
+
+    /// Internal queue injection lets tests exercise failure of a required software conversion.
+    init(device: MTLDevice, conversionQueue: MTLCommandQueue?) {
+        self.device = device
+        self.textureLoader = MTKTextureLoader(device: device)
+        self.commandQueue = conversionQueue
     }
 
     /// Loads an equirectangular HDR (e.g. a `.hdr`/Radiance or OpenEXR file) into a linear
@@ -68,11 +78,11 @@ public class TextureLoader {
         guard drew else { throw TextureLoaderError.decodeFailed(url) }
 
         // Radiance can encode inf/NaN; clamp to a finite range and pack to half precision.
-        let maxValue: Float = 65504 // Float16.greatestFiniteMagnitude
-        var halfPixels = [Float16](repeating: 0, count: componentCount)
+        let maxValue: Float = 65504 // Half.greatestFiniteMagnitude
+        var halfPixels = [Half](repeating: 0, count: componentCount)
         for i in 0..<componentCount {
             let v = floatPixels[i]
-            halfPixels[i] = Float16(v.isFinite ? min(max(v, 0), maxValue) : maxValue)
+            halfPixels[i] = Half(v.isFinite ? min(max(v, 0), maxValue) : maxValue)
         }
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -85,7 +95,7 @@ public class TextureLoader {
         halfPixels.withUnsafeBytes { raw in
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
                             withBytes: raw.baseAddress!,
-                            bytesPerRow: width * 4 * MemoryLayout<Float16>.size)
+                            bytesPerRow: width * 4 * MemoryLayout<Half>.size)
         }
         return texture
     }
@@ -103,7 +113,7 @@ public class TextureLoader {
         // A native cube container (cube KTX/KTX2) already declares six faces → a plain load returns a cube.
         if let texture = try? textureLoader.newTexture(URL: url, options: baseOptions),
            texture.textureType == .typeCube {
-            return texture
+            return try decodedToLinear(texture, colorEncoding: colorEncoding)
         }
         // Otherwise interpret a 1:6 vertical strip image as the six cube faces.
         var cubeOptions = baseOptions
@@ -112,7 +122,7 @@ public class TextureLoader {
               texture.textureType == .typeCube else {
             throw TextureLoaderError.notACubemap(url)
         }
-        return texture
+        return try decodedToLinear(texture, colorEncoding: colorEncoding)
     }
 
     /// Assembles a `.typeCube` texture from **six separate face images** (order: +X, −X, +Y, −Y, +Z, −Z),
@@ -153,7 +163,8 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return try textureLoader.newTexture(URL: url, options: options)
+        return try decodedToLinear(try textureLoader.newTexture(URL: url, options: options),
+                               colorEncoding: colorEncoding)
     }
 
     /// Loads the texture described by a ``TextureReference``.
@@ -166,6 +177,26 @@ public class TextureLoader {
                 throw TextureLoaderError.textureCreationFailed
             }
             return texture
+        case .dynamic(let asset):
+            guard let resource = createTexture(
+                from: asset,
+                snapshot: reference.dynamicFrameSnapshot,
+                colorEncoding: reference.colorEncoding
+            ) else {
+                throw TextureLoaderError.textureCreationFailed
+            }
+            return resource.texture
+        case .animated:
+            // Loads the selected frame; the cache stores it under that frame's own reference, so the
+            // whole frame set becomes resident as it is first shown and never reloads.
+            return try loadTexture(reference.resolvedFrame)
+        case .external(let texture):
+            // Nothing to load: the host's GPU texture is the texture. A non-Metal handle cannot be
+            // sampled by this backend and is reported like any other unloadable source.
+            guard let handle = texture as? ExternalTextureHandle else {
+                throw TextureLoaderError.textureCreationFailed
+            }
+            return handle.texture
         }
     }
     
@@ -175,7 +206,191 @@ public class TextureLoader {
             .generateMipmaps: true,
             .SRGB: colorEncoding == .sRGB
         ]
-        return try textureLoader.newTexture(data: data, options: options)
+        return try decodedToLinear(try textureLoader.newTexture(data: data, options: options),
+                               colorEncoding: colorEncoding)
+    }
+
+    /// Metal applies the sRGB transfer decode only for `_srgb` pixel formats. `MTKTextureLoader`
+    /// honours the `.SRGB` option by *choosing* such a format, but 16-bit sources have no sRGB
+    /// counterpart, so it returns gamma-encoded values in a format the sampler reads literally and
+    /// shading uses encoded color — visibly brighter and flatter than the same file in the path
+    /// tracer, whose atlas decodes explicitly. Those textures are decoded once here, at load, so
+    /// both renderers sample the same linear RGB.
+    ///
+    /// Alpha is data and is never decoded, and `.linear` references (roughness, metalness, packed
+    /// ORM, normal maps) are returned untouched. Floating-point results are also left alone: an HDR
+    /// source is scene-linear by convention and decoding would clamp its range to one. Decoding an
+    /// 8-bit format in place trades sRGB's perceptual spacing for linear steps, but it only happens
+    /// when the decoder declined an available `_srgb` format; 16-bit results keep ample precision.
+    private func decodedToLinear(_ texture: MTLTexture, colorEncoding: ColorEncoding) throws -> MTLTexture {
+        guard colorEncoding == .sRGB,
+              !Self.decodesSRGBInHardware(texture.pixelFormat),
+              let layout = Self.softwareDecodedLayout(for: texture.pixelFormat),
+              let sliceCount = Self.sliceCount(of: texture),
+              texture.depth == 1 else {
+            return texture
+        }
+        guard let decoded = decodedCopy(of: texture, layout: layout, sliceCount: sliceCount) else {
+            throw TextureLoaderError.textureCreationFailed
+        }
+        return decoded
+    }
+
+    /// Pixel formats whose sampler performs the sRGB transfer decode in hardware. Compressed sRGB
+    /// formats belong here too: they are already decoded on sampling and cannot be rewritten on the CPU.
+    private static func decodesSRGBInHardware(_ format: MTLPixelFormat) -> Bool {
+        switch format {
+        case .r8Unorm_srgb, .rg8Unorm_srgb, .rgba8Unorm_srgb, .bgra8Unorm_srgb,
+             .bgr10_xr_srgb, .bgra10_xr_srgb,
+             .bc1_rgba_srgb, .bc2_rgba_srgb, .bc3_rgba_srgb, .bc7_rgbaUnorm_srgb,
+             .astc_4x4_srgb, .astc_5x4_srgb, .astc_5x5_srgb, .astc_6x5_srgb, .astc_6x6_srgb,
+             .astc_8x5_srgb, .astc_8x6_srgb, .astc_8x8_srgb, .astc_10x5_srgb, .astc_10x6_srgb,
+             .astc_10x8_srgb, .astc_10x10_srgb, .astc_12x10_srgb, .astc_12x12_srgb,
+             .etc2_rgb8_srgb, .etc2_rgb8a1_srgb, .eac_rgba8_srgb:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Channel layout of an uncompressed unorm format this loader can rewrite. The trailing channel of
+    /// a two- or four-channel format is alpha and is excluded from the decode.
+    private struct DecodedLayout {
+        let bytesPerChannel: Int
+        let channels: Int
+        var colorChannels: Int { channels == 1 ? 1 : channels - 1 }
+        var bytesPerPixel: Int { bytesPerChannel * channels }
+    }
+
+    private static func softwareDecodedLayout(for format: MTLPixelFormat) -> DecodedLayout? {
+        switch format {
+        case .r8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 1)
+        case .rg8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 2)
+        // Byte order does not matter: every channel but the trailing alpha is color either way.
+        case .rgba8Unorm, .bgra8Unorm: return DecodedLayout(bytesPerChannel: 1, channels: 4)
+        case .r16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 1)
+        case .rg16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 2)
+        case .rgba16Unorm: return DecodedLayout(bytesPerChannel: 2, channels: 4)
+        default: return nil
+        }
+    }
+
+    private static func sliceCount(of texture: MTLTexture) -> Int? {
+        switch texture.textureType {
+        case .type2D: return 1
+        case .type2DArray: return texture.arrayLength
+        case .typeCube: return 6
+        case .typeCubeArray: return 6 * texture.arrayLength
+        default: return nil
+        }
+    }
+
+    /// Reads every slice's base level back, decodes its color channels, and uploads them into a new
+    /// texture of the same shape, storage and usage.
+    private func decodedCopy(of texture: MTLTexture, layout: DecodedLayout, sliceCount: Int) -> MTLTexture? {
+        let bytesPerRow = texture.width * layout.bytesPerPixel
+        let bytesPerSlice = bytesPerRow * texture.height
+        // Cube faces and array slices share one staging buffer; each starts at an aligned offset so a
+        // narrow format or an odd size cannot produce a misaligned buffer copy.
+        let sliceStride = (bytesPerSlice + 255) & ~255
+        guard bytesPerSlice > 0,
+              let queue = commandQueue,
+              let staging = device.makeBuffer(length: sliceStride * sliceCount, options: .storageModeShared),
+              let commandBuffer = queue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            return nil
+        }
+        for slice in 0..<sliceCount {
+            blit.copy(from: texture, sourceSlice: slice, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                      to: staging, destinationOffset: sliceStride * slice,
+                      destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: bytesPerSlice)
+        }
+        blit.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.error == nil else { return nil }
+
+        decodeColorChannels(in: staging, sliceCount: sliceCount, sliceStride: sliceStride,
+                            pixelsPerSlice: texture.width * texture.height, layout: layout)
+
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = texture.textureType
+        descriptor.pixelFormat = texture.pixelFormat
+        descriptor.width = texture.width
+        descriptor.height = texture.height
+        descriptor.arrayLength = texture.arrayLength
+        descriptor.mipmapLevelCount = texture.mipmapLevelCount
+        // The decoder's own choices are preserved: replacing them here would silently change how the
+        // texture is stored and compressed, which is not what this fix is about.
+        descriptor.usage = texture.usage.union(.shaderRead)
+        descriptor.storageMode = texture.storageMode
+        descriptor.cpuCacheMode = texture.cpuCacheMode
+        guard let decoded = device.makeTexture(descriptor: descriptor),
+              let uploadBuffer = queue.makeCommandBuffer(),
+              let upload = uploadBuffer.makeBlitCommandEncoder() else {
+            return nil
+        }
+        decoded.label = texture.label
+        // Uploaded through the blit encoder rather than `replace(region:)` so a private-storage
+        // decoder result keeps its storage mode.
+        for slice in 0..<sliceCount {
+            upload.copy(from: staging, sourceOffset: sliceStride * slice,
+                        sourceBytesPerRow: bytesPerRow, sourceBytesPerImage: bytesPerSlice,
+                        sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                        to: decoded, destinationSlice: slice, destinationLevel: 0,
+                        destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        // Mip levels are regenerated from the decoded base instead of copied, so they average linear
+        // color rather than encoded color.
+        if decoded.mipmapLevelCount > 1 { upload.generateMipmaps(for: decoded) }
+        upload.endEncoding()
+        uploadBuffer.commit()
+        uploadBuffer.waitUntilCompleted()
+        return uploadBuffer.error == nil ? decoded : nil
+    }
+
+    private func decodeColorChannels(
+        in buffer: MTLBuffer, sliceCount: Int, sliceStride: Int, pixelsPerSlice: Int, layout: DecodedLayout
+    ) {
+        let raw = UnsafeMutableRawBufferPointer(start: buffer.contents(), count: sliceStride * sliceCount)
+        for slice in 0..<sliceCount {
+            let sliceOffset = sliceStride * slice
+            if layout.bytesPerChannel == 1 {
+                let table = SRGBDecodeTable.unorm8
+                for pixel in 0..<pixelsPerSlice {
+                    let pixelOffset = sliceOffset + pixel * layout.bytesPerPixel
+                    for channel in 0..<layout.colorChannels {
+                        let offset = pixelOffset + channel
+                        raw.storeBytes(of: table[Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt8.self))],
+                                       toByteOffset: offset, as: UInt8.self)
+                    }
+                }
+            } else {
+                let table = SRGBDecodeTable.unorm16
+                for pixel in 0..<pixelsPerSlice {
+                    let pixelOffset = sliceOffset + pixel * layout.bytesPerPixel
+                    for channel in 0..<layout.colorChannels {
+                        let offset = pixelOffset + channel * 2
+                        raw.storeBytes(of: table[Int(raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self))],
+                                       toByteOffset: offset, as: UInt16.self)
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ColorEncoding.decodeToLinear` is a pure function of the stored integer, so each format's whole
+    /// domain is tabulated once and shared. A 1024x1024 16-bit map would otherwise evaluate three
+    /// million transfer curves while loading.
+    private enum SRGBDecodeTable {
+        static let unorm8: [UInt8] = (0...255).map {
+            UInt8((ColorEncoding.sRGB.decodeToLinear(Float($0) / 255) * 255).rounded())
+        }
+        static let unorm16: [UInt16] = (0...65535).map {
+            UInt16((ColorEncoding.sRGB.decodeToLinear(Float($0) / 65535) * 65535).rounded())
+        }
     }
 
     /// Creates a Metal texture from an in-memory texture asset.
@@ -196,7 +411,14 @@ public class TextureLoader {
         descriptor.storageMode = .shared
 
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-        asset.bytes.withUnsafeBytes { raw in
+        let uploadBytes = preparedUploadBytes(
+            asset.bytes,
+            pixelFormat: asset.pixelFormat,
+            colorEncoding: colorEncoding,
+            pixelWidth: asset.width,
+            rowCount: asset.height,
+            bytesPerRow: asset.bytesPerRow)
+        uploadBytes.withUnsafeBytes { raw in
             guard let baseAddress = raw.baseAddress else { return }
             texture.replace(
                 region: MTLRegionMake2D(0, 0, asset.width, asset.height),
@@ -209,6 +431,387 @@ public class TextureLoader {
             encodeMipmaps(for: texture)
         }
         return texture
+    }
+
+    struct DynamicTextureResource {
+        let texture: MTLTexture
+        let revision: UInt64
+    }
+
+    struct DynamicTextureUpdateResult {
+        let revision: UInt64
+        let uploadedByteCount: Int
+    }
+
+    /// Creates one persistent 2D/2D-array allocation from an exact retained snapshot (or latest when nil).
+    func createTexture(
+        from asset: DynamicTextureAsset,
+        snapshot: DynamicTextureAsset.FullSnapshot? = nil,
+        colorEncoding: ColorEncoding,
+        commandBuffer: MTLCommandBuffer? = nil
+    ) -> DynamicTextureResource? {
+        let snapshot = snapshot ?? asset.fullSnapshot()
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: metalPixelFormat(for: asset.pixelFormat, colorEncoding: colorEncoding),
+            width: asset.width,
+            height: asset.height,
+            mipmapped: asset.mipmapped
+        )
+        if asset.arrayLength > 1 {
+            descriptor.textureType = .type2DArray
+            descriptor.arrayLength = asset.arrayLength
+        }
+        descriptor.usage = [.shaderRead, .pixelFormatView]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+
+        let uploadBytes = preparedUploadBytes(
+            snapshot.bytes,
+            pixelFormat: asset.pixelFormat,
+            colorEncoding: colorEncoding,
+            pixelWidth: asset.width,
+            rowCount: asset.height * asset.arrayLength,
+            bytesPerRow: asset.bytesPerRow)
+        if let commandBuffer {
+            if !encodeFullUpload(uploadBytes, to: texture, asset: asset, on: commandBuffer) {
+                uploadFull(uploadBytes, to: texture, asset: asset)
+            }
+        } else {
+            uploadFull(uploadBytes, to: texture, asset: asset)
+        }
+        if asset.mipmapped {
+            encodeMipmaps(
+                for: texture,
+                slices: Set(0..<asset.arrayLength),
+                commandBuffer: commandBuffer
+            )
+        }
+        return DynamicTextureResource(texture: texture, revision: snapshot.revision)
+    }
+
+    /// Materializes the requested retained snapshot in an existing compatible allocation.
+    func updateTexture(
+        _ texture: MTLTexture,
+        from asset: DynamicTextureAsset,
+        after revision: UInt64,
+        through snapshot: DynamicTextureAsset.FullSnapshot? = nil,
+        colorEncoding: ColorEncoding,
+        commandBuffer: MTLCommandBuffer? = nil
+    ) -> DynamicTextureUpdateResult {
+        let batch = asset.uploadBatch(
+            after: revision,
+            through: snapshot ?? asset.fullSnapshot()
+        )
+        guard batch.revision != revision else {
+            return DynamicTextureUpdateResult(revision: revision, uploadedByteCount: 0)
+        }
+
+        var touchedSlices: Set<Int> = []
+        if let fullBytes = batch.fullBytes {
+            let uploadBytes = preparedUploadBytes(
+                fullBytes,
+                pixelFormat: asset.pixelFormat,
+                colorEncoding: colorEncoding,
+                pixelWidth: asset.width,
+                rowCount: asset.height * asset.arrayLength,
+                bytesPerRow: asset.bytesPerRow)
+            if let commandBuffer {
+                if !encodeFullUpload(uploadBytes, to: texture, asset: asset, on: commandBuffer) {
+                    uploadFull(uploadBytes, to: texture, asset: asset)
+                }
+            } else {
+                uploadFull(uploadBytes, to: texture, asset: asset)
+            }
+            touchedSlices = Set(0..<asset.arrayLength)
+        } else {
+            let uploads = batch.updates.map { update in
+                DynamicTextureAsset.Upload(
+                    region: update.region,
+                    slice: update.slice,
+                    bytes: preparedUploadBytes(
+                        update.bytes,
+                        pixelFormat: asset.pixelFormat,
+                        colorEncoding: colorEncoding,
+                        pixelWidth: update.region.width,
+                        rowCount: update.region.height,
+                        bytesPerRow: update.bytesPerRow),
+                    bytesPerRow: update.bytesPerRow)
+            }
+            if let commandBuffer {
+                if !encodeUploads(
+                    uploads,
+                    to: texture,
+                    bytesPerPixel: asset.pixelFormat.bytesPerPixel,
+                    on: commandBuffer
+                ) {
+                    for update in uploads { upload(update, to: texture) }
+                }
+            } else {
+                for update in uploads { upload(update, to: texture) }
+            }
+            for update in uploads {
+                touchedSlices.insert(update.slice)
+            }
+        }
+        if asset.mipmapped, !touchedSlices.isEmpty {
+            encodeMipmaps(for: texture, slices: touchedSlices, commandBuffer: commandBuffer)
+        }
+        return DynamicTextureUpdateResult(
+            revision: batch.revision,
+            uploadedByteCount: batch.uploadedByteCount
+        )
+    }
+
+    /// Metal has no sRGB half-float pixel format. RGBA8 references keep using hardware sRGB decode,
+    /// while half-float color references are decoded once on the CPU before upload so realtime raster
+    /// and the path-tracer atlas both sample linear RGB. Alpha is data and is sanitized but never gamma
+    /// decoded; `.linear` half-float uploads remain bit-for-bit untouched, including finite HDR values.
+    private func preparedUploadBytes(
+        _ bytes: [UInt8],
+        pixelFormat: TextureAssetPixelFormat,
+        colorEncoding: ColorEncoding,
+        pixelWidth: Int,
+        rowCount: Int,
+        bytesPerRow: Int
+    ) -> [UInt8] {
+        guard pixelFormat == .rgba16Float,
+              colorEncoding == .sRGB,
+              pixelWidth > 0,
+              rowCount > 0,
+              bytesPerRow >= pixelWidth * TextureAssetPixelFormat.rgba16Float.bytesPerPixel,
+              bytes.count >= bytesPerRow * rowCount else {
+            return bytes
+        }
+
+        let halfStride = MemoryLayout<Half>.stride
+        let pixelStride = TextureAssetPixelFormat.rgba16Float.bytesPerPixel
+        var linearBytes = bytes
+        linearBytes.withUnsafeMutableBytes { raw in
+            for row in 0..<rowCount {
+                let rowOffset = row * bytesPerRow
+                for column in 0..<pixelWidth {
+                    let pixelOffset = rowOffset + column * pixelStride
+                    for channel in 0..<4 {
+                        let offset = pixelOffset + channel * halfStride
+                        let bits = raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
+                        let encoded = Float(Half(bitPattern: bits))
+                        let decoded = channel < 3
+                            ? ColorEncoding.sRGB.decodeToLinear(encoded)
+                            : encoded
+                        let linear = decoded.isFinite
+                            ? min(max(decoded, 0), Float(Half.greatestFiniteMagnitude))
+                            : 1
+                        raw.storeBytes(
+                            of: Half(linear).bitPattern,
+                            toByteOffset: offset,
+                            as: UInt16.self)
+                    }
+                }
+            }
+        }
+        return linearBytes
+    }
+
+    private func uploadFull(
+        _ bytes: [UInt8],
+        to texture: MTLTexture,
+        asset: DynamicTextureAsset
+    ) {
+        let bytesPerSlice = asset.bytesPerSlice
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for slice in 0..<asset.arrayLength {
+                replace(
+                    texture: texture,
+                    region: MTLRegionMake2D(0, 0, asset.width, asset.height),
+                    slice: slice,
+                    bytes: base.advanced(by: slice * bytesPerSlice),
+                    bytesPerRow: asset.bytesPerRow,
+                    bytesPerImage: bytesPerSlice
+                )
+            }
+        }
+    }
+
+    private func upload(
+        _ update: DynamicTextureAsset.Upload,
+        to texture: MTLTexture
+    ) {
+        update.bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            replace(
+                texture: texture,
+                region: MTLRegionMake2D(
+                    update.region.x, update.region.y, update.region.width, update.region.height),
+                slice: update.slice,
+                bytes: base,
+                bytesPerRow: update.bytesPerRow,
+                bytesPerImage: update.bytesPerRow * update.region.height
+            )
+        }
+    }
+
+    private struct StagedTextureUpload {
+        let buffer: MTLBuffer
+        let bytesPerRow: Int
+        let bytesPerImage: Int
+        let region: TextureAssetRegion
+        let slice: Int
+    }
+
+    /// Encodes a complete dynamic texture upload onto the caller's frame command buffer. A retained
+    /// staging buffer avoids mutating a shared texture while an older frame may still sample it and
+    /// establishes explicit queue order before the following mip-generation encoder and render passes.
+    private func encodeFullUpload(
+        _ bytes: [UInt8],
+        to texture: MTLTexture,
+        asset: DynamicTextureAsset,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        let region = TextureAssetRegion(x: 0, y: 0, width: asset.width, height: asset.height)
+        let rowAlignment = max(1, device.minimumLinearTextureAlignment(for: texture.pixelFormat))
+        var uploads: [StagedTextureUpload] = []
+        uploads.reserveCapacity(asset.arrayLength)
+        for slice in 0..<asset.arrayLength {
+            guard let upload = makeStagedUpload(
+                bytes: bytes,
+                sourceOffset: slice * asset.bytesPerSlice,
+                sourceBytesPerRow: asset.bytesPerRow,
+                region: region,
+                slice: slice,
+                bytesPerPixel: asset.pixelFormat.bytesPerPixel,
+                rowAlignment: rowAlignment
+            ) else { return false }
+            uploads.append(upload)
+        }
+        return encode(uploads, to: texture, on: commandBuffer)
+    }
+
+    /// Encodes only the changed regions/slices. Each staging row is padded to Metal's portable
+    /// buffer-to-texture alignment; source rows may be tightly packed or caller-padded.
+    private func encodeUploads(
+        _ updates: [DynamicTextureAsset.Upload],
+        to texture: MTLTexture,
+        bytesPerPixel: Int,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard !updates.isEmpty else { return true }
+        var uploads: [StagedTextureUpload] = []
+        uploads.reserveCapacity(updates.count)
+        let rowAlignment = max(1, device.minimumLinearTextureAlignment(for: texture.pixelFormat))
+        for update in updates {
+            guard let upload = makeStagedUpload(
+                bytes: update.bytes,
+                sourceOffset: 0,
+                sourceBytesPerRow: update.bytesPerRow,
+                region: update.region,
+                slice: update.slice,
+                bytesPerPixel: bytesPerPixel,
+                rowAlignment: rowAlignment
+            ) else { return false }
+            uploads.append(upload)
+        }
+        return encode(uploads, to: texture, on: commandBuffer)
+    }
+
+    private func makeStagedUpload(
+        bytes: [UInt8],
+        sourceOffset: Int,
+        sourceBytesPerRow: Int,
+        region: TextureAssetRegion,
+        slice: Int,
+        bytesPerPixel: Int,
+        rowAlignment: Int
+    ) -> StagedTextureUpload? {
+        let tightBytesPerRow = region.width * bytesPerPixel
+        let stagedBytesPerRow = ((tightBytesPerRow + rowAlignment - 1) / rowAlignment) * rowAlignment
+        let stagedBytesPerImage = stagedBytesPerRow * region.height
+        guard sourceOffset >= 0,
+              sourceBytesPerRow >= tightBytesPerRow,
+              sourceOffset + sourceBytesPerRow * region.height <= bytes.count else { return nil }
+
+        var staging = [UInt8](repeating: 0, count: stagedBytesPerImage)
+        bytes.withUnsafeBytes { source in
+            staging.withUnsafeMutableBytes { destination in
+                guard let sourceBase = source.baseAddress,
+                      let destinationBase = destination.baseAddress else { return }
+                for row in 0..<region.height {
+                    destinationBase.advanced(by: row * stagedBytesPerRow).copyMemory(
+                        from: sourceBase.advanced(by: sourceOffset + row * sourceBytesPerRow),
+                        byteCount: tightBytesPerRow
+                    )
+                }
+            }
+        }
+        guard let buffer = staging.withUnsafeBytes({ raw -> MTLBuffer? in
+            guard let baseAddress = raw.baseAddress else { return nil }
+            return device.makeBuffer(
+                bytes: baseAddress,
+                length: raw.count,
+                options: .storageModeShared
+            )
+        }) else { return nil }
+        return StagedTextureUpload(
+            buffer: buffer,
+            bytesPerRow: stagedBytesPerRow,
+            bytesPerImage: stagedBytesPerImage,
+            region: region,
+            slice: slice
+        )
+    }
+
+    private func encode(
+        _ uploads: [StagedTextureUpload],
+        to texture: MTLTexture,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+        for upload in uploads {
+            blit.copy(
+                from: upload.buffer,
+                sourceOffset: 0,
+                sourceBytesPerRow: upload.bytesPerRow,
+                sourceBytesPerImage: upload.bytesPerImage,
+                sourceSize: MTLSize(
+                    width: upload.region.width,
+                    height: upload.region.height,
+                    depth: 1
+                ),
+                to: texture,
+                destinationSlice: upload.slice,
+                destinationLevel: 0,
+                destinationOrigin: MTLOrigin(x: upload.region.x, y: upload.region.y, z: 0)
+            )
+        }
+        blit.endEncoding()
+        return true
+    }
+
+    private func replace(
+        texture: MTLTexture,
+        region: MTLRegion,
+        slice: Int,
+        bytes: UnsafeRawPointer,
+        bytesPerRow: Int,
+        bytesPerImage: Int
+    ) {
+        if texture.textureType == .type2D {
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                withBytes: bytes,
+                bytesPerRow: bytesPerRow
+            )
+        } else {
+            texture.replace(
+                region: region,
+                mipmapLevel: 0,
+                slice: slice,
+                withBytes: bytes,
+                bytesPerRow: bytesPerRow,
+                bytesPerImage: bytesPerImage
+            )
+        }
     }
     
     /// Creates an RGBA texture from raw tightly packed bytes.
@@ -239,17 +842,52 @@ public class TextureLoader {
         switch pixelFormat {
         case .rgba8Unorm:
             return colorEncoding == .sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
+        case .rgba16Float:
+            return .rgba16Float
         }
     }
 
-    private func encodeMipmaps(for texture: MTLTexture) {
-        guard let commandBuffer = commandQueue?.makeCommandBuffer(),
-              let blit = commandBuffer.makeBlitCommandEncoder() else {
+    /// Encodes mip generation onto the caller's frame command buffer when one is supplied. Dynamic
+    /// textures use this route during renderer preflight so their base-level upload, mip generation,
+    /// and sampling render passes are ordered by one command buffer without a CPU/GPU wait. Callers
+    /// outside frame submission retain the synchronous private-command-buffer fallback.
+    private func encodeMipmaps(
+        for texture: MTLTexture,
+        slices: Set<Int>? = nil,
+        commandBuffer providedCommandBuffer: MTLCommandBuffer? = nil
+    ) {
+        if let providedCommandBuffer {
+            encodeMipmaps(for: texture, slices: slices, on: providedCommandBuffer)
             return
         }
-        blit.generateMipmaps(for: texture)
-        blit.endEncoding()
+        guard let commandBuffer = commandQueue?.makeCommandBuffer() else { return }
+        guard encodeMipmaps(for: texture, slices: slices, on: commandBuffer) else { return }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+    }
+
+    @discardableResult
+    private func encodeMipmaps(
+        for texture: MTLTexture,
+        slices: Set<Int>?,
+        on commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+        if texture.textureType == .type2D {
+            blit.generateMipmaps(for: texture)
+        } else {
+            let requested = slices ?? Set(0..<texture.arrayLength)
+            for slice in requested.sorted() {
+                guard let view = texture.makeTextureView(
+                    pixelFormat: texture.pixelFormat,
+                    textureType: .type2D,
+                    levels: 0..<texture.mipmapLevelCount,
+                    slices: slice..<(slice + 1)
+                ) else { continue }
+                blit.generateMipmaps(for: view)
+            }
+        }
+        blit.endEncoding()
+        return true
     }
 }

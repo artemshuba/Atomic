@@ -137,7 +137,16 @@ final class SceneRenderCollectorTests: XCTestCase {
         let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0))
         let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
 
-        scene.addLight(name: "Volume Light", type: .point, participatesInVolumetrics: true, position: Vector3(-1, 0, 0))
+        scene.addLight(
+            name: "Volume Light",
+            type: .point,
+            intensity: 600,
+            intensityUnit: .lumen,
+            intensityMultiplier: 0.5,
+            participatesInVolumetrics: true,
+            volumetricMultiplier: 0.25,
+            position: Vector3(-1, 0, 0)
+        )
         scene.addLight(name: "Direct Only", type: .point, participatesInVolumetrics: false, position: Vector3(1, 0, 0))
 
         let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
@@ -145,7 +154,10 @@ final class SceneRenderCollectorTests: XCTestCase {
         let directOnly = try XCTUnwrap(submission.lights.first { $0.position == Vector3(1, 0, 0) })
 
         XCTAssertTrue(volumeLight.participatesInVolumetrics)
+        XCTAssertEqual(volumeLight.intensity, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(volumeLight.volumetricMultiplier, 0.25, accuracy: 0.0001)
         XCTAssertFalse(directOnly.participatesInVolumetrics)
+        XCTAssertEqual(directOnly.volumetricMultiplier, 0, accuracy: 0.0001)
     }
 
     @MainActor
@@ -434,7 +446,8 @@ final class SceneRenderCollectorTests: XCTestCase {
         // The forward pass is snapshot-only now; the reusable buckets are the snapshot ones.
         XCTAssertTrue(source.contains("opaqueMainItemSnapshots.removeAll(keepingCapacity: true)"))
         XCTAssertTrue(source.contains("transparentMainItemSnapshots.removeAll(keepingCapacity: true)"))
-        XCTAssertTrue(source.contains("transparentMainItemSnapshots.sort"))
+        XCTAssertTrue(source.contains("sortTransparentBackToFront(&transparentMainItemSnapshots"))
+        XCTAssertTrue(source.contains("sortTransparentBackToFront(&reducedResolutionMainItemSnapshots"))
         XCTAssertTrue(source.contains("depthReadOnlyState"))
         XCTAssertTrue(source.contains("transparentPipeline"))
     }

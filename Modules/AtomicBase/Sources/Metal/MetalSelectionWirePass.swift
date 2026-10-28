@@ -52,10 +52,12 @@ final class MetalSelectionWirePass: @unchecked Sendable {
 
     private struct WireCacheKey: Hashable {
         var meshID: UUID
+        var contentVersion: UInt64
         var featureAngleKey: Int
 
-        init(meshID: UUID, featureAngleDegrees: Float) {
+        init(meshID: UUID, contentVersion: UInt64, featureAngleDegrees: Float) {
             self.meshID = meshID
+            self.contentVersion = contentVersion
             self.featureAngleKey = Int((featureAngleDegrees * 100).rounded())
         }
     }
@@ -108,10 +110,14 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         bufferCache.removeAll()
     }
 
-    func pruneBufferCache(retaining activeMeshIDs: Set<UUID>) {
+    func pruneBufferCache(retaining activeMeshIDs: Set<UUID>,
+                          generations: Set<RenderMeshResourceKey>? = nil) {
         bufferCacheLock.lock()
         defer { bufferCacheLock.unlock() }
-        bufferCache = bufferCache.filter { activeMeshIDs.contains($0.key.meshID) }
+        bufferCache = bufferCache.filter { key, _ in
+            generations?.contains(RenderMeshResourceKey(meshID: key.meshID, contentVersion: key.contentVersion))
+                ?? activeMeshIDs.contains(key.meshID)
+        }
     }
 
     @MainActor
@@ -140,8 +146,12 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             return
         }
 
-        let wireItems = snapshot.visibleItems.filter { item in
-            settings.targetIDs.contains(item.objectID)
+        // Scan the hot POD array to find selected items by ID, materializing the full snapshot façade
+        // only for the (few) matches the wireframe pass actually draws.
+        let store = snapshot.visibleItems
+        var wireItems: [RasterRenderItemSnapshot] = []
+        for (index, item) in store.hot.enumerated() where settings.targetIDs.contains(item.objectID) {
+            wireItems.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
         }
         guard !wireItems.isEmpty else { return }
 
@@ -161,7 +171,8 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             depthAlwaysReadOnlyState: depthAlwaysReadOnlyState
         ))
         encoder.setCullMode(.none)
-        encoder.setTriangleFillMode(.fill)
+        // No fill-mode set: this is a fresh encoder, whose default is already .fill — a defensive
+        // set here is a redundant-state validation warning (feature-sweep wireframe finding).
         encoder.setViewport(MTLViewport(
             originX: 0,
             originY: 0,
@@ -225,7 +236,7 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         for key: RenderMeshResourceKey,
         edgeStyle: RendererObjectEdgeStyle
     ) -> WireBuffers? {
-        let cacheKey = WireCacheKey(meshID: key.meshID, featureAngleDegrees: edgeStyle.featureAngleDegrees)
+        let cacheKey = WireCacheKey(meshID: key.meshID, contentVersion: key.contentVersion, featureAngleDegrees: edgeStyle.featureAngleDegrees)
         bufferCacheLock.lock()
         defer { bufferCacheLock.unlock() }
         guard let cached = bufferCache[cacheKey], cached.contentVersion == key.contentVersion else {
@@ -239,7 +250,7 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         for mesh: Mesh,
         edgeStyle: RendererObjectEdgeStyle
     ) -> WireBuffers? {
-        let cacheKey = WireCacheKey(meshID: mesh.id, featureAngleDegrees: edgeStyle.featureAngleDegrees)
+        let cacheKey = WireCacheKey(meshID: mesh.id, contentVersion: mesh.contentVersion, featureAngleDegrees: edgeStyle.featureAngleDegrees)
         bufferCacheLock.lock()
         defer { bufferCacheLock.unlock() }
         if let cached = bufferCache[cacheKey], cached.contentVersion == mesh.contentVersion {

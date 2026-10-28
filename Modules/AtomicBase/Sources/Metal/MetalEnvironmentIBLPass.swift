@@ -1,3 +1,5 @@
+// atomic-feature: lighting.image_based_lighting
+
 import Foundation
 import Metal
 

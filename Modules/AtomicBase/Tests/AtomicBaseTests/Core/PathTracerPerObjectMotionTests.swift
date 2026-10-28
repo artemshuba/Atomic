@@ -139,6 +139,46 @@ final class PathTracerPerObjectMotionTests: XCTestCase {
                        "per-object reprojection must match analytic screen displacement (ghosting metric)")
     }
 
+    /// Every inner sample must use the preceding displayed frame's camera matrix. The last sample
+    /// owns the motion AOV; advancing the matrix inside the sample loop erased camera motion at N > 1.
+    @MainActor
+    func testMultisampleCameraMotionMatchesPreviousDisplayedFrame() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let library = try makeAtomicBaseLibrary(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let width = 32
+        let variants = (device.supportsRaytracing ? [false, true] : [false]).flatMap { hardware in
+            [1, 2, 4].map { (samples: $0, hardware: hardware) }
+        }
+        for (samples, hardware) in variants {
+            let scene = Scene()
+            let cameraNode = scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero, fov: 45, far: 50)
+            let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+            let plane = scene.addMesh(name: "Surface", mesh: Primitives.plane(width: 8, depth: 8),
+                                      material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8)))
+            plane.rotation = Vector3(-Float.pi / 2, 0, 0)
+            var settings = RendererPathTracerSettings()
+            settings.upscalerMode = .temporal
+            settings.temporalSamplesPerFrame = samples
+            let pass = MetalPathTracerPass(device: device, maximumDimension: width, frameSlotCount: 1,
+                                           qualitySettings: settings)
+            try pass.configure(library: library)
+            let cache = MetalResourceCache(device: device)
+            let builder = hardware ? MetalRTAccelerationStructureBuilder(device: device) : nil
+            let expectedDX = Float(0.4) / (tan(Float.pi / 8) * 6) * Float(width) / 2
+            for frameIndex in 0..<3 {
+                cameraNode.position = Vector3(Float(frameIndex) * 0.4, 0, 6)
+                let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+                let motion = try renderMotionAOV(pass: pass, snapshot: snapshot, width: width, height: width,
+                                                device: device, queue: queue, resourceCache: cache, builder: builder)
+                let center = motionAt(motion, x: width / 2, y: width / 2, width: width)
+                XCTAssertEqual(center.x, frameIndex == 0 ? 0 : expectedDX, accuracy: 0.02,
+                               "hardware=\(hardware), N=\(samples): camera moving right reprojects the surface to the right")
+                XCTAssertEqual(center.y, 0, accuracy: 0.02)
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func motionAt(_ motion: [Float], x: Int, y: Int, width: Int) -> SIMD2<Float> {
@@ -156,14 +196,25 @@ final class PathTracerPerObjectMotionTests: XCTestCase {
         height: Int,
         device: MTLDevice,
         queue: MTLCommandQueue,
-        resourceCache: MetalResourceCache
+        resourceCache: MetalResourceCache,
+        builder: MetalRTAccelerationStructureBuilder? = nil
     ) throws -> [Float] {
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         var stats = RendererStats()
-        let frame = try XCTUnwrap(pass.render(
-            snapshot: snapshot, requestedWidth: width, requestedHeight: height,
-            exposure: 0, toneMappingMode: .none, frameSlot: 0,
-            commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+        let frame: MetalPathTracerFrame
+        if let builder {
+            let acceleration = try XCTUnwrap(builder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer))
+            frame = try XCTUnwrap(pass.renderMetalRT(
+                snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache,
+                accelerationFrame: acceleration, stats: &stats))
+        } else {
+            frame = try XCTUnwrap(pass.render(
+                snapshot: snapshot, requestedWidth: width, requestedHeight: height,
+                exposure: 0, toneMappingMode: .none, frameSlot: 0,
+                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats))
+        }
         let motion = try XCTUnwrap(frame.motionTexture)
         XCTAssertEqual(motion.pixelFormat, .rg16Float)
 

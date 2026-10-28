@@ -165,6 +165,304 @@ final class OrbitCameraRigTests: XCTestCase {
     }
 
     @MainActor
+    func testMotionSnapshotReportsAnalyticZoomAndWorldDerivatives() {
+        resetInput()
+        let deltaTime: Float = 1.0 / 60.0
+        let zoomDeceleration: Float = 14
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(
+                target: Vector3(1, 2, 3),
+                distance: 10,
+                yaw: 0,
+                pitch: 0,
+                zoomSensitivity: 0.1
+            ),
+            motionSettings: OrbitCameraMotionSettings(
+                zoomDeceleration: zoomDeceleration,
+                minimumZoomVelocity: 0.0001
+            )
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.addScrollDelta(1)
+        controller.update(deltaTime: deltaTime)
+
+        let snapshot = controller.motionSnapshot
+        let targetDistance: Float = 9
+        let expectedDistance = 10 + (targetDistance - 10) * (1 - exp(-zoomDeceleration * deltaTime))
+        let expectedVelocity = zoomDeceleration * (targetDistance - expectedDistance)
+        let expectedAcceleration = -zoomDeceleration * expectedVelocity
+        let expectedLogVelocity = expectedVelocity / expectedDistance
+        let expectedLogAcceleration = expectedAcceleration / expectedDistance - expectedLogVelocity * expectedLogVelocity
+
+        XCTAssertEqual(snapshot.distance, expectedDistance, accuracy: 1e-5)
+        XCTAssertEqual(snapshot.distanceVelocity, expectedVelocity, accuracy: 1e-4)
+        XCTAssertEqual(snapshot.distanceAcceleration, expectedAcceleration, accuracy: 1e-3)
+        XCTAssertEqual(snapshot.logDistance, log(expectedDistance), accuracy: 1e-5)
+        XCTAssertEqual(snapshot.logDistanceVelocity, expectedLogVelocity, accuracy: 1e-5)
+        XCTAssertEqual(snapshot.logDistanceAcceleration, expectedLogAcceleration, accuracy: 1e-4)
+        assertEqual(snapshot.targetVelocity, .zero)
+        assertEqual(snapshot.cameraPosition, Vector3(1, 2, 3 + expectedDistance), accuracy: 1e-5)
+        assertEqual(snapshot.cameraVelocity, Vector3(0, 0, expectedVelocity), accuracy: 1e-4)
+        assertEqual(snapshot.cameraAcceleration, Vector3(0, 0, expectedAcceleration), accuracy: 1e-3)
+        XCTAssertTrue(snapshot.hasMotion)
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotComposesOrbitVelocityAndCentripetalAcceleration() {
+        resetInput()
+        let deltaTime: Float = 0.02
+        let orbitSensitivity: Float = 0.02
+        let orbitDeceleration: Float = 8
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(
+                target: .zero,
+                distance: 6,
+                yaw: 0.06,
+                pitch: 0.04,
+                orbitSensitivity: orbitSensitivity
+            ),
+            motionSettings: OrbitCameraMotionSettings(
+                orbitDeceleration: orbitDeceleration,
+                minimumOrbitVelocity: 0.0001
+            )
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(3, -2))
+        controller.update(deltaTime: deltaTime)
+
+        let snapshot = controller.motionSnapshot
+        let expectedYawVelocity: Float = -3
+        let expectedPitchVelocity: Float = -2
+        let expectedYawAcceleration = -orbitDeceleration * expectedYawVelocity
+        let expectedPitchAcceleration = -orbitDeceleration * expectedPitchVelocity
+
+        XCTAssertEqual(snapshot.yaw, 0, accuracy: 1e-6)
+        XCTAssertEqual(snapshot.pitch, 0, accuracy: 1e-6)
+        XCTAssertEqual(snapshot.yawVelocity, expectedYawVelocity, accuracy: 1e-5)
+        XCTAssertEqual(snapshot.pitchVelocity, expectedPitchVelocity, accuracy: 1e-5)
+        XCTAssertEqual(snapshot.yawAcceleration, expectedYawAcceleration, accuracy: 1e-5)
+        XCTAssertEqual(snapshot.pitchAcceleration, expectedPitchAcceleration, accuracy: 1e-5)
+        assertEqual(snapshot.cameraVelocity, Vector3(-18, -12, 0), accuracy: 1e-4)
+        assertEqual(snapshot.cameraAcceleration, Vector3(144, 96, -78), accuracy: 1e-3)
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotIncludesPanScaleAndConcurrentZoomDerivative() {
+        resetInput()
+        let deltaTime: Float = 0.02
+        let panDeceleration: Float = 12
+        let zoomDeceleration: Float = 14
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(
+                target: .zero,
+                distance: 10,
+                yaw: 0,
+                pitch: 0,
+                panSensitivity: 0.1,
+                zoomSensitivity: 0.1
+            ),
+            motionSettings: OrbitCameraMotionSettings(
+                panDeceleration: panDeceleration,
+                zoomDeceleration: zoomDeceleration,
+                minimumPanVelocity: 0.0001,
+                minimumZoomVelocity: 0.0001
+            )
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setRightMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(2, 3))
+        Input.shared.addScrollDelta(1)
+        controller.update(deltaTime: deltaTime)
+
+        let snapshot = controller.motionSnapshot
+        let targetDistance: Float = 9
+        let distance = 10 + (targetDistance - 10) * (1 - exp(-zoomDeceleration * deltaTime))
+        let distanceVelocity = zoomDeceleration * (targetDistance - distance)
+        let distanceAcceleration = -zoomDeceleration * distanceVelocity
+        let mappedPanVelocity = Vector3(-100, 150, 0)
+        let mappedPanAcceleration = Vector3(1_200, -1_800, 0)
+        let targetVelocity = mappedPanVelocity * (distance * 0.1)
+        let targetAcceleration =
+            mappedPanVelocity * (distanceVelocity * 0.1) +
+            mappedPanAcceleration * (distance * 0.1)
+
+        assertEqual(snapshot.targetVelocity, targetVelocity, accuracy: 1e-3)
+        assertEqual(snapshot.targetAcceleration, targetAcceleration, accuracy: 1e-2)
+        XCTAssertEqual(snapshot.distanceVelocity, distanceVelocity, accuracy: 1e-4)
+        XCTAssertEqual(snapshot.distanceAcceleration, distanceAcceleration, accuracy: 1e-3)
+        assertEqual(
+            snapshot.cameraVelocity,
+            targetVelocity + Vector3(0, 0, distanceVelocity),
+            accuracy: 1e-3
+        )
+        assertEqual(
+            snapshot.cameraAcceleration,
+            targetAcceleration + Vector3(0, 0, distanceAcceleration),
+            accuracy: 1e-2
+        )
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotReportsSmoothstepFocusDerivatives() {
+        resetInput()
+        let deltaTime: Float = 1.0 / 60.0
+        let duration: Float = 0.5
+        let targetDelta = Vector3(6, -3, 2)
+        let distanceDelta: Float = -6
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 10, yaw: 0, pitch: 0),
+            motionSettings: .native,
+            focusAnimationDuration: duration
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        controller.focus(on: targetDelta, distance: 4, animated: true)
+        controller.update(deltaTime: deltaTime)
+
+        let snapshot = controller.motionSnapshot
+        let progress = deltaTime / duration
+        let first = 6 * progress * (1 - progress) / duration
+        let second = 6 * (1 - 2 * progress) / (duration * duration)
+        let expectedTargetVelocity = targetDelta * first
+        let expectedTargetAcceleration = targetDelta * second
+        let expectedDistanceVelocity = distanceDelta * first
+        let expectedDistanceAcceleration = distanceDelta * second
+
+        assertEqual(snapshot.targetVelocity, expectedTargetVelocity, accuracy: 1e-4)
+        assertEqual(snapshot.targetAcceleration, expectedTargetAcceleration, accuracy: 1e-3)
+        XCTAssertEqual(snapshot.distanceVelocity, expectedDistanceVelocity, accuracy: 1e-4)
+        XCTAssertEqual(snapshot.distanceAcceleration, expectedDistanceAcceleration, accuracy: 1e-3)
+        assertEqual(
+            snapshot.cameraVelocity,
+            expectedTargetVelocity + Vector3(0, 0, expectedDistanceVelocity),
+            accuracy: 1e-4
+        )
+        assertEqual(
+            snapshot.cameraAcceleration,
+            expectedTargetAcceleration + Vector3(0, 0, expectedDistanceAcceleration),
+            accuracy: 1e-3
+        )
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotSuppressesOutwardPitchMomentumAtClamp() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(
+                target: .zero,
+                distance: 5,
+                yaw: 0,
+                pitch: 0.1,
+                minPitch: -0.1,
+                maxPitch: 0.1,
+                orbitSensitivity: 1
+            )
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(0, 1))
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        let snapshot = controller.motionSnapshot
+        XCTAssertEqual(snapshot.pitch, 0.1, accuracy: 1e-6)
+        XCTAssertEqual(snapshot.pitchVelocity, 0, accuracy: 1e-6)
+        XCTAssertEqual(snapshot.pitchAcceleration, 0, accuracy: 1e-6)
+        assertEqual(snapshot.cameraVelocity, .zero)
+        assertEqual(snapshot.cameraAcceleration, .zero)
+        XCTAssertFalse(snapshot.hasMotion)
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotIsStationaryForReducedMotionInput() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 5, orbitSensitivity: 1),
+            motionSettings: .reduced
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(1, 1))
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        let snapshot = controller.motionSnapshot
+        assertEqual(snapshot.targetVelocity, .zero)
+        assertEqual(snapshot.targetAcceleration, .zero)
+        assertEqual(snapshot.cameraVelocity, .zero)
+        assertEqual(snapshot.cameraAcceleration, .zero)
+        XCTAssertEqual(snapshot.distanceVelocity, 0)
+        XCTAssertEqual(snapshot.distanceAcceleration, 0)
+        XCTAssertEqual(snapshot.yawVelocity, 0)
+        XCTAssertEqual(snapshot.yawAcceleration, 0)
+        XCTAssertEqual(snapshot.pitchVelocity, 0)
+        XCTAssertEqual(snapshot.pitchAcceleration, 0)
+        XCTAssertFalse(snapshot.hasMotion)
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotDoesNotConsumePendingInput() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: .zero, distance: 10, orbitSensitivity: 0.1, zoomSensitivity: 0.1)
+        )
+        let node = Node(name: "Camera")
+        node.addComponent(controller)
+
+        Input.shared.setLeftMouseButtonPressed(true)
+        Input.shared.setMouseDelta(Vector2(2, 0))
+        Input.shared.addScrollDelta(1)
+
+        let beforeUpdate = controller.motionSnapshot
+        XCTAssertFalse(beforeUpdate.hasMotion)
+        XCTAssertEqual(beforeUpdate.yaw, 0, accuracy: 1e-6)
+        XCTAssertEqual(beforeUpdate.distance, 10, accuracy: 1e-6)
+
+        controller.update(deltaTime: 1.0 / 60.0)
+
+        XCTAssertLessThan(controller.rig.yaw, 0, "the queued drag must survive the snapshot read")
+        XCTAssertLessThan(controller.rig.distance, 10, "the queued scroll must survive the snapshot read")
+        XCTAssertTrue(controller.motionSnapshot.hasMotion)
+        resetInput()
+    }
+
+    @MainActor
+    func testMotionSnapshotKeepsDegenerateLogDistanceFinite() {
+        resetInput()
+        let controller = OrbitCameraControllerComponent(
+            rig: OrbitCameraRig(target: Vector3(2, 3, 4), distance: 0, minDistance: 0, maxDistance: 10),
+            motionSettings: .reduced
+        )
+
+        let snapshot = controller.motionSnapshot
+
+        XCTAssertTrue(snapshot.logDistance.isFinite)
+        XCTAssertEqual(snapshot.logDistance, log(1e-6 as Float), accuracy: 1e-5)
+        XCTAssertEqual(snapshot.logDistanceVelocity, 0)
+        XCTAssertEqual(snapshot.logDistanceAcceleration, 0)
+        assertEqual(snapshot.cameraPosition, Vector3(2, 3, 4))
+        assertEqual(snapshot.cameraVelocity, .zero)
+        assertEqual(snapshot.cameraAcceleration, .zero)
+        resetInput()
+    }
+
+    @MainActor
     func testAnimatedFocusInterpolatesTarget() {
         resetInput()
         let controller = OrbitCameraControllerComponent(

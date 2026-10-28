@@ -1,3 +1,5 @@
+// atomic-feature: renderer.off_main_rendering
+
 import Foundation
 
 /// Queue-backed handoff point for moving Metal frame encoding off the main actor.
@@ -92,7 +94,10 @@ final class MetalRenderWorker: @unchecked Sendable {
             semaphore.wait()
             lock.lock()
             defer { lock.unlock() }
-            return result!
+            // perform() publishes under this lock before signaling the semaphore. A generic
+            // Optional result is stored as .some(nil), so nil remains a valid returned payload.
+            guard let result else { preconditionFailure("Worker signaled before publishing its result") }
+            return result
         }
     }
 
@@ -151,6 +156,17 @@ final class MetalRenderWorker: @unchecked Sendable {
         asyncStateLock.lock()
         defer { asyncStateLock.unlock() }
         return asyncFrameInFlight
+    }
+
+    /// Waits until every encoding job already submitted to the serial worker queue has finished.
+    ///
+    /// Runtime renderer reconfiguration uses this as a short CPU-side barrier before replacing
+    /// pipelines or attachment state that an asynchronous frame may still be reading. It does not
+    /// wait for GPU completion: once command encoding returns, Metal retains the resources referenced
+    /// by the command buffer. Calling it while already on the worker queue is a no-op through
+    /// ``runOnWorkerQueue`` and therefore cannot self-deadlock.
+    func waitUntilIdleEncoding() {
+        runOnWorkerQueue {}
     }
 
     private func runOnWorkerQueue<T>(_ body: @escaping () -> T) -> T {

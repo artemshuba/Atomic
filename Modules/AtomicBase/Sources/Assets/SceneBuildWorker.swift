@@ -30,7 +30,8 @@ public struct SceneBuildProgressReporter: Sendable {
 /// the returned product on the main actor with ``Scene/commitSceneBuildProduct(_:parent:)`` or
 /// ``SceneRuntime/makeScene(from:configure:)``.
 public struct SceneBuildJob: Sendable {
-    /// Progress stream emitted by the background build operation.
+    /// UI progress stream retaining the newest 64 updates when the consumer is slower than the
+    /// producer. Intermediate updates may be coalesced; the product is the authoritative result.
     public let progress: AsyncStream<SceneBuildProgress>
 
     private let task: Task<SceneBuildProduct, Error>
@@ -41,11 +42,22 @@ public struct SceneBuildJob: Sendable {
     }
 
     /// Awaits the immutable product produced by the background operation.
+    /// Cancelling any waiter cancels this shared job. Cancellation throws `CancellationError`;
+    /// a synchronous or noncooperative operation must return before the await can finish.
     public func value() async throws -> SceneBuildProduct {
-        try await task.value
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let product = try await task.value
+            try Task.checkCancellation()
+            guard !task.isCancelled else { throw CancellationError() }
+            return product
+        } onCancel: {
+            task.cancel()
+        }
     }
 
-    /// Cancels the background operation.
+    /// Cancels the background operation and makes subsequent waits throw `CancellationError`.
+    /// Previously returned immutable products remain valid.
     public func cancel() {
         task.cancel()
     }
@@ -61,16 +73,24 @@ public final class SceneBuildWorker: @unchecked Sendable {
     public init() {}
 
     /// Starts one detached scene-build operation and returns a progress/value handle.
+    /// Carries the engine's inherited dependency-containment root into the operation, including
+    /// custom operations that call registries themselves. Other host TaskLocal values are not copied.
     public func build(
         priority: TaskPriority? = .userInitiated,
         operation: @escaping SceneBuildOperation
     ) -> SceneBuildJob {
-        let stream = AsyncStream<SceneBuildProgress>.makeStream()
+        let stream = AsyncStream<SceneBuildProgress>.makeStream(bufferingPolicy: .bufferingNewest(64))
         let reporter = SceneBuildProgressReporter(continuation: stream.continuation)
         let continuation = stream.continuation
+        let inheritedRoot = SceneAssetReferenceContainment.rootURL
         let task = Task.detached(priority: priority) {
             defer { continuation.finish() }
-            return try await operation(reporter)
+            return try await SceneAssetReferenceContainment.$rootURL.withValue(inheritedRoot) {
+                try Task.checkCancellation()
+                let product = try await operation(reporter)
+                try Task.checkCancellation()
+                return product
+            }
         }
         return SceneBuildJob(progress: stream.stream, task: task)
     }

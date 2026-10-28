@@ -105,10 +105,14 @@ enum DirectionalShadowFitting {
         let snappedX = (centerLS.x / unitsPerTexel).rounded(.down) * unitsPerTexel
         let snappedY = (centerLS.y / unitsPerTexel).rounded(.down) * unitsPerTexel
 
-        // Far tight to the slice; near pulled back to the casters toward the light.
+        // Far tight to the slice; near pulled back to the casters toward the light. The near plane
+        // may go negative: the eye sits only `radius * 2 + 1` from the slice, so a caster higher
+        // above the slice than that (a roof slab over a near cascade) lies behind the eye — for an
+        // orthographic projection that's fine, and clamping here would clip it out of the map and
+        // silently drop its shadow.
         let casterLS = casterBounds.transformed(by: view)
         let pad = max(radius * 0.05, 0.1)
-        let near = max(0.01, -casterLS.max.z - pad)
+        let near = -casterLS.max.z - pad
         let far = max(near + 0.5, -centerLS.z + radius + pad)
 
         let projection = orthographic(left: snappedX - radius, right: snappedX + radius,

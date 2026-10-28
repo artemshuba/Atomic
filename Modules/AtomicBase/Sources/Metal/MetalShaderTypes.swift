@@ -83,6 +83,15 @@ struct GPUFrameUniforms {
     /// `.zero` (the default, every SSGI-off frame) skips the sample — byte-identical. Appended
     /// slot — never reorder (shared GPU-layout rule).
     var ssgiOptions: SIMD4<Float> = .zero
+    /// Rect area-light shadow-map PCSS source radius per spot-shadow slice. Each lane stores the
+    /// rect half-diagonal divided by the spot projection width factor; the shader divides by the
+    /// receiver light-space distance to get a UV footprint. Zero keeps ordinary spot shadows on
+    /// their historical PCF path. Appended slot — never reorder (shared GPU-layout rule).
+    var spotShadowAreaRadii: SIMD4<Float> = .zero
+    /// Atmosphere transport parity: rgb = ozone-like absorption, w = atmosphere shell thickness.
+    /// Appended (rather than inserted beside the original atmosphere fields) so every established
+    /// `ShaderMaterialFrame` offset remains stable. A zero slot is the no-ozone legacy behavior.
+    var atmosphereOzone: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -117,7 +126,8 @@ struct GPURasterPostUniforms {
     /// reorder (shared GPU-layout rule).
     var aoUpsampleParams: SIMD4<Float> = .zero
     /// x = AO technique (0 = SSAO paired-sample estimator, 1 = GTAO horizon-slice),
-    /// y = GTAO slice count, z = GTAO steps per horizon side, w = reserved. Packed by
+    /// y = GTAO slice count, z = GTAO steps per horizon side, w = GTAO temporal dither frame (the
+    /// TAA frame index while TAA is active, 0 otherwise — grazing-angle banding fix). Packed by
     /// ``RendererAmbientOcclusionSettings/gpuTechniqueParams``. `.zero` default keeps SSAO, so
     /// pre-item-25 callers are byte-identical. Appended slot — never reorder (shared GPU-layout rule).
     var aoTechniqueParams: SIMD4<Float> = .zero
@@ -128,6 +138,14 @@ struct GPURasterPostUniforms {
     /// exposure → tone map after AO/bloom compose and before grading. `.zero` default keeps the
     /// display-referred path byte-identical. Appended slot — never reorder (shared GPU-layout rule).
     var viewTransformParams: SIMD4<Float> = .zero
+    /// Vignette (shared raster + PT still): x = intensity (0 = off — the appended-slot
+    /// default, so every pre-item-27 caller is byte-identical), y = radius (corner-normalized distance
+    /// where the darkening completes; ~1 reaches the corners), z = softness (smoothstep width inward
+    /// from the radius), w = reserved. Applied at the very end of `f_raster_bloom_composite`, after
+    /// color grade, so it darkens the final image edges independently of whether grading is enabled.
+    /// Packed by ``RendererColorGradeSettings/gpuVignette``. Appended slot — never reorder (shared
+    /// GPU-layout rule).
+    var vignette: SIMD4<Float> = .zero
 
     static let identity = GPURasterPostUniforms(
         tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
@@ -169,6 +187,9 @@ struct GPUVelocityDrawUniforms {
     /// Previous-frame object-to-world transform — `model` unless the object is a tracked rigid
     /// mover (see ``ObjectMotionTracker``), in which case `delta * model` reconstructs it.
     var prevModel: simd_float4x4
+    /// World-space section equation; zero for no cut or an exempt object. Appended to the
+    /// velocity-only ABI; both scalar and instanced shaders evaluate it before writing depth.
+    var clipPlane: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL
@@ -323,12 +344,22 @@ struct GPUSkyUniforms {
     var atmosphereMie: SIMD4<Float>
     /// xyz = planet center (world), w unused.
     var atmospherePlanetCenter: SIMD4<Float>
+    /// rgb = ozone-like absorption coefficient, w = atmosphere thickness (append-only).
+    var atmosphereOzone: SIMD4<Float>
 }
 
+/// Mirrors `DownsampleUniforms` in `EditorOverlays.metal`.
 struct GPUDownsampleUniforms {
     var sourceTexelSize: SIMD2<Float>
     var factor: UInt32
     var pad: UInt32 = 0
+    /// Output-dither amplitude in sRGB-encoded units (one 8-bit step = `1/255`); `0` disables the
+    /// dither. Set only when this pass performs the still path's *last* quantisation — the HDR
+    /// offscreen path, whose post composite writes a float intermediate. Appended slot — never
+    /// reorder (shared GPU-layout rule); the `0` default keeps every pre-existing caller
+    /// byte-identical.
+    var ditherAmplitude: Float = 0
+    var pad2: UInt32 = 0
 }
 
 /// One camera-facing particle billboard instance uploaded to `v_particle`.
@@ -367,8 +398,17 @@ struct GPUSSRUniforms {
     var cameraPos: SIMD4<Float>
     /// x = intensity, y = max ray distance, z = thickness, w = max roughness.
     var params0: SIMD4<Float>
-    /// x = edge fade, y = step count.
+    /// x = edge fade, y = step count, z = cone-blur strength (0 = legacy sharp), w = reserved.
     var params1: SIMD4<Float>
+    /// Ray-traced miss fallback (stage 2): x = enabled (0/1), y = temporal jitter frame index
+    /// (−1 = no jitter, sharp rays), z = diffuse-IBL bound (0/1), w = reserved.
+    var rtOptions: SIMD4<Float> = .zero
+    /// xyz = brightest directional light's world direction (from the light), w = 1 when present.
+    var rtSunDirection: SIMD4<Float> = .zero
+    /// rgb = that light's color × intensity, w = reserved.
+    var rtSunColor: SIMD4<Float> = .zero
+    /// rgb = constant ambient light applied at RT hit points, w = reserved.
+    var rtAmbient: SIMD4<Float> = .zero
 }
 
 
@@ -416,6 +456,24 @@ struct GPUPathTracerTriangle {
     var motionRow0: SIMD4<Float>
     var motionRow1: SIMD4<Float>
     var motionRow2: SIMD4<Float>
+    /// Secondary (baked-lighting) UV set: xy = vertex 0 uv1, zw = vertex 1 uv1. The raster path samples
+    /// baked-lighting layers by `Vertex.uv1`; the path tracer needs the same per-corner set to interpolate
+    /// it at a hit. Zero for meshes with no second UV set. Appended — layout is append-only.
+    var lightmapUV01: SIMD4<Float>
+    /// xy = vertex 2 uv1, z = active baked-lighting layer count (0 disables the whole stack), w = reserved.
+    var lightmapUV2AndCount: SIMD4<Float>
+    /// Atlas slots for baked-lighting layers 0…3 (-1 if absent). Layer 0 is `TextureMaterial.lightmapTexture`.
+    var lightmapSlots: SIMD4<Float>
+    /// Per-layer scalar weights matching ``lightmapSlots``; `TextureMaterial.lightLayerWeights` with
+    /// missing entries defaulted to 1. A weight is per-frame animation state, not material identity.
+    var lightLayerWeights: SIMD4<Float>
+    /// World-space vertex normals at `v0`/`v1`/`v2` (xyz; w unused). The hit interpolates them into the
+    /// shading normal — the smooth normal the raster path interpolates — while `normalAndLighting.xyz`
+    /// stays the face normal for ray offsets and facing. Zero lanes fall back to the face normal on the
+    /// GPU. Appended — GPU-struct layout is append-only.
+    var vertexNormal0: SIMD4<Float>
+    var vertexNormal1: SIMD4<Float>
+    var vertexNormal2: SIMD4<Float>
 }
 
 struct GPUPathTracerBVHNode {
@@ -479,8 +537,14 @@ struct GPUPathTracerUniforms {
     var restirReuse: SIMD4<Float>
     /// Thin-lens depth-of-field knobs (appended — GPU-struct append-only). x = lens aperture radius in
     /// world units (`0` = pinhole, byte-identical to the classic primary ray). y = focus-plane distance in
-    /// world units along the forward axis. zw = reserved. Only the PT primary-ray generator reads these.
+    /// world units along the forward axis. z = keep resolve denoise active past the live-preview early-sample
+    /// window (used by still renders). w = reserved.
     var cameraLens: SIMD4<Float>
+    /// Environment lighting as light transport sees it: rgb = linear radiance of the surroundings (the
+    /// scene's `SceneEnvironment.lighting` colour × intensity, or the image-based diffuse constant),
+    /// w = 1 when authored. With w = 0 the background colour doubles as the environment light (the legacy
+    /// behaviour). Appended — GPU-struct layout is append-only.
+    var environmentLighting: SIMD4<Float>
 }
 
 struct GPUSelectionWireVertex {
@@ -554,7 +618,8 @@ struct GPULight {
     /// (-1 = none), z = cos(inner cone half-angle), w = cos(outer cone half-angle). z/w are only
     /// meaningful for spot lights.
     var shadowData: SIMD4<Float>
-    /// x = participates in renderer volumetrics (0/1), yzw = reserved.
+    /// x = participates in renderer volumetrics (0/1), y = volumetric multiplier, z = distance
+    /// falloff mode for point/spot (0 = smooth quadratic window, 1 = linear), w = reserved.
     var volumetricData: SIMD4<Float>
     /// Ray-traced shadows: x = RT shadow-mask layer index (-1 = this light has no RT mask; it uses its
     /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is
@@ -618,6 +683,8 @@ struct GPUMeshBuffers {
     var indexCount: Int
     var memoryByteCount: Int
     var contentVersion: UInt64
+    var vertexContentVersion: UInt64
+    var topologyContentVersion: UInt64
 }
 
 struct MetalShadowFrame {

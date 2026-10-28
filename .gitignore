@@ -42,6 +42,7 @@ Thumbs.db
 # =============================================================================
 
 # Build artifacts
+build/
 *.o
 *.pyc
 *.pyo
@@ -192,6 +193,11 @@ secrets.json
 
 # Project-specific ignores
 # Add any project-specific files here
+
+# Third-party benchmark maps. 36 MB of CC0 Poly Haven PNGs that the RT/PT fixture reads but that do
+# not belong in this repository's history; PROVENANCE.json pins their sources and hashes, and
+# Fixtures/RTPTBenchmark.md says how to restore them.
+Fixtures/RTPTBenchmark.atomicproject/Assets/Textures/
 
 # =============================================================================
 # END OF GITIGNORE

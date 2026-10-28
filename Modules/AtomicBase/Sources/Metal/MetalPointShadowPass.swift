@@ -43,6 +43,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
     /// Cube face resolution, for host shadow diagnostics.
     var cubeResolution: Int { cubeSize }
     private var pipeline: MTLRenderPipelineState?
+    /// Alpha-tested variant used only for masked casters.
+    private var cutoutPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
     private var depthTexture: MTLTexture?
     private(set) var cubeArray: MTLTexture?
@@ -54,9 +56,15 @@ final class MetalPointShadowPass: @unchecked Sendable {
         self.sliceContent = [SliceContent?](repeating: nil, count: self.maxLights)
     }
 
+    /// A failed command cannot seed static-shadow reuse on the next successful frame.
+    func invalidateCachedContents() {
+        for index in sliceContent.indices { sliceContent[index] = nil }
+    }
+
     @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)
+        cutoutPipeline = try MetalPipelineFactory.makePointShadowCutoutPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
     }
 
@@ -207,7 +215,6 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 descriptor.depthAttachment.clearDepth = 1.0
 
                 guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-                encoder.setRenderPipelineState(pipeline)
                 encoder.setDepthStencilState(depthState)
                 encoder.setFrontFacing(.counterClockwise)
                 // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
@@ -228,7 +235,20 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
                 let hasClipPlane = snapshot.clipPlane != nil
 
-                for item in snapshot.shadowItems where castsShadow(item) {
+                var boundPipeline: ObjectIdentifier?
+                // One memo per encoder: each cube face opens its own.
+                var cutoutState = MetalAlphaCutoutEncoderState()
+                for item in snapshot.shadowItems.hot where item.castsShadow {
+                    selectPipeline(
+                        for: item,
+                        cold: snapshot.shadowItems.cold,
+                        opaquePipeline: pipeline,
+                        boundPipeline: &boundPipeline,
+                        cutoutState: &cutoutState,
+                        encoder: encoder,
+                        resourceCache: resourceCache,
+                        stats: &stats
+                    )
                     drawMesh(
                         item: item,
                         participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
@@ -302,23 +322,13 @@ final class MetalPointShadowPass: @unchecked Sendable {
         return !(item.material is PortalBackdropMaterial)
     }
 
-    private func castsShadow(_ item: RasterRenderItemSnapshot) -> Bool {
-        if item.material.rasterTransmission > 0.001 {
-            return false
-        }
-        if case .portalBackdrop = item.material {
-            return false
-        }
-        return true
-    }
-
     /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
     /// a background-layer mesh (background is excluded from the cut by default).
     private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
-    private func participatesInClip(_ item: RasterRenderItemSnapshot, hasClipPlane: Bool) -> Bool {
+    private func participatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
     }
 
@@ -352,8 +362,39 @@ final class MetalPointShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Selects the opaque or alpha-tested caster pipeline for one item (see `MetalShadowPass`). The
+    /// cutout fragment re-binds nothing else: the face uniforms it also reads are already bound for
+    /// the whole face at buffer 1.
+    private func selectPipeline(
+        for item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
+        opaquePipeline: MTLRenderPipelineState,
+        boundPipeline: inout ObjectIdentifier?,
+        cutoutState: inout MetalAlphaCutoutEncoderState,
+        encoder: MTLRenderCommandEncoder,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        var cutout: MetalAlphaCutoutBinding?
+        if item.isAlphaCutout, cutoutPipeline != nil, cold.indices.contains(item.coldIndex) {
+            cutout = MetalAlphaCutout.binding(
+                for: cold[item.coldIndex].material,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        }
+        let pipelineForItem = cutout != nil ? (cutoutPipeline ?? opaquePipeline) : opaquePipeline
+        if boundPipeline != ObjectIdentifier(pipelineForItem) {
+            encoder.setRenderPipelineState(pipelineForItem)
+            boundPipeline = ObjectIdentifier(pipelineForItem)
+        }
+        if let cutout {
+            cutoutState.bind(cutout, on: encoder)
+        }
+    }
+
     private func drawMesh(
-        item: RasterRenderItemSnapshot,
+        item: RasterRenderItemHot,
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,

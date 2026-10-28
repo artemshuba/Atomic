@@ -47,9 +47,12 @@ final class MetalHiZPerfTests: XCTestCase {
     // MARK: - Perf harness
 
     /// Measures GPU time for pyramid build + classify of a large candidate set at a realistic
-    /// resolution. Logs the number (a regression signal we can watch) and only sanity-bounds it so the
-    /// test is not machine-flaky.
+    /// resolution in an isolated Release run. Debug keeps the independent classification/culling
+    /// correctness tests below; GPU scheduling under concurrent functional tests is not a benchmark.
     func testBuildAndClassifyGPUCostIsSmall() throws {
+        #if DEBUG
+        throw XCTSkip("GPU timing qualification requires an isolated Release run.")
+        #else
         let rig = try makeRig()
         let width = 2048, height = 1536
         let candidateCount = 20_000
@@ -80,13 +83,18 @@ final class MetalHiZPerfTests: XCTestCase {
 
         let gpuMilliseconds = (cmd.gpuEndTime - cmd.gpuStartTime) * 1000
         print("Hi-Z build+classify GPU: \(String(format: "%.3f", gpuMilliseconds)) ms — \(candidateCount) candidates @ \(width)x\(height), \(rig.pyramid.mipCount) mips")
-        if gpuMilliseconds > 0 {
-            XCTAssertLessThan(gpuMilliseconds, 20, "Hi-Z diagnostics GPU cost regressed badly")
-        }
+        XCTAssertEqual(cmd.status, .completed)
+        XCTAssertNil(cmd.error)
+        XCTAssertTrue(gpuMilliseconds.isFinite && gpuMilliseconds > 0, "GPU timing unavailable")
+        XCTAssertLessThan(gpuMilliseconds, 20, "Hi-Z diagnostics GPU cost regressed badly")
+        #endif
     }
 
     // MARK: - Robustness
 
+    // debugResults() is a DEBUG-only read-back seam on MetalHiZVisibilityPass; these two
+    // classification-readback tests compile only in DEBUG (the normal `swift test` path).
+    #if DEBUG
     func testFullScreenRectClampsToTopMipAndIsConservative() throws {
         let rig = try makeRig()
         let width = 1024, height = 1024
@@ -130,6 +138,7 @@ final class MetalHiZPerfTests: XCTestCase {
         let result = rig.visibility.debugResults(frameSlot: 0, count: 1)[0]
         XCTAssertEqual(result.state, GPUVisibilityResult.stateOccluded)   // behind the near wall, clamped read
     }
+    #endif
 
     // MARK: - Debug capture
 

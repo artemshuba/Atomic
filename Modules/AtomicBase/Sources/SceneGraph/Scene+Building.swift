@@ -30,7 +30,9 @@ public extension Scene {
         rotation: Vector3 = .zero,
         fov: Float = 65,
         near: Float = 0.1,
-        far: Float = 1000
+        far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) -> Node {
         let node = Node(name: name)
         node.position = position
@@ -39,7 +41,13 @@ public extension Scene {
             node.lookAt(target: target)
         }
 
-        let camera = CameraComponent(fov: fov, near: near, far: far)
+        let camera = CameraComponent(
+            fov: fov,
+            near: near,
+            far: far,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
         node.addComponent(camera)
 
         root.addChild(node)
@@ -89,12 +97,17 @@ public extension Scene {
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
+        intensityUnit: LightIntensityUnit = .legacy,
+        intensityMultiplier: Float = 1,
         range: Float = 10,
+        distanceFalloff: LightDistanceFalloff = .smooth,
+        luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
-        shadowTechnique: LightShadowTechnique = .shadowMap,
+        shadowTechnique: LightShadowTechnique = .inherit,
         angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
+        volumetricMultiplier: Float = 1,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         areaWidth: Float = LightComponent.defaultAreaExtent,
@@ -107,12 +120,18 @@ public extension Scene {
         let node = Node(name: name)
         node.position = position
         node.rotation = rotation
-        node.addComponent(LightComponent(type: type, color: color, intensity: intensity, range: range,
+        node.addComponent(LightComponent(type: type, color: color, intensity: intensity,
+                                         intensityUnit: intensityUnit,
+                                         intensityMultiplier: intensityMultiplier,
+                                         range: range,
+                                         distanceFalloff: distanceFalloff,
+                                         luxAtDistance: luxAtDistance,
                                          sourceRadius: sourceRadius,
                                          castsShadows: castsShadows,
                                          shadowTechnique: shadowTechnique,
                                          angularRadius: angularRadius,
                                          participatesInVolumetrics: participatesInVolumetrics,
+                                         volumetricMultiplier: volumetricMultiplier,
                                          innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle,
                                          areaWidth: areaWidth, areaHeight: areaHeight,
                                          isTwoSided: isTwoSided))

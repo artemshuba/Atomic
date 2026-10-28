@@ -88,7 +88,7 @@ final class EnvironmentCubemapTests: XCTestCase {
     }
 
     func testProceduralSkyCubeEnvironmentWithUntexturedMaterialRendersWithoutSlotLeak() async throws {
-        // Regression (a host app, AtomicBase 0.6.0): the sky pass binds the environment cube at fragment
+        // Regression (host app, AtomicBase 0.6.0): the sky pass binds the environment cube at fragment
         // slot 1; a BasicMaterial draw left its material texture slots untouched, so `f_main` saw the
         // cube in `texture2d specularTexture [[texture(1)]]` and crashed under Metal API validation.
         // The binder now lays a 2D placeholder over the standard material slots before each draw.

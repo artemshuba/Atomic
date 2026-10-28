@@ -1,0 +1,17 @@
+{
+  "color": [
+    0.9,
+    0.75,
+    0.48
+  ],
+  "colorEncoding": "sRGB",
+  "cullMode": "back",
+  "isEmissive": false,
+  "lightingEnabled": true,
+  "metallic": 1,
+  "roughness": 0.4,
+  "specularStrength": 0.5,
+  "type": "basic",
+  "usesVertexColor": false,
+  "version": 1
+}

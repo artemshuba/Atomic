@@ -6,9 +6,10 @@ public struct SceneBuildProductLoadRequest: Sendable, Hashable {
     public var url: URL
     /// Cache behavior for registry-backed loads.
     public var cachePolicy: AssetCachePolicy
-    /// Optional security boundary for references resolved *from* the loaded document. When set,
-    /// scene loaders reject any reference that resolves outside this directory. `nil` preserves
-    /// unrestricted resolution. See `AssetLoadRequest.referenceContainmentRootURL`.
+    /// Load-time filesystem boundary for dependencies resolved from the document. Nil inherits the
+    /// active parent root, otherwise remains unrestricted. Native scene products enforce canonical
+    /// symlink-aware paths; ModelIO rejects this policy. The host owns filesystem stability and cache
+    /// invalidation. See ``AssetLoadRequest/referenceContainmentRootURL`` for the exact boundary.
     public var referenceContainmentRootURL: URL?
 
     /// Creates a load request for one URL-backed scene-build product.
@@ -62,10 +63,12 @@ public enum SceneBuildProductLoaderRegistryError: Error, Equatable, Sendable {
 /// Actor-isolated registry for background-safe scene-build product loaders.
 ///
 /// The registry can be used from ``SceneBuildWorker`` operations because it is independent from the
-/// main-actor ``AssetRegistry`` and stores only value products.
+/// main-actor ``AssetRegistry`` and stores only value products. Cache identity includes standardized
+/// source URL and canonical effective containment root, inherited before each lookup.
 public actor SceneBuildProductLoaderRegistry {
     private var loaders: [any SceneBuildProductLoader]
     private var cachedProducts: [SceneBuildProductCacheKey: SceneBuildProduct] = [:]
+    private var pendingPublications: [SceneBuildProductCacheKey: UUID] = [:]
 
     /// Creates a registry with an optional ordered loader list.
     public init(loaders: [any SceneBuildProductLoader] = []) {
@@ -87,9 +90,11 @@ public actor SceneBuildProductLoaderRegistry {
         loaders.append(loader)
     }
 
-    /// Removes all cached scene-build products while preserving registered loaders.
+    /// Removes all cached products and invalidates pending cache publications, preserving loaders.
+    /// Existing callers may still receive their values; a late result cannot refill this cache.
     public func clearCache() {
         cachedProducts.removeAll()
+        pendingPublications.removeAll()
     }
 
     /// Returns the first registered loader that can handle `request`.
@@ -97,11 +102,25 @@ public actor SceneBuildProductLoaderRegistry {
         loaders.first { $0.canLoad(request) }
     }
 
-    /// Loads one product through the matching loader, returning a cached product when allowed.
+    /// Loads one product through the matching loader, returning a cached product only for the same
+    /// effective containment policy. Path-policy and loader failures propagate without caching.
+    /// Cancellation throws without caching, including after a noncooperative loader returns. Among
+    /// overlapping uncached/reload requests for one key, only the newest may publish into the cache.
     public func load(
         _ request: SceneBuildProductLoadRequest,
         reporter: SceneBuildProgressReporter
     ) async throws -> SceneBuildProduct {
+        try Task.checkCancellation()
+        var effective = request
+        effective.referenceContainmentRootURL = try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)
+        return try await SceneAssetReferenceContainment.$rootURL.withValue(effective.referenceContainmentRootURL) {
+            try await loadWithEffectivePolicy(effective, reporter: reporter)
+        }
+    }
+
+    private func loadWithEffectivePolicy(_ request: SceneBuildProductLoadRequest,
+                                         reporter: SceneBuildProgressReporter) async throws -> SceneBuildProduct {
+        try Task.checkCancellation()
         let cacheKey = SceneBuildProductCacheKey(request: request)
         if request.cachePolicy == .useCached, let cachedProduct = cachedProducts[cacheKey] {
             reporter.report(SceneBuildProgress(
@@ -115,11 +134,19 @@ public actor SceneBuildProductLoaderRegistry {
             throw SceneBuildProductLoaderRegistryError.noLoader(request.url)
         }
 
+        let publication = UUID()
+        pendingPublications[cacheKey] = publication
+        defer {
+            if pendingPublications[cacheKey] == publication { pendingPublications[cacheKey] = nil }
+        }
         var product = try await loader.loadSceneBuildProduct(request, reporter: reporter)
+        try Task.checkCancellation()
         if product.sourceURL == nil {
             product.sourceURL = request.url
         }
-        cachedProducts[cacheKey] = product
+        if pendingPublications[cacheKey] == publication {
+            cachedProducts[cacheKey] = product
+        }
         return product
     }
 }
@@ -136,8 +163,10 @@ public extension SceneBuildProductLoaderRegistry {
 
 private struct SceneBuildProductCacheKey: Hashable {
     var url: URL
+    var containmentRoot: URL?
 
     init(request: SceneBuildProductLoadRequest) {
         self.url = request.url.standardizedFileURL
+        self.containmentRoot = request.referenceContainmentRootURL
     }
 }

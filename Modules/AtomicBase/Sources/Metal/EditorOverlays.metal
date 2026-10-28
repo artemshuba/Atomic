@@ -287,11 +287,36 @@ struct DownsampleUniforms {
     float2 sourceTexelSize; // 1 / source dimensions
     uint factor;            // supersample factor (NxN box)
     uint _pad;
+    // Appended slot (never reorder — shared GPU-layout rule): output dither amplitude in
+    // sRGB-encoded units, 0 = off. Set only when this pass performs the still path's *last*
+    // quantisation, i.e. when the HDR offscreen path handed it a float source and an 8-bit target.
+    float ditherAmplitude;
+    uint _pad2;
 };
+
+// sRGB transfer pair (IEC 61966-2-1) for the output dither below — it must offset in the space the
+// hardware quantises in, not in the linear value this shader averages.
+static float3 downsample_linear_to_srgb_encoded(float3 linearColor) {
+    float3 low = linearColor * 12.92;
+    float3 high = 1.055 * pow(max(linearColor, float3(1e-8)), float3(1.0 / 2.4)) - 0.055;
+    return select(high, low, linearColor <= float3(0.0031308));
+}
+
+static float3 downsample_srgb_encoded_to_linear(float3 encoded) {
+    float3 low = encoded / 12.92;
+    float3 high = pow((encoded + 0.055) / 1.055, float3(2.4));
+    return select(high, low, encoded <= float3(0.04045));
+}
 
 // Box-downsamples a supersampled color texture into the target size. Sampling an
 // sRGB source decodes to linear, so the average is computed in linear space and
 // re-encoded on write to the sRGB target — the gamma-correct way to downsample.
+//
+// On the HDR offscreen still path the source is `rgba16Float` scene-referred-then-tone-mapped colour
+// and this write into the 8-bit target is the whole path's only quantisation, so the ±½-step output
+// dither belongs here (`ditherAmplitude > 0`). On the classic 8-bit path the source was already
+// quantised by the post composite, which dithers instead, and this pass leaves the average alone
+// (`ditherAmplitude == 0` — byte-identical to before the slot existed).
 fragment float4 f_downsample(SelectionOutlineOut in [[stage_in]],
                              texture2d<float> source [[texture(0)]],
                              constant DownsampleUniforms& uniforms [[buffer(0)]]) {
@@ -307,7 +332,19 @@ fragment float4 f_downsample(SelectionOutlineOut in [[stage_in]],
             sum += source.sample(boxSampler, coord).rgb;
         }
     }
-    return float4(sum / float(factor * factor), 1.0);
+    float3 averaged = sum / float(factor * factor);
+    if (uniforms.ditherAmplitude > 0.0) {
+        // Static interleaved gradient noise on the *target* pixel grid (the grid being quantised), in
+        // sRGB-encoded space because the target is `bgra8Unorm_srgb` and the hardware encodes after
+        // this return — a linear-space offset would over-dither shadows (sRGB slope 12.92) and
+        // under-dither highlights. No frame index: stills must be bit-reproducible.
+        float2 pixel = floor(in.position.xy);
+        float noise = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
+        float3 encoded = downsample_linear_to_srgb_encoded(saturate(averaged))
+                       + float3((noise - 0.5) * uniforms.ditherAmplitude);
+        averaged = downsample_srgb_encoded_to_linear(saturate(encoded));
+    }
+    return float4(averaged, 1.0);
 }
 
 struct SelectionWireVertex {

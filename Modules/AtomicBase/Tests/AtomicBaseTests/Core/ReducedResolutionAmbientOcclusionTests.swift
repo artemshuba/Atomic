@@ -31,6 +31,26 @@ final class ReducedResolutionAmbientOcclusionTests: XCTestCase {
         XCTAssertTrue(RendererAmbientOcclusionSettings(resolutionScale: 0.5).usesReducedResolution)
     }
 
+    func testDenoiseStrengthClampsAndGates() {
+        // Default off: the raw estimator output must stay byte-identical.
+        let defaults = RendererAmbientOcclusionSettings()
+        XCTAssertEqual(defaults.denoiseStrength, 0, "denoise must default off (byte-identity)")
+        XCTAssertFalse(defaults.usesDenoise)
+
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: -1).denoiseStrength, 0)
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: 3).denoiseStrength, 1)
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: 0.5).sanitized().denoiseStrength, 0.5)
+
+        // usesDenoise requires AO itself to be on.
+        XCTAssertFalse(RendererAmbientOcclusionSettings(isEnabled: false, denoiseStrength: 1).usesDenoise)
+        XCTAssertTrue(RendererAmbientOcclusionSettings(isEnabled: true, denoiseStrength: 1).usesDenoise)
+
+        // Kernel radius widens 1 → 3 texels across the strength range.
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: 0.01).gpuDenoiseParams.z, 1)
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: 0.5).gpuDenoiseParams.z, 2)
+        XCTAssertEqual(RendererAmbientOcclusionSettings(denoiseStrength: 1).gpuDenoiseParams.z, 3)
+    }
+
     func testUpsampleParamsPackModeAndSigma() {
         let depthAware = RendererAmbientOcclusionSettings(resolutionScale: 0.5, upsampleFilter: .depthAware)
         // Inactive this frame → mode 0 (composite estimates AO inline).

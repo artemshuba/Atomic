@@ -45,6 +45,17 @@ struct RenderItemSortKey: Equatable, Comparable {
         return RenderItemSortKey(hi: hi, lo: lo)
     }
 
+    /// The same key with a different collected-order tiebreak, keeping every render-state field.
+    ///
+    /// Lets a caller that derived the render-state half once (per scene content) stamp the per-frame
+    /// visible-order tiebreak on without re-reading the material or mesh.
+    func withTraversalIndex(_ traversalIndex: Int) -> RenderItemSortKey {
+        RenderItemSortKey(
+            hi: hi,
+            lo: (lo & ~UInt64(UInt32.max)) | UInt64(UInt32(truncatingIfNeeded: traversalIndex))
+        )
+    }
+
     static func traversal(renderLayer: MeshRenderLayer, traversalIndex: Int) -> RenderItemSortKey {
         packed(renderLayerRank: renderLayer.rawValue, cullRank: 0, materialKindRank: 0,
                materialSlot: 0, meshSlot: 0, traversalIndex: traversalIndex)
@@ -73,6 +84,18 @@ public struct RenderItem {
     public var renderLayer: MeshRenderLayer
     /// Whether this mesh opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public var ignoresClipPlane: Bool
+    /// Dense identity of the resolved material within this collector invocation (0 means no
+    /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
+    /// compatibility keys without retaining the live material object.
+    var materialIdentitySlot: UInt32
+    /// Dense identity of this item's mesh within the collector invocation. Lets a raster pass resolve
+    /// each mesh's GPU buffers once per frame into a slot-indexed array instead of hashing the mesh
+    /// key into the resource cache on every draw. Only the collector assigns a real slot; manually
+    /// created items keep `0` and must not be fed to a slot-indexed draw path.
+    var meshIdentitySlot: UInt32
+    /// Explicit opt-in for automatic instance batching. Publicly/manual-created items default to
+    /// `false`; only the collector turns this on after resolving all render-state metadata.
+    var isInstanceBatchEligible: Bool
     /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
 
@@ -97,6 +120,9 @@ public struct RenderItem {
         self.traversalIndex = traversalIndex
         self.renderLayer = renderLayer
         self.ignoresClipPlane = ignoresClipPlane
+        self.materialIdentitySlot = 0
+        self.meshIdentitySlot = 0
+        self.isInstanceBatchEligible = false
         self.renderSortKey = .traversal(renderLayer: renderLayer, traversalIndex: traversalIndex)
     }
 }
@@ -112,10 +138,13 @@ public struct RenderLight: Sendable, Equatable {
     public var direction: Vector3
     /// Linear RGB light color.
     public var color: Vector3
-    /// Light intensity in renderer units.
+    /// Light intensity already converted to renderer units.
     public var intensity: Float
     /// Influence range for finite lights.
     public var range: Float
+    /// Distance-falloff curve over ``range`` for point/spot lights. Mirrors
+    /// ``LightComponent/distanceFalloff``.
+    public var distanceFalloff: LightDistanceFalloff
     /// Source radius used by soft-shadow and RT approximations.
     public var sourceRadius: Float
     /// Whether this light requests shadow rendering.
@@ -128,6 +157,8 @@ public struct RenderLight: Sendable, Equatable {
     public var angularRadius: Float
     /// Whether this light contributes to participating media when renderer volumetrics are enabled.
     public var participatesInVolumetrics: Bool
+    /// Per-light multiplier for volumetric injection.
+    public var volumetricMultiplier: Float
     /// Spot cone half-angles in radians (only meaningful for `.spot`).
     public var innerConeAngle: Float
     /// Outer spot cone half-angle in radians.
@@ -155,11 +186,13 @@ public struct RenderLight: Sendable, Equatable {
         color: Vector3,
         intensity: Float,
         range: Float,
+        distanceFalloff: LightDistanceFalloff = .smooth,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         shadowTechnique: LightShadowTechnique = .shadowMap,
         angularRadius: Float = 0,
         participatesInVolumetrics: Bool = true,
+        volumetricMultiplier: Float = 1,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         areaWidth: Float = LightComponent.defaultAreaExtent,
@@ -174,11 +207,13 @@ public struct RenderLight: Sendable, Equatable {
         self.color = color
         self.intensity = intensity
         self.range = range
+        self.distanceFalloff = distanceFalloff
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.shadowTechnique = shadowTechnique
         self.angularRadius = max(0, angularRadius)
         self.participatesInVolumetrics = participatesInVolumetrics
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
         self.innerConeAngle = innerConeAngle
         self.outerConeAngle = outerConeAngle
         self.areaWidth = max(0, areaWidth)
@@ -189,6 +224,10 @@ public struct RenderLight: Sendable, Equatable {
     }
 }
 
+/// Immutable identity token for one collector geometry build. Retaining the token in snapshots
+/// prevents identity reuse and distinguishes interleaved consumers of the same collector.
+final class CollectedGeometryIdentity: Sendable {}
+
 /// The per-frame result of ``SceneRenderCollector/collect(scene:camera:)``: a flat, renderer-ready
 /// snapshot of everything to draw plus scene statistics.
 ///
@@ -196,6 +235,11 @@ public struct RenderLight: Sendable, Equatable {
 ///   shares buffers (copy-on-write). Consume it within the frame; retaining it past the next
 ///   `collect` forces a copy and defeats the pooling.
 public struct SceneRenderSubmission {
+    var geometryIdentity: CollectedGeometryIdentity? = nil
+    /// Collector-owned unique bindings. `nil` for manually assembled submissions, which cannot
+    /// prove material-store compatibility and therefore always take a fresh snapshot.
+    var materialBindings: [(slot: UInt32, material: any Material)]? = nil
+
     /// Mesh items before camera-frustum culling that contribute to non-raster scene geometry.
     /// Realtime raster paths normally use `renderItems`; ray/path tracing snapshots need this full
     /// set because secondary rays can hit geometry outside the current camera frustum. Foreground
@@ -208,6 +252,19 @@ public struct SceneRenderSubmission {
     /// Direct lights (point/directional/spot), capped at the collector's `maxLights` after
     /// camera-relative importance selection.
     public var lights: [RenderLight]
+    /// Budget slots that changed hands this selection: the symmetric difference between this frame's
+    /// kept light set and the previous one. `0` on a scene under budget, and `0` for a camera dolly
+    /// through an over-budget scene whose lights did not change — selection hysteresis exists so that
+    /// motion alone never re-ranks the kept set (see
+    /// ``SceneRenderCollector/lightSelectionTakeoverRatio``). A persistently non-zero value while
+    /// nothing enters or leaves the scene means the set is churning, which reads on screen as flicker.
+    public var lightSelectionChangeCount: Int = 0
+    /// Scene lights the collector dropped this frame because ``lights`` hit the renderer's budget.
+    /// `0` when every light was submitted. The selection is renderer-owned and documented (importance by
+    /// power and camera distance, directional first), so a host never has to rank lights itself — but the
+    /// drop must never be silent, or "the scene is dark" is indistinguishable from "the renderer discarded
+    /// my lights".
+    public var droppedLightCount: Int = 0
     /// Camera-facing particle/billboard batches captured from ``ParticleSource`` components.
     public var particleBatches: [ParticleBatchSnapshot]
     /// Environment captured from the scene.
@@ -221,26 +278,36 @@ public struct SceneRenderSubmission {
     public var clipCapMaterial: ClipCapMaterial
     /// Mesh identifiers referenced by this submission, used to prune GPU caches.
     public var activeMeshIDs: Set<UUID>
-    /// Texture references referenced by this submission, used to prune texture caches.
+    /// Exact collector-owned generation residency; nil for manually assembled submissions.
+    var activeMeshResourceKeys: Set<RenderMeshResourceKey>? = nil
+    /// Current material and particle texture residency, refreshed even on a geometry cache hit.
+    /// Used to prune texture caches, including in-place removal of the last material reference.
     public var activeTextureReferences: Set<TextureReference>
     /// Number of nodes visited while collecting this submission.
     public var visitedNodeCount: Int
     /// Number of mesh items rejected by camera frustum culling.
     public var culledMeshCount: Int
-    /// Spatial-index entries re-snapshotted this collect because their transform advanced (a moved
-    /// renderable). `0` on a static frame or when the graph-walk path is used. Proves the incremental
-    /// index update does work proportional to what moved, not to total scene size.
+    /// Spatial-index entries re-snapshotted this collect after transform, mesh generation or padding
+    /// changes. `0` on a static frame or when the graph-walk path is used. Counts refreshed entries,
+    /// not all entries inspected by the incremental scan.
     public var indexEntriesUpdated: Int
-    /// Full spatial-index rebuilds this collect (`0` or `1`): a content change or a refit-quality
-    /// fallback. `0` on a transform-only or static frame once the index is warm.
+    /// Full flat-index rebuilds this collect (`0` or `1`) after a content change.
+    /// `0` on a transform-only or static frame once the index is warm.
     public var indexRebuildCount: Int
-    /// Incremental BVH refits this collect (`0` or `1`): a transform-only delta refit the broad phase
-    /// instead of rebuilding it.
+    /// Compatibility counter for object-BVH refits. The persistent flat index performs none and
+    /// reports `0`; transform, mesh and padding deltas update entry bounds directly.
     public var indexRefitCount: Int
     /// Total vertex count in the collected scene.
     public var sceneVertexCount: Int
     /// Total triangle count in the collected scene.
     public var sceneTriangleCount: Int
+    // Measurement-only split of a cache-missing collect, consumed by the dynamic-scene attribution
+    // harness. Internal: diagnostic stopwatches, not a host contract. Both stay at their previous
+    // value on a cache hit (no collect ran), so read them only alongside a miss.
+    /// Seconds spent building the per-entry render items (cull test, item construction, bookkeeping).
+    var collectItemsSeconds: Double = 0
+    /// Seconds spent in the render-state sort of the visible items.
+    var collectSortSeconds: Double = 0
 
     /// Creates a render submission value.
     public init(
@@ -295,6 +362,8 @@ public struct SceneRenderSubmission {
         lights.removeAll(keepingCapacity: true)
         particleBatches.removeAll(keepingCapacity: true)
         activeMeshIDs.removeAll(keepingCapacity: true)
+        if activeMeshResourceKeys == nil { activeMeshResourceKeys = [] }
+        else { activeMeshResourceKeys?.removeAll(keepingCapacity: true) }
         activeTextureReferences.removeAll(keepingCapacity: true)
         self.environment = environment
         self.ambientLight = ambientLight
@@ -329,7 +398,7 @@ public final class SceneRenderCollector {
     /// order); only `visitedNodeCount` differs. Default off.
     public var useSpatialIndex = false
     /// Test/diagnostic switch forwarded to the persistent ``SceneRenderIndex``: when `false`, a
-    /// transform-only frame rebuilds the whole index instead of taking the incremental update+refit
+    /// transform-only frame rebuilds the whole index instead of taking the incremental entry-update
     /// path. Used only for the same-session A/B in `ScaleBaselineTests`; production stays `true`.
     var incrementalIndexUpdatesEnabled: Bool {
         get { sceneRenderIndex.incrementalUpdatesEnabled }
@@ -354,19 +423,150 @@ public final class SceneRenderCollector {
     /// once per unique material instead of once per mesh (many meshes typically share a material).
     private var collectedMaterialIDs = Set<ObjectIdentifier>()
     private var collectedMaterials: [any Material] = []
+    private var collectedMaterialCullModes: [MaterialCullMode] = []
+    private var lightSources: [(node: Node, component: LightComponent)] = []
+    private var particleSources: [any ParticleSource] = []
     /// Dense per-collect slots that pack into the render-state sort key (see ``RenderItemSortKey``),
     /// so same-material / same-mesh items still batch together without storing identities in the key.
     /// Slot 0 of `materialSortSlots` is reserved for "no material".
     private var materialSortSlots = [ObjectIdentifier: UInt32]()
-    private var meshSortSlots = [UUID: UInt32]()
+    private var meshSortSlots = [RenderMeshResourceKey: UInt32]()
     private var nextMaterialSortSlot: UInt32 = 1
     private var nextMeshSortSlot: UInt32 = 0
     private struct LightCandidate {
         var light: RenderLight
         var priority: Float
         var traversalIndex: Int
+        /// Priority the ranking actually sorts on: ``priority``, boosted while the light already holds
+        /// a budget slot. See ``SceneRenderCollector/lightSelectionTakeoverRatio``.
+        var rankingPriority: Float
     }
     private var collectedLightCandidates: [LightCandidate] = []
+    /// Lights that held a budget slot on the previous selecting frame, by stable node identity.
+    /// Selection hysteresis reads this; it is replaced wholesale every selection, so a light that left
+    /// the scene leaves the set the same frame (the policy can never keep a light alive by itself).
+    private var previouslyKeptLightIDs: Set<ObjectIdentifier> = []
+
+    /// How decisively a newcomer must outrank an established light to take its budget slot.
+    ///
+    /// Selection is otherwise a per-frame argmax over `power · range² / distance²`, so sub-pixel camera
+    /// motion re-ranks near-equal lights every frame and pools of light pop in and out; and a burst of
+    /// transient lights (muzzle flashes, explosions) evicts established room lighting for its duration.
+    /// Boosting an incumbent's ranking priority by this ratio gives both properties at once: small
+    /// oscillations cannot flip the kept set, and a light that appeared this frame must be twice as
+    /// important as an incumbent to displace it — so bursts compete with each other for the remaining
+    /// budget before they compete with the established set.
+    ///
+    /// `2` matches ``MetalShadowSlotAssigner/takeoverRatio``, which applies the same policy to shadow
+    /// slices; the two stability mechanisms deliberately share a constant.
+    public static let lightSelectionTakeoverRatio: Float = 2
+
+    /// Geometry/membership/view compatibility only. Light values, particle batches, texture
+    /// residency and frozen material values have separate per-frame capture authority. In-place
+    /// material cull policy is compared per unique material because it affects cached ordering.
+    private struct CollectCacheKey: Equatable {
+        let contentRevision: UInt64
+        let geometryRevision: UInt64
+        let renderTransformRevision: UInt64
+        let viewMatrix: simd_float4x4
+        let projectionMatrix: simd_float4x4
+        let collectsSceneItems: Bool
+        let useSpatialIndex: Bool
+        let cullsLightsOutsideFrustum: Bool
+        let maxLights: Int
+        let renderItemSortMode: RenderItemSortMode
+        let defaultAmbientLight: Vector3
+        let environment: SceneEnvironment
+        let clipPlane: ClipPlane?
+        let clipCapMaterial: ClipCapMaterial
+    }
+    /// Per-entry collect output that only scene *content* can change, held across frames so a frame
+    /// that merely moved the camera or a few objects neither rebuilds nor re-sorts it.
+    ///
+    /// The render-state sort key is built from render layer, cull mode, material kind, material slot,
+    /// mesh slot, and the collected-order tiebreak — **no transform-derived term**. So while content is
+    /// unchanged the relative order of any visible subset is fixed, and ``order`` (entry indices in that
+    /// order) lets the collector emit an already-sorted ``SceneRenderSubmission/renderItems`` without a
+    /// per-frame sort. The tiebreak stays faithful because the collected-order index is monotonic in
+    /// entry order among visible entries, so ordering by entry index is the same stable order the sort
+    /// produced.
+    ///
+    /// Only the persistent-index path builds this. Level-of-detail entries opt the whole scene out:
+    /// their resolved mesh — and therefore their mesh slot and sort key — is a per-frame,
+    /// camera-relative choice, which is exactly the content-stability this cache rests on.
+    private struct IndexEmissionCache {
+        /// One prebuilt item per ``SceneRenderIndex`` entry, in entry order, transform fields current.
+        var items: [RenderItem]
+        /// Entry indices in render-state sort order (stable by entry index within equal keys).
+        var order: [Int]
+        /// Whether each entry contributes to `shadowItems` (caster with a shadow-casting material).
+        var castsShadowItem: [Bool]
+        /// Whether each entry contributes to `sceneItems` when the caller asks for the pre-cull set.
+        var contributesToPathTracing: [Bool]
+        /// Content-stable collect outputs, reproduced by assignment instead of per-entry work.
+        var activeMeshIDs: Set<UUID>
+        var activeMeshResourceKeys: Set<RenderMeshResourceKey>
+        var materials: [any Material]
+        var materialBindings: [(slot: UInt32, material: any Material)]
+        /// Number of entries sharing each dense mesh slot. Generation replacement may preserve a
+        /// slot only when all members move together, without splitting or merging the partition.
+        var meshReferenceCounts: [Int]
+        var sceneVertexCount: Int
+        var sceneTriangleCount: Int
+    }
+
+    /// When `false`, the persistent-index path rebuilds and re-sorts per-entry items every frame — the
+    /// pre-optimization behavior. Kept as a switch so an equivalence test can compare both paths in one
+    /// process, and as a safety valve if a cache-staleness issue is ever suspected in the field.
+    /// Default `true`.
+    var usesIndexEmissionCache = true
+
+    /// Internal work accounting, reset for every collect including whole-collect cache hits.
+    private(set) var emissionItemsRebuilt = 0
+    private(set) var emissionSortCount = 0
+
+    private struct MeshGenerationReplacement {
+        let newKey: RenderMeshResourceKey
+        let slot: Int
+        var changedCount: Int
+    }
+    private var meshGenerationReplacements: [RenderMeshResourceKey: MeshGenerationReplacement] = [:]
+    private var replacementMeshKeys: Set<RenderMeshResourceKey> = []
+
+    private var indexEmissionCache: IndexEmissionCache?
+    /// Scene + revisions + sort mode captured by the cache. Geometry-only drift can update a stable
+    /// slot partition in place; content, policy, sort or partition changes re-derive it.
+    private var indexEmissionCacheKey: (content: UInt64, geometry: UInt64, sortMode: RenderItemSortMode)?
+    private weak var indexEmissionCacheScene: Scene?
+    /// Scratch reused across frames: per-entry position among visible entries in entry order, or `-1`
+    /// when culled. Kept as a member so the emission pass allocates nothing per frame.
+    private var visibleEntrySequence: [Int] = []
+    /// Diagnostic: whether the most recent ``collect`` emitted from the cache instead of rebuilding
+    /// and sorting per-entry items. Test seam only; not read on the render path.
+    public private(set) var lastCollectUsedEmissionCache = false
+
+    private var lastCollectKey: CollectCacheKey?
+    /// The scene the cache key was built from, held **weakly**: a freed scene's reused heap address
+    /// must not masquerade as "same scene". A fresh `Scene` allocated where a just-collected one was
+    /// freed can carry identical revisions/camera/environment (e.g. two structurally identical test
+    /// scenes differing only in a light's intensity), so an `ObjectIdentifier` in the key would false
+    /// hit; requiring `lastCollectedScene === scene` closes that (the weak ref nils on dealloc). Same
+    /// guard the renderer's cache-prune uses.
+    private weak var lastCollectedScene: Scene?
+    /// Whether the most recent collect reused mesh membership/culling/order. Dynamic light,
+    /// particle and material state still refreshes; this is not complete-frame equality.
+    public private(set) var lastCollectWasCacheHit = false
+    /// Drops the collect cache so the next ``collect`` rebuilds unconditionally. Called on reset paths.
+    public func invalidateCollectCache() {
+        lastCollectKey = nil
+        lastCollectedScene = nil
+        indexEmissionCache = nil
+        indexEmissionCacheKey = nil
+        indexEmissionCacheScene = nil
+        lightSources.removeAll(keepingCapacity: true)
+        particleSources.removeAll(keepingCapacity: true)
+        collectedMaterialCullModes.removeAll(keepingCapacity: true)
+    }
 
     /// Creates a scene render collector.
     public init(
@@ -382,8 +582,43 @@ public final class SceneRenderCollector {
     }
 
     /// Collects `scene` as seen through `camera` into a reusable submission. See
-    /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract.
+    /// ``SceneRenderSubmission`` for the buffer-reuse/copy-on-write contract. Every call captures
+    /// current lights, particles and material residency, even when mesh geometry is cached.
     public func collect(scene: Scene, camera: CameraComponent) -> SceneRenderSubmission {
+        emissionItemsRebuilt = 0
+        emissionSortCount = 0
+        // Reuse mesh work independently of dynamic authoring values.
+        let cacheKey = CollectCacheKey(
+            contentRevision: scene.revisions.contentRevision,
+            geometryRevision: scene.revisions.geometryRevision,
+            renderTransformRevision: scene.revisions.renderTransformRevision,
+            viewMatrix: camera.viewMatrix.simdMatrix,
+            projectionMatrix: camera.projectionMatrix.simdMatrix,
+            collectsSceneItems: collectsSceneItems,
+            useSpatialIndex: useSpatialIndex,
+            cullsLightsOutsideFrustum: cullsLightsOutsideFrustum,
+            maxLights: maxLights,
+            renderItemSortMode: renderItemSortMode,
+            defaultAmbientLight: defaultAmbientLight,
+            environment: scene.environment,
+            clipPlane: scene.clipPlane,
+            clipCapMaterial: scene.clipCapMaterial
+        )
+        let materialPolicyUnchanged = collectedMaterials.count == collectedMaterialCullModes.count
+            && zip(collectedMaterials, collectedMaterialCullModes).allSatisfy { pair in pair.0.cullMode == pair.1 }
+        if lastCollectedScene === scene, let lastCollectKey, lastCollectKey == cacheKey,
+           materialPolicyUnchanged {
+            lastCollectWasCacheHit = true
+            refreshDynamicCapture(scene: scene, camera: camera)
+            return reusableSubmission
+        }
+        if !materialPolicyUnchanged { indexEmissionCacheKey = nil }
+        lastCollectKey = cacheKey
+        lastCollectedScene = scene
+        lastCollectWasCacheHit = false
+        reusableSubmission.geometryIdentity = CollectedGeometryIdentity()
+        lastCollectUsedEmissionCache = false
+
         let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
         let cameraPosition = camera.node?.worldPosition ?? Vector3(0, 0, 0)
         reusableSubmission.reset(
@@ -400,7 +635,8 @@ public final class SceneRenderCollector {
         meshSortSlots.removeAll(keepingCapacity: true)
         nextMaterialSortSlot = 1
         nextMeshSortSlot = 0
-        collectedLightCandidates.removeAll(keepingCapacity: true)
+        lightSources.removeAll(keepingCapacity: true)
+        particleSources.removeAll(keepingCapacity: true)
         meshCollectionIndex = 0
 
         if useSpatialIndex {
@@ -410,25 +646,23 @@ public final class SceneRenderCollector {
             sceneRenderIndex.rebuildIfNeeded(
                 scene: scene,
                 contentRevision: scene.revisions.contentRevision,
+                geometryRevision: scene.revisions.geometryRevision,
                 renderTransformRevision: scene.revisions.renderTransformRevision)
             reusableSubmission.indexEntriesUpdated = sceneRenderIndex.updateStats.entriesUpdated
             reusableSubmission.indexRebuildCount = sceneRenderIndex.updateStats.rebuildCount
             reusableSubmission.indexRefitCount = sceneRenderIndex.updateStats.refitCount
-            for entry in sceneRenderIndex.entries {
-                collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
+            let itemsStart = CFAbsoluteTimeGetCurrent()
+            if prepareIndexEmissionCache(scene: scene) {
+                emitFromIndexEmissionCache(frustum: frustum, submission: &reusableSubmission)
+                lastCollectUsedEmissionCache = true
+            } else {
+                for entry in sceneRenderIndex.entries {
+                    collectMesh(from: entry, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
+                }
             }
-            for light in sceneRenderIndex.lightComponents {
-                collectLight(
-                    from: light.component,
-                    node: light.node,
-                    frustum: frustum,
-                    cameraPosition: cameraPosition,
-                    submission: &reusableSubmission
-                )
-            }
-            for source in sceneRenderIndex.particleSources {
-                collectParticleSource(source.component, submission: &reusableSubmission)
-            }
+            reusableSubmission.collectItemsSeconds = CFAbsoluteTimeGetCurrent() - itemsStart
+            lightSources = sceneRenderIndex.lightComponents
+            particleSources.append(contentsOf: sceneRenderIndex.particleSources.map(\.component))
             reusableSubmission.visitedNodeCount = sceneRenderIndex.entries.count
                 + sceneRenderIndex.lightComponents.count
                 + sceneRenderIndex.particleSources.count
@@ -444,18 +678,12 @@ public final class SceneRenderCollector {
                 }
 
                 if let lightComponent = node.getComponent(LightComponent.self) {
-                    collectLight(
-                        from: lightComponent,
-                        node: node,
-                        frustum: frustum,
-                        cameraPosition: cameraPosition,
-                        submission: &reusableSubmission
-                    )
+                    lightSources.append((node, lightComponent))
                 }
 
                 for component in node.components {
                     if let source = component as? ParticleSource {
-                        collectParticleSource(source, submission: &reusableSubmission)
+                        particleSources.append(source)
                     }
                 }
 
@@ -463,22 +691,321 @@ public final class SceneRenderCollector {
             }
         }
 
-        selectCollectedLights(into: &reusableSubmission)
+        collectedMaterialCullModes = collectedMaterials.map(\.cullMode)
+        if !lastCollectUsedEmissionCache {
+            reusableSubmission.materialBindings = collectedMaterials.map { material in
+                (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
+            }
+        }
+        refreshDynamicCapture(scene: scene, camera: camera)
 
-        // Gather texture references once per unique material (deduped during traversal) instead of once
-        // per mesh. The active-texture set is identical; the cost becomes O(unique materials), not
-        // O(meshes), which matters as mesh count grows for any material count.
+        let sortStart = CFAbsoluteTimeGetCurrent()
+        // The emission cache already walked the entries in sort order, so its output is sorted by
+        // construction — for the visible set and, for the batching reason documented there, the shadow
+        // caster set too. Re-sorting either would be pure cost.
+        if !lastCollectUsedEmissionCache {
+            sortRenderItems(&reusableSubmission.renderItems)
+            sortRenderItems(&reusableSubmission.shadowItems)
+        }
+        reusableSubmission.collectSortSeconds = CFAbsoluteTimeGetCurrent() - sortStart
+        return reusableSubmission
+    }
+
+    /// Dynamic values are captured from cached visible membership without walking mesh entries.
+    private func refreshDynamicCapture(scene: Scene, camera: CameraComponent) {
+        reusableSubmission.lights.removeAll(keepingCapacity: true)
+        reusableSubmission.particleBatches.removeAll(keepingCapacity: true)
+        reusableSubmission.activeTextureReferences.removeAll(keepingCapacity: true)
+        reusableSubmission.ambientLight = scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
+        reusableSubmission.lightSelectionChangeCount = 0
+        collectedLightCandidates.removeAll(keepingCapacity: true)
+        let frustum = Frustum(viewProjectionMatrix: camera.projectionMatrix * camera.viewMatrix)
+        let cameraPosition = camera.node?.worldPosition ?? .zero
+        let sceneShadowTechnique = scene.renderSettings.shadow.technique
+        for source in lightSources {
+            collectLight(from: source.component, node: source.node, frustum: frustum,
+                         cameraPosition: cameraPosition, sceneShadowTechnique: sceneShadowTechnique,
+                         submission: &reusableSubmission)
+        }
+        selectCollectedLights(into: &reusableSubmission)
+        for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
         for material in collectedMaterials {
             collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
         }
-
-        sortRenderItems(&reusableSubmission.renderItems)
+        expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
         reusableSubmission.ambientLight = Vector3(
-            min(reusableSubmission.ambientLight.x, 1.0),
-            min(reusableSubmission.ambientLight.y, 1.0),
-            min(reusableSubmission.ambientLight.z, 1.0)
+            min(reusableSubmission.ambientLight.x, 1),
+            min(reusableSubmission.ambientLight.y, 1),
+            min(reusableSubmission.ambientLight.z, 1))
+    }
+
+    // MARK: - Index emission cache
+
+    /// Brings the emission cache up to date for this frame, or reports that this scene cannot use it.
+    ///
+    /// Returns `true` when ``emitFromIndexEmissionCache(frustum:submission:)`` may run: either the
+    /// cached entries can be refreshed without changing their dense slot partition, or the cache was
+    /// re-derived after content/policy/sort changes or a geometry split/merge. Refresh walks changed
+    /// entries; rebuilding captures all entries and may sort them.
+    /// Returns `false` for scenes the cache cannot represent — currently any scene using
+    /// level-of-detail, whose resolved mesh is a per-frame camera-relative choice.
+    private func prepareIndexEmissionCache(scene: Scene) -> Bool {
+        guard usesIndexEmissionCache else { return false }
+        let content = scene.revisions.contentRevision
+        let geometry = scene.revisions.geometryRevision
+        if indexEmissionCacheScene === scene,
+           let key = indexEmissionCacheKey,
+           key.content == content,
+           key.sortMode == renderItemSortMode,
+           indexEmissionCache != nil {
+            if key.geometry == geometry {
+                refreshChangedEmissionItems()
+                return true
+            }
+            if refreshChangedEmissionGeometry() {
+                indexEmissionCacheKey = (content: content, geometry: geometry, sortMode: renderItemSortMode)
+                return true
+            }
+        }
+        return rebuildIndexEmissionCache(scene: scene, content: content, geometry: geometry)
+    }
+
+    /// Re-derives every entry's cached item, sort slots, and emission order. O(entries log entries),
+    /// paid when content/policy changes or geometry splits/merges the dense mesh-slot partition.
+    private func rebuildIndexEmissionCache(scene: Scene, content: UInt64, geometry: UInt64) -> Bool {
+        let entries = sceneRenderIndex.entries
+        // Level-of-detail resolves the mesh per frame against the camera, which moves the mesh slot and
+        // therefore the sort key. Such a scene keeps the per-frame build-and-sort path.
+        if entries.contains(where: { !$0.meshComponent.levelsOfDetail.isEmpty }) {
+            indexEmissionCache = nil
+            indexEmissionCacheKey = nil
+            indexEmissionCacheScene = nil
+            return false
+        }
+
+        emissionItemsRebuilt = entries.count
+        // Slots are assigned in entry order, exactly as the per-frame path assigns them, so the keys
+        // (and therefore the emitted order) are identical to what the sort produced.
+        materialSortSlots.removeAll(keepingCapacity: true)
+        meshSortSlots.removeAll(keepingCapacity: true)
+        nextMaterialSortSlot = 1
+        nextMeshSortSlot = 0
+        collectedMaterialIDs.removeAll(keepingCapacity: true)
+        collectedMaterials.removeAll(keepingCapacity: true)
+
+        var cache = IndexEmissionCache(
+            items: [],
+            order: [],
+            castsShadowItem: [],
+            contributesToPathTracing: [],
+            activeMeshIDs: [],
+            activeMeshResourceKeys: [],
+            materials: [],
+            materialBindings: [],
+            meshReferenceCounts: [],
+            sceneVertexCount: 0,
+            sceneTriangleCount: 0
         )
-        return reusableSubmission
+        cache.items.reserveCapacity(entries.count)
+        cache.castsShadowItem.reserveCapacity(entries.count)
+        cache.contributesToPathTracing.reserveCapacity(entries.count)
+        var sortKeys: [RenderItemSortKey] = []
+        sortKeys.reserveCapacity(entries.count)
+
+        for (entryIndex, entry) in entries.enumerated() {
+            let mesh = entry.mesh
+            let material = entry.material
+            cache.activeMeshIDs.insert(mesh.id)
+            cache.activeMeshResourceKeys.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
+            noteMaterial(material)
+            cache.sceneVertexCount += mesh.vertices.count
+            cache.sceneTriangleCount += triangleCount(for: mesh)
+
+            let materialKey = materialSortKey(for: material)
+            let materialIdentitySlot = materialSortSlot(for: materialKey.identity)
+            var item = RenderItem(
+                node: entry.node,
+                mesh: mesh,
+                material: material,
+                worldMatrix: entry.worldMatrix,
+                normalMatrix: entry.normalMatrix,
+                worldBounds: entry.worldBounds,
+                traversalIndex: entryIndex,
+                renderLayer: entry.renderLayer,
+                ignoresClipPlane: entry.meshComponent.ignoresClipPlane
+            )
+            item.materialIdentitySlot = materialIdentitySlot
+            item.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
+            item.isInstanceBatchEligible = true
+            let meshSlot = Int(item.meshIdentitySlot)
+            if meshSlot >= cache.meshReferenceCounts.count {
+                cache.meshReferenceCounts.append(contentsOf: repeatElement(0, count: meshSlot - cache.meshReferenceCounts.count + 1))
+            }
+            cache.meshReferenceCounts[meshSlot] += 1
+            let key = makeRenderSortKey(
+                mesh: mesh,
+                materialKindRank: materialKey.kindRank,
+                materialIdentitySlot: materialIdentitySlot,
+                cullMode: material?.cullMode ?? .back,
+                renderLayer: entry.renderLayer,
+                traversalIndex: entryIndex
+            )
+            item.renderSortKey = key
+            sortKeys.append(key)
+            cache.items.append(item)
+            cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
+            cache.contributesToPathTracing.append(entry.contributesToPathTracing)
+        }
+
+        cache.materials = collectedMaterials
+        cache.materialBindings = collectedMaterials.map { material in
+            (materialSortKey(for: material).identity.flatMap { materialSortSlots[$0] } ?? 0, material)
+        }
+        switch renderItemSortMode {
+        case .sceneTraversal:
+            cache.order = Array(entries.indices)
+        case .byRenderState:
+            // Keys embed the entry index as their low-order tiebreak, so this is already the stable
+            // order the per-frame sort produced.
+            emissionSortCount += 1
+            cache.order = entries.indices.sorted { sortKeys[$0] < sortKeys[$1] }
+        }
+
+        indexEmissionCache = cache
+        indexEmissionCacheKey = (content: content, geometry: geometry, sortMode: renderItemSortMode)
+        indexEmissionCacheScene = scene
+        return true
+    }
+
+    /// Refreshes a geometry delta only when the dense first-seen slot partition is unchanged.
+    /// A complete generation replacement within each existing group preserves every item's sort
+    /// key. Splits, merges or replacements with an already-present key use the full rebuild path.
+    /// Validation finishes before any item/residency mutation; previous submissions stay immutable
+    /// through normal array/set COW. The update loop follows changed entries; retaining prior
+    /// submissions can additionally require copying shared collection storage.
+    private func refreshChangedEmissionGeometry() -> Bool {
+        let entries = sceneRenderIndex.entries
+        let changed = sceneRenderIndex.changedEntryIndices
+        guard var cache = indexEmissionCache, cache.items.count == entries.count else { return false }
+        indexEmissionCache = nil
+        defer { indexEmissionCache = cache }
+        meshGenerationReplacements.removeAll(keepingCapacity: true)
+        replacementMeshKeys.removeAll(keepingCapacity: true)
+
+        for entryIndex in changed {
+            guard entryIndex < cache.items.count else { return false }
+            let old = cache.items[entryIndex]
+            let mesh = entries[entryIndex].mesh
+            let oldKey = RenderMeshResourceKey(meshID: old.mesh.id, contentVersion: old.mesh.contentVersion)
+            let newKey = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+            guard oldKey != newKey else { continue }
+            guard old.mesh.id == mesh.id else { return false }
+            if var replacement = meshGenerationReplacements[oldKey] {
+                guard replacement.newKey == newKey else { return false }
+                replacement.changedCount += 1
+                meshGenerationReplacements[oldKey] = replacement
+            } else {
+                guard !cache.activeMeshResourceKeys.contains(newKey),
+                      replacementMeshKeys.insert(newKey).inserted else { return false }
+                meshGenerationReplacements[oldKey] = MeshGenerationReplacement(
+                    newKey: newKey, slot: Int(old.meshIdentitySlot), changedCount: 1)
+            }
+        }
+        for replacement in meshGenerationReplacements.values {
+            guard replacement.slot < cache.meshReferenceCounts.count,
+                  replacement.changedCount == cache.meshReferenceCounts[replacement.slot] else { return false }
+        }
+        for entryIndex in changed {
+            let entry = entries[entryIndex]
+            let oldMesh = cache.items[entryIndex].mesh
+            cache.sceneVertexCount += entry.mesh.vertices.count - oldMesh.vertices.count
+            cache.sceneTriangleCount += triangleCount(for: entry.mesh) - triangleCount(for: oldMesh)
+            cache.items[entryIndex].mesh = entry.mesh
+            cache.items[entryIndex].worldMatrix = entry.worldMatrix
+            cache.items[entryIndex].normalMatrix = entry.normalMatrix
+            cache.items[entryIndex].worldBounds = entry.worldBounds
+        }
+        // Hash iteration changes only set membership, never render or slot order.
+        for (oldKey, replacement) in meshGenerationReplacements {
+            cache.activeMeshResourceKeys.remove(oldKey)
+            cache.activeMeshResourceKeys.insert(replacement.newKey)
+        }
+        return true
+    }
+
+    /// Refreshes only the cached items the index reported as moved or re-meshed this frame.
+    private func refreshChangedEmissionItems() {
+        let changed = sceneRenderIndex.changedEntryIndices
+        guard !changed.isEmpty, var cache = indexEmissionCache else { return }
+        // Drop the property's reference first so `cache` owns its storage uniquely and the writes
+        // below mutate in place instead of copying the whole item array.
+        indexEmissionCache = nil
+        let entries = sceneRenderIndex.entries
+        for entryIndex in changed where entryIndex < entries.count && entryIndex < cache.items.count {
+            let entry = entries[entryIndex]
+            cache.items[entryIndex].worldMatrix = entry.worldMatrix
+            cache.items[entryIndex].normalMatrix = entry.normalMatrix
+            cache.items[entryIndex].worldBounds = entry.worldBounds
+        }
+        indexEmissionCache = cache
+    }
+
+    /// Emits the frame's items from the cache: one cheap culling pass in entry order (which also
+    /// numbers the survivors exactly as the build-and-sort path numbered them), then one pass in
+    /// cached sort order that appends the visible items already ordered.
+    private func emitFromIndexEmissionCache(frustum: Frustum, submission: inout SceneRenderSubmission) {
+        guard let cache = indexEmissionCache else { return }
+        let count = cache.items.count
+
+        if visibleEntrySequence.count != count {
+            visibleEntrySequence = Array(repeating: -1, count: count)
+        }
+        var visibleCount = 0
+        for entryIndex in 0..<count {
+            if let bounds = cache.items[entryIndex].worldBounds, !frustum.intersects(bounds) {
+                visibleEntrySequence[entryIndex] = -1
+                submission.culledMeshCount += 1
+                continue
+            }
+            visibleEntrySequence[entryIndex] = visibleCount
+            visibleCount += 1
+        }
+
+        // Pre-cull sets keep entry order, matching the per-frame path's append order exactly.
+        if collectsSceneItems {
+            submission.sceneItems.reserveCapacity(count)
+            for entryIndex in 0..<count where cache.contributesToPathTracing[entryIndex] {
+                submission.sceneItems.append(cache.items[entryIndex])
+            }
+        }
+        // Shadow casters are emitted in render-state order, not entry order. The shadow passes write
+        // depth only, so their output does not depend on draw order — but their *batching* does: the
+        // instance-run planner can only merge adjacent compatible draws, and entry order interleaves
+        // meshes and materials arbitrarily. Emitting in the same cached order the visible set uses
+        // makes same-mesh, same-material casters contiguous for free.
+        for entryIndex in cache.order where cache.castsShadowItem[entryIndex] {
+            submission.shadowItems.append(cache.items[entryIndex])
+        }
+
+        submission.renderItems.reserveCapacity(visibleCount)
+        for entryIndex in cache.order {
+            let sequence = visibleEntrySequence[entryIndex]
+            guard sequence >= 0 else { continue }
+            var item = cache.items[entryIndex]
+            // The cached key carries the entry index as its tiebreak (which is what fixed this
+            // emission order); the emitted item must carry the visible-order tiebreak the
+            // build-and-sort path stamped, so downstream parity holds field for field.
+            item.traversalIndex = sequence
+            item.renderSortKey = item.renderSortKey.withTraversalIndex(sequence)
+            submission.renderItems.append(item)
+        }
+
+        submission.activeMeshIDs = cache.activeMeshIDs
+        submission.activeMeshResourceKeys = cache.activeMeshResourceKeys
+        submission.sceneVertexCount = cache.sceneVertexCount
+        submission.sceneTriangleCount = cache.sceneTriangleCount
+        collectedMaterials = cache.materials
+        submission.materialBindings = cache.materialBindings
     }
 
     /// Live path (graph walk): reads geometry data from the component/node getters.
@@ -519,7 +1046,7 @@ public final class SceneRenderCollector {
     /// Index path: reads geometry data from the cached ``SceneRenderIndex/Entry`` snapshot, avoiding
     /// the per-mesh live `MeshComponent.worldBounds` / `node.worldMatrix` getters (weak-ref load + ARC
     /// churn that dominated `collect` on large scenes). The snapshot is kept correct by
-    /// `renderTransformRevision` invalidation: a moved renderable rebuilds the index.
+    /// transform/geometry revision invalidation: moved or deformed renderables refresh their entry.
     private func collectMesh(
         from entry: SceneRenderIndex.Entry,
         frustum: Frustum,
@@ -568,12 +1095,15 @@ public final class SceneRenderCollector {
         submission: inout SceneRenderSubmission
     ) {
         submission.activeMeshIDs.insert(mesh.id)
+        submission.activeMeshResourceKeys?.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
         noteMaterial(material)
         submission.sceneVertexCount += mesh.vertices.count
         submission.sceneTriangleCount += triangleCount(for: mesh)
 
         let traversalIndex = meshCollectionIndex
         meshCollectionIndex += 1
+        let materialKey = materialSortKey(for: material)
+        let materialIdentitySlot = materialSortSlot(for: materialKey.identity)
         var renderItem = RenderItem(
             node: node,
             mesh: mesh,
@@ -585,9 +1115,14 @@ public final class SceneRenderCollector {
             renderLayer: renderLayer,
             ignoresClipPlane: ignoresClipPlane
         )
+        renderItem.materialIdentitySlot = materialIdentitySlot
+        renderItem.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
+        renderItem.isInstanceBatchEligible = true
         renderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: material,
+            materialKindRank: materialKey.kindRank,
+            materialIdentitySlot: materialIdentitySlot,
+            cullMode: material?.cullMode ?? .back,
             renderLayer: renderLayer,
             traversalIndex: renderItem.traversalIndex
         )
@@ -612,7 +1147,9 @@ public final class SceneRenderCollector {
         visibleRenderItem.traversalIndex = submission.renderItems.count
         visibleRenderItem.renderSortKey = makeRenderSortKey(
             mesh: mesh,
-            material: material,
+            materialKindRank: materialKey.kindRank,
+            materialIdentitySlot: materialIdentitySlot,
+            cullMode: material?.cullMode ?? .back,
             renderLayer: renderLayer,
             traversalIndex: visibleRenderItem.traversalIndex
         )
@@ -656,6 +1193,16 @@ public final class SceneRenderCollector {
             }
         default:
             return
+        }
+    }
+
+    /// Adds every frame of any animated reference already in `references`, so the texture cache retains
+    /// the whole frame set while the animation runs.
+    private func expandAnimatedFrames(in references: inout Set<TextureReference>) {
+        let animated = references.filter { $0.animatedTextureAsset != nil }
+        guard !animated.isEmpty else { return }
+        for reference in animated {
+            references.formUnion(reference.residentFrames)
         }
     }
 
@@ -705,11 +1252,12 @@ public final class SceneRenderCollector {
         node: Node,
         frustum: Frustum,
         cameraPosition: Vector3,
+        sceneShadowTechnique: LightShadowTechnique,
         submission: inout SceneRenderSubmission
     ) {
         switch lightComponent.type {
         case .ambient:
-            submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.intensity
+            submission.ambientLight = submission.ambientLight + lightComponent.color * lightComponent.rendererIntensity
         case .point, .directional, .spot, .area:
             let position = node.worldPosition
             // Frustum-cull finite (point/spot/area) lights by their influence range: a light whose
@@ -734,13 +1282,17 @@ public final class SceneRenderCollector {
                 position: position,
                 direction: node.forward,
                 color: lightComponent.color,
-                intensity: lightComponent.intensity,
+                intensity: lightComponent.rendererIntensity,
                 range: lightComponent.range,
+                distanceFalloff: lightComponent.distanceFalloff,
                 sourceRadius: lightComponent.sourceRadius,
                 castsShadows: lightComponent.castsShadows,
-                shadowTechnique: lightComponent.shadowTechnique,
+                // `.inherit` resolves to the scene-wide technique here, so no renderer consumer
+                // ever sees it.
+                shadowTechnique: lightComponent.shadowTechnique.resolved(sceneWide: sceneShadowTechnique),
                 angularRadius: lightComponent.angularRadius,
                 participatesInVolumetrics: lightComponent.participatesInVolumetrics,
+                volumetricMultiplier: lightComponent.rendererVolumetricMultiplier,
                 innerConeAngle: lightComponent.innerConeAngle,
                 outerConeAngle: lightComponent.outerConeAngle,
                 areaWidth: lightComponent.areaWidth,
@@ -749,20 +1301,27 @@ public final class SceneRenderCollector {
                 isTwoSided: lightComponent.isTwoSided,
                 nodeID: ObjectIdentifier(node)
             )
+            let priority = lightPriority(light, cameraPosition: cameraPosition)
             collectedLightCandidates.append(LightCandidate(
                 light: light,
-                priority: lightPriority(light, cameraPosition: cameraPosition),
-                traversalIndex: collectedLightCandidates.count
+                priority: priority,
+                traversalIndex: collectedLightCandidates.count,
+                rankingPriority: priority
             ))
         }
     }
 
     private func selectCollectedLights(into submission: inout SceneRenderSubmission) {
-        guard maxLights > 0 else { return }
+        submission.droppedLightCount = max(0, collectedLightCandidates.count - maxLights)
+        guard maxLights > 0 else {
+            previouslyKeptLightIDs.removeAll(keepingCapacity: true)
+            return
+        }
         if collectedLightCandidates.count <= maxLights {
             for candidate in collectedLightCandidates {
                 submission.lights.append(candidate.light)
             }
+            recordKeptLights(submission.lights, changeCount: &submission.lightSelectionChangeCount)
             return
         }
 
@@ -770,17 +1329,40 @@ public final class SceneRenderCollector {
         // isolation, and `Array.sort(by:)` (nonisolated, generic) would then run a Swift-concurrency
         // executor check on *every* comparison — which dominated the sort over many lights. A reference
         // to a nonisolated static function carries no isolation, so there is no per-comparison check.
+        // Incumbency boost, applied only when the scene is actually over budget — under budget every
+        // light is kept and the ranking is unobservable.
+        for index in collectedLightCandidates.indices {
+            guard let nodeID = collectedLightCandidates[index].light.nodeID,
+                  previouslyKeptLightIDs.contains(nodeID) else { continue }
+            collectedLightCandidates[index].rankingPriority *= Self.lightSelectionTakeoverRatio
+        }
         collectedLightCandidates.sort(by: Self.lightCandidateHasHigherPriority)
         for candidate in collectedLightCandidates.prefix(maxLights) {
             submission.lights.append(candidate.light)
         }
+        recordKeptLights(submission.lights, changeCount: &submission.lightSelectionChangeCount)
     }
 
-    /// Ordering for light selection: higher priority first, then earlier traversal index. `nonisolated`
-    /// so the sort comparator triggers no per-comparison actor-isolation check (see `selectCollectedLights`).
+    /// Replaces the incumbent set with this frame's kept lights and reports how many slots changed
+    /// hands. Rebuilding the set from scratch is what keeps hysteresis from leaking: a light that is no
+    /// longer submitted is simply absent here, so it can never retain incumbency.
+    private func recordKeptLights(_ lights: [RenderLight], changeCount: inout Int) {
+        var keptIDs = Set<ObjectIdentifier>()
+        keptIDs.reserveCapacity(lights.count)
+        for light in lights {
+            guard let nodeID = light.nodeID else { continue }
+            keptIDs.insert(nodeID)
+        }
+        changeCount = keptIDs.symmetricDifference(previouslyKeptLightIDs).count
+        previouslyKeptLightIDs = keptIDs
+    }
+
+    /// Ordering for light selection: higher ranking priority first, then earlier traversal index.
+    /// `nonisolated` so the sort comparator triggers no per-comparison actor-isolation check (see
+    /// `selectCollectedLights`).
     private nonisolated static func lightCandidateHasHigherPriority(_ lhs: LightCandidate, _ rhs: LightCandidate) -> Bool {
-        if lhs.priority != rhs.priority {
-            return lhs.priority > rhs.priority
+        if lhs.rankingPriority != rhs.rankingPriority {
+            return lhs.rankingPriority > rhs.rankingPriority
         }
         return lhs.traversalIndex < rhs.traversalIndex
     }
@@ -829,17 +1411,18 @@ public final class SceneRenderCollector {
 
     private func makeRenderSortKey(
         mesh: Mesh,
-        material: (any Material)?,
+        materialKindRank: Int,
+        materialIdentitySlot: UInt32,
+        cullMode: MaterialCullMode,
         renderLayer: MeshRenderLayer,
         traversalIndex: Int
     ) -> RenderItemSortKey {
-        let materialKey = materialSortKey(for: material)
         return RenderItemSortKey.packed(
             renderLayerRank: renderLayer.rawValue,
-            cullRank: cullRank(for: material?.cullMode ?? .back),
-            materialKindRank: materialKey.kindRank,
-            materialSlot: materialSortSlot(for: materialKey.identity),
-            meshSlot: meshSortSlot(for: mesh.id),
+            cullRank: cullRank(for: cullMode),
+            materialKindRank: materialKindRank,
+            materialSlot: materialIdentitySlot,
+            meshSlot: meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)),
             traversalIndex: traversalIndex
         )
     }
@@ -855,7 +1438,7 @@ public final class SceneRenderCollector {
         return slot
     }
 
-    private func meshSortSlot(for id: UUID) -> UInt32 {
+    private func meshSortSlot(for id: RenderMeshResourceKey) -> UInt32 {
         if let slot = meshSortSlots[id] { return slot }
         let slot = nextMeshSortSlot
         nextMeshSortSlot &+= 1

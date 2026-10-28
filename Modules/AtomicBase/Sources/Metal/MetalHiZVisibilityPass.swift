@@ -76,7 +76,7 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
         node.visibilityID
     }
 
-    static func objectID(for item: RasterRenderItemSnapshot) -> UInt64 {
+    static func objectID(for item: RasterRenderItemHot) -> UInt64 {
         item.visibilityObjectID
     }
 
@@ -147,8 +147,8 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
                                into candidates: inout [GPUVisibilityCandidate]) {
         let widthF = Float(width), heightF = Float(height)
         candidates.removeAll(keepingCapacity: true)
-        candidates.reserveCapacity(snapshot.visibleItems.count)
-        for (index, item) in snapshot.visibleItems.enumerated() {
+        candidates.reserveCapacity(snapshot.visibleItems.hot.count)
+        for (index, item) in snapshot.visibleItems.hot.enumerated() {
             var candidate = GPUVisibilityCandidate()
             candidate.renderItemIndex = UInt32(index)
             let objectID = objectID(for: item)
@@ -182,10 +182,10 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
         return false
     }
 
-    private static func isNonDepthWriting(_ item: RasterRenderItemSnapshot) -> Bool {
+    private static func isNonDepthWriting(_ item: RasterRenderItemHot) -> Bool {
         if item.renderLayer == .background || item.renderLayer == .foreground { return true }
-        if case .portalBackdrop = item.material { return true }
-        if item.material.rasterTransmission > 0.001 { return true }
+        if item.materialKind == .portalBackdrop { return true }
+        if item.rasterTransmission > 0.001 { return true }
         return false
     }
 

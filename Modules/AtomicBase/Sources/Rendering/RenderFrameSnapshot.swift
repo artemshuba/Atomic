@@ -1,6 +1,117 @@
 import Foundation
 import simd
 
+/// One render-frame-local revision choice for every stable dynamic texture identity.
+///
+/// A ``DynamicTextureAsset`` may publish from any thread while the main actor is walking materials.
+/// Reusing the first pinned reference prevents two materials, a particle batch, and the preflight
+/// residency set from observing different revisions of the same logical texture in one frame.
+struct DynamicTextureFramePinRegistry {
+    private var pinnedReferences: [TextureReference: TextureReference] = [:]
+
+    mutating func pin(_ reference: TextureReference) -> TextureReference {
+        if let pinned = pinnedReferences[reference] {
+            return pinned
+        }
+        let pinned = reference.pinDynamicTextureForRenderFrame()
+        pinnedReferences[reference] = pinned
+        return pinned
+    }
+
+    mutating func pin(_ reference: TextureReference?) -> TextureReference? {
+        reference.map { pin($0) }
+    }
+
+    var references: Set<TextureReference> {
+        Set(pinnedReferences.values)
+    }
+}
+
+/// Reuses one ``RasterMaterialSnapshot`` per collector-assigned material slot while a frame snapshot
+/// is being captured.
+///
+/// The collector assigns a dense slot per unique material *object*, so two items sharing a slot share
+/// a material and therefore an identical snapshot — the T1 fixture is 10,000 items over 16 materials,
+/// and capturing the value enum (with its texture pins) per item instead of per material dominated the
+/// snapshot build. Pinning stays identical because ``DynamicTextureFramePinRegistry`` already returns
+/// the same pinned reference for a repeated texture.
+///
+/// Slot `0` is never memoized: for a collector item it means "no material", but a manually assembled
+/// item carries `0` whatever its material, so sharing there would hand one item another's surface.
+struct RasterMaterialSnapshotMemo {
+    private var projections: [RasterMaterialProjection?] = []
+
+    /// Seed the memo once per unique authoring material, retaining values for reuse validation.
+    @MainActor
+    mutating func capture(
+        bindings: [(slot: UInt32, material: any Material)],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> [RasterMaterialSnapshot] {
+        var snapshots: [RasterMaterialSnapshot] = []
+        snapshots.reserveCapacity(bindings.count)
+        for binding in bindings {
+            let projection = RasterMaterialProjection(
+                RasterMaterialSnapshot(material: binding.material, pinningWith: &texturePins))
+            snapshots.append(projection.snapshot)
+            let slot = Int(binding.slot)
+            guard slot > 0 else { continue }
+            if slot >= projections.count {
+                projections.append(contentsOf: repeatElement(nil, count: slot - projections.count + 1))
+            }
+            projections[slot] = projection
+        }
+        return snapshots
+    }
+
+    @MainActor
+    mutating func projection(
+        for item: RenderItem,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> RasterMaterialProjection {
+        let slot = Int(item.materialIdentitySlot)
+        guard slot > 0 else {
+            return RasterMaterialProjection(
+                RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins))
+        }
+        if slot < projections.count, let cached = projections[slot] {
+            return cached
+        }
+        let projection = RasterMaterialProjection(
+            RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins))
+        if slot >= projections.count {
+            projections.append(contentsOf: repeatElement(nil, count: slot - projections.count + 1))
+        }
+        projections[slot] = projection
+        return projection
+    }
+}
+
+/// A captured material plus the scalars every hot render item derives from it.
+///
+/// Those scalars are pure functions of the snapshot, so deriving them per item re-walked the
+/// multi-payload material enum five times for each of (at T1 scale) 10,000 items that share 16
+/// materials. Deriving them once per material and carrying them alongside the snapshot makes the
+/// per-item projection a struct copy.
+struct RasterMaterialProjection {
+    let snapshot: RasterMaterialSnapshot
+    let cullMode: MaterialCullMode
+    let transmission: Float
+    let opacityThreshold: Float
+    let kind: RasterMaterialKind
+    let depthPolicyHash: Int
+    let reducesResolution: Bool
+
+    init(_ snapshot: RasterMaterialSnapshot) {
+        self.snapshot = snapshot
+        self.cullMode = snapshot.cullMode
+        self.transmission = snapshot.rasterTransmission
+        self.opacityThreshold = snapshot.rasterOpacityThreshold
+        self.kind = snapshot.kind
+        self.depthPolicyHash = snapshot.rasterDepthPolicyHash
+        self.reducesResolution = snapshot.reducesRasterResolution
+    }
+}
+
 /// Stable key for a mesh resource already owned by the renderer's resource cache.
 ///
 /// Unlike ``RenderGeometrySnapshot``, this key does not copy vertex or index data. A raster worker
@@ -18,19 +129,39 @@ public struct RenderMeshResourceKey: Sendable, Hashable, Equatable {
     }
 }
 
-/// Lightweight, `Sendable` per-object input for live raster rendering.
+/// Coarse discriminator of a ``RasterMaterialSnapshot`` case, precomputed so hot per-frame passes
+/// can branch on the material family without walking the multi-payload snapshot enum (and its
+/// texture-reference arrays) each frame.
+public enum RasterMaterialKind: UInt8, Sendable, Equatable {
+    case basic, grid, texture, portalBackdrop, shader, fallback
+}
+
+/// Hot, contiguous per-object render data read by every per-frame raster pass.
 ///
-/// This captures only immutable value data and GPU-resource keys for one frame. It intentionally
-/// does not retain live ``Node``, ``Mesh``, or ``Material`` objects and does not copy mesh
-/// vertices/indices every frame.
-public struct RasterRenderItemSnapshot: Sendable {
+/// This is a plain-old-data value: it holds no `String`, class reference, or array, so a
+/// ``RasterRenderItemStore`` of these copies and iterates without ARC traffic. The heavy material
+/// snapshot and diagnostic name live in the parallel ``RasterRenderItemCold`` array, reached by
+/// ``coldIndex`` only where a pass genuinely needs them (material binding during draw encoding).
+///
+/// The derived material-policy fields (``cullMode``, ``rasterTransmission``, ``materialKind``,
+/// ``depthPolicyHash``, ``castsShadow``, ``reducesResolution``) are snapshot-time projections of the
+/// cold material, so the hot passes never touch the cold enum: policy hashing, transparent/shadow
+/// classification, and the layer split all read this struct alone.
+public struct RasterRenderItemHot: Sendable {
     /// Stable renderer object identity used by overlays, outlines, and visibility systems.
     public let objectID: RendererObjectID
     let visibilityObjectID: UInt64
-    /// Node name captured for diagnostics and debug overlays.
-    public let nodeName: String
+    /// Immutable position in the owning frame snapshot's draw-uniform array. Every raster pass uses
+    /// this same index as `baseInstance`, so a single upload can be reused for the whole frame.
+    let instanceBufferIndex: Int
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
+    /// Dense per-collect identity of ``mesh`` (see ``RenderItem/meshIdentitySlot``). A raster pass
+    /// resolves each mesh's GPU buffers once per frame into an array indexed by this slot, so the
+    /// draw loop indexes an array instead of locking the resource cache and hashing ``mesh`` per draw.
+    let meshSlot: UInt32
+    /// Whether this mesh uses an index buffer or sequential vertex triples.
+    let geometryKind: RasterGeometryKind
     /// Number of mesh vertices at snapshot time.
     public let vertexCount: Int
     /// Number of mesh triangles at snapshot time.
@@ -49,28 +180,228 @@ public struct RasterRenderItemSnapshot: Sendable {
     public let renderLayer: MeshRenderLayer
     /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public let ignoresClipPlane: Bool
-    /// Value-type material snapshot consumed by the raster path.
-    public let material: RasterMaterialSnapshot
+    /// Cull mode the raster pipeline should use for this item's material.
+    public let cullMode: MaterialCullMode
+    /// Transmission value used by realtime transparent sorting and raster shading.
+    public let rasterTransmission: Float
+    /// Coarse material family used by depth-policy and portal checks without touching the cold enum.
+    public let materialKind: RasterMaterialKind
+    /// Dense material identity assigned by the collector for this frame (0 means no material).
+    let materialIdentitySlot: UInt32
+    /// Whether the collector supplied a complete compatibility key and the material is safe for
+    /// automatic opaque batching. Transparent and reduced-resolution items are always ineligible.
+    let isInstanceBatchEligible: Bool
+    /// Precomputed depth-policy hash (see ``RasterMaterialSnapshot/rasterDepthPolicyHash``), folded
+    /// into the Hi-Z visibility signature so it changes exactly when the depth policy does.
+    let depthPolicyHash: Int
+    /// Whether this item can cast an opaque shadow: not transmissive and not a portal backdrop.
+    /// A cutout caster is included here — it casts through the alpha-tested shadow pipelines.
+    let castsShadow: Bool
+    /// Whether this item alpha-tests (``RasterMaterialSnapshot/rasterOpacityThreshold`` > 0). Selects
+    /// the cutout pipeline variant in the depth, shadow and velocity passes, which is why it is hot:
+    /// those passes bucket items without touching the cold material.
+    let isAlphaCutout: Bool
+    /// Whether this item is a shader shell flagged for reduced-resolution transparent rendering.
+    let reducesResolution: Bool
+    /// Index of this item's ``RasterRenderItemCold`` sibling in the owning store. Travels with the
+    /// hot value when passes reshuffle items into draw buckets, so cold material data stays reachable.
+    let coldIndex: Int
 
-    /// Captures one live ``RenderItem`` into a worker-safe value.
+    /// Projects a live ``RenderItem`` (plus its already-captured material snapshot) into hot data.
     @MainActor
-    public init(item: RenderItem) {
+    init(item: RenderItem, material: RasterMaterialSnapshot, coldIndex: Int) {
+        self.init(item: item, material: RasterMaterialProjection(material), coldIndex: coldIndex)
+    }
+
+    /// Projects a live ``RenderItem`` into hot data using a material whose derived scalars were
+    /// computed once for every item sharing it.
+    @MainActor
+    init(item: RenderItem, material: RasterMaterialProjection, coldIndex: Int) {
+        // One binding: `item.mesh` was read seven times here, and each read is a formal access to a
+        // struct holding COW buffers.
+        let mesh = item.mesh
+        let isNonIndexed = mesh.indices.isEmpty
+        let vertexCount = mesh.vertices.count
         self.objectID = RendererObjectID(node: item.node)
         self.visibilityObjectID = item.node.visibilityID
-        self.nodeName = item.node.name
-        self.mesh = RenderMeshResourceKey(meshID: item.mesh.id, contentVersion: item.mesh.contentVersion)
-        self.vertexCount = item.mesh.vertices.count
-        self.triangleCount = item.mesh.indices.isEmpty
-            ? item.mesh.vertices.count / 3
-            : item.mesh.indices.count / 3
-        self.localBounds = item.mesh.bounds
+        self.instanceBufferIndex = coldIndex
+        self.mesh = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        self.meshSlot = item.meshIdentitySlot
+        self.geometryKind = isNonIndexed ? .nonIndexed : .indexed
+        self.vertexCount = vertexCount
+        self.triangleCount = isNonIndexed ? vertexCount / 3 : mesh.indices.count / 3
+        self.localBounds = mesh.bounds
         self.worldBounds = item.worldBounds
         self.worldMatrix = item.worldMatrix
         self.normalMatrix = item.normalMatrix
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
-        self.material = RasterMaterialSnapshot(material: item.material)
+        let transmission = material.transmission
+        let kind = material.kind
+        self.cullMode = material.cullMode
+        self.rasterTransmission = transmission
+        self.materialKind = kind
+        self.materialIdentitySlot = item.materialIdentitySlot
+        self.isInstanceBatchEligible = item.isInstanceBatchEligible
+            && transmission <= 0.001
+            && !material.reducesResolution
+        self.depthPolicyHash = material.depthPolicyHash
+        self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
+        self.isAlphaCutout = material.opacityThreshold > 0
+        self.reducesResolution = material.reducesResolution
+        self.coldIndex = coldIndex
+    }
+}
+
+/// Cold per-object render data reached by index from ``RasterRenderItemHot/coldIndex`` only where a
+/// pass genuinely needs it: material binding during draw encoding, and diagnostics/overlays.
+///
+/// Kept out of the hot array so per-frame classification and sorting never copy the material enum or
+/// the node name.
+public struct RasterRenderItemCold: Sendable {
+    /// Node name captured for diagnostics and debug overlays.
+    public let nodeName: String
+    /// Value-type material snapshot consumed by the raster path when binding a draw.
+    public let material: RasterMaterialSnapshot
+
+    /// Creates cold data directly from value payloads.
+    public init(nodeName: String, material: RasterMaterialSnapshot) {
+        self.nodeName = nodeName
+        self.material = material
+    }
+}
+
+/// Lightweight, `Sendable` per-object input for live raster rendering.
+///
+/// This is the value-façade over a hot/cold item pair (see ``RasterRenderItemHot`` and
+/// ``RasterRenderItemCold``), preserving the flat per-item read surface for diagnostics, tests, and
+/// non-hot passes. Per-frame hot loops read ``RasterRenderItemStore/hot`` directly instead of
+/// materializing this façade, so they stay ARC-free.
+///
+/// It intentionally does not retain live ``Node``, ``Mesh``, or ``Material`` objects and does not
+/// copy mesh vertices/indices every frame.
+public struct RasterRenderItemSnapshot: Sendable {
+    /// Hot per-item data.
+    public let hot: RasterRenderItemHot
+    /// Cold per-item data.
+    public let cold: RasterRenderItemCold
+
+    /// Stable renderer object identity used by overlays, outlines, and visibility systems.
+    public var objectID: RendererObjectID { hot.objectID }
+    var visibilityObjectID: UInt64 { hot.visibilityObjectID }
+    /// Node name captured for diagnostics and debug overlays.
+    public var nodeName: String { cold.nodeName }
+    /// GPU resource cache key for the mesh used by this item.
+    public var mesh: RenderMeshResourceKey { hot.mesh }
+    /// Number of mesh vertices at snapshot time.
+    public var vertexCount: Int { hot.vertexCount }
+    /// Number of mesh triangles at snapshot time.
+    public var triangleCount: Int { hot.triangleCount }
+    /// Local-space mesh bounds when available.
+    public var localBounds: AxisAlignedBoundingBox? { hot.localBounds }
+    /// World-space mesh bounds when available.
+    public var worldBounds: AxisAlignedBoundingBox? { hot.worldBounds }
+    /// Object-to-world transform matrix.
+    public var worldMatrix: Matrix4x4 { hot.worldMatrix }
+    /// Normal transform matrix derived from ``worldMatrix``.
+    public var normalMatrix: simd_float3x3 { hot.normalMatrix }
+    /// Stable traversal order for deterministic sorting and tie-breaking.
+    public var traversalIndex: Int { hot.traversalIndex }
+    /// Render layer this item belongs to.
+    public var renderLayer: MeshRenderLayer { hot.renderLayer }
+    /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
+    public var ignoresClipPlane: Bool { hot.ignoresClipPlane }
+    /// Value-type material snapshot consumed by the raster path.
+    public var material: RasterMaterialSnapshot { cold.material }
+
+    /// Pairs an already-captured hot/cold item.
+    init(hot: RasterRenderItemHot, cold: RasterRenderItemCold) {
+        self.hot = hot
+        self.cold = cold
+    }
+
+    /// Captures one live ``RenderItem`` into a worker-safe value.
+    @MainActor
+    public init(item: RenderItem) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        let material = RasterMaterialSnapshot(material: item.material, pinningWith: &texturePins)
+        self.hot = RasterRenderItemHot(item: item, material: material, coldIndex: 0)
+        self.cold = RasterRenderItemCold(nodeName: item.node.name, material: material)
+    }
+}
+
+/// Structure-of-arrays storage for one frame's raster render items.
+///
+/// The ``hot`` array is contiguous plain-old data that every per-frame pass traverses without ARC
+/// traffic; the parallel ``cold`` array (same count and order) carries the material snapshot and
+/// node name, reached by ``RasterRenderItemHot/coldIndex`` only where a pass binds a material or
+/// reports diagnostics. Conforms to `RandomAccessCollection` over the façade element so incidental
+/// call sites (tests, selection overlays) keep the flat per-item read surface.
+public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
+    /// Contiguous hot per-item data.
+    public let hot: [RasterRenderItemHot]
+    /// Parallel cold per-item data, 1:1 with ``hot`` by index.
+    public let cold: [RasterRenderItemCold]
+
+    /// Creates an empty store.
+    public init() {
+        self.hot = []
+        self.cold = []
+    }
+
+    /// Creates a store from parallel hot/cold arrays. The arrays must have equal counts and matching
+    /// order; ``RasterRenderItemHot/coldIndex`` of each hot item must equal its position.
+    public init(hot: [RasterRenderItemHot], cold: [RasterRenderItemCold]) {
+        precondition(hot.count == cold.count, "hot/cold render item arrays must be parallel")
+        self.hot = hot
+        self.cold = cold
+    }
+
+    /// Captures live render items into parallel hot/cold storage.
+    @MainActor
+    init(items: [RenderItem]) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(items: items, pinningWith: &texturePins)
+    }
+
+    /// Captures live render items while sharing one dynamic-texture revision registry with the rest
+    /// of the owning frame snapshot.
+    @MainActor
+    init(items: [RenderItem], pinningWith texturePins: inout DynamicTextureFramePinRegistry) {
+        var memo = RasterMaterialSnapshotMemo()
+        self.init(items: items, pinningWith: &texturePins, reusingMaterialsWith: &memo)
+    }
+
+    /// Captures live render items while sharing both the frame's dynamic-texture registry and its
+    /// per-material snapshot memo, so a material shared by many items is captured once per frame.
+    @MainActor
+    init(
+        items: [RenderItem],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry,
+        reusingMaterialsWith memo: inout RasterMaterialSnapshotMemo
+    ) {
+        var hot: [RasterRenderItemHot] = []
+        var cold: [RasterRenderItemCold] = []
+        hot.reserveCapacity(items.count)
+        cold.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            let material = memo.projection(for: item, pinningWith: &texturePins)
+            hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
+            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material.snapshot))
+        }
+        self.hot = hot
+        self.cold = cold
+    }
+
+    public var startIndex: Int { hot.startIndex }
+    public var endIndex: Int { hot.endIndex }
+    public func index(after i: Int) -> Int { hot.index(after: i) }
+    public func index(before i: Int) -> Int { hot.index(before: i) }
+
+    /// Materializes the façade for one item. Hot passes read ``hot`` directly instead.
+    public subscript(position: Int) -> RasterRenderItemSnapshot {
+        RasterRenderItemSnapshot(hot: hot[position], cold: cold[position])
     }
 }
 
@@ -128,19 +459,122 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         }
     }
 
+    /// Alpha-cutout threshold used by the raster passes; `0` means the material does not alpha-test.
+    ///
+    /// A cutout material is *opaque* for queueing purposes — it keeps depth writes, shadow casting
+    /// and instance batching — so this is a separate signal from ``rasterTransmission`` rather than a
+    /// transmission value.
+    public var rasterOpacityThreshold: Float {
+        switch self {
+        case .basic(let material):
+            return material.surface.opacityThreshold
+        case .grid(let material):
+            return material.surface.opacityThreshold
+        case .texture(let material):
+            return material.surface.opacityThreshold
+        case .shader:
+            // A registered shader material's fragment is host code the engine cannot alpha-test, so
+            // the channel is deliberately inert here rather than cutting shadows and depth out of a
+            // surface the colour pass still draws solid. Hosts mask inside their own fragment.
+            return 0
+        case .portalBackdrop, .fallback:
+            return 0
+        }
+    }
+
+    /// Coarse material family, precomputed into ``RasterRenderItemHot/materialKind`` so hot passes
+    /// branch on it without re-walking this enum's payloads.
+    public var kind: RasterMaterialKind {
+        switch self {
+        case .basic: return .basic
+        case .grid: return .grid
+        case .texture: return .texture
+        case .portalBackdrop: return .portalBackdrop
+        case .shader: return .shader
+        case .fallback: return .fallback
+        }
+    }
+
+    /// Whether this is a shader shell flagged for reduced-resolution transparent rendering.
+    var reducesRasterResolution: Bool {
+        guard case .shader(let material) = self else { return false }
+        return material.reducedResolution?.reducesResolution == true
+    }
+
+    /// Stable hash of the fields that decide this material's depth-write / opacity policy, folded
+    /// into the Hi-Z visibility signature. The value distinguishes the material families and, for a
+    /// registered shader, the policy-relevant shader state, so the signature changes exactly when the
+    /// depth policy does.
+    var rasterDepthPolicyHash: Int {
+        switch self {
+        case .basic(let material):
+            var hasher = Hasher()
+            hasher.combine(0)
+            hasher.combine(material.surface.opacityThreshold)
+            return hasher.finalize()
+        case .grid:
+            return 1
+        case .texture(let material):
+            var hasher = Hasher()
+            hasher.combine(2)
+            hasher.combine(material.surface.opacityThreshold)
+            if material.surface.opacityThreshold > 0 {
+                // Match alpha-cutout source precedence. Content identity includes pinned dynamic
+                // pixels and animation selection; allocation-stable TextureReference alone does not.
+                let source = material.opacityTexture ?? material.diffuseTexture
+                hasher.combine(source?.contentKey)
+                hasher.combine(material.opacityTexture != nil)
+                hasher.combine(material.uvTransform.offset.x)
+                hasher.combine(material.uvTransform.offset.y)
+                hasher.combine(material.uvTransform.scale.x)
+                hasher.combine(material.uvTransform.scale.y)
+            }
+            return hasher.finalize()
+        case .portalBackdrop:
+            return 3
+        case .shader(let material):
+            var hasher = Hasher()
+            hasher.combine(5)
+            hasher.combine(material.shaderID)
+            hasher.combine(material.rasterBlendMode.rawValue)
+            hasher.combine(material.rasterTransmission.bitPattern)
+            hasher.combine(material.fallback.lightingEnabled)
+            hasher.combine(material.fallback.isEmissive)
+            return hasher.finalize()
+        case .fallback:
+            return 4
+        }
+    }
+
     /// Captures supported runtime material types into raster-safe value data.
     public init(material: (any Material)?) {
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    /// Captures supported runtime material types using the owning frame's first-observation wins
+    /// dynamic-texture registry.
+    init(
+        material: (any Material)?,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
         switch material {
         case let material as BasicMaterial:
             self = .basic(RenderBasicMaterialSnapshot(material: material))
         case let material as GridMaterial:
             self = .grid(RenderGridMaterialSnapshot(material: material))
         case let material as TextureMaterial:
-            self = .texture(RenderTextureMaterialSnapshot(material: material))
+            self = .texture(RenderTextureMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as PortalBackdropMaterial:
-            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(material: material))
+            self = .portalBackdrop(RasterPortalBackdropMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            self = .shader(RasterShaderMaterialSnapshot(material: material))
+            self = .shader(RasterShaderMaterialSnapshot(
+                material: material,
+                pinningWith: &texturePins))
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -170,15 +604,23 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
 
     /// Captures a live shader material.
     public init(material: ShaderMaterial) {
-        self.init(
-            shaderID: material.shaderID,
-            parameters: material.parameters,
-            textures: material.textures,
-            fallback: RenderBasicMaterialSnapshot(shaderFallback: material),
-            rasterBlendMode: material.rasterBlendMode,
-            cullMode: material.cullMode,
-            reducedResolution: material.reducedResolution
-        )
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    init(
+        material: ShaderMaterial,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
+        self.shaderID = material.shaderID
+        self.parameters = material.parameters
+        self.textures = material.textures.prefix(ShaderMaterial.maximumTextureCount).map {
+            texturePins.pin($0)
+        }
+        self.fallback = RenderBasicMaterialSnapshot(shaderFallback: material)
+        self.rasterBlendMode = material.rasterBlendMode
+        self.cullMode = material.cullMode
+        self.reducedResolution = material.reducedResolution
     }
 
     /// Creates a shader material snapshot directly from value data.
@@ -191,9 +633,12 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         cullMode: MaterialCullMode = .back,
         reducedResolution: RendererReducedResolutionSettings? = nil
     ) {
+        var texturePins = DynamicTextureFramePinRegistry()
         self.shaderID = shaderID
         self.parameters = parameters
-        self.textures = Array(textures.prefix(ShaderMaterial.maximumTextureCount))
+        self.textures = textures.prefix(ShaderMaterial.maximumTextureCount).map {
+            texturePins.pin($0)
+        }
         self.fallback = fallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
@@ -226,15 +671,30 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
     public let colorEncoding: ColorEncoding
     /// Cull mode used for the portal surface.
     public let cullMode: MaterialCullMode
+    /// Where layer scroll animation reads its time (mirrors ``PortalBackdropMaterial/timeSource``).
+    public let timeSource: MaterialAnimationTimeSource
+    /// Host-supplied phase in seconds used when ``timeSource`` is `.manual` (mirrors
+    /// ``PortalBackdropMaterial/animationPhase``).
+    public let animationPhase: Float
 
     /// Captures a live portal backdrop material.
     public init(material: PortalBackdropMaterial) {
-        self.layers = Array(material.layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.init(material: material, pinningWith: &texturePins)
+    }
+
+    init(
+        material: PortalBackdropMaterial,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) {
+        self.layers = Self.pinDynamicTextures(in: material.layers, pinningWith: &texturePins)
         self.projection = material.projection
         self.depthBehavior = material.depthBehavior
         self.fallbackColor = material.fallbackColor
         self.colorEncoding = material.colorEncoding
         self.cullMode = material.cullMode
+        self.timeSource = material.timeSource
+        self.animationPhase = material.animationPhase
     }
 
     /// Creates a portal backdrop snapshot directly from value data.
@@ -244,14 +704,52 @@ public struct RasterPortalBackdropMaterialSnapshot: Sendable, Equatable {
         depthBehavior: PortalBackdropDepthBehavior = .portal,
         fallbackColor: Vector3 = Vector3(0.07, 0.08, 0.11),
         colorEncoding: ColorEncoding = .sRGB,
-        cullMode: MaterialCullMode = .none
+        cullMode: MaterialCullMode = .none,
+        timeSource: MaterialAnimationTimeSource = .renderer,
+        animationPhase: Float = 0
     ) {
-        self.layers = Array(layers.prefix(PortalBackdropMaterial.maximumLayerCount))
+        var texturePins = DynamicTextureFramePinRegistry()
+        self.layers = Self.pinDynamicTextures(in: layers, pinningWith: &texturePins)
         self.projection = projection
         self.depthBehavior = depthBehavior
         self.fallbackColor = fallbackColor
         self.colorEncoding = colorEncoding
         self.cullMode = cullMode
+        self.timeSource = timeSource
+        self.animationPhase = animationPhase
+    }
+
+    private static func pinDynamicTextures(
+        in layers: [PortalBackdropLayer],
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> [PortalBackdropLayer] {
+        layers.prefix(PortalBackdropMaterial.maximumLayerCount).map { layer in
+            var pinned = layer
+            pinned.texture = texturePins.pin(layer.texture)
+            return pinned
+        }
+    }
+
+    /// Cache-key projection that preserves material equality while dropping frame-owned pinned
+    /// dynamic-texture revisions (mirrors `RenderTextureMaterialSnapshot.unpinnedIdentity`).
+    /// Dynamic revisions travel separately in `TextureReferenceContentKey`.
+    var unpinnedIdentity: RasterPortalBackdropMaterialSnapshot {
+        RasterPortalBackdropMaterialSnapshot(unpinnedIdentityOf: self)
+    }
+
+    private init(unpinnedIdentityOf snapshot: RasterPortalBackdropMaterialSnapshot) {
+        self.layers = snapshot.layers.map { layer in
+            var unpinned = layer
+            unpinned.texture = layer.texture?.unpinnedIdentity
+            return unpinned
+        }
+        self.projection = snapshot.projection
+        self.depthBehavior = snapshot.depthBehavior
+        self.fallbackColor = snapshot.fallbackColor
+        self.colorEncoding = snapshot.colorEncoding
+        self.cullMode = snapshot.cullMode
+        self.timeSource = snapshot.timeSource
+        self.animationPhase = snapshot.animationPhase
     }
 }
 
@@ -299,6 +797,9 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Whether the raster path should force wireframe rendering.
     public var isWireframeModeEnabled: Bool
+    /// Internal per-frame A/B capture for automatic opaque mesh instancing. Kept out of the public
+    /// renderer contract; tests and emergency fallback toggle it on `MetalRenderer` before capture.
+    var usesInstancedMeshDrawing = true
 
     /// Creates a sanitized settings snapshot for one frame.
     public init(
@@ -356,24 +857,24 @@ public struct RenderFrameTargetSnapshot: Sendable, Equatable {
     public var height: Int
     /// MSAA sample count, clamped to at least one.
     public var sampleCount: Int
-    /// Raw ``MTLPixelFormat`` value for the colour target.
-    public var colorPixelFormatRawValue: UInt
-    /// Raw ``MTLPixelFormat`` value for the depth/stencil target, when present.
-    public var depthStencilPixelFormatRawValue: UInt?
+    /// Semantic colour format for the target.
+    public var colorFormat: RendererColorFormat
+    /// Backend-neutral depth/stencil format for the target, when present.
+    public var depthStencilFormat: RendererDepthStencilFormat?
 
     /// Creates a render target snapshot from value-only target metadata.
     public init(
         width: Int = 1,
         height: Int = 1,
         sampleCount: Int = 1,
-        colorPixelFormatRawValue: UInt = 0,
-        depthStencilPixelFormatRawValue: UInt? = nil
+        colorFormat: RendererColorFormat = .automatic,
+        depthStencilFormat: RendererDepthStencilFormat? = nil
     ) {
         self.width = max(1, width)
         self.height = max(1, height)
         self.sampleCount = max(1, sampleCount)
-        self.colorPixelFormatRawValue = colorPixelFormatRawValue
-        self.depthStencilPixelFormatRawValue = depthStencilPixelFormatRawValue
+        self.colorFormat = colorFormat
+        self.depthStencilFormat = depthStencilFormat
     }
 }
 
@@ -390,10 +891,14 @@ public struct RenderFrameSnapshot: Sendable {
     public let target: RenderFrameTargetSnapshot
     /// Scene time value captured for this frame.
     public let time: Float
-    /// Visible main-pass items to render.
-    public let visibleItems: [RasterRenderItemSnapshot]
-    /// Items that may cast shadows for this frame.
-    public let shadowItems: [RasterRenderItemSnapshot]
+    /// Visible main-pass items to render, in hot/cold structure-of-arrays storage.
+    public let visibleItems: RasterRenderItemStore
+    /// Items that may cast shadows for this frame, in hot/cold structure-of-arrays storage.
+    public let shadowItems: RasterRenderItemStore
+    /// Texture references captured at the same main-actor instant as the material parameters above.
+    /// Dynamic references retain an immutable COW revision snapshot for worker-side preflight; their
+    /// stable hash identity remains unchanged so the renderer continues reusing one GPU allocation.
+    let activeTextureReferences: Set<TextureReference>
     /// Lights visible to the renderer for this frame.
     public let lights: [RenderLight]
     /// Camera-facing particle/billboard batches captured for this frame.
@@ -418,8 +923,25 @@ public struct RenderFrameSnapshot: Sendable {
     public let sceneVertexCount: Int
     /// Total scene triangle count reported by collection.
     public let sceneTriangleCount: Int
+    /// Geometry snapshot for the hybrid RT-on-raster consumers — the SSR ray-traced miss
+    /// fallback's shared acceleration structure + material triangles, and the ray-traced shadow
+    /// mask's TLAS — captured here (main actor — geometry snapshotting walks live objects) so the
+    /// render worker can prepare the GPU resources without touching isolated state. `nil` unless
+    /// requested at capture (a consumer enabled on a ray-tracing device); requires the collector
+    /// to have built `sceneItems` this frame.
+    public let rayTracedSceneSnapshot: SceneRenderSnapshot?
 
-    /// Captures one render submission into a worker-safe frame snapshot.
+    private let geometryIdentity: CollectedGeometryIdentity?
+    private let materialCaptures: [RasterMaterialSnapshot]
+    private let materialContentKeys: Set<TextureReferenceContentKey>
+    /// Test seam: static mesh stores were retained while dynamic frame values were recaptured.
+    let reusedItemStores: Bool
+
+    /// Captures one render submission into a worker-safe frame snapshot. Materials, particles and
+    /// optional hybrid RT geometry share one immutable revision of each dynamic texture.
+    /// Live authoring edits after this capture do not change the submitted frame.
+    /// `capturesRayTracedSceneSnapshot` additionally captures ``rayTracedSceneSnapshot`` for
+    /// frames with an active hybrid RT-on-raster consumer (SSR fallback / ray-traced shadows).
     @MainActor
     public init(
         submission: SceneRenderSubmission,
@@ -427,16 +949,79 @@ public struct RenderFrameSnapshot: Sendable {
         volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
         settings: RenderFrameSettingsSnapshot? = nil,
         target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
-        time: Float = 0
+        time: Float = 0,
+        capturesRayTracedSceneSnapshot: Bool = false
+    ) {
+        self.init(submission: submission, camera: camera, volumetric: volumetric, settings: settings,
+                  target: target, time: time, capturesRayTracedSceneSnapshot: capturesRayTracedSceneSnapshot,
+                  reusingGeometryFrom: nil)
+    }
+
+    @MainActor
+    private init(
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
+        volumetric: RendererVolumetricSettings = RendererVolumetricSettings(),
+        settings: RenderFrameSettingsSnapshot? = nil,
+        target: RenderFrameTargetSnapshot = RenderFrameTargetSnapshot(),
+        time: Float = 0,
+        capturesRayTracedSceneSnapshot: Bool,
+        reusingGeometryFrom previous: RenderFrameSnapshot?
     ) {
         self.camera = RenderCameraSnapshot(camera: camera)
         self.settings = settings ?? RenderFrameSettingsSnapshot(volumetric: volumetric)
         self.target = target
         self.time = time.isFinite ? max(0, time) : 0
-        self.visibleItems = submission.renderItems.map(RasterRenderItemSnapshot.init(item:))
-        self.shadowItems = submission.shadowItems.map(RasterRenderItemSnapshot.init(item:))
+        var texturePins = DynamicTextureFramePinRegistry()
+        // One memo across both stores: shadow casters are a subset of the same scene and reuse the
+        // same materials, so a caster costs no extra material capture.
+        var materialMemo = RasterMaterialSnapshotMemo()
+        self.geometryIdentity = submission.geometryIdentity
+        self.materialCaptures = materialMemo.capture(
+            bindings: submission.materialBindings ?? [], pinningWith: &texturePins)
+        self.materialContentKeys = Set(texturePins.references.map(\.contentKey))
+        let canReuse = geometryIdentity != nil
+            && previous?.geometryIdentity === geometryIdentity
+            && submission.materialBindings != nil
+            && previous?.materialCaptures == materialCaptures
+            && previous?.materialContentKeys == materialContentKeys
+        if canReuse, let previous {
+            self.visibleItems = previous.visibleItems
+            self.shadowItems = previous.shadowItems
+            self.reusedItemStores = true
+        } else {
+            self.visibleItems = RasterRenderItemStore(
+                items: submission.renderItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+            self.shadowItems = RasterRenderItemStore(
+                items: submission.shadowItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+            self.reusedItemStores = false
+        }
+        if capturesRayTracedSceneSnapshot {
+            if canReuse, let traced = previous?.rayTracedSceneSnapshot {
+                self.rayTracedSceneSnapshot = SceneRenderSnapshot(
+                    reusingGeometryFrom: traced, submission: submission, camera: self.camera,
+                    volumetric: self.settings.volumetric)
+            } else {
+                self.rayTracedSceneSnapshot = SceneRenderSnapshot(
+                    submission: submission, camera: self.camera, volumetric: self.settings.volumetric,
+                    capturesViewDependentSets: false, pinningWith: &texturePins)
+            }
+        } else {
+            self.rayTracedSceneSnapshot = nil
+        }
+        self.particleBatches = submission.particleBatches.map { batch in
+            var pinned = batch
+            pinned.texture = texturePins.pin(batch.texture)
+            return pinned
+        }
+        // Collect any residency-only references after material and particle capture. References used
+        // for binding therefore choose the revision, and the preflight set derives from that exact
+        // frame-local choice rather than independently re-snapshotting the live asset.
+        for reference in submission.activeTextureReferences {
+            _ = texturePins.pin(reference)
+        }
+        self.activeTextureReferences = texturePins.references
         self.lights = submission.lights
-        self.particleBatches = submission.particleBatches
         self.environment = submission.environment
         self.ambientLight = submission.ambientLight
         self.clipPlane = submission.clipPlane
@@ -446,6 +1031,25 @@ public struct RenderFrameSnapshot: Sendable {
         self.culledMeshCount = submission.culledMeshCount
         self.sceneVertexCount = submission.sceneVertexCount
         self.sceneTriangleCount = submission.sceneTriangleCount
+    }
+
+    /// Reuses only geometry-compatible item stores. The retained collection identity must match,
+    /// proving unchanged mesh membership, transforms and view even after interleaved collection.
+    /// A collector cache hit alone is insufficient. Current unique materials and texture
+    /// content keys decide store compatibility here; lights, particles, camera and RT scalars always
+    /// recapture. No live authoring reference crosses the snapshot boundary.
+    @MainActor
+    init(
+        reusingItemStoresFrom previous: RenderFrameSnapshot,
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
+        settings: RenderFrameSettingsSnapshot,
+        target: RenderFrameTargetSnapshot,
+        time: Float
+    ) {
+        self.init(submission: submission, camera: camera, settings: settings, target: target, time: time,
+                  capturesRayTracedSceneSnapshot: previous.rayTracedSceneSnapshot != nil,
+                  reusingGeometryFrom: previous)
     }
 
     /// Collects a scene and captures the resulting worker-safe frame snapshot.

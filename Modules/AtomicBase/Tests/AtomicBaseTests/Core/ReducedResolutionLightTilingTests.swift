@@ -43,6 +43,98 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
     /// are guaranteed to differ.
     private let reducedViewport = CGSize(width: 64, height: 64)
 
+    func testGenericDepthAwareRequestSelectsBilinearCompositeFilter() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let resourceCache = MetalResourceCache(device: device)
+        let pass = MetalForwardRenderPass(
+            device: device,
+            materialBinder: MetalMaterialBinder(resourceCache: resourceCache),
+            resourceCache: resourceCache,
+            frameSlotCount: 3
+        )
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addMesh(
+            name: "Reduced",
+            mesh: Primitives.sphere(),
+            material: ShaderMaterial(
+                shaderID: "atomic.test.reduced.depth-filter",
+                fallbackSurface: SurfaceProperties(transmission: 0.5),
+                rasterBlendMode: .alphaBlend,
+                reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .depthAware)
+            )
+        )
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+
+        XCTAssertEqual(pass.reducedResolutionScale(in: snapshot), 0.5)
+        XCTAssertEqual(pass.reducedResolutionUpsampleFilter(in: snapshot), .bilinear)
+    }
+
+    func testReducedOnlyTransparentBucketSortsBackToFrontWithStableTies() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let resourceCache = MetalResourceCache(device: device)
+        let drawEncoder = MetalForwardDrawEncoder(
+            device: device,
+            materialBinder: MetalMaterialBinder(resourceCache: resourceCache),
+            resourceCache: resourceCache,
+            pipelines: MetalForwardPipelineStore(device: device),
+            frameSlotCount: 3
+        )
+
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let cameraPosition = Vector3(0, 0, 10)
+        let cameraNode = scene.addCamera(position: cameraPosition, lookAt: .zero, fov: 60, far: 40)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        camera.setAspect(width: 256, height: 256)
+        let material = ShaderMaterial(
+            shaderID: "atomic.test.reduced.sort",
+            fallbackSurface: SurfaceProperties(transmission: 0.5),
+            rasterBlendMode: .alphaBlend,
+            reducedResolution: RendererReducedResolutionSettings(scale: 0.5)
+        )
+        let mesh = Primitives.sphere(radius: 0.2, latitudeSegments: 4, longitudeSegments: 8)
+        scene.addMesh(name: "Near", mesh: mesh, material: material, position: Vector3(0, 0, 6))
+        scene.addMesh(name: "Far", mesh: mesh, material: material, position: .zero)
+        scene.addMesh(name: "Tie A", mesh: mesh, material: material, position: Vector3(1, 0, 3))
+        scene.addMesh(name: "Tie B", mesh: mesh, material: material, position: Vector3(-1, 0, 3))
+
+        let snapshot = RenderFrameSnapshot.make(scene: scene, camera: camera)
+        var input = snapshot.visibleItems.hot.filter(\.reducesResolution)
+        XCTAssertEqual(input.count, 4)
+
+        func distanceSquared(_ item: RasterRenderItemHot) -> Float {
+            let center = item.worldBounds?.center ?? .zero
+            let delta = center - cameraPosition
+            return Vector3.dot(delta, delta)
+        }
+        input.sort { lhs, rhs in
+            let lhsDistance = distanceSquared(lhs)
+            let rhsDistance = distanceSquared(rhs)
+            if lhsDistance != rhsDistance { return lhsDistance < rhsDistance }
+            return lhs.traversalIndex > rhs.traversalIndex
+        }
+        drawEncoder.splitMainItemSnapshots(
+            input[...],
+            cameraPosition: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 0),
+            separateReducedResolution: true
+        )
+
+        XCTAssertTrue(drawEncoder.transparentMainItemSnapshots.isEmpty)
+        let sorted = drawEncoder.reducedResolutionMainItemSnapshots
+        XCTAssertEqual(sorted.count, input.count)
+        for index in 0..<(sorted.count - 1) {
+            let lhs = sorted[index]
+            let rhs = sorted[index + 1]
+            let lhsDistance = distanceSquared(lhs)
+            let rhsDistance = distanceSquared(rhs)
+            XCTAssertGreaterThanOrEqual(lhsDistance, rhsDistance)
+            if abs(lhsDistance - rhsDistance) < 1e-6 {
+                XCTAssertLessThan(lhs.traversalIndex, rhs.traversalIndex)
+            }
+        }
+    }
+
     private func makeHarness(configuresPipelines: Bool) throws -> Harness {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
@@ -191,7 +283,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
         )
 
         let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: RenderConfiguration().colorPixelFormat,
+            pixelFormat: RenderConfiguration().metalColorPixelFormat,
             width: Int(reducedViewport.width),
             height: Int(reducedViewport.height),
             mipmapped: false
@@ -288,12 +380,13 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
     /// the `reducedResolutionTransparent` node must bin over the reduced grid and must not reuse the
     /// full-resolution `graphLightTiles`.
     func testReducedResolutionGraphNodeDoesNotReuseFullResolutionTileBindingsSourceGuard() throws {
+        // The reduced-resolution graph nodes moved into MetalFrameGraphBuilder.
         let sourceURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
+            .appendingPathComponent("Sources/Metal/MetalFrameGraphBuilder.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
         let nodeStart = try XCTUnwrap(source.range(of: "graph.addPass(\"reducedResolutionTransparent\""))
@@ -338,7 +431,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
         let reducedFormat: MTLPixelFormat = .rgba16Float
         try pass.configureCore(
             library: makeAtomicBaseLibrary(device: device),
-            configuration: RenderConfiguration(colorPixelFormat: drawableFormat)
+            configuration: RenderConfiguration(colorFormat: .sdr)
         )
 
         let shaderID = "atomic.test.reduced.shell"

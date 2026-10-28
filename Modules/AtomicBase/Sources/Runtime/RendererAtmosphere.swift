@@ -1,3 +1,5 @@
+// atomic-feature: environment.atmosphere
+
 //
 //  RendererAtmosphere.swift
 //  AtomicBase
@@ -109,6 +111,35 @@ public struct AtmosphereProfile: Equatable, Sendable {
     }
 }
 
+/// Cache identity for atmosphere precomputation. World placement and exposure are deliberately absent:
+/// translating a planet or changing light intensity does not alter its optical transport.
+struct AtmosphereOpticalIdentity: Equatable, Sendable {
+    var bottomRadius: Float
+    var topRadius: Float
+    var rayleighScattering: Vector3
+    var rayleighScaleHeight: Float
+    var mieScattering: Float
+    var mieAbsorption: Float
+    var mieScaleHeight: Float
+    var mieAnisotropy: Float
+    var ozoneAbsorption: Vector3
+    var groundAlbedo: Vector3
+
+    init(profile: AtmosphereProfile) {
+        let profile = profile.sanitized()
+        bottomRadius = profile.bottomRadius
+        topRadius = profile.topRadius
+        rayleighScattering = profile.rayleighScattering
+        rayleighScaleHeight = profile.rayleighScaleHeight
+        mieScattering = profile.mieScattering
+        mieAbsorption = profile.mieAbsorption
+        mieScaleHeight = profile.mieScaleHeight
+        mieAnisotropy = profile.mieAnisotropy
+        ozoneAbsorption = profile.ozoneAbsorption
+        groundAlbedo = profile.groundAlbedo
+    }
+}
+
 /// Renderer-level toggle + profile for planetary atmospheric scattering. Default disabled, so existing
 /// scenes are unchanged. Mirrors the other `Renderer*Settings` structs.
 public struct RendererAtmosphereSettings: Equatable, Sendable {
@@ -143,6 +174,11 @@ extension RendererAtmosphereSettings {
     var gpuMie: SIMD4<Float> {
         SIMD4<Float>(profile.mieScattering, profile.mieScaleHeight, profile.mieAnisotropy,
                      profile.mieScattering + profile.mieAbsorption)
+    }
+    /// rgb = ozone-like absorption, w = atmosphere shell thickness.
+    var gpuOzone: SIMD4<Float> {
+        SIMD4<Float>(profile.ozoneAbsorption.x, profile.ozoneAbsorption.y,
+                     profile.ozoneAbsorption.z, profile.topRadius - profile.bottomRadius)
     }
     /// xyz = planet center (world), w unused.
     var gpuPlanetCenter: SIMD4<Float> {

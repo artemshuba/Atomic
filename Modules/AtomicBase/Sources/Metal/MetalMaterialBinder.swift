@@ -1,10 +1,11 @@
 import Metal
 
-/// Encodes raster material bindings for either live `Material` instances or frame snapshots.
+/// Encodes raster material bindings from frame snapshots.
 ///
-/// The live-material overload is `@MainActor` because it reads mutable engine objects. The
-/// `RasterMaterialSnapshot` overload is intentionally nonisolated so a render worker can bind
-/// already-captured frame data without touching scene/material state.
+/// Intentionally nonisolated so a render worker can bind already-captured frame data without
+/// touching scene/material state. All fragment-texture traffic goes through the caller's
+/// ``MetalEncoderStateCache`` so repeat binds of the same texture (and the placeholder sanitize)
+/// encode only once per encoder.
 final class MetalMaterialBinder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
     private let placeholderTexture2D: MTLTexture?
@@ -16,7 +17,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     /// Forward `texture2d` material slots. Excludes the IBL cubes (8/9), the BRDF LUT (10), and the
     /// refraction slot (16) — the forward pass always binds slot 16 to a 2D texture itself.
-    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21]
+    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21, opacityTextureSlot]
+
+    /// Fragment texture slot of the dedicated alpha-cutout mask. Sits above the baked-lighting /
+    /// shader-material range (18…21) and below the 32-slot window ``MetalEncoderStateCache`` dedups,
+    /// so repeat binds still collapse.
+    static let opacityTextureSlot = 30
 
     /// Fragment texture slot of baked-lighting layer 0. Extra layers (1…) occupy the following slots.
     /// These share the numeric range used by ``ShaderMaterial`` custom textures, which is safe because
@@ -26,11 +32,31 @@ final class MetalMaterialBinder: @unchecked Sendable {
     /// Lays a 2D placeholder over every standard material texture slot so a texture a previous pass
     /// left bound (e.g. the sky's environment *cube* at slot 1) cannot leak into `f_main`/`f_main_oit`,
     /// whose material slots are declared `texture2d` — a type mismatch trips Metal API validation.
-    /// Materials overwrite these with their real maps; an absent map keeps the placeholder, which the
-    /// shader never samples (sampling is gated by the `has*Texture` uniforms).
-    private func sanitizeStandardMaterialTextureSlots(encoder: MTLRenderCommandEncoder) {
-        for index in Self.standardMaterialTextureSlots {
-            encoder.setFragmentTexture(placeholderTexture2D, index: index)
+    /// Slots already populated by the current texture material are skipped; an absent map keeps the placeholder — or a
+    /// previous item's 2D map, which is equally type-safe — because the shader never samples a slot
+    /// its `has*Texture` uniform gates off. Runs once per encoder via the state cache's claim.
+    ///
+    /// A shader-material pipeline passes its reflected `usage`, and only the standard slots its
+    /// fragment reads get the placeholder (a slot it never reads would be a bound-but-unread binding,
+    /// which the debug layer reports). That partial pass does not take the encoder-wide claim — a
+    /// later `f_main` draw must still be able to cover the rest — and is skipped entirely once the
+    /// claim has run, because every standard slot then already holds a 2D texture.
+    private func sanitizeStandardMaterialTextureSlots(
+        state: MetalEncoderStateCache,
+        encoder: MTLRenderCommandEncoder,
+        usage: RenderPipelineBindingUsage = .all,
+        populatedSlots: UInt32 = 0
+    ) {
+        if usage == .all {
+            guard state.claimStandardMaterialSanitize(on: encoder) else { return }
+            for index in Self.standardMaterialTextureSlots where populatedSlots & (1 << index) == 0 {
+                state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+            }
+        } else {
+            guard !state.hasSanitizedStandardMaterialSlots(on: encoder) else { return }
+            for index in Self.standardMaterialTextureSlots where usage.readsFragmentTexture(index) {
+                state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+            }
         }
     }
 
@@ -48,43 +74,32 @@ final class MetalMaterialBinder: @unchecked Sendable {
         return texture
     }
 
-    @MainActor
-    func bind(_ material: (any Material)?, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
-        guard let material else {
-            bindDefaultMaterial(encoder: encoder)
-            return
-        }
-
-        switch material {
-        case let material as BasicMaterial:
-            bindBasicMaterial(material, encoder: encoder)
-        case let material as GridMaterial:
-            bindGridMaterial(material, encoder: encoder)
-        case let material as TextureMaterial:
-            bindTextureMaterial(material, encoder: encoder, stats: &stats)
-        case let material as PortalBackdropMaterial:
-            bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
-        case let material as ShaderMaterial:
-            bindShaderMaterial(RasterShaderMaterialSnapshot(material: material), encoder: encoder, stats: &stats)
-        default:
-            bindDefaultMaterial(encoder: encoder)
-        }
-    }
-
-    func bind(_ material: RasterMaterialSnapshot, encoder: MTLRenderCommandEncoder, stats: inout RendererStats) {
+    /// Binds `material` for the draw that follows.
+    ///
+    /// - Parameter usage: The slots the draw's pipeline reads. Stock materials draw with the stock
+    ///   forward pipelines, which read the whole material binding set, so they ignore it (`.all`); a
+    ///   ``ShaderMaterial`` passes its pipeline's reflected usage and gets only the slots its host
+    ///   functions consume.
+    func bind(
+        _ material: RasterMaterialSnapshot,
+        usage: RenderPipelineBindingUsage = .all,
+        state: MetalEncoderStateCache,
+        encoder: MTLRenderCommandEncoder,
+        stats: inout RendererStats
+    ) {
         switch material {
         case .basic(let material):
-            bindBasicMaterial(material, encoder: encoder)
+            bindBasicMaterial(material, state: state, encoder: encoder)
         case .grid(let material):
-            bindGridMaterial(material, encoder: encoder)
+            bindGridMaterial(material, state: state, encoder: encoder)
         case .texture(let material):
-            bindTextureMaterial(material, encoder: encoder, stats: &stats)
+            bindTextureMaterial(material, state: state, encoder: encoder, stats: &stats)
         case .portalBackdrop(let material):
-            bindPortalBackdropMaterial(material, encoder: encoder, stats: &stats)
+            bindPortalBackdropMaterial(material, state: state, encoder: encoder, stats: &stats)
         case .shader(let material):
-            bindShaderMaterial(material, encoder: encoder, stats: &stats)
+            bindShaderMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .fallback:
-            bindDefaultMaterial(encoder: encoder)
+            bindDefaultMaterial(state: state, encoder: encoder)
         }
     }
 
@@ -99,14 +114,47 @@ final class MetalMaterialBinder: @unchecked Sendable {
         }
     }
 
-    @MainActor
-    private func bindBasicMaterial(_ material: BasicMaterial, encoder: MTLRenderCommandEncoder) {
-        bindBasicMaterial(RenderBasicMaterialSnapshot(material: material), encoder: encoder)
+    /// Resolves the alpha-cutout binding for a captured material, or `nil` when it does not
+    /// alpha-test. Exposed here because the binder owns the resource cache the passes resolve
+    /// textures through.
+    func alphaCutoutBinding(
+        for material: RasterMaterialSnapshot,
+        stats: inout RendererStats
+    ) -> MetalAlphaCutoutBinding? {
+        MetalAlphaCutout.binding(for: material, resourceCache: resourceCache, stats: &stats)
     }
 
-    private func bindBasicMaterial(_ material: RenderBasicMaterialSnapshot, encoder: MTLRenderCommandEncoder) {
-        sanitizeStandardMaterialTextureSlots(encoder: encoder)
-        var uniforms = MaterialUniforms.surface(
+    private func bindBasicMaterial(
+        _ material: RenderBasicMaterialSnapshot,
+        usage: RenderPipelineBindingUsage = .all,
+        alphaCutoutEnabled: Bool = true,
+        state: MetalEncoderStateCache,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage)
+        // A shader-material fragment that never reads `MaterialUniforms` (buffer 0) gets no copy.
+        guard usage.readsFragmentBuffer(0) else { return }
+        // Decode the material's sRGB->linear colours once per encoder, not per draw. The render-item
+        // sort key orders draws into material-contiguous runs (material outranks mesh), so this cache
+        // hits for every draw after a material's first. The GPU bind is still issued every draw.
+        var uniforms: MaterialUniforms
+        if let cached = state.cachedBasicMaterialUniforms(for: material) {
+            uniforms = cached
+        } else {
+            uniforms = Self.makeSurfaceUniforms(for: material)
+            state.storeBasicMaterialUniforms(uniforms, for: material)
+        }
+        if !alphaCutoutEnabled {
+            uniforms.alphaMask = .zero
+        }
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+    }
+
+    /// Builds the decoded fragment ``MaterialUniforms`` for a basic-material surface. A pure function
+    /// of the snapshot — memoized per encoder by ``bindBasicMaterial`` so the sRGB->linear colour
+    /// decode (nine colours worth of `pow`) runs once per material instead of once per draw.
+    private static func makeSurfaceUniforms(for material: RenderBasicMaterialSnapshot) -> MaterialUniforms {
+        MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
             roughness: material.surface.roughness,
@@ -118,6 +166,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             emissionColor: material.surface.emissionColor,
             emissionStrength: material.surface.emissionStrength,
             emissionKeyLightSuppression: material.surface.emissionLightGating.keyLightSuppression,
+            dynamicLightOverlay: material.surface.dynamicLightOverlay,
             clearcoat: material.surface.clearcoat,
             clearcoatRoughness: material.surface.clearcoatRoughness,
             sheen: material.surface.sheen,
@@ -131,18 +180,17 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationColor: material.surface.attenuationColor,
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
-            subsurfaceColor: material.surface.subsurfaceColor
+            subsurfaceColor: material.surface.subsurfaceColor,
+            opacityThreshold: material.surface.opacityThreshold
         )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
-    @MainActor
-    private func bindGridMaterial(_ material: GridMaterial, encoder: MTLRenderCommandEncoder) {
-        bindGridMaterial(RenderGridMaterialSnapshot(material: material), encoder: encoder)
-    }
-
-    private func bindGridMaterial(_ material: RenderGridMaterialSnapshot, encoder: MTLRenderCommandEncoder) {
-        sanitizeStandardMaterialTextureSlots(encoder: encoder)
+    private func bindGridMaterial(
+        _ material: RenderGridMaterialSnapshot,
+        state: MetalEncoderStateCache,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
@@ -153,6 +201,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             emissionColor: material.surface.emissionColor,
             emissionStrength: material.surface.emissionStrength,
             emissionKeyLightSuppression: material.surface.emissionLightGating.keyLightSuppression,
+            dynamicLightOverlay: material.surface.dynamicLightOverlay,
             clearcoat: material.surface.clearcoat,
             clearcoatRoughness: material.surface.clearcoatRoughness,
             sheen: material.surface.sheen,
@@ -172,21 +221,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
-    @MainActor
-    private func bindTextureMaterial(
-        _ material: TextureMaterial,
-        encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
-    ) {
-        bindTextureMaterial(RenderTextureMaterialSnapshot(material: material), encoder: encoder, stats: &stats)
-    }
-
     private func bindTextureMaterial(
         _ material: RenderTextureMaterialSnapshot,
+        state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        sanitizeStandardMaterialTextureSlots(encoder: encoder)
         let diffuseTexture = resourceCache.resolveTexture(material.diffuseTexture, stats: &stats)
         let specularTexture = resourceCache.resolveTexture(material.specularTexture, stats: &stats)
         let normalTexture = resourceCache.resolveTexture(material.normalTexture, stats: &stats)
@@ -200,50 +240,66 @@ final class MetalMaterialBinder: @unchecked Sendable {
         let emissionTexture = resourceCache.resolveTexture(material.emissionTexture, stats: &stats)
         let lightmapTexture = resourceCache.resolveTexture(material.lightmapTexture, stats: &stats)
         let displacementTexture = resourceCache.resolveTexture(material.displacementTexture, stats: &stats)
+        // The dedicated cutout mask is only resolved (and only uploaded) for a material that actually
+        // alpha-tests; otherwise the slot keeps the sanitize placeholder and the shader never reads it.
+        let opacityTexture = material.surface.opacityThreshold > 0
+            ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
+            : nil
 
+        // Bind real maps first, then sanitize only the remaining slots. A placeholder immediately
+        // overwritten before the first draw is an unused binding under strict Metal validation.
+        var populatedSlots: UInt32 = 0
+        func bindTexture(_ texture: MTLTexture, index: Int) {
+            state.setFragmentTexture(texture, index: index, on: encoder)
+            populatedSlots |= 1 << index
+        }
         if let diffuseTexture {
-            encoder.setFragmentTexture(diffuseTexture, index: 0)
+            bindTexture(diffuseTexture, index: 0)
         }
         if let specularTexture {
-            encoder.setFragmentTexture(specularTexture, index: 1)
+            bindTexture(specularTexture, index: 1)
         }
         if let normalTexture {
-            encoder.setFragmentTexture(normalTexture, index: 2)
+            bindTexture(normalTexture, index: 2)
         }
         if let roughnessTexture {
-            encoder.setFragmentTexture(roughnessTexture, index: 4)
+            bindTexture(roughnessTexture, index: 4)
         }
         if let metallicTexture {
-            encoder.setFragmentTexture(metallicTexture, index: 5)
+            bindTexture(metallicTexture, index: 5)
         }
         if let ambientOcclusionTexture {
-            encoder.setFragmentTexture(ambientOcclusionTexture, index: 6)
+            bindTexture(ambientOcclusionTexture, index: 6)
         }
         if let occlusionRoughnessMetallicTexture {
-            encoder.setFragmentTexture(occlusionRoughnessMetallicTexture, index: 7)
+            bindTexture(occlusionRoughnessMetallicTexture, index: 7)
         }
         if let displacementTexture {
-            encoder.setFragmentTexture(displacementTexture, index: 13)
+            bindTexture(displacementTexture, index: 13)
         }
         if let emissionTexture {
-            encoder.setFragmentTexture(emissionTexture, index: 17)
+            bindTexture(emissionTexture, index: 17)
+        }
+        if let opacityTexture {
+            bindTexture(opacityTexture, index: Self.opacityTextureSlot)
         }
         // Baked-lighting layers: layer 0 is `lightmapTexture` at the base slot; extra layers follow.
         // Absent layers keep the sanitize placeholder, which the shader never samples (the layer loop
         // is bounded by `lightmapLayerCount`).
         var boundLightLayerCount = 0
         if let lightmapTexture {
-            encoder.setFragmentTexture(lightmapTexture, index: Self.lightLayerTextureBaseSlot)
+            bindTexture(lightmapTexture, index: Self.lightLayerTextureBaseSlot)
             boundLightLayerCount = 1
             for (offset, layerReference) in material.lightmapLayerTextures.enumerated()
             where boundLightLayerCount < MaterialUniforms.maximumLightLayerCount {
                 if let layerTexture = resourceCache.resolveTexture(layerReference, stats: &stats) {
-                    encoder.setFragmentTexture(layerTexture, index: Self.lightLayerTextureBaseSlot + 1 + offset)
+                    bindTexture(layerTexture, index: Self.lightLayerTextureBaseSlot + 1 + offset)
                     boundLightLayerCount += 1
                 }
             }
         }
 
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, populatedSlots: populatedSlots)
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
@@ -268,6 +324,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             emissionColor: material.surface.emissionColor,
             emissionStrength: material.surface.emissionStrength,
             emissionKeyLightSuppression: material.surface.emissionLightGating.keyLightSuppression,
+            dynamicLightOverlay: material.surface.dynamicLightOverlay,
             clearcoat: material.surface.clearcoat,
             clearcoatRoughness: material.surface.clearcoatRoughness,
             sheen: material.surface.sheen,
@@ -281,40 +338,30 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationColor: material.surface.attenuationColor,
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
-            subsurfaceColor: material.surface.subsurfaceColor
+            subsurfaceColor: material.surface.subsurfaceColor,
+            opacityThreshold: material.surface.opacityThreshold,
+            hasOpacityTexture: opacityTexture != nil
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
-    @MainActor
-    private func bindPortalBackdropMaterial(
-        _ material: PortalBackdropMaterial,
-        encoder: MTLRenderCommandEncoder,
-        stats: inout RendererStats
-    ) {
-        bindPortalBackdropMaterial(
-            RasterPortalBackdropMaterialSnapshot(material: material),
-            encoder: encoder,
-            stats: &stats
-        )
-    }
-
     private func bindPortalBackdropMaterial(
         _ material: RasterPortalBackdropMaterialSnapshot,
+        state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        sanitizeStandardMaterialTextureSlots(encoder: encoder)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
         let layer0Reference = material.layers.indices.contains(0) ? material.layers[0].texture : nil
         let layer1Reference = material.layers.indices.contains(1) ? material.layers[1].texture : nil
         let layer0Texture = resourceCache.resolveTexture(layer0Reference, stats: &stats)
         let layer1Texture = resourceCache.resolveTexture(layer1Reference, stats: &stats)
 
         if let layer0Texture {
-            encoder.setFragmentTexture(layer0Texture, index: 14)
+            state.setFragmentTexture(layer0Texture, index: 14, on: encoder)
         }
         if let layer1Texture {
-            encoder.setFragmentTexture(layer1Texture, index: 15)
+            state.setFragmentTexture(layer1Texture, index: 15, on: encoder)
         }
 
         var uniforms = MaterialUniforms.portalBackdrop(
@@ -325,32 +372,68 @@ final class MetalMaterialBinder: @unchecked Sendable {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
+    /// Binds a host shader material for the slots its pipeline reads (``RenderPipelineBindingUsage``,
+    /// from build-time reflection). A surface shader (`ATOMIC_SURFACE_LIGHTING_BINDINGS`) reads the
+    /// fallback `MaterialUniforms` and the standard material slots like `f_main`; a procedural fragment
+    /// reads its parameter block alone, and every slot it does not read stays unbound — the debug
+    /// layer reports each bound-but-unread slot, and the engine gates on zero of them.
     private func bindShaderMaterial(
         _ material: RasterShaderMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
+        state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        bindBasicMaterial(material.fallback, encoder: encoder)
-
-        var parameters = material.parameters
-        encoder.setFragmentBytes(
-            &parameters,
-            length: MemoryLayout<ShaderMaterialParameters>.stride,
-            index: 5
+        // The cutout channel is inert for shader materials (see
+        // `RasterMaterialSnapshot.rasterOpacityThreshold`): the depth/shadow/velocity passes never
+        // route them to a cutout pipeline, so the colour pass must not alpha-test them either.
+        bindBasicMaterial(
+            material.fallback,
+            usage: usage,
+            alphaCutoutEnabled: false,
+            state: state,
+            encoder: encoder
         )
 
-        for slot in 0..<ShaderMaterial.maximumTextureCount {
-            encoder.setFragmentTexture(nil, index: 18 + slot)
+        var parameters = material.parameters
+        if usage.readsFragmentBuffer(5) {
+            encoder.setFragmentBytes(
+                &parameters,
+                length: MemoryLayout<ShaderMaterialParameters>.stride,
+                index: 5
+            )
         }
-        for (slot, reference) in material.textures.prefix(ShaderMaterial.maximumTextureCount).enumerated() {
+        // Mirrored to the vertex stage at the same index for a material with a host vertex function
+        // (GPU displacement — wind, waves), which reads the same parameter block the fragment does.
+        // Only when that vertex function reads it: the stock `v_main` never does, and the slot is
+        // otherwise unused.
+        if usage.readsVertexBuffer(5) {
+            encoder.setVertexBytes(
+                &parameters,
+                length: MemoryLayout<ShaderMaterialParameters>.stride,
+                index: 5
+            )
+        }
+
+        // Custom texture slots the fragment reads: an empty one gets the 2D placeholder, not nil.
+        // These slots are shared with f_main's baked-lighting layers (see `lightLayerTextureBaseSlot`),
+        // and a nil left here would turn a later basic/texture draw on the same encoder into a
+        // missing-texture validation error now that the placeholder sanitize runs once per encoder
+        // rather than once per draw. Slots the fragment never reads are left alone — and their
+        // textures are never resolved (no upload for a map nothing samples).
+        for slot in 0..<ShaderMaterial.maximumTextureCount where usage.readsFragmentTexture(18 + slot) {
+            state.setFragmentTexture(placeholderTexture2D, index: 18 + slot, on: encoder)
+        }
+        for (slot, reference) in material.textures.prefix(ShaderMaterial.maximumTextureCount).enumerated()
+        where usage.readsFragmentTexture(18 + slot) {
             if let texture = resourceCache.resolveTexture(reference, stats: &stats) {
-                encoder.setFragmentTexture(texture, index: 18 + slot)
+                state.setFragmentTexture(texture, index: 18 + slot, on: encoder)
             }
         }
     }
 
-    private func bindDefaultMaterial(encoder: MTLRenderCommandEncoder) {
-        sanitizeStandardMaterialTextureSlots(encoder: encoder)
+    private func bindDefaultMaterial(state: MetalEncoderStateCache, encoder: MTLRenderCommandEncoder) {
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
         var uniforms = MaterialUniforms.surface()
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

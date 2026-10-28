@@ -9,9 +9,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         let materialURL = directory.appendingPathComponent("wood.mtlx")
         try Data(Self.materialX.utf8).write(to: materialURL)
 
-        let renderer = try XCTUnwrap(MaterialXStubRenderer())
         let registry = AssetRegistry(loaders: [MaterialXMaterialAssetLoader()])
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(
             AssetLoadRequest(url: materialURL, requestedKind: .material),
@@ -65,9 +64,8 @@ final class MaterialXMaterialAssetLoaderTests: XCTestCase {
         let materialURL = directory.appendingPathComponent("empty.mtlx")
         try Data("<materialx version=\"1.38\"/>".utf8).write(to: materialURL)
 
-        let renderer = try XCTUnwrap(MaterialXStubRenderer())
         let registry = AssetRegistry(loaders: [MaterialXMaterialAssetLoader()])
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         do {
             _ = try await registry.load(

@@ -1,3 +1,6 @@
+// atomic-feature: materials.transparency
+// atomic-feature: environment.post_processing sweep
+
 import MetalKit
 
 /// Raster post-processing and intermediate target manager.
@@ -20,6 +23,15 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     /// first HDR frame, cached per target format; the display-referred path never builds it.
     private var oitComposePipeline: MTLRenderPipelineState?
     private var oitComposePipelineColorFormat: MTLPixelFormat = .invalid
+    /// Composite pipeline matched to a target format other than the configured one. The HDR offscreen
+    /// still path (``RendererHDROrderingMode/always``) composites into an `rgba16Float` intermediate
+    /// that the supersample downsample then quantises, so the configured drawable-format pipeline would
+    /// fail Metal's framebuffer-format validation there. Lazily built and cached; the configured format
+    /// keeps using `bloomCompositePipeline` unchanged.
+    private var formatMatchedCompositePipeline: MTLRenderPipelineState?
+    private var formatMatchedCompositePipelineColorFormat: MTLPixelFormat = .invalid
+    /// The format the configured `bloomCompositePipeline` was built for.
+    private var configuredColorPixelFormat: MTLPixelFormat = .invalid
     private var library: MTLLibrary?
     private var sceneColorTexture: MTLTexture?
     private var refractionSourceTexture: MTLTexture?
@@ -31,6 +43,15 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
     private var emptyDepthTexture: MTLTexture?
     private var emptyBloomTexture: MTLTexture?
     private var emptyAmbientOcclusionTexture: MTLTexture?
+    /// Debug-buffer-view pipelines, cached per (variant, colour format). Built lazily on first use:
+    /// a frame that never selects a buffer view pays nothing, and the drawable format is only known
+    /// at encode time.
+    private var debugBufferViewPipelines: [DebugBufferViewPipelineKey: MTLRenderPipelineState] = [:]
+
+    private struct DebugBufferViewPipelineKey: Hashable {
+        let isLayered: Bool
+        let colorFormat: MTLPixelFormat
+    }
 
     init(device: MTLDevice) {
         self.device = device
@@ -38,9 +59,33 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
 
     var isReady: Bool { bloomCompositePipeline != nil }
 
+    /// The final-composite pipeline for a target of `colorFormat`: the configured one when the format
+    /// matches (the historical path), otherwise a lazily built, cached variant.
+    private func compositePipeline(for colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
+        if colorFormat == configuredColorPixelFormat { return bloomCompositePipeline }
+        if let formatMatchedCompositePipeline,
+           formatMatchedCompositePipelineColorFormat == colorFormat {
+            return formatMatchedCompositePipeline
+        }
+        guard let library,
+              let variant = try? MetalPipelineFactory.makeRasterBloomCompositePipelineState(
+                  device: device,
+                  library: library,
+                  colorPixelFormat: colorFormat
+              ) else {
+            // No variant: fail the encode rather than binding the configured pipeline into a
+            // differently-formatted framebuffer, which Metal rejects outright.
+            return nil
+        }
+        formatMatchedCompositePipeline = variant
+        formatMatchedCompositePipelineColorFormat = colorFormat
+        return variant
+    }
+
     @MainActor
     func configure(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         self.library = library
+        configuredColorPixelFormat = colorPixelFormat
         bloomCompositePipeline = try MetalPipelineFactory.makeRasterBloomCompositePipelineState(
             device: device,
             library: library,
@@ -371,7 +416,9 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
-        guard let bloomCompositePipeline else { return false }
+        guard let compositePipeline = compositePipeline(for: drawableTexture.pixelFormat) else {
+            return false
+        }
 
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = drawableTexture
@@ -388,7 +435,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
             return false
         }
 
-        encoder.setRenderPipelineState(bloomCompositePipeline)
+        encoder.setRenderPipelineState(compositePipeline)
         encoder.setFragmentTexture(sceneColorTexture, index: 0)
         encoder.setFragmentTexture(accumulationTexture, index: 1)
         encoder.setFragmentTexture(revealageTexture, index: 2)
@@ -397,6 +444,55 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         encoder.setFragmentTexture(ambientOcclusionTexture ?? emptyAmbientOcclusion(), index: 5)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return true
+    }
+
+    /// Overwrites `drawableTexture` with a visualization of `source` — the frame's velocity, SSGI
+    /// injection, SSR, or ray-traced-shadow-mask target (see ``RendererDebugViewMode``).
+    ///
+    /// Runs after the composite (and after the render-scale upscale) so it presents at drawable
+    /// resolution whatever the buffer's own size is, and before editor chrome, which stays visible.
+    /// Returns `false` without encoding when the pipeline cannot be built, so the caller can report the
+    /// view as unavailable instead of leaving a shaded frame that reads as buffer contents.
+    @discardableResult
+    func encodeDebugBufferView(
+        mode: RendererDebugViewMode,
+        source: MTLTexture,
+        maxDisplayedMotionPixels: Float,
+        drawableTexture: MTLTexture,
+        commandBuffer: MTLCommandBuffer
+    ) -> Bool {
+        let isLayered = mode == .rayTracedShadowMask
+        let key = DebugBufferViewPipelineKey(isLayered: isLayered, colorFormat: drawableTexture.pixelFormat)
+        let pipeline: MTLRenderPipelineState
+        if let cached = debugBufferViewPipelines[key] {
+            pipeline = cached
+        } else {
+            guard let library,
+                  let built = try? MetalPipelineFactory.makeDebugBufferViewPipelineState(
+                      device: device,
+                      library: library,
+                      fragmentFunctionName: isLayered ? "f_debug_buffer_view_array" : "f_debug_buffer_view",
+                      colorPixelFormat: drawableTexture.pixelFormat
+                  ) else { return false }
+            debugBufferViewPipelines[key] = built
+            pipeline = built
+        }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = drawableTexture
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            return false
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setFragmentTexture(source, index: 0)
+        // x = shader mode (0 = signed motion vectors, 1 = radiance), y = motion scale, z = array layer.
+        var params = SIMD4<Float>(mode == .velocity ? 0 : 1, maxDisplayedMotionPixels, 0, 0)
+        encoder.setFragmentBytes(&params, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true

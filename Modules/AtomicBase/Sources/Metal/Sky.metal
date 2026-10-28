@@ -1,3 +1,5 @@
+// atomic-feature: environment.sky_environment
+
 #include "ShaderCommon.h"
 
 // Procedural gradient sky + optional equirectangular HDR background, extracted from
@@ -25,6 +27,7 @@ struct SkyUniforms {
     float4 atmosphereRayleigh;       // rgb = Rayleigh scattering, w = Rayleigh scale height
     float4 atmosphereMie;            // x = Mie scattering, y = Mie scale height, z = anisotropy g, w = Mie extinction
     float4 atmospherePlanetCenter;   // xyz = planet center (world), w unused
+    float4 atmosphereOzone;          // rgb = ozone-like absorption, w = atmosphere thickness (appended)
 };
 
 struct SkyOut {
@@ -130,12 +133,13 @@ static float3 procedural_sky_stars(float2 uv, constant SkyUniforms& sky) {
     return sky.starColorSeed.rgb * sky.stars.z * core * sparkle;
 }
 
-// Single-scattering sky radiance for an enabled planetary atmosphere. Integrates Rayleigh + Mie
-// in-scattering along the view ray inside the atmosphere shell, using the precomputed transmittance
-// LUT for the sample->sun term and an inline accumulation for the camera->sample term. Returns linear
-// radiance to add over the background; zero when the ray misses the atmosphere.
+// Per-ray sky radiance for an enabled planetary atmosphere. This mirrors the sky-view LUT's transport:
+// Rayleigh + Mie single scattering, bounded multiple scattering, and ozone-like view extinction. The
+// shared precomputed LUTs provide the sample->sun and multiple-scattering terms. Returns linear radiance
+// to add over the background; zero when the ray misses the atmosphere.
 static float3 atmosphere_sky_radiance(float3 rayDir, constant SkyUniforms& sky,
-                                      texture2d<float> transmittanceLUT) {
+                                      texture2d<float> transmittanceLUT,
+                                      texture2d<float> multipleScatteringLUT) {
     if (sky.atmosphereEnabledRadii.x < 0.5) { return float3(0.0); }
 
     constexpr sampler lutSampler(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -150,6 +154,8 @@ static float3 atmosphere_sky_radiance(float3 rayDir, constant SkyUniforms& sky,
     float Hm = sky.atmosphereMie.y;
     float g = sky.atmosphereMie.z;
     float betaMExt = sky.atmosphereMie.w;
+    float3 ozoneAbsorption = sky.atmosphereOzone.rgb;
+    float atmosphereThickness = sky.atmosphereOzone.w;
 
     float3 origin = sky.cameraPosition.xyz - sky.atmospherePlanetCenter.xyz;
     float3 sunDir = normalize(sky.sunDirection.xyz);
@@ -179,29 +185,65 @@ static float3 atmosphere_sky_radiance(float3 rayDir, constant SkyUniforms& sky,
     float denom = pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5);
     float phaseM = (3.0 / (8.0 * pi)) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * denom);
 
-    float3 inscatterR = float3(0.0);
-    float3 inscatterM = float3(0.0);
+    float3 radiance = float3(0.0);
     float3 opticalDepthView = float3(0.0);
     for (int i = 0; i < kSteps; ++i) {
         float t = tEnter + (float(i) + 0.5) * segment;
         float3 p = origin + rayDir * t;
         float radius = length(p);
         float h = max(0.0, radius - bottom);
-        float densR = exp(-h / Hr) * segment;
-        float densM = exp(-h / Hm) * segment;
+        float densR = exp(-h / Hr);
+        float densM = exp(-h / Hm);
+        float densOzone = saturate(1.0 - abs(h - atmosphereThickness * 0.42)
+                                        / max(atmosphereThickness * 0.25, 1e-4));
 
-        opticalDepthView += betaR * densR + float3(betaMExt) * densM;
+        opticalDepthView += (betaR * densR + float3(betaMExt * densM)
+                          + ozoneAbsorption * densOzone) * segment;
         float3 transView = exp(-opticalDepthView);
 
         float muSun = dot(p / max(radius, 1e-4), sunDir);
         float2 uv = float2(muSun * 0.5 + 0.5, saturate((radius - bottom) / max(top - bottom, 1e-4)));
-        float3 weight = transView * transmittanceLUT.sample(lutSampler, uv).rgb;
-        inscatterR += densR * weight;
-        inscatterM += densM * weight;
+        float3 transSun = transmittanceLUT.sample(lutSampler, uv).rgb;
+        float3 multiple = multipleScatteringLUT.sample(lutSampler, uv).rgb;
+        float3 singleSource = transSun * (betaR * densR * phaseR
+                              + float3(betaMScat * densM * phaseM));
+        // Multiple scattering is transported daylight. Gate it with the local solar elevation just like
+        // inline/froxel aerial perspective, otherwise the sky LUT paints the night hemisphere grey.
+        float multipleDaylight = smoothstep(-0.08, 0.08, muSun);
+        float3 multipleSource = multipleDaylight * multiple
+                              * (betaR * densR + float3(betaMScat * densM));
+        radiance += transView * (singleSource + multipleSource) * segment;
     }
 
-    float3 radiance = (inscatterR * betaR * phaseR + inscatterM * betaMScat * phaseM) * sunRadiance * intensity;
-    return max(radiance, float3(0.0));
+    return max(radiance * sunRadiance * intensity, float3(0.0));
+}
+
+// Samples the camera/Sun-relative sky-view LUT. The LUT is normalized for a unit white Sun; live
+// light color/intensity and atmosphere exposure are applied here, so neither invalidates precompute.
+static float3 atmosphere_sky_view_radiance(float3 rayDir, constant SkyUniforms& sky,
+                                           texture2d<float> skyViewLUT) {
+    if (sky.atmosphereEnabledRadii.x < 0.5
+        || skyViewLUT.get_width() <= 1 || skyViewLUT.get_height() <= 1) {
+        return float3(0.0);
+    }
+    constexpr sampler lutSampler(coord::normalized, address::repeat, filter::linear);
+    float3 relativeCamera = sky.cameraPosition.xyz - sky.atmospherePlanetCenter.xyz;
+    float cameraRadius = length(relativeCamera);
+    if (cameraRadius <= 1e-5) { return float3(0.0); }
+    float3 up = relativeCamera / cameraRadius;
+    float3 sunDir = normalize(sky.sunDirection.xyz);
+    float3 sunTangent = sunDir - up * dot(sunDir, up);
+    if (dot(sunTangent, sunTangent) < 1e-6) {
+        sunTangent = normalize(cross(abs(up.y) < 0.99 ? float3(0.0, 1.0, 0.0)
+                                                       : float3(1.0, 0.0, 0.0), up));
+    } else {
+        sunTangent = normalize(sunTangent);
+    }
+    float3 bitangent = normalize(cross(up, sunTangent));
+    float azimuth = atan2(dot(rayDir, bitangent), dot(rayDir, sunTangent));
+    float2 uv = float2(azimuth / (2.0 * pi) + 0.5, dot(rayDir, up) * 0.5 + 0.5);
+    float3 normalizedRadiance = skyViewLUT.sample(lutSampler, uv).rgb;
+    return normalizedRadiance * sky.sunColor.rgb * sky.sunColor.w * sky.atmosphereEnabledRadii.w;
 }
 
 fragment float4 f_sky(SkyOut in [[stage_in]],
@@ -209,7 +251,9 @@ fragment float4 f_sky(SkyOut in [[stage_in]],
                       constant SkyUniforms& sky [[buffer(1)]],
                       texture2d<float> environmentTexture [[texture(0)]],
                       texturecube<float> environmentCubeTexture [[texture(1)]],
-                      texture2d<float> atmosphereTransmittanceLUT [[texture(2)]]) {
+                      texture2d<float> atmosphereTransmittanceLUT [[texture(2)]],
+                      texture2d<float> atmosphereSkyViewLUT [[texture(3)]],
+                      texture2d<float> atmosphereMultipleScatteringLUT [[texture(4)]]) {
     // Reconstruct the world-space view ray for this pixel from its NDC position.
     float4 farPoint = sky.inverseViewProj * float4(in.ndc, 1.0, 1.0);
     farPoint /= farPoint.w;
@@ -262,8 +306,40 @@ fragment float4 f_sky(SkyOut in [[stage_in]],
     );
     color += procedural_sky_stars(skyUV, sky);
 
-    // Planetary atmosphere (single scattering) over the background where the view ray crosses it.
-    color += atmosphere_sky_radiance(dir, sky, atmosphereTransmittanceLUT);
+    // The sky-view LUT uses the same endo-atmospheric camera-up parameterization as the aerial froxels.
+    // From orbit the planet-facing cone collapses into too few elevation rows, so blend to the per-ray
+    // integrator across [top, 1.15*top] and use it exclusively above the band. This also makes the view LUT
+    // genuinely invisible in core-only orbit, allowing its cache identity to stay canonical while the
+    // camera yaws/pitches instead of re-baking three LUTs per quantized Sun-zenith change.
+    float3 relativeAtmosphereCamera = sky.cameraPosition.xyz - sky.atmospherePlanetCenter.xyz;
+    float atmosphereCameraRadius = length(relativeAtmosphereCamera);
+    float atmosphereTop = sky.atmosphereEnabledRadii.z;
+    float skyLUTWeight = 0.0;
+    if (sky.atmosphereEnabledRadii.x >= 0.5 && atmosphereTop > 1e-5) {
+        skyLUTWeight = 1.0 - smoothstep(atmosphereTop, atmosphereTop * 1.15,
+                                       atmosphereCameraRadius);
+        // The LUT stores elevation at texel centres, so its first/last rows cannot represent an exact
+        // radial ray (mu = +/-1); clamping there also assigns an arbitrary azimuth at the pole. Blend
+        // those under-resolved rows to the per-ray integrator, whose transport now matches the LUT.
+        float3 atmosphereUp = relativeAtmosphereCamera
+            / max(atmosphereCameraRadius, 1e-5);
+        float poleDistance = 1.0 - abs(dot(dir, atmosphereUp));
+        float elevationTexelSpan = 2.0 / float(max(atmosphereSkyViewLUT.get_height(), 1u));
+        float angularLUTWeight = smoothstep(
+            elevationTexelSpan * 0.5, elevationTexelSpan * 2.0, poleDistance);
+        skyLUTWeight *= angularLUTWeight;
+    }
+    float3 inlineSky = float3(0.0);
+    if (skyLUTWeight < 1.0 || atmosphereSkyViewLUT.get_width() <= 1) {
+        inlineSky = atmosphere_sky_radiance(
+            dir, sky, atmosphereTransmittanceLUT, atmosphereMultipleScatteringLUT);
+    }
+    if (atmosphereSkyViewLUT.get_width() > 1 && skyLUTWeight > 0.0) {
+        float3 lutSky = atmosphere_sky_view_radiance(dir, sky, atmosphereSkyViewLUT);
+        color += mix(inlineSky, lutSky, skyLUTWeight);
+    } else {
+        color += inlineSky;
+    }
 
     // Match the scene's exposure + tone mapping so the background and geometry agree.
     return float4(apply_view_transform(color, frame), 1.0);

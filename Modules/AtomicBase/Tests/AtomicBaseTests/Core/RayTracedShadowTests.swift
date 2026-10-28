@@ -35,9 +35,11 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertFalse(s.rayTracedShadowDenoise)
     }
 
-    func testLightComponentDefaultsToShadowMapTechnique() {
+    func testLightComponentDefaultsToTheInheritedTechnique() {
         let light = LightComponent(type: .directional)
-        XCTAssertEqual(light.shadowTechnique, .shadowMap)
+        // New lights follow the scene-wide technique; with the scene default that is shadow maps.
+        XCTAssertEqual(light.shadowTechnique, .inherit)
+        XCTAssertEqual(light.shadowTechnique.resolved(sceneWide: RendererShadowSettings().technique), .shadowMap)
         XCTAssertEqual(light.angularRadius, 0)
         // Negative angular radius is clamped to zero.
         let clamped = LightComponent(type: .directional, angularRadius: -1)
@@ -162,7 +164,138 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<(1 + budget)))
     }
 
+    // MARK: - Scene-wide technique
+
+    /// `.inherit` resolves to ``RendererShadowSettings/technique`` when the scene is collected, so
+    /// switching the scene-wide technique reaches every inheriting light, while a pinned light keeps
+    /// its own choice. No renderer consumer ever sees `.inherit`.
+    func testInheritingLightsFollowTheSceneWideTechniqueAndPinnedLightsDoNot() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 2, 6), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        scene.addLight(name: "Inheriting", type: .directional, castsShadows: true, rotation: Vector3(-1, 0.3, 0))
+        scene.addLight(name: "PinnedMap", type: .point, castsShadows: true, shadowTechnique: .shadowMap, position: Vector3(1, 2, 0))
+        scene.addLight(name: "PinnedRT", type: .spot, castsShadows: true, shadowTechnique: .rayTraced, position: Vector3(-1, 2, 0), rotation: Vector3(-1.2, 0, 0))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10))
+
+        // Collected lights are ordered by importance, not insertion, so key them by type.
+        func technique(_ type: LightType) throws -> LightShadowTechnique {
+            let submission = SceneRenderSnapshot.make(scene: scene, camera: camera)
+            XCTAssertFalse(submission.lights.contains { $0.shadowTechnique == .inherit })
+            return try XCTUnwrap(submission.lights.first { $0.type == type }).shadowTechnique
+        }
+
+        XCTAssertEqual(try technique(.directional), .shadowMap, "scene default: the inheriting light renders with shadow maps")
+        XCTAssertEqual(try technique(.point), .shadowMap)
+        XCTAssertEqual(try technique(.spot), .rayTraced)
+
+        scene.renderSettings.shadow.technique = .rayTraced
+        XCTAssertEqual(try technique(.directional), .rayTraced, "the inheriting light follows the scene")
+        XCTAssertEqual(try technique(.point), .shadowMap, "a pinned light does not")
+        XCTAssertEqual(try technique(.spot), .rayTraced)
+    }
+
+    /// The scene-wide field can never itself be `.inherit`: sanitized to shadow maps.
+    func testSceneWideTechniqueRejectsInherit() {
+        XCTAssertEqual(RendererShadowSettings(technique: .inherit).technique, .shadowMap)
+        var settings = RendererShadowSettings()
+        settings.technique = .rayTraced
+        XCTAssertEqual(settings.sanitized().technique, .rayTraced)
+    }
+
+    // MARK: - Renderer-level technique override
+
+    func testShadowTechniqueOverrideDefaultsToNilAndLeavesSubmissionUnchanged() throws {
+        let renderer = try requireRenderer()
+        XCTAssertNil(renderer.shadowTechniqueOverride)
+
+        var submission = try mixedTechniqueSubmission()
+        let authored = submission.lights.map(\.shadowTechnique)
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        // No override: every authored technique survives, so the frame stays byte-identical.
+        XCTAssertEqual(submission.lights.map(\.shadowTechnique), authored)
+    }
+
+    func testShadowTechniqueOverrideForcesRayTracedOnCastersOnly() throws {
+        let renderer = try requireRenderer()
+        renderer.shadowTechniqueOverride = .rayTraced
+
+        var submission = try mixedTechniqueSubmission()
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        for light in submission.lights {
+            if light.castsShadows {
+                XCTAssertEqual(light.shadowTechnique, .rayTraced)
+            } else {
+                // A non-caster never traces, so forcing it would only consume RT budget.
+                XCTAssertEqual(light.shadowTechnique, .shadowMap)
+            }
+        }
+    }
+
+    func testShadowTechniqueOverrideMakesAnAuthoredShadowMapSceneTrace() throws {
+        let renderer = try requireRenderer()
+        guard renderer.device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+        var submission = try shadowMapOnlySubmission()
+        // Authored as shadow maps: no RT layers.
+        XCTAssertFalse(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+
+        renderer.shadowTechniqueOverride = .rayTraced
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        let plan = renderer.planRayTracedShadows(lights: submission.lights, settings: RendererShadowSettings())
+        XCTAssertTrue(plan.isActive)
+        XCTAssertEqual(plan.layerForLightIndex.filter { $0 >= 0 }.count, 1)
+    }
+
+    func testShadowTechniqueOverrideCanForceAnAuthoredRayTracedSceneBackToMaps() throws {
+        let renderer = try requireRenderer()
+        guard renderer.device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+        var submission = try rayTracedOnlySubmission()
+        XCTAssertTrue(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+
+        renderer.shadowTechniqueOverride = .shadowMap
+        renderer.applyShadowTechniqueOverride(to: &submission)
+        // The other half of the comparison: an RT-authored scene rendered entirely with maps.
+        XCTAssertFalse(renderer.planRayTracedShadows(
+            lights: submission.lights, settings: RendererShadowSettings()).isActive)
+    }
+
     // MARK: - Helpers
+
+    /// One shadow-mapped caster, one ray-traced caster, and one non-casting light flagged `.shadowMap`.
+    private func mixedTechniqueSubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Mapped", type: .spot, castsShadows: true,
+                               shadowTechnique: .shadowMap, position: Vector3(0, 3, 0))
+            _ = scene.addLight(name: "Traced", type: .directional, castsShadows: true,
+                               shadowTechnique: .rayTraced, position: Vector3(0, 4, 0))
+            _ = scene.addLight(name: "Fill", type: .point, castsShadows: false,
+                               shadowTechnique: .shadowMap, position: Vector3(2, 1, 0))
+        }
+    }
+
+    private func shadowMapOnlySubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Key", type: .directional, castsShadows: true,
+                               shadowTechnique: .shadowMap, position: Vector3(0, 4, 0))
+        }
+    }
+
+    private func rayTracedOnlySubmission() throws -> SceneRenderSubmission {
+        try collectSubmission { scene in
+            _ = scene.addLight(name: "Key", type: .directional, castsShadows: true,
+                               shadowTechnique: .rayTraced, position: Vector3(0, 4, 0))
+        }
+    }
+
+    private func collectSubmission(_ build: (Scene) -> Void) throws -> SceneRenderSubmission {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        build(scene)
+        return SceneRenderCollector().collect(scene: scene, camera: camera)
+    }
 
     private func directionalRTLight(direction: Vector3 = Vector3(0, -1, 0), angularRadius: Float = 0.02) -> RenderLight {
         RenderLight(type: .directional, position: .zero, direction: direction,

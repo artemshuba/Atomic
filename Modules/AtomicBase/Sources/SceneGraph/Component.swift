@@ -16,6 +16,21 @@ public protocol Component: AnyObject {
     var node: Node? { get set }
     /// Called once per fixed update step while attached. Default implementation does nothing.
     func update(deltaTime: Float)
+    /// Whether ``update(deltaTime:)`` must be called each fixed step.
+    ///
+    /// ``Scene`` collects the components that answer `true` once per content revision and ticks that
+    /// list, so a scene of mostly-inert content costs update time proportional to what actually
+    /// behaves rather than to node count. Purely declarative components — geometry, lights, cameras —
+    /// answer `false`.
+    ///
+    /// Defaults to `true`, so a component that does not think about this keeps being ticked. Answer
+    /// `false` only when ``update(deltaTime:)`` genuinely does nothing; a component that answers
+    /// `false` and then relies on being ticked will silently never run.
+    ///
+    /// - Important: Read when the scene rebuilds its tick list (on a content-revision change), not
+    ///   every step. It must be a stable property of the type, not per-frame state — to start or stop
+    ///   behaving at runtime, gate the work inside ``update(deltaTime:)``.
+    var wantsFixedUpdate: Bool { get }
 }
 
 /// A ``Component`` that wants a callback when it is attached to a node.
@@ -33,6 +48,9 @@ public protocol ComponentDetachable: Component {
 extension Component {
     /// Default no-op fixed-step update.
     public func update(deltaTime: Float) {}
+
+    /// Ticked by default: a component that has not opted out keeps its previous behavior exactly.
+    public var wantsFixedUpdate: Bool { true }
 }
 
 /// Draw ordering bucket for meshes. Layers are drawn in declaration order so background surfaces
@@ -68,6 +86,9 @@ public struct MeshLODLevel {
 
 /// Makes a node renderable: it pairs a ``Mesh`` with an optional ``Material`` and drawing options.
 public class MeshComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     /// Node this component is attached to.
     public weak var node: Node?
     /// Geometry to render. Assigning a new mesh invalidates the cached world bounds.
@@ -77,7 +98,13 @@ public class MeshComponent: Component {
             cachedWorldBoundsNode = nil
             cachedWorldBoundsMeshID = nil
             cachedWorldBoundsTransformVersion = nil
-            Node.bumpContentRevision(for: node)
+            if mesh.id == oldValue.id {
+                // A stable-ID mesh is an in-place geometry generation, not a structural scene edit.
+                // Keep the render-index topology and refresh only this entry's mesh/bounds.
+                Node.bumpGeometryRevision(for: node)
+            } else {
+                Node.bumpContentRevision(for: node)
+            }
         }
     }
     /// Surface material; `nil` falls back to the renderer's default material.
@@ -155,6 +182,35 @@ public class MeshComponent: Component {
 
     /// The mesh's axis-aligned bounds in world space, or `nil` if the mesh has none. Cached and
     /// recomputed only when the node's transform or the mesh changes.
+    /// Extra object-space reach, added to the mesh bounds before they are transformed to world space.
+    ///
+    /// Culling and Hi-Z occlusion test the mesh's bounds, which describe the geometry *as authored*.
+    /// Anything that moves vertices at draw time — a host shader material with a vertex function
+    /// (wind sway, water displacement) — reaches outside them, so at the screen edge the renderer
+    /// culls geometry that is in fact still visible, and Hi-Z can occlude it against the wrong
+    /// silhouette. Declare the maximum displacement here and the bounds cover it.
+    ///
+    /// Changing this value refreshes warm spatial-index, snapshot and Hi-Z bounds without changing
+    /// mesh content identity or requiring a GPU mesh upload. Hosts must keep the declared reach
+    /// conservative when updating custom vertex-shader displacement parameters.
+    ///
+    /// Units match the mesh's object space and are applied before the node transform, so a scaled node
+    /// scales the padding with the geometry. Negative values are clamped to zero. Default `0`.
+    ///
+    /// - Performance: padding enlarges the culling volume, so an over-generous value keeps
+    ///   off-screen work alive. Declare the real amplitude, not a safe-looking round number.
+    public var boundsPadding: Float = 0 {
+        didSet {
+            guard boundsPadding != oldValue else { return }
+            boundsPadding = max(0, boundsPadding)
+            cachedWorldBounds = nil
+            cachedWorldBoundsNode = nil
+            cachedWorldBoundsMeshID = nil
+            cachedWorldBoundsTransformVersion = nil
+            Node.bumpGeometryRevision(for: node)
+        }
+    }
+
     public var worldBounds: AxisAlignedBoundingBox? {
         guard let node,
               let localBounds = mesh.bounds else {
@@ -168,7 +224,7 @@ public class MeshComponent: Component {
             return cachedWorldBounds
         }
 
-        let worldBounds = localBounds.transformed(by: node.worldMatrix)
+        let worldBounds = localBounds.expanded(by: boundsPadding).transformed(by: node.worldMatrix)
         cachedWorldBounds = worldBounds
         cachedWorldBoundsNode = node
         cachedWorldBoundsMeshID = mesh.id
@@ -200,6 +256,9 @@ public class MeshComponent: Component {
 /// Makes a node a camera. The owning node's transform provides the view; ``projection`` provides
 /// the lens (FOV, clip planes, aspect, optical-center offset).
 public class CameraComponent: Component {
+    /// Purely declarative: it carries data the renderer reads, and never behaves per step.
+    public var wantsFixedUpdate: Bool { false }
+
     /// Node this component is attached to.
     public weak var node: Node?
 
@@ -249,6 +308,12 @@ public class CameraComponent: Component {
         set { projection.principalPointOffset = newValue }
     }
 
+    /// Default aperture radius: `0` keeps the camera as an ideal pinhole.
+    public nonisolated static let defaultAperture: Float = 0
+
+    /// Default focus distance, in world units.
+    public nonisolated static let defaultFocusDistance: Float = 10
+
     /// Lens aperture **radius, in world units**, driving path-traced depth of field. `0` (the default) is
     /// an ideal pinhole camera: no depth of field, and the path tracer's primary ray is byte-identical to
     /// a classic pinhole ray. Values `> 0` widen the virtual lens disk, so geometry off the focus plane
@@ -271,10 +336,10 @@ public class CameraComponent: Component {
     }
 
     /// Smallest focus distance the lens accepts; guards the thin-lens divide against zero/negative input.
-    public static let minimumFocusDistance: Float = 0.001
+    public nonisolated static let minimumFocusDistance: Float = 0.001
 
-    private var _aperture: Float = 0
-    private var _focusDistance: Float = 10
+    private var _aperture: Float = CameraComponent.defaultAperture
+    private var _focusDistance: Float = CameraComponent.defaultFocusDistance
 
     /// The projection matrix derived from ``projection``.
     public var projectionMatrix: Matrix4x4 {
@@ -292,7 +357,9 @@ public class CameraComponent: Component {
         fieldOfViewYDegrees: Float = CameraProjection.defaultFieldOfViewYDegrees,
         near: Float = CameraProjection.defaultNearClip,
         far: Float = CameraProjection.defaultFarClip,
-        aspect: Float = CameraProjection.defaultAspectRatio
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) {
         self.projection = CameraProjection(
             fieldOfViewYDegrees: fieldOfViewYDegrees,
@@ -300,6 +367,8 @@ public class CameraComponent: Component {
             nearClip: near,
             farClip: far
         )
+        self.aperture = aperture
+        self.focusDistance = focusDistance
     }
 
     /// Creates a camera component using the legacy `fov` parameter name.
@@ -307,9 +376,18 @@ public class CameraComponent: Component {
         fov: Float,
         near: Float = CameraProjection.defaultNearClip,
         far: Float = CameraProjection.defaultFarClip,
-        aspect: Float = CameraProjection.defaultAspectRatio
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
     ) {
-        self.init(fieldOfViewYDegrees: fov, near: near, far: far, aspect: aspect)
+        self.init(
+            fieldOfViewYDegrees: fov,
+            near: near,
+            far: far,
+            aspect: aspect,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
     }
 
     /// Sets the projection aspect ratio from a viewport's pixel dimensions.

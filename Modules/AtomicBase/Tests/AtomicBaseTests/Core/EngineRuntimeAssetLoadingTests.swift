@@ -308,3 +308,168 @@ private final class RuntimeAssetLoadingStubRenderer: Renderer {
     func updateDrawableSize(to size: CGSize) {}
     func render(scene: Scene) {}
 }
+
+extension SceneRuntimeAssetLoadingTests {
+    func testNewerBuildInstallationWinsOverOlderCompletion() async throws {
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()))
+        let gate = AssetLoadingTestGate()
+        var oldConfigured = false
+        var oldCompleted = false
+        let old = Task {
+            try await runtime.buildAndSetScene(configure: { _, _ in oldConfigured = true }, progress: {
+                if $0.phase == .completed { oldCompleted = true }
+            }) { _ in
+                await gate.suspend()
+                return SceneBuildProduct(sceneAsset: SceneAsset(nodes: [SceneNodeAsset(name: "old")]))
+            }
+        }
+        await gate.waitUntilEntered()
+        let newer = try await runtime.buildAndSetScene { _ in
+            SceneBuildProduct(sceneAsset: SceneAsset(nodes: [SceneNodeAsset(name: "new")]))
+        }
+        await gate.resume()
+        do { _ = try await old.value; XCTFail("Superseded load returned success") }
+        catch is CancellationError {}
+        XCTAssertTrue(runtime.renderLoop.scene === newer)
+        XCTAssertFalse(oldConfigured)
+        XCTAssertFalse(oldCompleted)
+    }
+
+    func testExplicitSceneReplacementDuringCommitRemainsAuthoritative() async throws {
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()))
+        let replacement = Scene()
+        var replaced = false
+        var configured = false
+        do {
+            _ = try await runtime.buildAndSetScene(configure: { _, _ in configured = true }, progress: {
+                if $0.phase == .committing, !replaced {
+                    replaced = true
+                    runtime.setScene(replacement)
+                }
+            }) { _ in SceneBuildProduct(sceneAsset: SceneAsset(nodes: [SceneNodeAsset(name: "pending")])) }
+            XCTFail("Superseded commit returned success")
+        } catch is CancellationError {}
+        XCTAssertTrue(replaced)
+        XCTAssertFalse(configured)
+        XCTAssertTrue(runtime.renderLoop.scene === replacement)
+    }
+
+    func testURLJobInheritsParentContainmentAcrossDetachedBoundary() async throws {
+        let registry = SceneBuildProductLoaderRegistry(loaders: [RuntimeRootRecordingLoader()])
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()), sceneBuildProducts: registry)
+        let root = URL(fileURLWithPath: "/private/tmp")
+        let job = SceneAssetReferenceContainment.$rootURL.withValue(root) {
+            runtime.buildSceneProduct(at: root.appendingPathComponent("root.recordroot"))
+        }
+        let product = try await job.value()
+        XCTAssertEqual(product.sceneAsset.nodes.first?.name, root.path)
+    }
+}
+
+private struct RuntimeRootRecordingLoader: SceneBuildProductLoader {
+    let supportedFileExtensions: Set<String> = ["recordroot"]
+    func loadSceneBuildProduct(_ request: SceneBuildProductLoadRequest,
+                               reporter: SceneBuildProgressReporter) async throws -> SceneBuildProduct {
+        SceneBuildProduct(sceneAsset: SceneAsset(nodes: [SceneNodeAsset(
+            name: SceneAssetReferenceContainment.rootURL?.path ?? "unrestricted")]))
+    }
+}
+
+extension SceneRuntimeAssetLoadingTests {
+    func testSupersededPrivateCommitStopsBeforeRemainingBatches() async throws {
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()))
+        let replacement = Scene()
+        var completedUnits: [Int] = []
+        do {
+            _ = try await runtime.buildAndSetScene(commitOptions: .init(batchSize: 2), progress: {
+                if $0.phase == .committing {
+                    completedUnits.append($0.completedUnitCount)
+                    runtime.setScene(replacement)
+                }
+            }) { _ in
+                SceneBuildProduct(sceneAsset: SceneAsset(nodes: (0..<100).map { SceneNodeAsset(name: "Node-\($0)") }))
+            }
+            XCTFail("Superseded private commit returned success")
+        } catch is CancellationError {}
+        XCTAssertEqual(completedUnits, [2])
+        XCTAssertTrue(runtime.renderLoop.scene === replacement)
+    }
+
+    func testConfiguratorReplacementIsNotOverwritten() async throws {
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()))
+        let replacement = Scene()
+        do {
+            _ = try await runtime.buildAndSetScene(configure: { _, _ in runtime.setScene(replacement) }) { _ in
+                SceneBuildProduct(sceneAsset: SceneAsset())
+            }
+            XCTFail("Configurator replacement was ignored")
+        } catch is CancellationError {}
+        XCTAssertTrue(runtime.renderLoop.scene === replacement)
+    }
+
+    func testDetachedURLLoadCannotWidenParentPolicy() async throws {
+        let registry = SceneBuildProductLoaderRegistry(loaders: [RuntimeRootRecordingLoader()])
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()), sceneBuildProducts: registry)
+        let job = SceneAssetReferenceContainment.$rootURL.withValue(URL(fileURLWithPath: "/private/tmp")) {
+            runtime.buildSceneProduct(at: URL(fileURLWithPath: "/private/tmp/root.recordroot"),
+                                      referenceContainmentRootURL: URL(fileURLWithPath: "/private"))
+        }
+        do { _ = try await job.value(); XCTFail("Detached request widened parent authority") }
+        catch let error as AtomicSceneAssetLoaderError {
+            guard case .referenceOutsideContainmentRoot = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+}
+
+extension SceneRuntimeAssetLoadingTests {
+    func testLegacyInstallationCannotReplaceNewerBuild() async throws {
+        let gate = AssetLoadingTestGate()
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()),
+            resources: AssetRegistry(loaders: [RuntimeGatedLegacyLoader(gate: gate)]),
+            sceneBuildProducts: SceneBuildProductLoaderRegistry())
+        let old = Task { try await runtime.loadAndSetScene(at: URL(fileURLWithPath: "/tmp/old.gatedlegacy")) }
+        await gate.waitUntilEntered()
+        let newer = try await runtime.buildAndSetScene { _ in SceneBuildProduct(sceneAsset: SceneAsset()) }
+        await gate.resume()
+        do { _ = try await old.value; XCTFail("Old legacy load overwrote a newer build") }
+        catch is CancellationError {}
+        XCTAssertTrue(runtime.renderLoop.scene === newer)
+    }
+
+    func testCancellationDuringPrivateCommitDiscardsPartialScene() async throws {
+        let runtime = try SceneRuntime(renderer: XCTUnwrap(RuntimeAssetLoadingStubRenderer()))
+        let original = Scene()
+        runtime.setScene(original)
+        var task: Task<Scene, Error>?
+        var configured = false
+        var units: [Int] = []
+        task = Task {
+            try await runtime.buildAndSetScene(commitOptions: .init(batchSize: 2),
+                configure: { _, _ in configured = true }, progress: {
+                    if $0.phase == .committing {
+                        units.append($0.completedUnitCount)
+                        task?.cancel()
+                    }
+                }) { _ in
+                    SceneBuildProduct(sceneAsset: SceneAsset(nodes: (0..<100).map { SceneNodeAsset(name: "Node-\($0)") }))
+                }
+        }
+        do { _ = try await task?.value; XCTFail("Cancelled commit returned success") }
+        catch is CancellationError {}
+        task = nil
+        XCTAssertEqual(units, [2])
+        XCTAssertFalse(configured)
+        XCTAssertTrue(runtime.renderLoop.scene === original)
+    }
+}
+
+@MainActor
+private final class RuntimeGatedLegacyLoader: AssetLoader {
+    let supportedFileExtensions: Set<String> = ["gatedlegacy"]
+    let gate: AssetLoadingTestGate
+    init(gate: AssetLoadingTestGate) { self.gate = gate }
+    func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        await gate.suspend()
+        return .scene(SceneAsset(nodes: [SceneNodeAsset(name: "Old")]))
+    }
+}

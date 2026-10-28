@@ -1,11 +1,11 @@
 import Foundation
 
-/// One importable item inside an asset package (e.g. a lump inside a Quake `.pak`). The editor builds a
+/// One importable item inside an asset package. The editor builds a
 /// file tree from `path` and lets the user choose which entries to import; the plug-in does the actual
 /// extraction. Intentionally data-only (no previews) so the editor renders a consistent selection UI.
 public struct AtomicPackageEntry: Sendable, Hashable, Identifiable {
     public var id: String { path }
-    /// Package-relative path with `/` separators, e.g. `"maps/e1m1.bsp"`.
+    /// Package-relative path with `/` separators, e.g. `"textures/stone_wall.png"`.
     public let path: String
     /// Uncompressed size in bytes, or `nil` if unknown.
     public let byteSize: Int64?
@@ -16,7 +16,7 @@ public struct AtomicPackageEntry: Sendable, Hashable, Identifiable {
     }
 }
 
-/// A plug-in capability for importing the *contents* of a package/container file (`.pak`, `.wad`, …)
+/// A plug-in capability for importing the *contents* of a package/container file
 /// rather than copying the package itself into the project.
 ///
 /// Only the plug-in understands the package format, so it lists the entries (``inspect(packageAt:)``) and
@@ -24,7 +24,7 @@ public struct AtomicPackageEntry: Sendable, Hashable, Identifiable {
 /// modal file tree of the entries and routes the selection back here.
 @MainActor
 public protocol AtomicAssetPackageImporter: AnyObject {
-    /// Lowercased package extensions this importer handles, without a leading dot, e.g. `["pak", "wad"]`.
+    /// Lowercased package extensions this importer handles, without a leading dot, e.g. `["zip"]`.
     var supportedExtensions: Set<String> { get }
 
     /// Lists the importable entries inside the package at `url`.

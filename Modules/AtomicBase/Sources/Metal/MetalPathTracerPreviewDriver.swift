@@ -1,3 +1,5 @@
+// atomic-feature: path_tracing.realtime_preview
+
 import Metal
 
 /// Produces the live path-traced preview image: it drives ``MetalPathTracerCoordinator`` (hardware
@@ -13,8 +15,14 @@ final class MetalPathTracerPreviewDriver {
     private let device: MTLDevice
     private let coordinator: MetalPathTracerCoordinator
     private let temporalUpscaler: MetalTemporalUpscaler
+    private let temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler
     private let spatialUpscaler: MetalSpatialUpscaler
     private let forwardPass: MetalForwardRenderPass
+    private let exposureHint: MetalTemporalExposure
+    private var displayPipeline: MTLRenderPipelineState?
+    /// Worker-owned mode snapshot. A mode transition invalidates both independent MetalFX histories
+    /// before the next encode, avoiding stale reprojection when switching plain ↔ neural at one size.
+    private var lastUpscalerMode: RendererUpscalerMode?
     /// Depth target for the chrome prelude, cached across frames and reallocated on drawable resize
     /// (moved from `MetalRenderer.pathTracerDepthTexture`).
     private var chromeDepthTexture: MTLTexture?
@@ -23,19 +31,30 @@ final class MetalPathTracerPreviewDriver {
         device: MTLDevice,
         coordinator: MetalPathTracerCoordinator,
         temporalUpscaler: MetalTemporalUpscaler,
+        temporalDenoisedUpscaler: MetalTemporalDenoisedUpscaler,
         spatialUpscaler: MetalSpatialUpscaler,
         forwardPass: MetalForwardRenderPass
     ) {
         self.device = device
         self.coordinator = coordinator
         self.temporalUpscaler = temporalUpscaler
+        self.temporalDenoisedUpscaler = temporalDenoisedUpscaler
         self.spatialUpscaler = spatialUpscaler
         self.forwardPass = forwardPass
+        self.exposureHint = MetalTemporalExposure(device: device)
     }
+
+    func configureDisplay(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
+        displayPipeline = try MetalPipelineFactory.makePathTracerDisplayPipelineState(
+            device: device, library: library, colorPixelFormat: colorPixelFormat)
+    }
+
+    /// Called after CPU encoding drains. Submitted commands retain their immutable exposure hints.
+    func resetPresentationResources() { exposureHint.reset() }
 
     /// Sub-pixel jitter offset the megakernel applied for `sampleIndex`, fed to the MetalFX temporal
     /// scaler so it can resolve sub-pixel detail. Mirrors `preview_pixel_jitter`/`preview_halton` in
-    /// PathTracer.metal exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
+    /// `PathTracerSampling.h` exactly (Halton base 2/3, centered on the pixel) — keep the two in sync.
     /// (Moved from `MetalRenderer` in the item-4 cleanup; the preview driver is its only render-path
     /// caller.)
     static func jitterOffset(sampleIndex: Int) -> SIMD2<Float> {
@@ -67,8 +86,8 @@ final class MetalPathTracerPreviewDriver {
     }
 
     /// Ray-traces `snapshot`, upscales, and blits the composited color into `targetTexture` using
-    /// `downsamplePipeline`. Updates the path-tracer stats. Returns `false` only if the blit encoder
-    /// could not be created (the caller then commits and bails, matching the prior inline behavior).
+    /// `downsamplePipeline`. Returns false when tracing produces no image or the final encoder is
+    /// unavailable; clearing the target alone is never a successful traced frame.
     func encode(
         snapshot: SceneRenderSnapshot,
         input: Input,
@@ -78,10 +97,32 @@ final class MetalPathTracerPreviewDriver {
         commandBuffer cmd: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
+        // `pathTracerSettings` is snapshotted on MainActor with the rest of Input. Apply it only
+        // here, on the same serial render worker that reads the coordinator/pass below; applying it
+        // synchronously in MetalRenderer's public setter races an in-flight worker encode. Resolve
+        // device-level MetalFX availability before tracing so SVGF is not skipped when neither
+        // temporal implementation can run.
+        var passSettings = input.pathTracerSettings
+        passSettings.upscalerMode = Self.passUpscalerMode(
+            requested: input.pathTracerSettings.upscalerMode,
+            neuralSupported: MetalTemporalDenoisedUpscaler.supportsDevice(device),
+            plainTemporalSupported: MetalTemporalUpscaler.supportsDevice(device)
+        )
+        coordinator.setQualitySettings(passSettings)
+        resetTemporalHistoriesIfModeChanged(to: input.pathTracerSettings.upscalerMode)
         stats.pathTracerRequestedUpscaler = input.pathTracerSettings.upscalerMode
         stats.pathTracerAppliedUpscaler = .native
         stats.pathTracerPresentationWidth = input.requestedWidth
         stats.pathTracerPresentationHeight = input.requestedHeight
+
+        let defersDisplayTransform = input.pathTracerSettings.upscalerMode.usesTemporalReconstruction
+        let exposureTexture: MTLTexture?
+        if defersDisplayTransform {
+            guard displayPipeline != nil, let hint = exposureHint.texture(exposureEV: input.exposure) else { return false }
+            exposureTexture = hint
+        } else {
+            exposureTexture = nil
+        }
 
         let backend = input.backend
         let metalRTAccelerationFrame = coordinator.prepareMetalRTAccelerationIfNeeded(
@@ -102,7 +143,8 @@ final class MetalPathTracerPreviewDriver {
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
                 accelerationFrame: metalRTAccelerationFrame,
-                stats: &stats
+                stats: &stats,
+                defersDisplayTransform: defersDisplayTransform
             )
             if metalRTFrame != nil {
                 stats.pathTracerResolvedBackend = .hardware
@@ -120,7 +162,8 @@ final class MetalPathTracerPreviewDriver {
                 frameSlot: input.frameSlot,
                 commandBuffer: cmd,
                 resourceCache: resourceCache,
-                stats: &stats
+                stats: &stats,
+                defersDisplayTransform: defersDisplayTransform
             )
             if computeFrame != nil {
                 stats.pathTracerResolvedBackend = .compute
@@ -128,6 +171,7 @@ final class MetalPathTracerPreviewDriver {
             gpuPreviewFrame = computeFrame
         }
 
+        guard gpuPreviewFrame != nil else { return false }
         var sourceTexture: MTLTexture?
         var sourceWidth: Int
         var sourceHeight: Int
@@ -142,7 +186,40 @@ final class MetalPathTracerPreviewDriver {
         }
 
         if let texture = sourceTexture, let gpuPreviewFrame,
-           input.pathTracerSettings.upscalerMode == .temporal,
+           input.pathTracerSettings.upscalerMode == .temporalDenoised,
+           let motionAOV = gpuPreviewFrame.motionTexture,
+           let depthAOV = gpuPreviewFrame.depthTexture,
+           let diffuseAOV = gpuPreviewFrame.diffuseAlbedoTexture,
+           let specularAOV = gpuPreviewFrame.specularAlbedoTexture,
+           let roughnessAOV = gpuPreviewFrame.roughnessTexture,
+           let upscaledFrame = temporalDenoisedUpscaler.encode(
+               colorTexture: texture,
+               depthTexture: depthAOV,
+               motionTexture: motionAOV,
+               normalTexture: gpuPreviewFrame.attributesTexture,
+               diffuseAlbedoTexture: diffuseAOV,
+               specularAlbedoTexture: specularAOV,
+               roughnessTexture: roughnessAOV,
+               sourceWidth: sourceWidth,
+               sourceHeight: sourceHeight,
+               outputWidth: input.requestedWidth,
+               outputHeight: input.requestedHeight,
+               jitterOffset: Self.jitterOffset(sampleIndex: Int(gpuPreviewFrame.jitterIndex)),
+               motionVectorScale: SIMD2<Float>(1, 1),
+               resetHistory: gpuPreviewFrame.resetHistory,
+               depthReversed: false,
+               worldToViewMatrix: snapshot.camera.viewMatrix.metalSIMD,
+               viewToClipMatrix: snapshot.camera.projectionMatrix.metalSIMD,
+               mode: input.pathTracerSettings.upscalerMode,
+               commandBuffer: cmd,
+               exposureTexture: exposureTexture
+        ) {
+            sourceTexture = upscaledFrame.texture
+            sourceWidth = upscaledFrame.width
+            sourceHeight = upscaledFrame.height
+            stats.pathTracerAppliedUpscaler = .temporalDenoised
+        } else if let texture = sourceTexture, let gpuPreviewFrame,
+           input.pathTracerSettings.upscalerMode.usesTemporalReconstruction,
            let motionAOV = gpuPreviewFrame.motionTexture,
            let depthAOV = gpuPreviewFrame.depthTexture,
            let upscaledFrame = temporalUpscaler.encode(
@@ -157,11 +234,12 @@ final class MetalPathTracerPreviewDriver {
                motionVectorScale: SIMD2<Float>(1, 1),
                resetHistory: gpuPreviewFrame.resetHistory,
                depthReversed: false,
-               mode: input.pathTracerSettings.upscalerMode,
-               commandBuffer: cmd
+               mode: .temporal,
+               commandBuffer: cmd,
+               exposureTexture: exposureTexture
         ) {
-            // MetalFX denoised temporal: reproject history via the motion AOV + denoise + upscale. Camera
-            // motion stays clean because the scaler reprojects instead of resetting to 1 spp.
+            // Plain temporal is both a direct mode and the pre-encode fallback when the neural scaler is
+            // unsupported, lacks an AOV, or cannot be created. Applied stats make that fallback visible.
             sourceTexture = upscaledFrame.texture
             sourceWidth = upscaledFrame.width
             sourceHeight = upscaledFrame.height
@@ -193,13 +271,18 @@ final class MetalPathTracerPreviewDriver {
         }
 
         if let sourceTexture {
-            encoder.setRenderPipelineState(downsamplePipeline)
             encoder.setFragmentTexture(sourceTexture, index: 0)
-            var uniforms = GPUDownsampleUniforms(
-                sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)),
-                factor: 1
-            )
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+            if defersDisplayTransform, let displayPipeline {
+                encoder.setRenderPipelineState(displayPipeline)
+                var display = SIMD4<Float>(input.exposure, Float(input.toneMappingMode.rawValue),
+                    1 / Float(sourceWidth), 1 / Float(sourceHeight))
+                encoder.setFragmentBytes(&display, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            } else {
+                encoder.setRenderPipelineState(downsamplePipeline)
+                var uniforms = GPUDownsampleUniforms(
+                    sourceTexelSize: SIMD2<Float>(1 / Float(sourceWidth), 1 / Float(sourceHeight)), factor: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUDownsampleUniforms>.stride, index: 0)
+            }
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             stats.drawCallCount = 1
         } else {
@@ -209,12 +292,46 @@ final class MetalPathTracerPreviewDriver {
         return true
     }
 
+    private func resetTemporalHistoriesIfModeChanged(to mode: RendererUpscalerMode) {
+        guard Self.shouldResetTemporalHistories(previous: lastUpscalerMode, next: mode) else { return }
+        temporalUpscaler.reset()
+        temporalDenoisedUpscaler.reset()
+        lastUpscalerMode = mode
+    }
+
+    static func shouldResetTemporalHistories(
+        previous: RendererUpscalerMode?,
+        next: RendererUpscalerMode
+    ) -> Bool {
+        previous != next
+    }
+
+    /// Selects the reconstruction semantics used while tracing. The UI/request remains unchanged for
+    /// stats and the encode/fallback chain, but the pass must not suppress its SVGF fallback when the
+    /// device supports neither temporal MetalFX implementation.
+    static func passUpscalerMode(
+        requested: RendererUpscalerMode,
+        neuralSupported: Bool,
+        plainTemporalSupported: Bool
+    ) -> RendererUpscalerMode {
+        switch requested {
+        case .temporalDenoised:
+            if neuralSupported { return .temporalDenoised }
+            return plainTemporalSupported ? .temporal : .native
+        case .temporal:
+            return plainTemporalSupported ? .temporal : .native
+        case .native, .spatial:
+            return requested
+        }
+    }
+
     /// The PT-specific chrome depth prelude (phase 2 of the old inline preview): rasterizes a
     /// depth-only pre-pass of the scene into the driver's cached depth texture — so editor chrome
     /// (grid, gizmos, selection) depth-tests against the same rasterized depth the raster path uses,
     /// instead of ray-hit-reconstructed depth (which z-fought the grid and wobbled per sample) — then
     /// draws the viewport grid over the already-blitted traced image. Returns the depth texture for
-    /// the caller's shared `encodeEditorChrome` composite; `nil` when the drawable size is degenerate.
+    /// the caller's shared `encodeEditorChrome` composite; nil for invalid size, a missing depth
+    /// pipeline/target, or failure to encode required depth/grid work.
     ///
     /// Kept separate from ``encode(...)`` (not folded into one call) so the headless test seam
     /// (`renderPathTracerPreviewImageForTesting`) keeps exercising image production without chrome.
@@ -226,33 +343,36 @@ final class MetalPathTracerPreviewDriver {
         frameUniforms: inout GPUFrameUniforms,
         viewportGrid: RendererViewportGridSettings?,
         depthOnlyPipeline: MTLRenderPipelineState?,
+        depthOnlyCutoutPipeline: MTLRenderPipelineState? = nil,
         drawableTexture: MTLTexture,
         drawableSize: CGSize,
+        frameSlot: Int,
         commandBuffer cmd: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MTLTexture? {
-        let depthTexture = updateChromeDepthTexture(to: drawableSize)
+        guard let depthTexture = updateChromeDepthTexture(to: drawableSize),
+              let depthOnlyPipeline else { return nil }
+        let depthDescriptor = MTLRenderPassDescriptor()
+        depthDescriptor.depthAttachment.texture = depthTexture
+        depthDescriptor.depthAttachment.loadAction = .clear
+        depthDescriptor.depthAttachment.storeAction = .store
+        depthDescriptor.depthAttachment.clearDepth = 1.0
+        guard let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) else { return nil }
+        forwardPass.encodeDepthPrepass(
+            snapshot: chromeSnapshot,
+            frameUniforms: &frameUniforms,
+            pipeline: depthOnlyPipeline,
+            cutoutPipeline: depthOnlyCutoutPipeline,
+            viewportSize: drawableSize,
+            encoder: depthEncoder,
+            stats: &stats,
+            frameSlot: frameSlot
+        )
+        depthEncoder.endEncoding()
 
-        if let depthTexture, let depthOnlyPipeline {
-            let depthDescriptor = MTLRenderPassDescriptor()
-            depthDescriptor.depthAttachment.texture = depthTexture
-            depthDescriptor.depthAttachment.loadAction = .clear
-            depthDescriptor.depthAttachment.storeAction = .store
-            depthDescriptor.depthAttachment.clearDepth = 1.0
-            if let depthEncoder = cmd.makeRenderCommandEncoder(descriptor: depthDescriptor) {
-                forwardPass.encodeDepthPrepass(
-                    snapshot: chromeSnapshot,
-                    frameUniforms: &frameUniforms,
-                    pipeline: depthOnlyPipeline,
-                    viewportSize: drawableSize,
-                    encoder: depthEncoder,
-                    stats: &stats
-                )
-                depthEncoder.endEncoding()
-            }
-        }
-
-        if let depthTexture {
+        // Only open the grid encoder when the grid will actually draw into it: this encoder loads and
+        // stores both attachments, so a no-draw pass is pure overhead and ends without GPU work.
+        if forwardPass.viewportGridOverlayWouldDraw(settings: viewportGrid, frameUniforms: frameUniforms) {
             let gridDescriptor = MTLRenderPassDescriptor()
             gridDescriptor.colorAttachments[0].texture = drawableTexture
             gridDescriptor.colorAttachments[0].loadAction = .load
@@ -275,7 +395,7 @@ final class MetalPathTracerPreviewDriver {
                     encoder: gridEncoder
                 )
                 gridEncoder.endEncoding()
-            }
+            } else { return nil }
         }
 
         return depthTexture

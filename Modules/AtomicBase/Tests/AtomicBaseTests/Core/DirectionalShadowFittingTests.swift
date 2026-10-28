@@ -79,6 +79,37 @@ final class DirectionalShadowFittingTests: XCTestCase {
         }
     }
 
+    /// A caster far above the fitted slice (a roof slab over a ground-level cascade) must still land
+    /// inside the map's depth range. The eye sits only `radius * 2 + 1` from the slice, so such a
+    /// caster is behind the eye; clamping the near plane to a positive value used to clip it out of
+    /// the shadow map entirely and its shadow vanished.
+    func testCasterFarAboveSliceStaysInDepthRange() {
+        // A small ground-level slice (radius ≈ a few meters)…
+        let slice = AxisAlignedBoundingBox(min: Vector3(-4, 0, -4), max: Vector3(4, 2, 4))
+        // …under a roof slab 67 m up; caster bounds span both.
+        let roof = AxisAlignedBoundingBox(min: Vector3(-22, 66, -22), max: Vector3(22, 69, 22))
+        let casters = AxisAlignedBoundingBox(
+            min: Vector3(min(slice.min.x, roof.min.x), min(slice.min.y, roof.min.y), min(slice.min.z, roof.min.z)),
+            max: Vector3(max(slice.max.x, roof.max.x), max(slice.max.y, roof.max.y), max(slice.max.z, roof.max.z))
+        )
+        for direction in [Vector3(0, -1, 0), Vector3(0.13, -1, 0.05)] {
+            guard let fit = DirectionalShadowFitting.fitStableCascade(
+                sliceCorners: slice.corners, casterBounds: casters, lightDirection: direction, mapSize: 1024
+            ) else { XCTFail("expected a fit"); continue }
+            for corner in roof.corners {
+                let z = ndc(corner, through: fit.viewProjection).z
+                XCTAssertGreaterThanOrEqual(z, -0.001, "roof corner clipped before the near plane for \(direction)")
+                XCTAssertLessThanOrEqual(z, 1.001, "roof corner beyond the far plane for \(direction)")
+            }
+            // The slice itself must still map inside the depth range too.
+            for corner in slice.corners {
+                let z = ndc(corner, through: fit.viewProjection).z
+                XCTAssertGreaterThanOrEqual(z, -0.001)
+                XCTAssertLessThanOrEqual(z, 1.001)
+            }
+        }
+    }
+
     func testOrthographicMapsDepthIntoMetalClipRange() {
         let ortho = DirectionalShadowFitting.orthographic(
             left: -2, right: 2, bottom: -2, top: 2, near: 1, far: 5

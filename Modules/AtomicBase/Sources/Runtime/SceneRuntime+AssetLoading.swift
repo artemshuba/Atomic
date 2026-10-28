@@ -4,7 +4,7 @@ import Foundation
 public typealias LoadedSceneConfigurator = @MainActor (_ scene: Scene, _ asset: SceneAsset) throws -> Void
 public extension SceneRuntime {
     func loadAsset(_ request: AssetLoadRequest) async throws -> LoadedAsset {
-        let loadingContext = AssetLoadingContext(renderer: renderer, registry: resources)
+        let loadingContext = AssetLoadingContext(registry: resources)
         return try await resources.load(request, context: loadingContext)
     }
 
@@ -58,13 +58,15 @@ public extension SceneRuntime {
     /// If that value-first path reports external asset references that still need the legacy
     /// registry, the method falls back to ``AssetRegistry`` loading before returning. Callers should
     /// commit the returned product on the main actor with ``Scene/commitSceneBuildProduct(_:parent:)``
-    /// or ``makeScene(from:configure:)``.
+    /// or ``makeScene(from:configure:)``. Caller cancellation reaches the background job and throws
+    /// `CancellationError`. Opaque synchronous decoders finish their current call before returning.
     func loadSceneBuildProduct(
         at url: URL,
         cachePolicy: AssetCachePolicy = .useCached,
         referenceContainmentRootURL: URL? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> SceneBuildProduct {
+        try Task.checkCancellation()
         progress?(SceneBuildProgress(phase: .queued, message: "Queued scene load"))
 
         let request = SceneBuildProductLoadRequest(
@@ -85,7 +87,11 @@ public extension SceneRuntime {
             }
 
             do {
-                let product = try await job.value()
+                let product = try await withTaskCancellationHandler {
+                    try await job.value()
+                } onCancel: {
+                    progressTask.cancel()
+                }
                 await progressTask.value
                 if !product.requiresAssetRegistryFallback {
                     return product
@@ -96,6 +102,7 @@ public extension SceneRuntime {
                 ))
             } catch {
                 job.cancel()
+                progressTask.cancel()
                 await progressTask.value
                 throw error
             }
@@ -152,7 +159,8 @@ public extension SceneRuntime {
 
     /// Creates a live scene from a previously loaded build product using a responsive main-actor
     /// commit. Prefer this async overload for editor/runtime scene loads where host UI should keep
-    /// updating while large products are materialized into live nodes/components.
+    /// updating while large products are materialized into live nodes/components. Cancellation is
+    /// checked between batches; the private partial scene is discarded without calling `configure`.
     func makeScene(
         from product: SceneBuildProduct,
         commitOptions: SceneBuildCommitOptions,
@@ -160,14 +168,30 @@ public extension SceneRuntime {
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
+        try await materializeScene(from: product, commitOptions: commitOptions, componentBuilders: componentBuilders,
+                                   configure: configure, progress: progress, continuingWhile: { true })
+    }
+
+    private func materializeScene(
+        from product: SceneBuildProduct,
+        commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry,
+        configure: LoadedSceneConfigurator?,
+        progress: SceneBuildProgressHandler?,
+        continuingWhile isCurrent: @escaping @MainActor () -> Bool
+    ) async throws -> Scene {
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
         let scene = Scene()
-        await scene.commitSceneBuildProduct(
-            product,
-            options: commitOptions,
-            componentBuilders: componentBuilders,
-            progress: progress
+        await scene.addSceneAsset(
+            product.sceneAsset, commitOptions: commitOptions, componentBuilders: componentBuilders,
+            progress: progress, continuingWhile: { !Task.isCancelled && isCurrent() }
         )
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
         try configure?(scene, product.sceneAsset)
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
         return scene
     }
 
@@ -231,9 +255,12 @@ public extension SceneRuntime {
 
     /// Runs a background scene-build operation, commits the product, and installs the resulting scene.
     ///
-    /// Progress emitted by the background operation is delivered on the main actor before the final
+    /// Retained background progress (the newest 64 pending updates) is delivered on the main actor before the final
     /// `.committing` and `.completed` updates. The heavy operation must produce value data only; live
-    /// scene graph creation still happens during the main-actor commit.
+    /// scene graph creation still happens during the main-actor commit. Only the newest installation
+    /// request may publish: a newer `buildAndSetScene`/`loadAndSetScene` or explicit `setScene` causes
+    /// an older request to throw `CancellationError` at its next checkpoint. Its private partial
+    /// scene is discarded. A running synchronous operation is not preempted.
     @discardableResult
     func buildAndSetScene(
         priority: TaskPriority? = .userInitiated,
@@ -242,27 +269,40 @@ public extension SceneRuntime {
         progress: SceneBuildProgressHandler? = nil,
         operation: @escaping SceneBuildOperation
     ) async throws -> Scene {
+        try Task.checkCancellation()
+        let installation = UUID()
+        sceneInstallationID = installation
+        let currentProgress: SceneBuildProgressHandler = { [weak self] update in
+            guard self?.sceneInstallationID == installation else { return }
+            progress?(update)
+        }
         let job = buildSceneProduct(priority: priority, operation: operation)
         let progressTask = Task { @MainActor in
             for await update in job.progress {
-                progress?(update)
+                currentProgress(update)
             }
         }
 
         do {
-            let product = try await job.value()
+            let product = try await withTaskCancellationHandler {
+                try await job.value()
+            } onCancel: {
+                progressTask.cancel()
+            }
             await progressTask.value
-            let scene = try await makeScene(
+            let scene = try await materializeScene(
                 from: product,
                 commitOptions: commitOptions,
                 configure: configure,
-                progress: progress
+                progress: currentProgress,
+                continuingWhile: { self.sceneInstallationID == installation }
             )
             setScene(scene)
             progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
             return scene
         } catch {
             job.cancel()
+            progressTask.cancel()
             await progressTask.value
             throw error
         }
@@ -298,6 +338,10 @@ public extension SceneRuntime {
         }
     }
 
+    /// Loads and privately commits a scene, then installs it only if this is still the newest
+    /// installation request. Cancellation or supersession throws `CancellationError` without
+    /// replacing the current scene or reporting `.completed`. Custom legacy loaders stay on their
+    /// documented actor; synchronous decoding is only cooperatively cancellable at its boundaries.
     @discardableResult
     func loadAndSetScene(
         at url: URL,
@@ -307,13 +351,25 @@ public extension SceneRuntime {
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        let scene = try await loadScene(
+        try Task.checkCancellation()
+        let installation = UUID()
+        sceneInstallationID = installation
+        let currentProgress: SceneBuildProgressHandler = { [weak self] update in
+            guard self?.sceneInstallationID == installation else { return }
+            progress?(update)
+        }
+        let product = try await loadSceneBuildProduct(
             at: url,
             cachePolicy: cachePolicy,
             referenceContainmentRootURL: referenceContainmentRootURL,
+            progress: currentProgress
+        )
+        let scene = try await materializeScene(
+            from: product,
             commitOptions: commitOptions,
             configure: configure,
-            progress: progress
+            progress: currentProgress,
+            continuingWhile: { self.sceneInstallationID == installation }
         )
         setScene(scene)
         progress?(SceneBuildProgress(phase: .completed, message: "Scene loaded"))
@@ -354,7 +410,7 @@ private extension SceneBuildProduct {
     var requiresAssetRegistryFallback: Bool {
         sceneAsset.issues.contains { issue in
             switch issue.kind {
-            case .missingMaterialAsset, .missingMeshFile:
+            case .missingMaterialAsset, .missingMeshFile, .missingRecipeFile:
                 return true
             }
         }

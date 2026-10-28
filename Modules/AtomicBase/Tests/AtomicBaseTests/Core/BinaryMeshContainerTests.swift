@@ -217,8 +217,7 @@ final class BinaryMeshContainerTests: XCTestCase {
 
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
-        let renderer = try XCTUnwrap(BinaryMeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let asset = try await registry.load(AssetLoadRequest(url: url, requestedKind: .mesh), context: context)
         guard case .mesh(let mesh) = asset else {

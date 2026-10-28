@@ -26,21 +26,27 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     /// for the drawable format (BGRA8Unorm_sRGB in the live viewport). Lazily built and cached on
     /// first reduced pass; rebuilt if the reduced target's format changes. Single sample, no OIT — the
     /// reduced pass always encodes `usesWeightedOIT: false` at sampleCount 1.
-    private var reducedTargetTransparentPipeline: MTLRenderPipelineState?
-    private var reducedTargetTransparentPipelineColorFormat: MTLPixelFormat = .invalid
+    private var reducedTargetTransparentPipelines: [FormatVariantKey: MTLRenderPipelineState] = [:]
     /// HDR ordering: format-matched variants of every stock pipeline that renders into the scene
     /// color while the HDR scene-color path is active (TAA/SSGI — the transient is then
     /// `rgba16Float`, not the drawable format these instance pipelines were built for). Lazily built
-    /// on the first HDR frame and cached per format (rebuilt only if the target format changes);
-    /// the display-referred path never builds them, keeping the default frame allocation-identical.
-    private var formatMatchedOpaquePipeline: MTLRenderPipelineState?
-    private var formatMatchedOpaquePipelineColorFormat: MTLPixelFormat = .invalid
-    private var formatMatchedSkyboxPipeline: MTLRenderPipelineState?
-    private var formatMatchedSkyboxPipelineColorFormat: MTLPixelFormat = .invalid
-    private var formatMatchedGridPlanePipeline: MTLRenderPipelineState?
-    private var formatMatchedGridPlanePipelineColorFormat: MTLPixelFormat = .invalid
-    private var formatMatchedLightVisualPipeline: MTLRenderPipelineState?
-    private var formatMatchedLightVisualPipelineColorFormat: MTLPixelFormat = .invalid
+    /// on the first HDR frame and cached per `(colorFormat, sampleCount)`; the display-referred path
+    /// never builds them, keeping the default frame allocation-identical.
+    ///
+    /// The sample count joined the key when HDR ordering was decoupled from TAA: with
+    /// ``RendererHDROrderingMode/always`` the HDR scene color can be the *resolve* target of an MSAA
+    /// forward pass, so every writer needs a variant matched to both the format and the pass's sample
+    /// count. Every pre-existing caller passes `sampleCount: 1` (the default), so their cache entries
+    /// and built pipelines are unchanged.
+    ///
+    /// Keyed maps rather than one slot each: a host that interleaves live MSAA frames with offscreen
+    /// stills asks for `(rgba16Float, 4)` and `(rgba16Float, 1)` alternately, and a single-slot cache
+    /// would rebuild a pipeline on every switch. The set of live keys is tiny and bounded by the
+    /// formats/sample counts a renderer actually targets.
+    private var formatMatchedOpaquePipelines: [FormatVariantKey: MTLRenderPipelineState] = [:]
+    private var formatMatchedSkyboxPipelines: [FormatVariantKey: MTLRenderPipelineState] = [:]
+    private var formatMatchedGridPlanePipelines: [FormatVariantKey: MTLRenderPipelineState] = [:]
+    private var formatMatchedLightVisualPipelines: [FormatVariantKey: MTLRenderPipelineState] = [:]
     private var formatMatchedSingleSampleLightVisualPipeline: MTLRenderPipelineState?
     private var formatMatchedSingleSampleLightVisualPipelineColorFormat: MTLPixelFormat = .invalid
     /// Section-cut cap pipeline (`v_clip_cap`/`f_clip_cap`), lazily built the first time a frame has a
@@ -52,6 +58,14 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private struct ClipCapPipelineKey: Equatable {
         var colorFormat: MTLPixelFormat
         var depthFormat: MTLPixelFormat
+        var sampleCount: Int
+    }
+
+    /// Cache key for the lazily built format-matched stock pipelines: the render target's colour
+    /// format plus the pass's raster sample count (both must match the framebuffer, or Metal rejects
+    /// the bind).
+    private struct FormatVariantKey: Hashable {
+        var colorFormat: MTLPixelFormat
         var sampleCount: Int
     }
 
@@ -78,6 +92,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummySpotShadowArray: MTLTexture?
     private var dummyRTShadowMaskArray: MTLTexture?
     private var dummySSGITexture: MTLTexture?
+    private var dummyVolumeTexture: MTLTexture?
 
     /// Baked LTC (Linearly Transformed Cosines) fit tables for analytic area lights. Loaded once
     /// on first use and reused for the store's lifetime; `nil` if the assets are missing (area lights
@@ -109,115 +124,121 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     /// the offscreen `renderImage` path), the existing `transparentPipeline` is reused unchanged.
     /// Otherwise a format-matching variant is lazily built and cached, rebuilt only if the target
     /// format changes. Single sample, no OIT — the reduced pass encodes `usesWeightedOIT: false` at
-    /// sampleCount 1.
-    func reducedTargetTransparentPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat else { return transparentPipeline }
-        if let cached = reducedTargetTransparentPipeline,
-           reducedTargetTransparentPipelineColorFormat == colorFormat {
-            return cached
-        }
+    /// sampleCount 1. `sampleCount > 1` builds an MSAA variant for the HDR-ordering-under-MSAA path
+    /// (`RendererHDROrderingMode.always`), where the inline transparent layer renders into the
+    /// multisampled HDR colour attachment.
+    func reducedTargetTransparentPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return transparentPipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        if let cached = reducedTargetTransparentPipelines[key] { return cached }
         guard let library = defaultLibrary else { return nil }
         guard let pipeline = try? MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: colorFormat,
+            colorPixelFormat: key.colorFormat,
             depthPixelFormat: depthPixelFormat,
+            sampleCount: key.sampleCount,
             isBlendingEnabled: true
         ) else {
             return nil
         }
-        reducedTargetTransparentPipeline = pipeline
-        reducedTargetTransparentPipelineColorFormat = colorFormat
+        reducedTargetTransparentPipelines[key] = pipeline
         return pipeline
     }
 
-    /// HDR ordering: the stock **opaque** forward pipeline matched to `colorFormat` (single
-    /// sample — the HDR scene-color path replaces MSAA). Returns the instance pipeline unchanged
-    /// when the format already matches; otherwise lazily builds and caches the variant.
-    func formatMatchedOpaquePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat else { return pipeline }
-        if let cached = formatMatchedOpaquePipeline,
-           formatMatchedOpaquePipelineColorFormat == colorFormat {
-            return cached
-        }
+    /// HDR ordering: the stock **opaque** forward pipeline matched to `colorFormat` and
+    /// `sampleCount`. Returns the instance pipeline unchanged when the format already matches at
+    /// single sample (the pre-existing contract); otherwise lazily builds and caches the variant.
+    func formatMatchedOpaquePipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return pipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        if let cached = formatMatchedOpaquePipelines[key] { return cached }
         guard let library = defaultLibrary,
               let variant = try? MetalPipelineFactory.makeForwardPipelineState(
                   device: device,
                   library: library,
-                  colorPixelFormat: colorFormat,
-                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+                  colorPixelFormat: key.colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                  sampleCount: key.sampleCount
               ) else {
             return nil
         }
-        formatMatchedOpaquePipeline = variant
-        formatMatchedOpaquePipelineColorFormat = colorFormat
+        formatMatchedOpaquePipelines[key] = variant
         return variant
     }
 
-    /// HDR ordering: the skybox pipeline matched to `colorFormat` (single sample). Same
-    /// lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
-    func formatMatchedSkyboxPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat else { return skyboxPipeline }
-        if let cached = formatMatchedSkyboxPipeline,
-           formatMatchedSkyboxPipelineColorFormat == colorFormat {
-            return cached
-        }
+    /// HDR ordering: the skybox pipeline matched to `colorFormat`/`sampleCount`. Same
+    /// lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:sampleCount:)``.
+    func formatMatchedSkyboxPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return skyboxPipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        if let cached = formatMatchedSkyboxPipelines[key] { return cached }
         guard let library = defaultLibrary,
               let variant = try? MetalPipelineFactory.makeSkyboxPipelineState(
                   device: device,
                   library: library,
-                  colorPixelFormat: colorFormat,
-                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+                  colorPixelFormat: key.colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                  sampleCount: key.sampleCount
               ) else {
             return nil
         }
-        formatMatchedSkyboxPipeline = variant
-        formatMatchedSkyboxPipelineColorFormat = colorFormat
+        formatMatchedSkyboxPipelines[key] = variant
         return variant
     }
 
-    /// HDR ordering: the viewport-grid-plane pipeline matched to `colorFormat` (single sample).
-    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
-    func formatMatchedGridPlanePipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat else { return viewportGridPlanePipeline }
-        if let cached = formatMatchedGridPlanePipeline,
-           formatMatchedGridPlanePipelineColorFormat == colorFormat {
-            return cached
-        }
+    /// HDR ordering: the viewport-grid-plane pipeline matched to `colorFormat`/`sampleCount`.
+    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:sampleCount:)``.
+    func formatMatchedGridPlanePipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return viewportGridPlanePipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        if let cached = formatMatchedGridPlanePipelines[key] { return cached }
         guard let library = defaultLibrary,
               let variant = try? MetalPipelineFactory.makeViewportGridPlanePipelineState(
                   device: device,
                   library: library,
-                  colorPixelFormat: colorFormat,
+                  colorPixelFormat: key.colorFormat,
                   depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
-                  sampleCount: 1
+                  sampleCount: key.sampleCount
               ) else {
             return nil
         }
-        formatMatchedGridPlanePipeline = variant
-        formatMatchedGridPlanePipelineColorFormat = colorFormat
+        formatMatchedGridPlanePipelines[key] = variant
         return variant
     }
 
-    /// HDR ordering: the light-visual pipeline matched to `colorFormat` (single sample).
-    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:)``.
-    func formatMatchedLightVisualPipeline(colorFormat: MTLPixelFormat) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat else { return lightVisualPipeline }
-        if let cached = formatMatchedLightVisualPipeline,
-           formatMatchedLightVisualPipelineColorFormat == colorFormat {
-            return cached
-        }
+    /// HDR ordering: the light-visual pipeline matched to `colorFormat`/`sampleCount`.
+    /// Same lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:sampleCount:)``.
+    func formatMatchedLightVisualPipeline(
+        colorFormat: MTLPixelFormat,
+        sampleCount: Int = 1
+    ) -> MTLRenderPipelineState? {
+        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return lightVisualPipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        if let cached = formatMatchedLightVisualPipelines[key] { return cached }
         guard let library = defaultLibrary,
               let variant = try? MetalPipelineFactory.makeLightVisualPipelineState(
                   device: device,
                   library: library,
-                  colorPixelFormat: colorFormat,
-                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat
+                  colorPixelFormat: key.colorFormat,
+                  depthPixelFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                  sampleCount: key.sampleCount
               ) else {
             return nil
         }
-        formatMatchedLightVisualPipeline = variant
-        formatMatchedLightVisualPipelineColorFormat = colorFormat
+        formatMatchedLightVisualPipelines[key] = variant
         return variant
     }
 
@@ -274,18 +295,18 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     @MainActor
     func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
         defaultLibrary = library
-        colorPixelFormat = configuration.colorPixelFormat
+        colorPixelFormat = configuration.metalColorPixelFormat
         depthPixelFormat = .depth32Float
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float,
             isBlendingEnabled: true
         )
@@ -297,13 +318,13 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.colorPixelFormat,
+            colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         // Core (headless) config is already single-sample, so the single-sample variant is the same
@@ -379,13 +400,14 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         shaderMaterialRegistry.hasOITFragment(shaderID: shaderID)
     }
 
-    /// Registered-material pipeline for `shaderID` against `colorFormat` (built/cached by the registry).
+    /// Registered-material pipeline for `shaderID` against `colorFormat` (built/cached by the
+    /// registry), paired with the slots its functions read.
     func shaderMaterialPipeline(
         shaderID: String,
         colorFormat: MTLPixelFormat,
         sampleCount: Int,
         isBlendingEnabled: Bool
-    ) -> MTLRenderPipelineState? {
+    ) -> ShaderMaterialPipeline? {
         shaderMaterialRegistry.pipeline(
             for: shaderID,
             device: device,
@@ -397,8 +419,9 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
     }
 
-    /// Registered weighted-OIT pipeline for `shaderID`, or `nil` if the host registered none.
-    func shaderMaterialOITPipeline(shaderID: String) -> MTLRenderPipelineState? {
+    /// Registered weighted-OIT pipeline for `shaderID` (with the slots it reads), or `nil` if the
+    /// host registered none.
+    func shaderMaterialOITPipeline(shaderID: String) -> ShaderMaterialPipeline? {
         shaderMaterialRegistry.oitPipeline(
             for: shaderID,
             device: device,
@@ -431,14 +454,41 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
         descriptor.usage = [.shaderRead]
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
+        var pixel: [Half] = [0, 0, 0, 1]
         texture?.replace(
             region: MTLRegionMake2D(0, 0, 1, 1),
             mipmapLevel: 0,
             withBytes: &pixel,
-            bytesPerRow: 4 * MemoryLayout<Float16>.size
+            bytesPerRow: 4 * MemoryLayout<Half>.size
         )
         dummyEnvironmentTexture = texture
+        return texture
+    }
+
+    /// 1³ RGBA16F stand-in for optional atmosphere froxel volumes.
+    func placeholderVolumeTexture() -> MTLTexture? {
+        if let dummyVolumeTexture { return dummyVolumeTexture }
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = 1
+        descriptor.height = 1
+        descriptor.depth = 1
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = device.makeTexture(descriptor: descriptor)
+        var pixel: [Half] = [0, 0, 0, 1]
+        texture?.replace(
+            region: MTLRegion(
+                origin: MTLOrigin(x: 0, y: 0, z: 0),
+                size: MTLSize(width: 1, height: 1, depth: 1)),
+            mipmapLevel: 0,
+            slice: 0,
+            withBytes: &pixel,
+            bytesPerRow: 4 * MemoryLayout<Half>.size,
+            bytesPerImage: 4 * MemoryLayout<Half>.size
+        )
+        dummyVolumeTexture = texture
         return texture
     }
 
@@ -453,15 +503,15 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 1]
+        var pixel: [Half] = [0, 0, 0, 1]
         for face in 0..<6 {
             texture?.replace(
                 region: MTLRegionMake2D(0, 0, 1, 1),
                 mipmapLevel: 0,
                 slice: face,
                 withBytes: &pixel,
-                bytesPerRow: 4 * MemoryLayout<Float16>.size,
-                bytesPerImage: 4 * MemoryLayout<Float16>.size
+                bytesPerRow: 4 * MemoryLayout<Half>.size,
+                bytesPerImage: 4 * MemoryLayout<Half>.size
             )
         }
         dummyEnvironmentCubeTexture = texture
@@ -511,12 +561,12 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         )
         descriptor.usage = [.shaderRead]
         let texture = device.makeTexture(descriptor: descriptor)
-        var pixel: [Float16] = [0, 0, 0, 0]
+        var pixel: [Half] = [0, 0, 0, 0]
         texture?.replace(
             region: MTLRegionMake2D(0, 0, 1, 1),
             mipmapLevel: 0,
             withBytes: &pixel,
-            bytesPerRow: 4 * MemoryLayout<Float16>.size
+            bytesPerRow: 4 * MemoryLayout<Half>.size
         )
         dummySSGITexture = texture
         return texture

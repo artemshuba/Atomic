@@ -41,9 +41,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         let data = try JSONEncoder().encode(document)
         try data.write(to: materialURL)
 
-        let renderer = try XCTUnwrap(AtomicMaterialStubRenderer())
         let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader()])
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let asset = try await registry.load(
             AssetLoadRequest(url: materialURL, requestedKind: .material),
             context: context
@@ -99,9 +98,8 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         )
         try JSONEncoder().encode(document).write(to: materialURL)
 
-        let renderer = try XCTUnwrap(AtomicMaterialStubRenderer())
         let registry = AssetRegistry(loaders: [AtomicMaterialAssetLoader()])
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let asset = try await registry.load(
             AssetLoadRequest(url: materialURL, requestedKind: .material),
             context: context

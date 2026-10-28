@@ -1,3 +1,5 @@
+// atomic-feature: editor.clip_planes sweep
+
 //
 //  ClipPlane.swift
 //  AtomicBase

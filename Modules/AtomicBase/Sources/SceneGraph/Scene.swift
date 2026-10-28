@@ -1,3 +1,5 @@
+// atomic-feature: renderer.scene_collection
+
 //
 //  Scene.swift
 //  AtomicBase
@@ -20,6 +22,11 @@ public final class SceneRevisionClock {
     /// but NOT node/camera transforms (those are tracked per node via `Node.worldTransformVersion`).
     public private(set) var contentRevision: UInt64 = 0
 
+    /// Bumped when a mesh keeps its stable identity but its geometry content changes. This is
+    /// separate from ``contentRevision`` because a streaming deformation does not change scene
+    /// structure, visibility, materials, or the set of render-index entries.
+    public private(set) var geometryRevision: UInt64 = 0
+
     /// Bumped when a *renderable* node (one carrying a mesh/light component) changes its world
     /// transform. Camera-only movement does not bump it, so a cached spatial index survives
     /// free-look navigation.
@@ -27,6 +34,10 @@ public final class SceneRevisionClock {
 
     func bumpContentRevision() {
         contentRevision &+= 1
+    }
+
+    func bumpGeometryRevision() {
+        geometryRevision &+= 1
     }
 
     func bumpRenderTransformRevision() {
@@ -58,6 +69,13 @@ public class Scene {
     public var activeCamera: Node?
     /// Background and image-based/ambient lighting configuration for the scene.
     public var environment: SceneEnvironment
+    /// Scene-authored exposure, tone mapping, and post-processing look controls.
+    public var renderSettings: SceneRenderSettings {
+        didSet {
+            renderSettings = renderSettings.sanitized()
+            revisions.bumpContentRevision()
+        }
+    }
 
     /// An optional world-space half-space that cuts scene geometry during raster rendering (a generic
     /// "section cut"). `nil` (default) renders the scene whole — byte-for-byte identical to having no
@@ -98,10 +116,12 @@ public class Scene {
     ///   - environment: Background and lighting environment used when rendering the scene.
     public init(
         root: Node = Node(name: "Root"),
-        environment: SceneEnvironment = SceneEnvironment()
+        environment: SceneEnvironment = SceneEnvironment(),
+        renderSettings: SceneRenderSettings = SceneRenderSettings()
     ) {
         self.root = root
         self.environment = environment
+        self.renderSettings = renderSettings.sanitized()
         root.propagateRevisionClock(revisions)
     }
 
@@ -137,6 +157,41 @@ public class Scene {
     /// runs from ``root``. The contact channel is cleared before systems run.
     ///
     /// - Parameter deltaTime: Fixed simulation step in seconds.
+    /// Components that answered ``Component/wantsFixedUpdate`` `true`, in the depth-first order the
+    /// recursive node walk visited them, so tick order is unchanged.
+    private var fixedUpdateComponents: [any Component] = []
+    private var fixedUpdateTraversal: [Node] = []
+    /// ``SceneRevisionClock/contentRevision`` the tick list was gathered at. Component attach/detach,
+    /// node add/remove/reparent, and a root swap all bump it, which is exactly when the list can go
+    /// stale — so the gather is amortized across every step in between.
+    private var gatheredFixedUpdateRevision: UInt64?
+    /// Number of components ticked by the most recent ``update(_:)``. Proves the step costs what
+    /// behaves rather than what exists; asserted by tests instead of wall-clock timing.
+    public private(set) var lastFixedUpdateComponentCount = 0
+
+    /// Rebuilds the tick list when scene content changed since it was gathered.
+    private func gatherFixedUpdateComponentsIfNeeded() {
+        let revision = revisions.contentRevision
+        guard gatheredFixedUpdateRevision != revision else { return }
+        fixedUpdateComponents.removeAll(keepingCapacity: true)
+        fixedUpdateTraversal.append(root)
+        while let node = fixedUpdateTraversal.popLast() {
+            for component in node.components where component.wantsFixedUpdate {
+                fixedUpdateComponents.append(component)
+            }
+            fixedUpdateTraversal.append(contentsOf: node.children.reversed())
+        }
+        gatheredFixedUpdateRevision = revision
+    }
+
+    /// Drops the gathered tick list so the next ``update(_:)`` re-gathers it.
+    ///
+    /// The list is normally kept honest by the content revision. Call this only when a component's
+    /// ``Component/wantsFixedUpdate`` answer itself changed — which the contract asks types not to do.
+    public func invalidateFixedUpdateComponents() {
+        gatheredFixedUpdateRevision = nil
+    }
+
     public func update(_ deltaTime: Float) {
         contactEvents.removeAll(keepingCapacity: true)
         let context = SceneUpdateContext(
@@ -152,6 +207,14 @@ public class Scene {
         simulationTime += Double(deltaTime)
         simulationFrameIndex &+= 1
 
-        root.update(deltaTime: deltaTime)
+        // Tick the gathered list rather than re-walking the graph: a scene of mostly-declarative
+        // content (geometry, lights, cameras) used to pay a recursive visit and a component-array
+        // scan per node every step, for nodes that could not do anything. Cost is now proportional
+        // to the components that actually behave.
+        gatherFixedUpdateComponentsIfNeeded()
+        lastFixedUpdateComponentCount = fixedUpdateComponents.count
+        for component in fixedUpdateComponents {
+            component.update(deltaTime: deltaTime)
+        }
     }
 }

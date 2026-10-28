@@ -5,10 +5,10 @@ import XCTest
 /// Aerial perspective on transparent / custom-fragment draws. A translucent
 /// `ShaderMaterial` layer above an atmosphere-bearing surface must pick up the same limb hue-shift /
 /// extinction as an opaque surface at the same depth — instead of reading as a crisp decal pasted on
-/// the atmosphere-tinted planet. The engine half is bound for every transparent draw (transmittance LUT
-/// at `texture(22)`, the atmosphere block in the frame buffer at `buffer(1)`); a host fragment applies it
-/// by calling the public `atomic_aerial_perspective` helper. When the atmosphere is disabled the helper is
-/// a no-op, so the composite is byte-identical to not calling it.
+/// the atmosphere-tinted planet. The engine half is bound for every transparent draw (transport LUTs at
+/// `texture(22/27/28/29)`, the atmosphere block in the frame buffer at `buffer(1)`); a host fragment
+/// applies it by calling the public `atomic_aerial_perspective_lut` helper. When the atmosphere is disabled
+/// the helper is a no-op, so the composite is byte-identical to not calling it.
 ///
 /// These tests build a host library from the public `AtomicShaderMaterial.h` — exactly how a consuming
 /// app ships one — and drive the offscreen raster path.
@@ -23,13 +23,16 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
     /// A host *final-color* transparent fragment: outputs a fixed white layer, then applies aerial
     /// perspective (extinction + in-scatter) via the public helper before returning. It declares only the
     /// bindings the ABI documents for a custom fragment — `ShaderMaterialFrame` at buffer(1), the scene
-    /// lights at buffer(2), and the transmittance LUT at texture(22).
+    /// lights at buffer(2), and atmosphere transport LUTs at texture(22)/(29).
     private static let shellFragment = """
     fragment float4 f_aerial_shell_test(ShaderMaterialVertex in [[stage_in]],
         constant ShaderMaterialParameters& params [[buffer(5)]],
         constant ShaderMaterialFrame& frame [[buffer(1)]],
         constant SceneLight* lights [[buffer(2)]],
         texture2d<float> atmosphereTransmittanceLUT [[texture(22)]],
+        texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
+        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
+        texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
         sampler textureSampler [[sampler(0)]]) {
         (void)textureSampler;
         float4 color = params.vector0;                // rgb = layer color, w = layer alpha
@@ -37,9 +40,11 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
         atomic_primary_directional_light(lights, uint(frame.ambientColorAndLightCount.w), sunDir, sunRadiance);
         float3 camPos = frame.cameraPositionAndTime.xyz;
         float3 transmittance;
-        float3 inscatter = atomic_aerial_perspective(camPos, in.worldPos, frame,
-                                                     sunDir, sunRadiance, atmosphereTransmittanceLUT,
-                                                     transmittance);
+        float3 inscatter = atomic_aerial_perspective_lut(
+            camPos, in.worldPos, frame, sunDir, sunRadiance,
+            atmosphereTransmittanceLUT, atmosphereMultipleScatteringLUT,
+            atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
+            transmittance);
         color.rgb = color.rgb * transmittance + inscatter;
         return color;
     }
@@ -178,5 +183,76 @@ final class ShaderMaterialAerialPerspectiveTests: XCTestCase {
 
         XCTAssertEqual(plainImage.rgba8Pixels, disabledImage.rgba8Pixels,
                        "a disabled atmosphere must leave the translucent shell composite byte-identical")
+    }
+
+    /// Deterministic dynamic hand-off check for the exo-camera fallback. The black unlit slab contributes
+    /// no radiance of its own, and every camera position lies on the same radial line, looking at the same
+    /// world-space surface point. Consequently the atmosphere chord is fixed while the camera crosses the
+    /// froxel→inline blend band `[top, 1.15 * top]`: any large center-ray step is transport-path drift, not
+    /// scene motion or image-comparison noise.
+    func testExoCameraHandoffKeepsFixedWorldChordRadianceContinuous() async throws {
+        let renderer = try MetalRenderer()
+        try registerShell(renderer, shaderID: "atomic.test.aerial.exo-continuity")
+        let atmosphere = AtmosphereProfile(
+            planetCenter: .zero,
+            bottomRadius: 2.5,
+            topRadius: 4,
+            rayleighScattering: Vector3(0.16, 0.36, 0.82),
+            rayleighScaleHeight: 0.7,
+            mieScattering: 0.09,
+            mieAbsorption: 0.025,
+            mieScaleHeight: 0.3,
+            mieAnisotropy: 0.72,
+            ozoneAbsorption: Vector3(0.025, 0.075, 0.006),
+            intensity: 1)
+        renderer.atmosphere = RendererAtmosphereSettings(isEnabled: true, profile: atmosphere)
+
+        let blackSky = ProceduralSky(
+            zenithColor: .zero, horizonColor: .zero, groundColor: .zero,
+            colorEncoding: .linear, sunDirection: Vector3(0.5, 0.2, 1),
+            sunColor: Vector3(1, 1, 1), sunIntensity: 5)
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(blackSky)))
+        scene.addLight(name: "Sun", type: .directional, color: Vector3(1, 1, 1), intensity: 5,
+                       rotation: Vector3(-0.8, 0.45, 0))
+        let black = ShaderMaterial(
+            shaderID: "atomic.test.aerial.exo-continuity",
+            parameters: ShaderMaterialParameters([SIMD4<Float>(0, 0, 0, 1)]),
+            fallbackSurface: SurfaceProperties(baseColor: .zero),
+            fallbackIsEmissive: true,
+            fallbackLightingEnabled: false,
+            rasterBlendMode: .opaque)
+        // Unit cube front face is at local +Z. This thin, wide slab therefore presents a fixed center
+        // surface at z=bottomRadius to every camera in the radial sweep.
+        scene.addMesh(name: "Black emissive plane", mesh: Primitives.cube(), material: black,
+                      position: Vector3(0, 0, 2.495), scale: Vector3(4, 4, 0.01), castsShadows: false)
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 35)
+
+        let size = CGSize(width: 40, height: 40)
+        var centerRays: [SIMD3<Int>] = []
+        for step in 0...12 {
+            let radius = atmosphere.topRadius * (1 + 0.15 * Float(step) / 12)
+            camera.position = Vector3(0, 0, radius)
+            let renderedOptional = await renderer.renderImage(
+                scene: scene, camera: camera, size: size, supersampleFactor: 1)
+            let rendered = try XCTUnwrap(renderedOptional)
+            let x = rendered.width / 2
+            let y = rendered.height / 2
+            let offset = (y * rendered.width + x) * 4
+            centerRays.append(SIMD3<Int>(Int(rendered.rgba8Pixels[offset]),
+                                         Int(rendered.rgba8Pixels[offset + 1]),
+                                         Int(rendered.rgba8Pixels[offset + 2])))
+        }
+
+        for (index, sample) in centerRays.enumerated() {
+            XCTAssertGreaterThan(sample.x + sample.y + sample.z, 0,
+                                 "atmosphere-only center ray must contain transported energy at sample \(index)")
+        }
+        for index in 1..<centerRays.count {
+            let delta = abs(centerRays[index].x - centerRays[index - 1].x)
+                      + abs(centerRays[index].y - centerRays[index - 1].y)
+                      + abs(centerRays[index].z - centerRays[index - 1].z)
+            XCTAssertLessThanOrEqual(delta, 16,
+                "fixed-chord handoff must not pop between samples \(index - 1)/\(index): \(centerRays)")
+        }
     }
 }

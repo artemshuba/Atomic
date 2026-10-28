@@ -59,6 +59,44 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.escape))
     }
 
+    func testCopyPasteActionsRouteThroughResponderChainAndValidate() throws {
+        resetInputState()
+        defer { resetInputState() }
+        var copyCount = 0
+        var pasteCount = 0
+        var pasteAvailable = false
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onNavigationInput: nil,
+            onPointerMove: nil,
+            onCancelGesture: { true },
+            onSecondaryClick: nil,
+            onPrimaryDrag: nil,
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: nil,
+            onCopyCommand: { copyCount += 1 },
+            onPasteCommand: { pasteCount += 1 },
+            canCopy: { true },
+            canPaste: { pasteAvailable }
+        )
+
+        // `copy:` / `paste:` fire the host closures (the standard Edit menu items route here).
+        view.copy(nil)
+        view.paste(nil)
+        XCTAssertEqual(copyCount, 1)
+        XCTAssertEqual(pasteCount, 1)
+
+        // Menu-item validation reflects canCopy / canPaste so the items grey out appropriately.
+        let copyItem = NSMenuItem(title: "Copy", action: #selector(InputCaptureNSView.copy(_:)), keyEquivalent: "c")
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(InputCaptureNSView.paste(_:)), keyEquivalent: "v")
+        XCTAssertTrue(view.validateMenuItem(copyItem))
+        XCTAssertFalse(view.validateMenuItem(pasteItem))
+        pasteAvailable = true
+        XCTAssertTrue(view.validateMenuItem(pasteItem))
+    }
+
     func testKeyDownForwardsNonEscapeKeysToOnKeyDownButNotEscape() throws {
         resetInputState()
         defer { resetInputState() }

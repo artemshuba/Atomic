@@ -32,7 +32,8 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
     func record(seconds: Double, completedAt timestamp: CFTimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        // Backends that cannot measure GPU time report zero or negative spans.
+        // The completion group supplies the sum for one fully successful frame. No shared partial
+        // accumulator can carry a failed frame's GPU time into a later successful frame.
         storedSeconds = max(seconds, 0)
         if let previousCompletionTime {
             let frameInterval = timestamp - previousCompletionTime
@@ -47,35 +48,6 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
     }
 }
 
-/// Thread-safe holder for the per-pass GPU timing buckets from the most recently completed command
-/// buffer, sitting beside ``MetalGPUFrameTimeStore``.
-///
-/// The realtime raster path (when a host opted into ``Renderer/collectsPassTimings`` and the device
-/// supports timestamp counter sampling) stamps a GPU timestamp between each render-graph pass; the
-/// command-buffer completion handler resolves those timestamps, converts them to per-pass milliseconds,
-/// and parks the buckets here. Like the whole-frame GPU time, they are read back by the next frame's
-/// stats on the main thread, so the published values are always one frame late. When sampling is off or
-/// unsupported the store stays empty and ``lastFramePassTimings`` returns `[]`.
-final class MetalGPUPassTimingStore: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedPassTimings: [RendererPassTiming] = []
-
-    /// The per-pass buckets from the most recently completed frame, or `[]` when none were sampled.
-    var lastFramePassTimings: [RendererPassTiming] {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedPassTimings
-    }
-
-    /// Replaces the parked buckets with the ones resolved from a just-completed command buffer. Pass
-    /// `[]` to clear (e.g. a frame that sampled nothing) so a stale breakdown never lingers.
-    func record(passTimings: [RendererPassTiming]) {
-        lock.lock()
-        defer { lock.unlock() }
-        storedPassTimings = passTimings
-    }
-}
-
 struct MetalFrameTiming {
     private struct CPUFrameTimeAggregate {
         var average: Double
@@ -85,6 +57,27 @@ struct MetalFrameTiming {
 
     private var cpuFrameTimeSamples: [(timestamp: CFTimeInterval, duration: Double)] = []
     private let cpuFrameTimeSampleWindowSeconds: CFTimeInterval = 1.0
+
+    /// Resolves the public active-encode metric. Submitted raster frames publish explicit main/worker
+    /// phases so asynchronous queueing, worker-side drawable availability, and the main completion hop
+    /// cannot masquerade as command-encoding work. Early exits and non-phased paths retain the historical
+    /// wall-minus-known-waits fallback.
+    static func cpuEncodeTime(
+        frameTime: Double,
+        mainDrawableWait: Double,
+        frameThrottleWait: Double,
+        mainPreparation: Double,
+        mainCompletion: Double,
+        workerEncode: Double
+    ) -> Double {
+        let mainPreparation = max(0, mainPreparation)
+        let mainCompletion = max(0, mainCompletion)
+        let workerEncode = max(0, workerEncode)
+        if mainPreparation > 0 || mainCompletion > 0 || workerEncode > 0 {
+            return mainPreparation + mainCompletion + workerEncode
+        }
+        return max(0, frameTime - mainDrawableWait - frameThrottleWait)
+    }
 
     mutating func updateCPUFrameTimeAggregate(
         for stats: inout RendererStats,

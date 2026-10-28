@@ -48,6 +48,82 @@ public struct AtomicEditorPluginDescriptor: Equatable, Sendable {
     }
 }
 
+/// What a plug-in scene action receives when the user invokes it.
+///
+/// Deliberately minimal and generic: the engine says nothing about what an action does with the
+/// scene. Exporting to a host-specific format, running an audit, and generating a report are all
+/// the same shape from the editor's side.
+@MainActor
+public struct AtomicEditorPluginSceneActionContext {
+    /// The scene currently open in the editor, live — not a copy.
+    public let scene: Scene
+
+    /// On-disk location of the open scene document, when it has one (unsaved scenes have none).
+    /// An exporter typically derives its default output path from this.
+    public let sceneURL: URL?
+
+    /// Root of the open project package, when a project is open.
+    public let projectURL: URL?
+
+    private let sceneDidChangeHandler: @MainActor (String?) -> Void
+
+    /// Creates an action context. The editor builds this; plug-ins receive it.
+    ///
+    /// - Parameter sceneDidChange: Editor-supplied reconciliation hook. It defaults to a no-op so a
+    ///   host constructing a context outside the editor (tests, tooling) need not supply one.
+    public init(
+        scene: Scene,
+        sceneURL: URL?,
+        projectURL: URL?,
+        sceneDidChange: @escaping @MainActor (String?) -> Void = { _ in }
+    ) {
+        self.scene = scene
+        self.sceneURL = sceneURL
+        self.projectURL = projectURL
+        self.sceneDidChangeHandler = sceneDidChange
+    }
+
+    /// Declares that this action mutated the scene, so the editor reconciles the state it derives
+    /// from the scene graph: the hierarchy outline, a redraw, and an undo entry.
+    ///
+    /// An action that only reads the scene must not call this. Reconciliation runs once after the
+    /// action returns, not at the moment of the call, so mutating further afterwards is safe and
+    /// calling it several times costs nothing — the last non-nil `actionName` wins.
+    ///
+    /// - Parameter actionName: Title for the undo entry ("Undo Import Map"). Defaults to the
+    ///   action's own title when omitted.
+    public func sceneDidChange(actionName: String? = nil) {
+        sceneDidChangeHandler(actionName)
+    }
+}
+
+/// An action a plug-in contributes to the editor, invoked with the current scene.
+///
+/// This is the outbound counterpart to ``AtomicEditorPluginRegistrationContext/registerAssetLoader(_:)``:
+/// loaders bring data in, actions let plug-in code run over what the user has edited.
+@MainActor
+public struct AtomicEditorPluginSceneAction {
+    /// Stable identifier, unique within the contributing plug-in. Used for menu identity and logs.
+    public let identifier: String
+
+    /// Menu title shown to the user.
+    public let title: String
+
+    /// Runs the action. Thrown errors are surfaced by the editor rather than crashing it.
+    public let perform: @MainActor (AtomicEditorPluginSceneActionContext) throws -> Void
+
+    /// Creates a scene action.
+    public init(
+        identifier: String,
+        title: String,
+        perform: @escaping @MainActor (AtomicEditorPluginSceneActionContext) throws -> Void
+    ) {
+        self.identifier = identifier
+        self.title = title
+        self.perform = perform
+    }
+}
+
 /// Registration surface handed to an ``AtomicEditorPlugin`` when it is loaded by the editor.
 ///
 /// Keep this API intentionally small: plug-ins can extend asset loading today, while richer editor
@@ -56,6 +132,7 @@ public struct AtomicEditorPluginDescriptor: Equatable, Sendable {
 public final class AtomicEditorPluginRegistrationContext {
     private var assetLoaders: [any AssetLoader] = []
     private var packageImporters: [any AtomicAssetPackageImporter] = []
+    private var sceneActions: [AtomicEditorPluginSceneAction] = []
 
     /// Creates an empty registration context.
     public init() {}
@@ -65,7 +142,7 @@ public final class AtomicEditorPluginRegistrationContext {
         assetLoaders.append(loader)
     }
 
-    /// Registers a package importer (e.g. a `.pak` content importer) contributed by the plug-in.
+    /// Registers a package importer contributed by the plug-in.
     public func registerPackageImporter(_ importer: any AtomicAssetPackageImporter) {
         packageImporters.append(importer)
     }
@@ -78,6 +155,26 @@ public final class AtomicEditorPluginRegistrationContext {
     /// Package importers registered by the plug-in during ``AtomicEditorPlugin/register(into:)``.
     public var registeredPackageImporters: [any AtomicAssetPackageImporter] {
         packageImporters
+    }
+
+    /// Registers an action the editor offers over the currently open scene.
+    public func registerSceneAction(_ action: AtomicEditorPluginSceneAction) {
+        sceneActions.append(action)
+    }
+
+    /// Convenience overload building the action inline.
+    public func registerSceneAction(
+        identifier: String,
+        title: String,
+        perform: @escaping @MainActor (AtomicEditorPluginSceneActionContext) throws -> Void
+    ) {
+        registerSceneAction(
+            AtomicEditorPluginSceneAction(identifier: identifier, title: title, perform: perform))
+    }
+
+    /// Scene actions registered by the plug-in during ``AtomicEditorPlugin/register(into:)``.
+    public var registeredSceneActions: [AtomicEditorPluginSceneAction] {
+        sceneActions
     }
 }
 

@@ -41,6 +41,9 @@ final class MetalFrameStatsBox {
 ///   slice on the main-owned frame instance, exactly as the previous captured locals were mutated.
 @MainActor
 final class MetalFrameContext {
+    /// Optional completion-fenced GPU tile readback, owned by this submission only.
+    var lightTilingObservation: MetalLightTilingObservation?
+
     // MARK: Frame result state
 
     /// The first pipeline/encoding failure a pass hit this frame, or `nil` while the frame is healthy.
@@ -88,11 +91,18 @@ final class MetalFrameContext {
     var volumetricScatter: MTLTexture? = nil
     /// Marched device depth for the volumetric depth-aware upsample.
     var volumetricDepth: MTLTexture? = nil
-    /// Reduced-resolution SSAO factor, upsampled by the post composite.
+    /// Dedicated AO factor (reduced-resolution estimate and/or denoise input), read by the post
+    /// composite unless a denoised copy exists.
     var ambientOcclusion: MTLTexture? = nil
+    /// Temporally accumulated AO factor (TAA frames); feeds the denoise/composite instead of the
+    /// raw estimate so the animated dither converges on the scalar signal.
+    var ambientOcclusionTemporal: MTLTexture? = nil
+    /// Depth-aware-blurred AO factor (`denoiseStrength > 0`); the composite prefers it over the
+    /// raw estimate.
+    var ambientOcclusionDenoised: MTLTexture? = nil
     /// Ray-traced-shadow plan for this frame (which lights trace + mask-layer assignment), built by
     /// the shadows node and consumed by the `rtShadows` node. Inactive → the frame keeps shadow maps.
-    var rtShadowPlan: MetalRenderer.RTShadowPlan = .inactive
+    var rtShadowPlan: RasterRTShadowPlan = .inactive
 
     /// GPU-built per-tile light lists for the full-resolution grid, computed once in the forward node
     /// and reused by the transparent/foreground nodes. `nil` → CPU tiling.

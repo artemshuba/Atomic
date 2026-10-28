@@ -33,6 +33,92 @@ struct RTShadowUniforms {
     float4 traceOptions;    // x = samples per light, y = mask width, z = mask height, w = frame seed
 };
 
+// Per-triangle vertex data attached to every bottom-level structure as primitive data (see
+// `MetalRTPrimitiveVertexData`): object-space positions and normals, 72 bytes, index order.
+struct RTPrimitiveVertexData {
+    packed_float3 p0;
+    packed_float3 p1;
+    packed_float3 p2;
+    packed_float3 n0;
+    packed_float3 n1;
+    packed_float3 n2;
+};
+
+// Where the shadow rays for this pixel start. The depth prepass gives the *facet* the pixel lies on;
+// on a coarse smooth-shaded mesh the shading normal can face a light whose direction lies below that
+// facet's plane, and a shadow ray from the facet then starts inside the mesh's own polyhedron and
+// reports the neighbouring facet as an occluder — the shadow terminator, a hard dark wedge next to
+// lit neighbours. Re-tracing the camera ray recovers the triangle and its vertex normals, and the
+// Phong-tessellation estimate of the smooth surface (the hit projected onto each vertex's tangent
+// plane, blended by the barycentrics) is where the shadow rays leave from — exactly what the path
+// tracer does. Flat-shaded and finely tessellated meshes get no displacement; a back-facing hit
+// (a two-sided interior) and a miss keep the depth-reconstructed position.
+static float3 rt_shadow_ray_origin(float3 cameraPos,
+                                   float3 worldPos,
+                                   instance_acceleration_structure accelerationStructure) {
+    float3 toSurface = worldPos - cameraPos;
+    float surfaceDistance = length(toSurface);
+    if (surfaceDistance <= 1.0e-5) {
+        return worldPos;
+    }
+    ray cameraRay;
+    cameraRay.origin = cameraPos;
+    cameraRay.direction = toSurface / surfaceDistance;
+    cameraRay.min_distance = 0.0;
+    // A little past the depth-reconstructed point, so depth quantisation cannot stop the ray short
+    // of the surface it came from.
+    cameraRay.max_distance = surfaceDistance * 1.002 + 0.01;
+
+    intersector<triangle_data, instancing, world_space_data> cameraIntersector;
+    cameraIntersector.assume_geometry_type(geometry_type::triangle);
+    cameraIntersector.accept_any_intersection(false);
+    auto hit = cameraIntersector.intersect(cameraRay, accelerationStructure);
+    if (hit.type != intersection_type::triangle || hit.primitive_data == nullptr) {
+        return worldPos;
+    }
+    // The re-traced hit must be the surface the depth describes, not something the prepass did not
+    // draw in front of it (a cutout that the shadow structure does not cut, say).
+    if (abs(hit.distance - surfaceDistance) > max(0.02, surfaceDistance * 0.01)) {
+        return worldPos;
+    }
+
+    const device RTPrimitiveVertexData* prim = (const device RTPrimitiveVertexData*)hit.primitive_data;
+    float4x3 objectToWorld = hit.object_to_world_transform;
+    float4x3 worldToObject = hit.world_to_object_transform;
+    float3 v0 = objectToWorld * float4(float3(prim->p0), 1.0);
+    float3 v1 = objectToWorld * float4(float3(prim->p1), 1.0);
+    float3 v2 = objectToWorld * float4(float3(prim->p2), 1.0);
+    // Normals transform by the inverse transpose: the 3x3 of world→object, transposed.
+    float3x3 normalMatrix = transpose(float3x3(worldToObject[0], worldToObject[1], worldToObject[2]));
+    float3 n0 = normalize(normalMatrix * float3(prim->n0));
+    float3 n1 = normalize(normalMatrix * float3(prim->n1));
+    float3 n2 = normalize(normalMatrix * float3(prim->n2));
+    if (!all(isfinite(n0)) || !all(isfinite(n1)) || !all(isfinite(n2))) {
+        return worldPos;
+    }
+
+    float3 faceNormal = cross(v1 - v0, v2 - v0);
+    // Only a front-facing hit: the smooth surface bulges outward, and a shadow ray from an interior
+    // (two-sided back face) must not start outside the wall.
+    if (dot(faceNormal, cameraRay.direction) >= 0.0) {
+        return worldPos;
+    }
+
+    float3 P = cameraRay.origin + cameraRay.direction * hit.distance;
+    float2 bc = hit.triangle_barycentric_coord;
+    float w = 1.0 - bc.x - bc.y;
+    float3 displacement = -(w * dot(P - v0, n0) * n0
+                            + bc.x * dot(P - v1, n1) * n1
+                            + bc.y * dot(P - v2, n2) * n2);
+    float extent = max(length(v1 - v0), max(length(v2 - v1), length(v0 - v2)));
+    float magnitude = length(displacement);
+    float limit = 0.25 * extent;
+    if (magnitude > limit) {
+        displacement *= limit / magnitude;
+    }
+    return P + displacement;
+}
+
 // --- RNG (matches the path tracer's low-discrepancy jitter style, self-contained here) ----------
 static inline uint rt_shadow_hash(uint x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
@@ -120,6 +206,8 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     float4 clip = float4(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
     float4 worldH = uniforms.invViewProj * clip;
     float3 worldPos = worldH.xyz / worldH.w;
+    // Shadow rays leave from the smooth surface, not the facet (see `rt_shadow_ray_origin`).
+    worldPos = rt_shadow_ray_origin(uniforms.cameraAndCounts.xyz, worldPos, accelerationStructure);
 
     uint samples = max(1u, uint(uniforms.traceOptions.x));
     uint baseSeed = rt_shadow_hash(gid.x * 1973u + gid.y * 9277u + uint(uniforms.traceOptions.w) * 26699u);
@@ -195,46 +283,64 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     }
 }
 
-// Edge-aware 5x5 separable-ish box blur on the shadow mask, one layer at a time (dispatched per
-// layer via the z grid dimension). Depth from the prepass gates the blur so penumbrae don't bleed
-// across silhouettes. Cheap spatial denoise; temporal accumulation is the documented upgrade path.
+// Edge-aware 5x5 box blur on the shadow mask.
+//
+// One thread per *pixel*, not per pixel-and-layer: the depth neighbourhood that gates the blur is the
+// same for every mask layer, so reading it once and filtering all layers inside that loop turns 25
+// depth reads per layer into 25 for the whole pixel. The per-layer sums live in a fixed-size array
+// with a compile-time bound, which the compiler unrolls into registers — unlike a per-thread *tap
+// list*, which is what spills to scratch memory and measured worse.
+#define RT_SHADOW_MAX_MASK_LAYERS 4
+
 kernel void rt_shadow_denoise(texture2d<float, access::read> sceneDepth [[texture(0)]],
                               texture2d_array<float, access::read> maskIn [[texture(1)]],
                               texture2d_array<float, access::write> maskOut [[texture(2)]],
                               constant RTShadowUniforms& uniforms [[buffer(0)]],
-                              uint3 gid [[thread_position_in_grid]]) {
+                              uint2 gid [[thread_position_in_grid]]) {
     uint width = uint(uniforms.traceOptions.y);
     uint height = uint(uniforms.traceOptions.z);
     if (gid.x >= width || gid.y >= height) {
         return;
     }
-    uint layer = gid.z;
-    float centerDepth = sceneDepth.read(gid.xy).r;
+    uint layerCount = min(uint(uniforms.cameraAndCounts.w), (uint)RT_SHADOW_MAX_MASK_LAYERS);
+    float centerDepth = sceneDepth.read(gid).r;
     if (centerDepth >= 1.0) {
-        maskOut.write(maskIn.read(gid.xy, layer), gid.xy, layer);
+        for (uint l = 0; l < layerCount; ++l) {
+            maskOut.write(maskIn.read(gid, l), gid, l);
+        }
         return;
     }
 
     const int radius = 2;
-    float sum = 0.0;
+    float sums[RT_SHADOW_MAX_MASK_LAYERS] = { 0.0, 0.0, 0.0, 0.0 };
     float weight = 0.0;
     for (int dy = -radius; dy <= radius; ++dy) {
         for (int dx = -radius; dx <= radius; ++dx) {
-            int2 p = int2(gid.xy) + int2(dx, dy);
+            int2 p = int2(gid) + int2(dx, dy);
             if (p.x < 0 || p.y < 0 || p.x >= int(width) || p.y >= int(height)) {
                 continue;
             }
             uint2 sp = uint2(p);
             float sampleDepth = sceneDepth.read(sp).r;
             // Reject samples across a depth discontinuity to keep penumbrae attached to their caster.
+            // The test depends only on depth, so it is shared by every layer.
             float depthDelta = abs(sampleDepth - centerDepth);
             if (sampleDepth >= 1.0 || depthDelta > 0.002) {
                 continue;
             }
-            sum += maskIn.read(sp, layer).r;
+            for (uint l = 0; l < (uint)RT_SHADOW_MAX_MASK_LAYERS; ++l) {
+                if (l < layerCount) {
+                    sums[l] += maskIn.read(sp, l).r;
+                }
+            }
             weight += 1.0;
         }
     }
-    float result = weight > 0.0 ? sum / weight : maskIn.read(gid.xy, layer).r;
-    maskOut.write(float4(result), gid.xy, layer);
+
+    for (uint l = 0; l < (uint)RT_SHADOW_MAX_MASK_LAYERS; ++l) {
+        if (l < layerCount) {
+            float result = weight > 0.0 ? sums[l] / weight : maskIn.read(gid, l).r;
+            maskOut.write(float4(result), gid, l);
+        }
+    }
 }

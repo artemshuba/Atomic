@@ -14,6 +14,8 @@ final class OnDemandIdleSettleTests: XCTestCase {
     /// The renderer must NOT report `wantsContinuousRendering` from within the async worker completion
     /// (the exact moment `RenderLoop.tick` evaluates it, while the just-run frame is still marked in
     /// flight). Realtime mode with a static scene is genuinely idle.
+    // debugWantsContinuousRenderingWhileAsyncFrameInFlight() is a DEBUG-only test seam on MetalRenderer.
+    #if DEBUG
     func testRealtimeRendererDoesNotWantContinuousRenderingWhileAsyncWorkerFrameInFlight() throws {
         let renderer = try makeRealtimeRenderer()
         let snapshot = try makeStaticSnapshot()
@@ -28,6 +30,7 @@ final class OnDemandIdleSettleTests: XCTestCase {
             "an in-flight async worker frame must not, by itself, keep an idle realtime viewport rendering"
         )
     }
+    #endif
 
     // MARK: - Render-loop settle (what the on-demand host observes)
 

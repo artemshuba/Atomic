@@ -22,8 +22,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
 
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(url: url, requestedKind: .mesh)
 
         let asset = try await registry.load(request, context: context)
@@ -57,8 +56,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
 
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let asset = try await registry.load(AssetLoadRequest(url: url, requestedKind: .mesh), context: context)
 
         guard case .mesh(let mesh) = asset else {
@@ -88,8 +86,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
 
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         // Two cache-bypassing loads must produce the same persisted identity.
         let first = try await registry.load(
@@ -122,8 +119,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
 
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
 
         let first = try await registry.load(
             AssetLoadRequest(url: url, requestedKind: .mesh, cachePolicy: .reloadIgnoringCache),
@@ -156,8 +152,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
 
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(url: url, requestedKind: .mesh)
 
         do {
@@ -184,8 +179,7 @@ final class AtomicMeshAssetLoaderTests: XCTestCase {
         let registry = AssetRegistry()
         registry.register(AtomicMeshAssetLoader())
 
-        let renderer = try XCTUnwrap(MeshLoaderStubRenderer())
-        let context = AssetLoadingContext(renderer: renderer, registry: registry)
+        let context = AssetLoadingContext(registry: registry)
         let request = AssetLoadRequest(url: url, requestedKind: .mesh)
 
         do {

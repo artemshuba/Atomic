@@ -1,40 +1,130 @@
 import Foundation
+import Synchronization
 
-/// A `Sendable` value snapshot of mesh geometry, convertible to/from a runtime ``Mesh``. Used by
-/// loaders so geometry can cross actor boundaries before becoming a `@MainActor` `Mesh`.
+/// A `Sendable` value snapshot of mesh geometry, used by loaders before scene assembly.
+/// Unchanged copies preserve immutable runtime generations; independent construction and reloads
+/// remain distinct even when their logical ``id`` or bytes match. Editing either an asset or its
+/// materialized ``Mesh`` never changes an earlier value snapshot.
 public struct MeshAsset: Sendable {
-    /// Stable mesh identity carried into the runtime ``Mesh``.
-    public var id: UUID
-    /// Vertex buffer contents in engine vertex layout.
-    public var vertices: [Vertex]
-    /// Optional UInt32 triangle index buffer.
-    public var indices: [UInt32]
+    /// Stable logical mesh identity. Assignment gives this value fresh runtime generations;
+    /// a matching UUID alone never authorizes sharing GPU geometry.
+    public var id: UUID {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            vertexContentVersion = generation
+            topologyContentVersion = generation
+        }
+    }
+    /// Vertex contents. Every write invalidates vertex identity and cached bounds. Element-wise
+    /// edits do not scan the vertex array; the next ``makeMesh()`` computes bounds once.
+    public var vertices: [Vertex] {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            vertexContentVersion = generation
+            cachedBounds = MeshAssetBounds()
+        }
+    }
+    /// Optional UInt32 triangle indices. Writes invalidate topology identity while preserving
+    /// unchanged vertex identity and bounds. Earlier value copies keep their original contents.
+    public var indices: [UInt32] {
+        didSet {
+            let generation = Mesh.nextContentGeneration()
+            contentVersion = generation
+            topologyContentVersion = generation
+        }
+    }
 
-    /// Creates a mesh asset from vertex and optional index data.
+    private var contentVersion: UInt64
+    private var vertexContentVersion: UInt64
+    private var topologyContentVersion: UInt64
+    private var cachedBounds: MeshAssetBounds
+
+    /// Creates independent source geometry and prepares bounds once. Native loaders do this work
+    /// on their preparation worker, before main-actor scene assembly.
+    /// - Performance: O(vertices) bounds preparation; array storage is shared through Swift COW.
     public init(id: UUID = UUID(), vertices: [Vertex], indices: [UInt32] = []) {
-        self.id = id
-        self.vertices = vertices
-        self.indices = indices
+        self.init(mesh: Mesh(id: id, vertices: vertices, indices: indices))
     }
 
-    /// Captures a live runtime mesh as value data.
+    /// Captures an existing immutable geometry generation, including its current conservative
+    /// bounds. Captured arrays remain value copies; subsequent edits detach their generation.
+    /// - Performance: O(1); no vertex scan or element copy.
     public init(mesh: Mesh) {
-        self.init(id: mesh.id, vertices: mesh.vertices, indices: mesh.indices)
+        id = mesh.id
+        vertices = mesh.vertices
+        indices = mesh.indices
+        contentVersion = mesh.contentVersion
+        vertexContentVersion = mesh.vertexContentVersion
+        topologyContentVersion = mesh.topologyContentVersion
+        cachedBounds = MeshAssetBounds(computed: mesh.bounds)
     }
 
-    /// Materializes this asset into a live runtime mesh.
+    /// Materializes a value sharing this exact prepared source, including geometry generations.
+    /// Unchanged source copies can reuse renderer buffers and acceleration structures. This is not
+    /// UUID-based deduplication, and the returned mesh remains independently editable.
+    /// - Performance: O(1) for unchanged geometry. After vertex edits, the first call computes bounds
+    /// in O(vertices); a synchronized memo shares that result with unchanged Sendable copies.
     public func makeMesh() -> Mesh {
-        Mesh(id: id, vertices: vertices, indices: indices)
+        Mesh(id: id, vertices: vertices, indices: indices, preparedBounds: cachedBounds.resolve(vertices),
+             contentVersion: contentVersion, vertexContentVersion: vertexContentVersion,
+             topologyContentVersion: topologyContentVersion)
+    }
+}
+
+/// A memo belongs to exactly one immutable vertex generation. Vertex writes replace it rather than
+/// mutating its meaning; index/identity writes can keep it because they do not change bounds.
+private final class MeshAssetBounds: Sendable {
+    private enum State: Sendable {
+        case uncomputed
+        case computed(AxisAlignedBoundingBox?)
+    }
+    private let state: Mutex<State>
+
+    init() { state = Mutex(.uncomputed) }
+    init(computed bounds: AxisAlignedBoundingBox?) { state = Mutex(.computed(bounds)) }
+
+    func resolve(_ vertices: [Vertex]) -> AxisAlignedBoundingBox? {
+        state.withLock { state in
+            if case .computed(let bounds) = state { return bounds }
+            let bounds = AxisAlignedBoundingBox.enclosing(vertices: vertices)
+            state = .computed(bounds)
+            return bounds
+        }
     }
 }
 
 /// A `Sendable` material description (basic or textured), convertible to a runtime ``Material`` via
 /// `makeMaterial()`.
-public enum MaterialAsset: Sendable {
+///
+/// `Hashable` for content-based deduplication at scene assembly: two descriptors that decode to equal
+/// values key to the same live ``Material`` instance. Equality is exhaustive (synthesized over every
+/// field); `hash(into:)` folds a cheap discriminating subset, so hash collisions between genuinely
+/// different descriptors fall back to `==`.
+public enum MaterialAsset: Sendable, Hashable {
     /// Descriptor for an untextured ``BasicMaterial``.
     case basic(BasicMaterialDescriptor)
     /// Descriptor for a ``TextureMaterial``.
     case textured(TextureMaterialDescriptor)
+
+    public func hash(into hasher: inout Hasher) {
+        switch self {
+        case .basic(let descriptor):
+            hasher.combine(0)
+            hasher.combine(descriptor.surface.baseColor.x)
+            hasher.combine(descriptor.surface.baseColor.y)
+            hasher.combine(descriptor.surface.baseColor.z)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        case .textured(let descriptor):
+            hasher.combine(1)
+            hasher.combine(descriptor.diffuseTexture)
+            hasher.combine(descriptor.normalTexture)
+            hasher.combine(descriptor.surface.roughness)
+            hasher.combine(descriptor.surface.metallic)
+        }
+    }
 
     /// Materializes this descriptor into a live runtime material instance.
     public func makeMaterial() -> any Material {
@@ -59,6 +149,7 @@ public enum MaterialAsset: Sendable {
                 emissionTexture: descriptor.emissionTexture,
                 lightmapTexture: descriptor.lightmapTexture,
                 displacementTexture: descriptor.displacementTexture,
+                opacityTexture: descriptor.opacityTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
@@ -71,7 +162,7 @@ public enum MaterialAsset: Sendable {
 }
 
 /// `Sendable` parameters for a ``BasicMaterial`` (see that type for field meanings).
-public struct BasicMaterialDescriptor: Sendable {
+public struct BasicMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Whether the material emits light and ignores scene lighting.
@@ -215,6 +306,12 @@ public struct BasicMaterialDescriptor: Sendable {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -249,6 +346,7 @@ public struct BasicMaterialDescriptor: Sendable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -275,7 +373,8 @@ public struct BasicMaterialDescriptor: Sendable {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -285,7 +384,7 @@ public struct BasicMaterialDescriptor: Sendable {
 }
 
 /// `Sendable` parameters for a ``TextureMaterial`` (see that type for field meanings).
-public struct TextureMaterialDescriptor: Sendable {
+public struct TextureMaterialDescriptor: Sendable, Equatable {
     /// Complete scalar surface parameter set.
     public var surface: SurfaceProperties
     /// Base-colour texture, normally sRGB encoded.
@@ -308,6 +407,9 @@ public struct TextureMaterialDescriptor: Sendable {
     public var lightmapTexture: TextureReference?
     /// Height/displacement texture for shader-only parallax/bump effects.
     public var displacementTexture: TextureReference?
+    /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` reads the base-colour
+    /// texture's alpha instead. See ``TextureMaterial/opacityTexture``.
+    public var opacityTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar factors applied over sampled data maps.
@@ -451,6 +553,12 @@ public struct TextureMaterialDescriptor: Sendable {
         set { surface.subsurfaceRadius = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/opacityThreshold``.
+    public var opacityThreshold: Float {
+        get { surface.opacityThreshold }
+        set { surface.opacityThreshold = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -471,6 +579,7 @@ public struct TextureMaterialDescriptor: Sendable {
         emissionTexture: TextureReference? = nil,
         lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
+        opacityTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -496,6 +605,7 @@ public struct TextureMaterialDescriptor: Sendable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
+        opacityThreshold: Float = 0,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -522,7 +632,8 @@ public struct TextureMaterialDescriptor: Sendable {
             attenuationDistance: attenuationDistance,
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
-            subsurfaceRadius: subsurfaceRadius
+            subsurfaceRadius: subsurfaceRadius,
+            opacityThreshold: opacityThreshold
         )
         self.diffuseTexture = diffuseTexture
         self.specularTexture = specularTexture
@@ -534,6 +645,7 @@ public struct TextureMaterialDescriptor: Sendable {
         self.emissionTexture = emissionTexture
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
+        self.opacityTexture = opacityTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
@@ -552,6 +664,10 @@ public struct SceneAssetIssue: Equatable, Sendable {
         case missingMaterialAsset
         /// A referenced mesh file could not be loaded.
         case missingMeshFile
+        /// A referenced `.arecipe` procedural-asset file could not be loaded, or referencing it
+        /// would close a cycle. The owning node keeps its transform and authored children and
+        /// expands to nothing.
+        case missingRecipeFile
     }
 
     /// Issue category.
@@ -586,6 +702,8 @@ public struct SceneAssetIssue: Equatable, Sendable {
 public struct SceneAsset: Sendable {
     /// Environment/background information for the scene.
     public var environment: SceneEnvironment
+    /// Scene-authored exposure, tone mapping, and post-processing look controls.
+    public var renderSettings: SceneRenderSettings
     /// Top-level cameras.
     public var cameras: [SceneCameraAsset]
     /// Top-level lights.
@@ -600,6 +718,7 @@ public struct SceneAsset: Sendable {
     /// Creates a scene asset value.
     public init(
         environment: SceneEnvironment = SceneEnvironment(),
+        renderSettings: SceneRenderSettings = SceneRenderSettings(),
         cameras: [SceneCameraAsset] = [],
         lights: [SceneLightAsset] = [],
         meshes: [SceneMeshAsset] = [],
@@ -607,6 +726,7 @@ public struct SceneAsset: Sendable {
         issues: [SceneAssetIssue] = []
     ) {
         self.environment = environment
+        self.renderSettings = renderSettings.sanitized()
         self.cameras = cameras
         self.lights = lights
         self.meshes = meshes
@@ -650,6 +770,10 @@ public struct SceneCameraAsset: Sendable {
     public var near: Float
     /// Far clip distance.
     public var far: Float
+    /// Lens aperture radius in world units. `0` disables path-traced depth of field.
+    public var aperture: Float
+    /// Distance from the camera to the sharp focus plane, in world units.
+    public var focusDistance: Float
     /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
@@ -662,6 +786,8 @@ public struct SceneCameraAsset: Sendable {
         fov: Float = 65,
         near: Float = 0.1,
         far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance,
         isActive: Bool = false
     ) {
         self.name = name
@@ -671,6 +797,8 @@ public struct SceneCameraAsset: Sendable {
         self.fov = fov
         self.near = near
         self.far = far
+        self.aperture = max(0, aperture)
+        self.focusDistance = max(CameraComponent.minimumFocusDistance, focusDistance)
         self.isActive = isActive
     }
 }
@@ -685,8 +813,14 @@ public struct SceneLightAsset: Sendable {
     public var color: Vector3
     /// Light intensity.
     public var intensity: Float
+    /// Unit used to interpret ``intensity``.
+    public var intensityUnit: LightIntensityUnit
+    /// Post-conversion dimmer applied to the light.
+    public var intensityMultiplier: Float
     /// Point/spot influence range.
     public var range: Float
+    /// Distance at which finite lux-authored lights match ``intensity``.
+    public var luxAtDistance: Float
     /// Approximate light source radius.
     public var sourceRadius: Float
     /// Whether this light should cast shadows.
@@ -705,6 +839,16 @@ public struct SceneLightAsset: Sendable {
     public var areaHeight: Float
     /// Whether an `.area` rect emits from both faces.
     public var isTwoSided: Bool
+    /// Per-light volumetric injection multiplier.
+    public var volumetricMultiplier: Float
+    /// Distance-attenuation curve. Absent in archives written before it was serialized, which decode
+    /// as `.smooth` — the behavior those archives already had.
+    public var distanceFalloff: LightDistanceFalloff
+    /// Requested shadow technique. Advisory: the renderer falls back to a shadow map when ray-traced
+    /// shadows are unavailable.
+    public var shadowTechnique: LightShadowTechnique
+    /// Angular radius in radians driving ray-traced penumbra width for directional lights.
+    public var angularRadius: Float
 
     /// Creates a top-level light asset.
     public init(
@@ -712,7 +856,10 @@ public struct SceneLightAsset: Sendable {
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
+        intensityUnit: LightIntensityUnit = .legacy,
+        intensityMultiplier: Float = 1,
         range: Float = 10,
+        luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
@@ -721,13 +868,20 @@ public struct SceneLightAsset: Sendable {
         rotation: Vector3 = .zero,
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
-        isTwoSided: Bool = false
+        isTwoSided: Bool = false,
+        volumetricMultiplier: Float = 1,
+        distanceFalloff: LightDistanceFalloff = .smooth,
+        shadowTechnique: LightShadowTechnique = .inherit,
+        angularRadius: Float = 0
     ) {
         self.name = name
         self.type = type
         self.color = color
-        self.intensity = intensity
+        self.intensityUnit = intensityUnit
+        self.intensity = intensityUnit == .ev100 ? (intensity.isFinite ? intensity : 0) : max(0, intensity)
+        self.intensityMultiplier = max(0, intensityMultiplier)
         self.range = range
+        self.luxAtDistance = luxAtDistance > 0 ? luxAtDistance : LightComponent.defaultLuxAtDistance
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
@@ -737,6 +891,10 @@ public struct SceneLightAsset: Sendable {
         self.areaWidth = max(0, areaWidth)
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
+        self.distanceFalloff = distanceFalloff
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
     }
 }
 
@@ -748,6 +906,10 @@ public struct SceneNodeCameraAsset: Sendable {
     public var near: Float
     /// Far clip distance.
     public var far: Float
+    /// Lens aperture radius in world units. `0` disables path-traced depth of field.
+    public var aperture: Float
+    /// Distance from the camera to the sharp focus plane, in world units.
+    public var focusDistance: Float
     /// Whether this camera should become the scene's active camera.
     public var isActive: Bool
 
@@ -756,11 +918,15 @@ public struct SceneNodeCameraAsset: Sendable {
         fov: Float = 65,
         near: Float = 0.1,
         far: Float = 1000,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance,
         isActive: Bool = false
     ) {
         self.fov = fov
         self.near = near
         self.far = far
+        self.aperture = max(0, aperture)
+        self.focusDistance = max(CameraComponent.minimumFocusDistance, focusDistance)
         self.isActive = isActive
     }
 }
@@ -773,8 +939,14 @@ public struct SceneNodeLightAsset: Sendable {
     public var color: Vector3
     /// Light intensity.
     public var intensity: Float
+    /// Unit used to interpret ``intensity``.
+    public var intensityUnit: LightIntensityUnit
+    /// Post-conversion dimmer applied to the light.
+    public var intensityMultiplier: Float
     /// Point/spot influence range.
     public var range: Float
+    /// Distance at which finite lux-authored lights match ``intensity``.
+    public var luxAtDistance: Float
     /// Approximate light source radius.
     public var sourceRadius: Float
     /// Whether this light should cast shadows.
@@ -789,25 +961,45 @@ public struct SceneNodeLightAsset: Sendable {
     public var areaHeight: Float
     /// Whether an `.area` rect emits from both faces.
     public var isTwoSided: Bool
+    /// Per-light volumetric injection multiplier.
+    public var volumetricMultiplier: Float
+    /// Distance-attenuation curve. Absent in archives written before it was serialized, which decode
+    /// as `.smooth` — the behavior those archives already had.
+    public var distanceFalloff: LightDistanceFalloff
+    /// Requested shadow technique. Advisory: the renderer falls back to a shadow map when ray-traced
+    /// shadows are unavailable.
+    public var shadowTechnique: LightShadowTechnique
+    /// Angular radius in radians driving ray-traced penumbra width for directional lights.
+    public var angularRadius: Float
 
     /// Creates light data for a hierarchy node.
     public init(
         type: LightType = .point,
         color: Vector3 = Vector3(1, 1, 1),
         intensity: Float = 1,
+        intensityUnit: LightIntensityUnit = .legacy,
+        intensityMultiplier: Float = 1,
         range: Float = 10,
+        luxAtDistance: Float = LightComponent.defaultLuxAtDistance,
         sourceRadius: Float = LightComponent.defaultSourceRadius,
         castsShadows: Bool = false,
         innerConeAngle: Float = LightComponent.defaultInnerConeAngle,
         outerConeAngle: Float = LightComponent.defaultOuterConeAngle,
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
-        isTwoSided: Bool = false
+        isTwoSided: Bool = false,
+        volumetricMultiplier: Float = 1,
+        distanceFalloff: LightDistanceFalloff = .smooth,
+        shadowTechnique: LightShadowTechnique = .inherit,
+        angularRadius: Float = 0
     ) {
         self.type = type
         self.color = color
-        self.intensity = intensity
+        self.intensityUnit = intensityUnit
+        self.intensity = intensityUnit == .ev100 ? (intensity.isFinite ? intensity : 0) : max(0, intensity)
+        self.intensityMultiplier = max(0, intensityMultiplier)
         self.range = range
+        self.luxAtDistance = luxAtDistance > 0 ? luxAtDistance : LightComponent.defaultLuxAtDistance
         self.sourceRadius = max(0, sourceRadius)
         self.castsShadows = castsShadows
         self.innerConeAngle = innerConeAngle
@@ -815,6 +1007,10 @@ public struct SceneNodeLightAsset: Sendable {
         self.areaWidth = max(0, areaWidth)
         self.areaHeight = max(0, areaHeight)
         self.isTwoSided = isTwoSided
+        self.volumetricMultiplier = max(0, volumetricMultiplier)
+        self.distanceFalloff = distanceFalloff
+        self.shadowTechnique = shadowTechnique
+        self.angularRadius = max(0, angularRadius)
     }
 }
 
@@ -826,28 +1022,39 @@ public struct SceneMeshAsset: Sendable {
     public var mesh: MeshAsset
     /// Optional material value.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this mesh's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
     /// World-space mesh position.
     public var position: Vector3
     /// Euler rotation in radians.
     public var rotation: Vector3
     /// Mesh scale.
     public var scale: Vector3
+    /// The `procedural`/`primitive` source this mesh was generated from, exactly as authored, or
+    /// `nil` when it came from a mesh file. See ``SceneNodeAsset/proceduralSource``.
+    public var proceduralSource: ProceduralMeshSource?
 
     /// Creates a top-level mesh asset.
     public init(
         name: String,
         mesh: MeshAsset,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
-        scale: Vector3 = Vector3(1, 1, 1)
+        scale: Vector3 = Vector3(1, 1, 1),
+        proceduralSource: ProceduralMeshSource? = nil
     ) {
         self.name = name
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
         self.position = position
         self.rotation = rotation
         self.scale = scale
+        self.proceduralSource = proceduralSource
     }
 }
 
@@ -870,10 +1077,36 @@ public struct SceneNodeAsset: Sendable {
     public var mesh: MeshAsset?
     /// Optional material attached to this node's mesh.
     public var material: MaterialAsset?
+    /// Scene-relative path of the material asset (`material.asset`) this node's material was resolved
+    /// from, or `nil` for an inline material. Provenance the loader records so a host can restore the
+    /// asset linkage on the live node (see ``SceneNodeMaterialReferenceComponent``).
+    public var materialAssetReference: String?
+    /// Scene-relative path of the `.arecipe` this node was expanded from, or `nil` for an ordinary
+    /// node. Provenance, exactly like ``materialAssetReference``: the expanded ``children`` are the
+    /// recipe's content, so a host that re-serializes must write the reference back rather than the
+    /// expansion, and an editor can tell authored children from generated ones.
+    public var recipeAssetReference: String?
+    /// Parameter overrides the placement applied, when this node is a recipe instance. Empty
+    /// otherwise; the recipe's declared defaults cover everything not listed here.
+    public var recipeParameterOverrides: [String: Float] = [:]
+    /// Seed this placement expanded its recipe with. `0` when it asked for no variant.
+    public var recipeSeed: Int = 0
+    /// Whether this node was produced by expanding a `recipe` reference rather than authored in the
+    /// document being loaded.
+    ///
+    /// Set on the roots of an expansion. A recipe instance's `children` hold the expansion *followed
+    /// by* whatever the document authored on the placing node, so a host that re-serializes needs
+    /// this to write the reference back while keeping the authored additions — dropping the whole
+    /// child list instead would silently delete them.
+    public var isGeneratedContent: Bool
     /// Optional camera attached to this node.
     public var camera: SceneNodeCameraAsset?
     /// Optional light attached to this node.
     public var light: SceneNodeLightAsset?
+    /// Optional portable runtime particle configuration.
+    public var particles: SceneParticleEmitterAsset?
+    /// Optional intensity modulation for this node's light.
+    public var lightAnimation: SceneLightAnimationAsset?
     /// Opaque, namespaced host component payloads preserved verbatim from the scene file. Empty
     /// when the node declared no `components` field. The loader never interprets these; a host
     /// reconstructs live components via a ``SceneComponentBuilderRegistry`` during assembly, and any
@@ -881,6 +1114,24 @@ public struct SceneNodeAsset: Sendable {
     public var components: SceneNodeComponentBag
     /// Child nodes.
     public var children: [SceneNodeAsset]
+    /// The `repeat` field exactly as authored, or `nil` for an ordinary node.
+    ///
+    /// Provenance, like ``proceduralSource``: this node's generated children are copies of its
+    /// authored ones, so a host that re-serializes writes the repeat back and skips the copies.
+    public var repeatSource: JSONValue?
+    /// The `choice` field exactly as authored, or `nil` for an ordinary node. Its picked option is
+    /// generated content; a host writes this back and lets the seed pick again.
+    public var choiceSource: JSONValue?
+    /// The `scatter` field exactly as authored, or `nil` for an ordinary node.
+    public var scatterSource: JSONValue?
+    /// The `procedural`/`primitive` source this node's ``mesh`` was generated from, exactly as
+    /// authored, or `nil` when the geometry came from a mesh file or an import.
+    ///
+    /// Provenance like ``materialAssetReference``, and load-bearing for the same reason: a generated
+    /// mesh with no memory of its parameters can be rendered but never edited again.
+    /// Kept **unresolved** — inside a recipe a payload value may
+    /// be a `{ param: … }` reference, and the resolved number belongs to the placement, not the node.
+    public var proceduralSource: ProceduralMeshSource?
 
     /// Creates a hierarchy node asset.
     public init(
@@ -892,10 +1143,21 @@ public struct SceneNodeAsset: Sendable {
         scale: Vector3 = Vector3(1, 1, 1),
         mesh: MeshAsset? = nil,
         material: MaterialAsset? = nil,
+        materialAssetReference: String? = nil,
+        recipeAssetReference: String? = nil,
+        recipeParameterOverrides: [String: Float] = [:],
+        recipeSeed: Int = 0,
+        isGeneratedContent: Bool = false,
         camera: SceneNodeCameraAsset? = nil,
         light: SceneNodeLightAsset? = nil,
+        particles: SceneParticleEmitterAsset? = nil,
+        lightAnimation: SceneLightAnimationAsset? = nil,
         components: SceneNodeComponentBag = SceneNodeComponentBag(),
-        children: [SceneNodeAsset] = []
+        children: [SceneNodeAsset] = [],
+        proceduralSource: ProceduralMeshSource? = nil,
+        repeatSource: JSONValue? = nil,
+        choiceSource: JSONValue? = nil,
+        scatterSource: JSONValue? = nil
     ) {
         self.name = name
         self.isVisible = isVisible
@@ -905,10 +1167,21 @@ public struct SceneNodeAsset: Sendable {
         self.scale = scale
         self.mesh = mesh
         self.material = material
+        self.materialAssetReference = materialAssetReference
+        self.recipeAssetReference = recipeAssetReference
+        self.recipeParameterOverrides = recipeParameterOverrides
+        self.recipeSeed = recipeSeed
+        self.isGeneratedContent = isGeneratedContent
         self.camera = camera
         self.light = light
         self.components = components
         self.children = children
+        self.proceduralSource = proceduralSource
+        self.repeatSource = repeatSource
+        self.choiceSource = choiceSource
+        self.scatterSource = scatterSource
+        self.particles = particles
+        self.lightAnimation = lightAnimation
     }
 }
 

@@ -18,7 +18,8 @@ using namespace metal;
 // (`FrameUniforms`, `MaterialUniforms`, `SceneLight`), the forward constants (`pi`, `maxForwardLights`,
 // `maxForwardLightsPerTile`, `debugView*`, `toneMapping*`) and the leaf helpers (`distribution_ggx`,
 // `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `cotangent_frame`,
-// `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`).
+// `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`,
+// `sample_spot_shadow_pcss`).
 // The engine provides these via `ShaderCommon.h` + `Shaders.metal`; hosts provide them via
 // `AtomicShaderMaterial.h` before including this file.
 // =============================================================================
@@ -38,6 +39,16 @@ float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& fr
     float scaled = max(distance - startDistance, 0.0) * density;
     float fogFactor = min(1.0 - exp(-scaled * scaled), maxOpacity);
     return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
+}
+
+// Punctual (point/spot) distance attenuation over the light's finite range. `falloffMode` is the
+// per-light curve selector (SceneLight.volumetricData.z): 0 = smooth quadratic window (1 - d/r)^2,
+// the default look; 1 = linear (1 - d/r), the classic lightmap-era falloff where a light visibly
+// reaches most of its authored range. Both curves are exactly zero at range, so range-based light
+// culling and tiling stay valid for every mode. Directional and area lights never call this.
+static inline float punctual_distance_attenuation(float distanceToLight, float range, float falloffMode) {
+    float window = 1.0 - saturate(distanceToLight / max(range, 0.0001));
+    return falloffMode > 0.5 ? window : window * window;
 }
 
 static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
@@ -67,7 +78,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
                                         sampler textureSampler,
                                         sampler shadowSampler) {
     SceneLight light = lights[lightIndex];
-    if (light.volumetricData.x <= 0.5 || light.colorAndIntensity.w <= 0.0) {
+    float volumetricMultiplier = max(light.volumetricData.y, 0.0);
+    if (light.volumetricData.x <= 0.5 || volumetricMultiplier <= 0.0 || light.colorAndIntensity.w <= 0.0) {
         return float3(0.0);
     }
 
@@ -89,9 +101,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
             return float3(0.0);
         }
         lightDirection = toLight / distanceToLight;
-        float range = max(light.directionAndRange.w, 0.0001);
-        float normalizedDistance = saturate(distanceToLight / range);
-        attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+        attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                    light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
             float cosAngle = dot(spotAxis, -lightDirection);
@@ -137,6 +148,7 @@ static float3 volumetric_light_radiance(float3 samplePosition,
     float phase = volumetric_hg_phase(dot(lightDirection, -viewRayDirection), frame.volumetricParams.w);
     return max(light.colorAndIntensity.rgb, float3(0.0))
         * max(light.colorAndIntensity.w, 0.0)
+        * volumetricMultiplier
         * attenuation
         * visibility
         * phase;
@@ -151,8 +163,12 @@ static inline float interleaved_gradient_noise(float2 pixel) {
 
 // Volumetric march-start offset within one step, in [0,1): 0.5 = centered (the original unjittered
 // behavior), otherwise interleaved gradient noise blended in by `frame.volumetricRender.x`.
+// `frame.volumetricRender.y` is the temporal dither frame (Jimenez's animated IGN): non-zero only
+// under TAA, it slides the pattern each frame so the history averages the march noise away; zero
+// keeps the pattern static (and TAA-off output byte-identical).
 static inline float volumetric_step_offset(float2 pixel, constant FrameUniforms& frame) {
     float strength = clamp(frame.volumetricRender.x, 0.0, 1.0);
+    pixel += 5.588238 * frame.volumetricRender.y;
     return mix(0.5, interleaved_gradient_noise(pixel), strength);
 }
 
@@ -189,10 +205,12 @@ static float4 integrate_volumetric_medium(float3 worldPos,
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float opticalDepth = 0.0;
+    float transmittance = 1.0;
     float3 inScatter = float3(0.0);
     float3 ambientScatter = max(frame.volumetricAmbient.rgb, float3(0.0)) * max(frame.volumetricAmbient.w, 0.0);
-    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+    // Volumetrics evaluates every light at *every* raymarch step and reads no tile list, so its bound is
+    // the dedicated (lower) volumetric budget rather than the submitted-light budget.
+    uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxVolumetricLights);
 
     for (int i = 0; i < sampleCount; ++i) {
         float travel = (float(i) + stepOffset01) * stepLength;
@@ -202,7 +220,6 @@ static float4 integrate_volumetric_medium(float3 worldPos,
             continue;
         }
 
-        float transmittance = exp(-extinction * opticalDepth);
         float3 source = ambientScatter;
         for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
             source += volumetric_light_radiance(samplePosition,
@@ -217,12 +234,25 @@ static float4 integrate_volumetric_medium(float3 worldPos,
                                                 shadowSampler);
         }
 
-        inScatter += source * scattering * density * transmittance * stepLength;
-        opticalDepth += density * stepLength;
+        // Energy-conserving per-step integration (Hillaire, "Physically Based and Unified
+        // Volumetric Rendering in Frostbite", SIGGRAPH 2015): the in-scatter across the step is
+        // integrated analytically against the step's own extinction —
+        // ∫₀^Δ S·σs·ρ·e^(−σt·ρ·x) dx = S·σs·ρ·(1 − e^(−σt·ρ·Δ)) / (σt·ρ) — then attenuated by the
+        // transmittance accumulated in front of the step. The rectangle rule this replaces ignored
+        // within-step extinction and overshot the closed form by ~12% at 8 samples / ~3% at 32 on
+        // a 24 m march, so fog brightness drifted with the quality setting; the analytic form is
+        // exact for piecewise-constant density at any sample count
+        // (VolumetricIntegralCorrectnessTests pins it against the closed form).
+        float sigmaT = extinction * density;
+        float stepTransmittance = exp(-sigmaT * stepLength);
+        float scatterIntegral = sigmaT > 0.00001
+            ? (1.0 - stepTransmittance) / sigmaT
+            : stepLength;
+        inScatter += source * scattering * density * scatterIntegral * transmittance;
+        transmittance *= stepTransmittance;
     }
 
-    float surfaceTransmittance = exp(-extinction * opticalDepth);
-    return float4(inScatter, surfaceTransmittance);
+    return float4(inScatter, transmittance);
 }
 
 static float3 apply_volumetric_medium(float3 linearColor,
@@ -362,14 +392,19 @@ static float3 atmosphere_aerial_perspective(float3 camPos, float3 worldPos,
                                             constant FrameUniforms& frame,
                                             float3 sunDir, float3 sunRadiance,
                                             texture2d<float> transmittanceLUT,
+                                            texture2d<float> multipleScatteringLUT,
+                                            texture3d<float> aerialRadianceLUT,
+                                            texture3d<float> aerialTransmittanceLUT,
                                             thread float3& outTransmittance) {
     // Delegates to the shared, struct-free integration in AtomicAerialPerspective.h so the engine forward
     // path and the public ShaderMaterial ABI helper (`atomic_aerial_perspective`) stay bit-for-bit
     // identical.
-    return atomic_aerial_perspective_core(camPos, worldPos,
-                                          frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+    return atomic_aerial_perspective_lut_core(
+        camPos, worldPos,
+        frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+        frame.atmosphereMie, frame.atmosphereOzone, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT, multipleScatteringLUT,
+        aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 
 // Primary (first) directional light. Shared by aerial perspective and light-gated emission so they
@@ -579,6 +614,192 @@ static inline float2 ltc_lut_coords(float roughness, float NdotV) {
     return coords * (63.0 / 64.0) + (0.5 / 64.0);
 }
 
+// Additive dynamic-light overlay for surfaces on the unlit path (lighting disabled or emissive):
+// accumulates local punctual lights (point/spot) *on top of* the already-composed base color — the
+// classic "runtime dynamic lights added onto a baked lightmap" model, generic over any unlit/baked
+// surface. Per light: albedo * color * intensity * distance-attenuation (per-light falloff mode) *
+// spot-cone * shadow * orientation, where orientation = mix(1, saturate(N.L), normalInfluence): 0 is
+// orientation-independent (the light also reaches back-facing surfaces — the period-correct baked-era
+// bleed), 1 is Lambert-gated. Directional and area lights are skipped: on a baked surface an
+// infinite/analytic-rect source reads as part of the static (baked) scene, and skipping them keeps
+// the overlay exactly zero when no local light is in range — the at-rest look is untouched. Shadows
+// follow the light's own assignment (RT mask layer or shadow-map slice), like the lit path.
+// Returns the albedo-tinted radiance to add; writes the untinted light sum to `overlayLighting`
+// (consumed by the lighting-only debug view). Uses the same per-tile light lists as the lit path.
+static float3 additive_light_overlay(float3 albedo,
+                                     float3 N,
+                                     float3 worldPos,
+                                     float4 fragCoord,
+                                     float normalInfluence,
+                                     constant FrameUniforms& frame,
+                                     constant SceneLight* lights,
+                                     constant uint4* lightTileHeaders,
+                                     constant uint* lightTileIndices,
+                                     texturecube_array<float> pointShadowTexture,
+                                     depth2d_array<float> spotShadowTexture,
+                                     texture2d_array<float> rtShadowMask,
+                                     sampler textureSampler,
+                                     sampler shadowSampler,
+                                     thread float3& overlayLighting) {
+    uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
+
+    bool hasTileGrid = frame.forwardTileOptions.x > 0.5
+        && frame.forwardTileOptions.y > 0.5
+        && frame.forwardTileOptions.z > 0.5;
+    uint tileLightBase = 0;
+    // Untiled fallback: this walks the submitted array directly, so it is bounded by the untiled budget.
+    // Only the tiled path below is allowed to scale with `maxForwardLights`.
+    uint tileLightCount = min(submittedLightCount, maxForwardLightsWithoutTiles);
+    if (hasTileGrid) {
+        uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
+        uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
+        uint tileRows = max((uint)round(frame.forwardTileOptions.z), 1u);
+        uint tileX = min((uint)(fragCoord.x / float(tileSize)), tileColumns - 1u);
+        uint tileY = min((uint)(fragCoord.y / float(tileSize)), tileRows - 1u);
+        uint4 tileHeader = lightTileHeaders[tileY * tileColumns + tileX];
+        tileLightBase = tileHeader.x;
+        tileLightCount = min(tileHeader.y, maxForwardLightsPerTile);
+    }
+
+    float3 overlay = float3(0.0);
+    overlayLighting = float3(0.0);
+    for (uint tileSlot = 0; tileSlot < tileLightCount; ++tileSlot) {
+        uint lightIndex = hasTileGrid ? lightTileIndices[tileLightBase + tileSlot] : tileSlot;
+        if (lightIndex >= submittedLightCount) {
+            continue;
+        }
+
+        SceneLight light = lights[lightIndex];
+        float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
+        bool isPoint = lightType < 0.5;
+        bool isSpot = lightType > 1.5 && lightType < 2.5;
+        bool isArea = lightType > 2.5;
+        // Directional stays excluded by design: an infinite source reads as part of the static (baked)
+        // scene. Local rect area lights DO participate — a host recovering fixtures from
+        // emissive surfaces represents them as rects, and an unlit-base surface has no other path for
+        // them to light the world.
+        if (!isPoint && !isSpot && !isArea) {
+            continue;
+        }
+
+        if (isArea) {
+            // Diffuse-only LTC rect evaluation. The identity-Minv integral samples no fit LUT, so the
+            // overlay needs no bindings beyond what it already has (the lit path's LUT gate applies to
+            // its specular term only). Geometry/radiance/shadow setup mirrors the lit path's area block
+            // — keep the two in sync.
+            float3 rectCenter = light.positionAndType.xyz;
+            float3 rectNormal = normalize(light.directionAndRange.xyz);
+            float3 rectTangent = light.areaTangentAndHalfWidth.xyz;
+            float halfWidth = max(light.areaTangentAndHalfWidth.w, 1e-4);
+            float halfHeight = max(light.areaData.x, 1e-4);
+            bool rectTwoSided = light.areaData.y > 0.5;
+
+            // Same finite-range window as the lit path (the LTC integral carries the physical
+            // falloff; the window only enforces the tile-culling range contract).
+            float range = max(light.directionAndRange.w, 0.0001);
+            float rectDistance = length(rectCenter - worldPos);
+            float normalizedDistance = saturate(rectDistance / range);
+            float distanceWindow = 1.0 - normalizedDistance * normalizedDistance;
+            distanceWindow *= distanceWindow;
+
+            float3 rectRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * distanceWindow;
+            if (max(rectRadiance.r, max(rectRadiance.g, rectRadiance.b)) <= 0.0) {
+                continue;
+            }
+
+            float rectShadowVisibility = 1.0;
+            int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+            float3 toRectCenter = normalize(rectCenter - worldPos);
+            if (rectRTLayer >= 0) {
+                rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
+            } else if (light.shadowData.y >= 0.0) {
+                uint spotSlice = uint(light.shadowData.y);
+                rectShadowVisibility = sample_spot_shadow_pcss(
+                    worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
+                    frame.spotShadowAreaRadii[spotSlice]);
+            }
+            if (rectShadowVisibility <= 0.0) {
+                continue;
+            }
+            rectRadiance *= rectShadowVisibility;
+
+            float3 du = rectTangent * halfWidth;
+            float3 dv = cross(rectTangent, rectNormal) * halfHeight;
+            float3 rectCorners[4];
+            rectCorners[0] = rectCenter - du - dv;
+            rectCorners[1] = rectCenter + du - dv;
+            rectCorners[2] = rectCenter + du + dv;
+            rectCorners[3] = rectCenter - du + dv;
+
+            float3 viewDir = normalize(frame.cameraPositionAndTime.xyz - worldPos);
+            float3x3 identity = float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
+            // `normalInfluence` keeps its punctual semantics: 1 = Lambert-integrated against the real
+            // normal; 0 = orientation-independent, evaluated as if the surface faced the rect (the
+            // horizon clip then never removes the light). Both ends are the identity-Minv integral.
+            float influence = saturate(normalInfluence);
+            float ltcDiffuse;
+            if (influence >= 0.999) {
+                ltcDiffuse = ltc_evaluate(N, viewDir, worldPos, identity, rectCorners, rectTwoSided);
+            } else {
+                float facing = ltc_evaluate(toRectCenter, viewDir, worldPos, identity, rectCorners,
+                                            rectTwoSided);
+                float lambert = influence > 0.001
+                    ? ltc_evaluate(N, viewDir, worldPos, identity, rectCorners, rectTwoSided)
+                    : 0.0;
+                ltcDiffuse = mix(facing, lambert, influence);
+            }
+            if (ltcDiffuse <= 0.0) {
+                continue;
+            }
+
+            float3 areaRadiance = rectRadiance * ltcDiffuse;
+            overlayLighting += areaRadiance;
+            overlay += albedo * areaRadiance;
+            continue;
+        }
+
+        float3 toLight = light.positionAndType.xyz - worldPos;
+        float distanceToLight = length(toLight);
+        float3 lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
+        float attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                          light.volumetricData.z);
+        if (isSpot) {
+            float3 spotAxis = normalize(light.directionAndRange.xyz);
+            float cosAngle = dot(spotAxis, -lightDir);
+            attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+        }
+        attenuation *= mix(1.0, saturate(dot(N, lightDir)), saturate(normalInfluence));
+        if (attenuation <= 0.0) {
+            continue;
+        }
+
+        float shadowVisibility = 1.0;
+        int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
+        if (rtLayer >= 0) {
+            shadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rtLayer)).r;
+        } else if (isSpot) {
+            if (light.shadowData.y >= 0.0) {
+                shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
+                                                      shadowSampler, frame, uint(light.shadowData.y));
+            }
+        } else if (light.shadowData.x >= 0.0) {
+            shadowVisibility = sample_point_shadow(worldPos, light.positionAndType.xyz,
+                                                   light.directionAndRange.w, uint(light.shadowData.x),
+                                                   frame.shadowParameters.y,
+                                                   pointShadowTexture, textureSampler);
+        }
+
+        float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
+            * max(light.colorAndIntensity.w, 0.0)
+            * attenuation
+            * shadowVisibility;
+        overlayLighting += radiance;
+        overlay += albedo * radiance;
+    }
+    return overlay;
+}
+
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
 // direct lights, shadows, IBL, atmosphere, fog and tone mapping. Splitting the two lets a host "surface
@@ -586,6 +807,13 @@ static inline float2 ltc_lut_coords(float roughness, float NdotV) {
 // the derived values the lighting body reads — not the raw MaterialUniforms.
 struct ForwardSurface {
     float4 baseColor;
+    // Albedo the additive light overlay modulates: the diffuse tint (color × vertex color × texture)
+    // WITHOUT the baked-lighting layers. `baseColor` already contains the layers, so modulating the
+    // overlay by it multiplied the runtime light by the bake it was meant to add to —
+    // `texture × bake × (1 + Σ lights)` instead of the classic `texture × (bake + Σ lights)` — and a
+    // dark-baked texel could never be lit. Equals `baseColor.rgb` on materials without
+    // baked layers, which keeps every non-baked path byte-identical.
+    float3 overlayAlbedo;
     float3 N;
     float3 viewDir;
     float NdotV;
@@ -630,6 +858,7 @@ struct ForwardSurface {
 //   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 //   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 //   texture(22) atmosphere-transmittance LUT  texture(24)/(25) LTC matrix/magnitude LUTs
+//   texture(29) atmosphere multiple-scattering LUT
 //   sampler(0) texture  sampler(1) shadow
 //   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) lights  buffer(3)/(4) light tiles
 // `ltcTablesBound` gates analytic rect area lights: the engine forward pass binds the baked LTC fit
@@ -647,6 +876,9 @@ static float4 shade_surface(ForwardSurface surface,
                             depth2d_array<float> spotShadowTexture,
                             texture2d<float> refractiveSceneTexture,
                             texture2d<float> atmosphereTransmittanceLUT,
+                            texture2d<float> atmosphereMultipleScatteringLUT,
+                            texture3d<float> atmosphereAerialRadianceLUT,
+                            texture3d<float> atmosphereAerialTransmittanceLUT,
                             texture2d_array<float> rtShadowMask,
                             texture2d<float> ltcMatrixLUT,
                             texture2d<float> ltcMagnitudeLUT,
@@ -741,12 +973,27 @@ static float4 shade_surface(ForwardSurface surface,
         return float4(F0, baseColor.a);
     }
 
-    // If emissive or lighting disabled, return base color
+    // If emissive or lighting disabled, return base color — plus, when the material opts in
+    // (clearcoat.z, see DynamicLightOverlay), the additive dynamic-light overlay: local punctual
+    // lights accumulated on top of the unlit/baked base. Zero when no local light reaches the
+    // surface, so the opt-in never changes the at-rest look.
     if (isEmissive || !lightingEnabled) {
-        if (debugViewMode == debugViewLightingOnly) {
-            return float4(0.0, 0.0, 0.0, baseColor.a);
+        float3 overlay = float3(0.0);
+        float3 overlayLighting = float3(0.0);
+        if (material.clearcoat.z > 0.5) {
+            // The overlay modulates by the pre-bake albedo: composed with the unlit base
+            // (albedo × bake) this yields exactly `albedo × (bake + Σ lights)` — the light adds to
+            // the bake instead of being multiplied by it.
+            overlay = additive_light_overlay(surface.overlayAlbedo, N, worldPos, fragCoord,
+                                             material.clearcoat.w, frame, lights,
+                                             lightTileHeaders, lightTileIndices,
+                                             pointShadowTexture, spotShadowTexture, rtShadowMask,
+                                             textureSampler, shadowSampler, overlayLighting);
         }
-        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission,
+        if (debugViewMode == debugViewLightingOnly) {
+            return float4(max(overlayLighting, float3(0.0)), baseColor.a);
+        }
+        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission + overlay,
                                                         worldPos,
                                                         volumetric_step_offset(fragCoord.xy, frame),
                                                         frame,
@@ -864,7 +1111,9 @@ static float4 shade_surface(ForwardSurface surface,
         && frame.forwardTileOptions.y > 0.5
         && frame.forwardTileOptions.z > 0.5;
     uint tileLightBase = 0;
-    uint tileLightCount = submittedLightCount;
+    // Untiled fallback: this walks the submitted array directly, so it is bounded by the untiled budget.
+    // Only the tiled path below is allowed to scale with `maxForwardLights`.
+    uint tileLightCount = min(submittedLightCount, maxForwardLightsWithoutTiles);
     if (hasTileGrid) {
         uint tileSize = max((uint)round(frame.forwardTileOptions.x), 1u);
         uint tileColumns = max((uint)round(frame.forwardTileOptions.y), 1u);
@@ -926,9 +1175,11 @@ static float4 shade_surface(ForwardSurface surface,
             if (rectRTLayer >= 0) {
                 rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
             } else if (light.shadowData.y >= 0.0) {
+                uint spotSlice = uint(light.shadowData.y);
                 float3 toRectCenter = normalize(rectCenter - worldPos);
-                rectShadowVisibility = sample_spot_shadow(worldPos, N, toRectCenter, spotShadowTexture,
-                                                          shadowSampler, frame, uint(light.shadowData.y));
+                rectShadowVisibility = sample_spot_shadow_pcss(
+                    worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
+                    frame.spotShadowAreaRadii[spotSlice]);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;
@@ -982,9 +1233,8 @@ static float4 shade_surface(ForwardSurface surface,
             float3 toLight = light.positionAndType.xyz - worldPos;
             float distanceToLight = length(toLight);
             lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(distanceToLight / range);
-            attenuation = (1.0 - normalizedDistance) * (1.0 - normalizedDistance);
+            attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                        light.volumetricData.z);
             if (isSpot) {
                 // Cone falloff: full intensity inside the inner half-angle, smoothly to zero at the
                 // outer. `spotAxis` is the direction the light travels; -lightDir points light→fragment.
@@ -1094,7 +1344,10 @@ static float4 shade_surface(ForwardSurface surface,
         float3 apTransmittance;
         float3 apInscatter = atmosphere_aerial_perspective(
             frame.cameraPositionAndTime.xyz, worldPos, frame,
-            apSunDir, apSunRadiance, atmosphereTransmittanceLUT, apTransmittance);
+            apSunDir, apSunRadiance, atmosphereTransmittanceLUT,
+            atmosphereMultipleScatteringLUT,
+            atmosphereAerialRadianceLUT, atmosphereAerialTransmittanceLUT,
+            apTransmittance);
         shaded = shaded * apTransmittance + apInscatter;
     }
     float3 outputColor = apply_view_transform(shaded, frame);

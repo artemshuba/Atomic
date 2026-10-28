@@ -85,6 +85,88 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertTrue(surface.colorTexture === originalColorTexture)
     }
 
+    func testTwoOutstandingRenderViewsKeepTheirEncodedMarkerTransformsIsolated() throws {
+        let renderer = try makeRenderer()
+        XCTAssertTrue(renderer.usesInstancedMeshDrawing)
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(.zero, colorEncoding: .linear)
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, fov: 60)
+        let markerGroup = scene.addNode(name: "Marker Group", position: Vector3(-1.6, 0, 0))
+        let markerMesh = Primitives.cube(size: 1.2)
+        let markerMaterial = BasicMaterial(
+            color: Vector3(1, 0, 0),
+            isEmissive: true,
+            lightingEnabled: false
+        )
+        scene.addMesh(
+            name: "Marker Bottom",
+            mesh: markerMesh,
+            material: markerMaterial,
+            position: Vector3(0, -0.35, 0),
+            castsShadows: false,
+            parent: markerGroup
+        )
+        scene.addMesh(
+            name: "Marker Top",
+            mesh: markerMesh,
+            material: markerMaterial,
+            position: Vector3(0, 0.35, 0),
+            castsShadows: false,
+            parent: markerGroup
+        )
+
+        let size = CGSize(width: 96, height: 64)
+        let leftSurface = try XCTUnwrap(renderer.makeRenderViewSurface(size: size))
+        let rightSurface = try XCTUnwrap(renderer.makeRenderViewSurface(size: size))
+
+        // Hold the renderer queue before either render-view command buffer can execute. Both
+        // snapshots are then outstanding simultaneously, making an unsafe shared slot-3 rewrite
+        // deterministic instead of racing the GPU scheduler.
+        let gate = try XCTUnwrap(renderer.device.makeSharedEvent())
+        let blocker = try XCTUnwrap(leftSurface.commandQueue.makeCommandBuffer())
+        blocker.encodeWaitForEvent(gate, value: 1)
+        blocker.commit()
+        defer {
+            gate.signaledValue = 1
+            if let drain = leftSurface.commandQueue.makeCommandBuffer() {
+                drain.encodeSignalEvent(gate, value: 2)
+                drain.commit()
+                drain.waitUntilCompleted()
+            } else {
+                blocker.waitUntilCompleted()
+            }
+        }
+
+        XCTAssertTrue(renderer.renderView(scene: scene, camera: camera, to: leftSurface))
+        markerGroup.position = Vector3(1.6, 0, 0)
+        XCTAssertTrue(renderer.renderView(scene: scene, camera: camera, to: rightSurface))
+        XCTAssertTrue(leftSurface.isRenderInFlight)
+        XCTAssertTrue(rightSurface.isRenderInFlight)
+
+        // Render views deliberately stay scalar until they own an acquired/fenced offscreen slot.
+        // The public production toggle remains on for live frames and synchronous stills.
+        XCTAssertTrue(renderer.usesInstancedMeshDrawing)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.instancedDrawCallCount, 0)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.forwardMeshDrawCallCount, 2)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.drawnMeshInstanceCount, 2)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.instanceBufferByteCount, 0)
+        XCTAssertEqual(renderer.lastOffscreenRasterStats.instancingFallbackCount, 2)
+
+        gate.signaledValue = 1
+        let leftPixels = try readBGRA8(surface: leftSurface)
+        let rightPixels = try readBGRA8(surface: rightSurface)
+
+        func red(_ pixels: [UInt8], x: Int, y: Int) -> UInt8 {
+            pixels[(y * 96 + x) * 4 + 2]
+        }
+        XCTAssertGreaterThan(red(leftPixels, x: 30, y: 32), 180)
+        XCTAssertLessThan(red(leftPixels, x: 66, y: 32), 30)
+        XCTAssertLessThan(red(rightPixels, x: 30, y: 32), 30)
+        XCTAssertGreaterThan(red(rightPixels, x: 66, y: 32), 180)
+    }
+
     func testRegisteredShaderMaterialRendersThroughCustomFragment() async throws {
         let renderer = try makeRenderer()
         try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
@@ -120,6 +202,66 @@ final class OffscreenRenderTests: XCTestCase {
         XCTAssertGreaterThan(center.g, 180)
         XCTAssertLessThan(center.r, 80)
         XCTAssertLessThan(center.b, 80)
+    }
+
+    func testExactShaderTimeOverrideReachesMaterialWithoutAdvancingLiveClock() async throws {
+        XCTAssertNil(RenderImageOptions(shaderTimeOverride: .nan).shaderTimeOverride)
+        XCTAssertNil(RenderImageOptions(shaderTimeOverride: .infinity).shaderTimeOverride)
+
+        let renderer = try makeRenderer()
+        let header = try ShaderMaterialABISource.header()
+        let source = header + """
+
+        fragment float4 f_atomic_test_exact_time(
+            ShaderMaterialVertex in [[stage_in]],
+            constant ShaderMaterialFrame& frame [[buffer(1)]]) {
+            return float4(frame.cameraPositionAndTime.w, 0.0, 0.0, 1.0);
+        }
+        """
+        let library = try await renderer.device.makeLibrary(source: source, options: nil)
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.exact-time",
+            fragmentFunctionName: "f_atomic_test_exact_time",
+            library: library
+        ))
+
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(.zero, colorEncoding: .linear)
+        ))
+        let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        scene.addMesh(
+            name: "Clock Probe",
+            mesh: Primitives.cube(size: 1.4),
+            material: ShaderMaterial(
+                shaderID: "atomic.test.exact-time",
+                fallbackSurface: SurfaceProperties(baseColor: .zero),
+                fallbackIsEmissive: true,
+                fallbackLightingEnabled: false
+            )
+        )
+
+        let liveTimeBefore = renderer.shaderTimeSeconds
+        let earlyCandidate = await renderer.renderImage(
+            scene: scene,
+            camera: camera,
+            size: CGSize(width: 32, height: 32),
+            options: RenderImageOptions(shaderTimeOverride: 0.2)
+        )
+        let early = try XCTUnwrap(earlyCandidate)
+        let lateCandidate = await renderer.renderImage(
+            scene: scene,
+            camera: camera,
+            size: CGSize(width: 32, height: 32),
+            options: RenderImageOptions(shaderTimeOverride: 0.8)
+        )
+        let late = try XCTUnwrap(lateCandidate)
+
+        let earlyPixel = pixel(in: early, x: 16, y: 16)
+        let latePixel = pixel(in: late, x: 16, y: 16)
+        XCTAssertGreaterThan(latePixel.r, earlyPixel.r + 80,
+                             "the material must receive each exact requested frame time")
+        XCTAssertEqual(renderer.shaderTimeSeconds, liveTimeBefore, accuracy: 1e-12,
+                       "offscreen exact-time probes must not mutate the live renderer clock")
     }
 
     private func readBGRA8(surface: RenderViewSurface) throws -> [UInt8] {

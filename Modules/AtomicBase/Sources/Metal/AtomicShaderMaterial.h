@@ -12,9 +12,11 @@ using namespace metal;
 // layouts. For every forward draw the engine binds:
 //   buffer(1)        ShaderMaterialFrame      — leading FrameUniforms fields (viewProj, camera+time, ambient+light count) + atmosphere block
 //   buffer(2)        SceneLight[]             — scene lights; count = uint(frame.ambientColorAndLightCount.w)
-//   buffer(5)        ShaderMaterialParameters — your fixed parameters (8 float4)
+//   buffer(5)        ShaderMaterialParameters — your fixed parameters (16 float4)
 //   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
-//   texture(22)      — atmosphere transmittance LUT (for `atomic_aerial_perspective`; placeholder when off)
+//   texture(22)      — atmosphere transmittance LUT
+//   texture(27)/(28) — atmosphere aerial radiance/transmittance froxel LUTs
+//   texture(29)      — atmosphere multiple-scattering LUT
 //   sampler(0)       — a linear sampler
 // Your fragment receives `ShaderMaterialVertex` via [[stage_in]].
 //
@@ -52,8 +54,17 @@ struct ShaderMaterialFrame {
     float4 clipPlane;                 // section-cut plane (nx,ny,nz,-distance); .zero = no cut (appended, inert for hosts)
     float4 clipCapColorAndEnabled;    // rgb=linear cap color, w=cut enabled (appended, inert for hosts)
     float4 rtShadowOptions;           // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved (appended, inert for hosts)
-    float4 viewTransformOptions;      // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear color; x=0: emit final display-referred color. yzw=reserved (appended)
+    // x=1: engine applies exposure+tone map in post (HDR ordering) — emit scene-referred linear
+    // color; x=0: emit final display-referred color. When x=1 the engine also publishes the transform
+    // it will apply, so a fragment that authors a *display-referred* look can invert it and survive the
+    // deferral unchanged (see `atomic_invert_view_transform`): y = exposure in stops (raw; the composite
+    // clamps to [-10,10] and exp2's it), z = tone-mapping mode (0 none / 1 Reinhard / 2 ACES
+    // approximation / 3 ACES normalized white). w=reserved. Display-referred frames leave the whole
+    // vector zero. Naming previously-reserved lanes — no layout change.
+    float4 viewTransformOptions;
     float4 ssgiOptions;               // engine screen-space GI injection state (appended, inert for hosts)
+    float4 spotShadowAreaRadii;       // engine area-light shadow-map PCSS state (appended, inert for hosts)
+    float4 atmosphereOzone;           // rgb=ozone-like absorption, w=shell thickness (appended)
 };
 
 struct SceneLight {
@@ -61,15 +72,18 @@ struct SceneLight {
     float4 directionAndRange;   // xyz=world direction the light travels, w=range
     float4 colorAndIntensity;   // rgb=color, w=intensity
     float4 shadowData;
-    float4 volumetricData;
+    float4 volumetricData;      // x=participates in volumetrics (0/1), y=volumetric multiplier,
+                                // z=distance falloff mode (0=smooth window, 1=linear), w=reserved
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none), yzw=reserved (appended, inert for hosts)
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width (appended, inert for hosts)
     float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1), zw=reserved (appended, inert for hosts)
 };
 
 struct ShaderMaterialParameters {
-    float4 vector0; float4 vector1; float4 vector2; float4 vector3;
-    float4 vector4; float4 vector5; float4 vector6; float4 vector7;
+    float4 vector0;  float4 vector1;  float4 vector2;  float4 vector3;
+    float4 vector4;  float4 vector5;  float4 vector6;  float4 vector7;
+    float4 vector8;  float4 vector9;  float4 vector10; float4 vector11;
+    float4 vector12; float4 vector13; float4 vector14; float4 vector15;
 };
 
 // --- Reusable shading building blocks (generic; not domain-specific) ---
@@ -172,6 +186,70 @@ static inline float atomic_coverage_mask(float density, float coverage, float so
     return smoothstep(threshold, threshold + edge, density);
 }
 
+// --- Deferred view transform: inverse, for display-referred authored content ---
+
+/// Converts a **display-referred** color into the scene-referred value that the engine's deferred view
+/// transform will map back to it, so `composite(exposure * result) == displayColor`. Returns
+/// `displayColor` untouched when the transform is not deferred (`viewTransformOptions.x < 0.5`), which is
+/// every frame on the display-referred path — so wrapping a fragment's final color in this call is a
+/// no-op there.
+///
+/// Why this exists: most content is *scene-referred* — it emits radiance and wants exposure and the tone
+/// curve applied to it. But some content is authored as a finished image at a reference exposure and is
+/// deliberately **exposure-invariant**: baked deep-sky backdrops (a Milky Way panorama), star fields, and
+/// schematic map glyphs. Those fragments historically wrote their final color straight to a
+/// display-referred target, bypassing the view transform entirely. Under HDR ordering the composite would
+/// apply exposure + tone mapping to that already-finished value, and any scene whose exposure differs from
+/// the authoring reference (say a body far from the star, carrying a large solar-distance compensation)
+/// washes the backdrop out toward white. Inverting here keeps the authored look bit-for-bit while still
+/// letting everything else in the frame enjoy scene-referred compositing.
+///
+/// Precision: each branch clamps its input away from the operator's asymptote, because the inverse grows
+/// without bound as display white is approached — Reinhard at `y → 1`, the ACES rational at `y → a/c`.
+/// A display value *at* white therefore maps to a large-but-finite scene value (for the ACES modes,
+/// ≈ the 11.2 white point), not to infinity. That is the intended behavior: authored white stays white
+/// through the round trip, and content that reaches it lands just above a scene-referred bloom threshold,
+/// which is why authored star cores acquire a small physically-sensible glow rather than staying inert.
+static inline float3 atomic_invert_view_transform(float3 displayColor,
+                                                  constant ShaderMaterialFrame& frame) {
+    if (frame.viewTransformOptions.x < 0.5) {
+        return displayColor;
+    }
+    float exposureMultiplier = exp2(clamp(frame.viewTransformOptions.y, -10.0, 10.0));
+    float3 y = max(displayColor, float3(0.0));
+    uint toneMappingMode = (uint)round(frame.viewTransformOptions.z);
+
+    if (toneMappingMode == 1) { // Reinhard: y = x / (x + 1)  ->  x = y / (1 - y)
+        y = min(y, float3(0.9995));
+        return (y / max(float3(1.0) - y, float3(1e-6))) / exposureMultiplier;
+    }
+    if (toneMappingMode == 2 || toneMappingMode == 3) {
+        // Narkowicz ACES rational: y = (x(ax + b)) / (x(cx + d) + e). Solving for x gives the quadratic
+        // (a - y*c)x^2 + (b - y*d)x - y*e = 0, whose positive root is the inverse. Mode 3 normalises the
+        // forward curve by its value at the ACES white point, so undo that scale first.
+        const float a = 2.51;
+        const float b = 0.03;
+        const float c = 2.43;
+        const float d = 0.59;
+        const float e = 0.14;
+        if (toneMappingMode == 3) {
+            const float whitePoint = 11.2;
+            const float whiteScale = (whitePoint * (a * whitePoint + b))
+                                   / (whitePoint * (c * whitePoint + d) + e);
+            y *= whiteScale;
+        }
+        // Below the asymptote a/c, where the quadratic's leading coefficient stays positive.
+        y = min(y, float3(a / c - 1e-4));
+        float3 leading = a - y * c;
+        float3 linear = b - y * d;
+        float3 discriminant = max(linear * linear + 4.0 * leading * (y * e), float3(0.0));
+        float3 x = (-linear + sqrt(discriminant)) / max(2.0 * leading, float3(1e-6));
+        return max(x, float3(0.0)) / exposureMultiplier;
+    }
+    // Mode 0 (no tone map): the composite only clamps, so the inverse is the exposure division alone.
+    return y / exposureMultiplier;
+}
+
 // --- Volumetric building blocks (generic; nebulae, fog volumes, dust, smoke) ---
 
 /// Deterministic 3D hash in [0,1], used by the 3D value-noise helper.
@@ -257,20 +335,45 @@ static inline void atomic_volume_integrate_step(thread float3& color, thread flo
 /// as the opaque surface beneath it, instead of reading as a crisp decal. Composite as:
 ///   float3 transmittance;
 ///   float3 inscatter = atomic_aerial_perspective(camPos, in.worldPos, frame,
-///                                                sunDir, sunRadiance, transmittanceLUT, transmittance);
+///                                                sunDir, sunRadiance, transmittanceLUT,
+///                                                multipleScatteringLUT, transmittance);
 ///   color.rgb = color.rgb * transmittance + inscatter;
 /// `camPos` = `frame.cameraPositionAndTime.xyz`; `sunDir`/`sunRadiance` come from
-/// `atomic_primary_directional_light`. `transmittanceLUT` is bound at `texture(22)`. When the atmosphere is
-/// disabled this returns zero inscatter and transmittance 1, leaving `color` byte-identical.
+/// `atomic_primary_directional_light`. `transmittanceLUT`/`multipleScatteringLUT` are bound at
+/// `texture(22)`/`texture(29)`. When the atmosphere is disabled this returns zero inscatter and
+/// transmittance 1, leaving `color` byte-identical.
 static inline float3 atomic_aerial_perspective(float3 camPos, float3 worldPos,
                                                constant ShaderMaterialFrame& frame,
                                                float3 sunDir, float3 sunRadiance,
                                                texture2d<float> transmittanceLUT,
+                                               texture2d<float> multipleScatteringLUT,
                                                thread float3& outTransmittance) {
     return atomic_aerial_perspective_core(camPos, worldPos,
                                           frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
-                                          frame.atmosphereMie, frame.atmospherePlanetCenter.xyz,
-                                          sunDir, sunRadiance, transmittanceLUT, outTransmittance);
+                                          frame.atmosphereMie, frame.atmosphereOzone,
+                                          frame.atmospherePlanetCenter.xyz,
+                                          sunDir, sunRadiance, transmittanceLUT,
+                                          multipleScatteringLUT, outTransmittance);
+}
+
+/// Atmosphere V2 segment transport for custom final-color shaders. Declare the engine-bound transport
+/// textures at slots 22/27/28/29 and prefer this helper; 1³ froxel placeholders fall back to the inline
+/// integration using the 2D transport LUTs.
+static inline float3 atomic_aerial_perspective_lut(
+    float3 camPos, float3 worldPos,
+    constant ShaderMaterialFrame& frame,
+    float3 sunDir, float3 sunRadiance,
+    texture2d<float> transmittanceLUT,
+    texture2d<float> multipleScatteringLUT,
+    texture3d<float> aerialRadianceLUT,
+    texture3d<float> aerialTransmittanceLUT,
+    thread float3& outTransmittance) {
+    return atomic_aerial_perspective_lut_core(
+        camPos, worldPos,
+        frame.atmosphereEnabledRadii, frame.atmosphereRayleigh,
+        frame.atmosphereMie, frame.atmosphereOzone, frame.atmospherePlanetCenter.xyz,
+        sunDir, sunRadiance, transmittanceLUT, multipleScatteringLUT,
+        aerialRadianceLUT, aerialTransmittanceLUT, outTransmittance);
 }
 
 // --- Weighted order-independent transparency (OIT) output ---

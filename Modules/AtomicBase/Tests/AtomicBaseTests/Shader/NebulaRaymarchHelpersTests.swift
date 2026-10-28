@@ -2,7 +2,7 @@ import Metal
 import XCTest
 @testable import AtomicBase
 
-/// the generic 3D-noise + volume-raymarch helpers in the public
+/// Volumetric nebulae: the generic 3D-noise + volume-raymarch helpers in the public
 /// ShaderMaterial header. Evaluated end-to-end through the public compute harness — 3D noise/fbm
 /// range, ray-box intersection, and front-to-back emission/absorption integration (transmittance falls,
 /// emission accumulates). A host builds the nebula as a `ShaderMaterial` on a bounding volume from these.

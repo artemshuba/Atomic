@@ -1,3 +1,5 @@
+// atomic-feature: renderer.render_graph
+
 import Foundation
 
 /// Backend-neutral render-graph planning.
@@ -219,6 +221,75 @@ final class RenderGraph {
             finished = name
         }
         boundary(finished, nil)
+    }
+
+    /// Builds a pure, closure-free ``RenderGraphInspectionSnapshot`` from `plan` for read-only
+    /// diagnostics. Captures names, declaration/execution order, cull disposition, per-pass
+    /// reads/writes, resource ownership/descriptor/lifetime/alias-slot, and dependency edges — never
+    /// the `execute` closures or any backend handle. Side-effect free; call right after ``compile()``.
+    func makeInspectionSnapshot(plan: CompiledPlan) -> RenderGraphInspectionSnapshot {
+        var executionIndexByPass: [Int: Int] = [:]
+        for (position, passIndex) in plan.order.enumerated() {
+            executionIndexByPass[passIndex] = position
+        }
+
+        let passSnapshots = passes.enumerated().map { index, pass -> RenderGraphInspectionSnapshot.Pass in
+            let executionIndex = executionIndexByPass[index]
+            return RenderGraphInspectionSnapshot.Pass(
+                name: pass.name,
+                declarationIndex: index,
+                executionIndex: executionIndex,
+                disposition: executionIndex != nil ? .scheduled : .culled,
+                reads: pass.reads.map { resources[$0.index].name },
+                writes: pass.writes.map { resources[$0.index].name },
+                cullReason: executionIndex != nil ? nil : "noLiveConsumer"
+            )
+        }
+
+        let resourceSnapshots = resources.enumerated().map { index, node -> RenderGraphInspectionSnapshot.Resource in
+            let handle = ResourceHandle(index: index)
+            let lifetime = plan.lifetimes[handle]
+            return RenderGraphInspectionSnapshot.Resource(
+                name: node.name,
+                ownership: node.isImported ? "imported" : "transient",
+                descriptor: node.descriptor.map {
+                    RenderGraphInspectionSnapshot.Descriptor(width: $0.width, height: $0.height, format: $0.format, usage: $0.usage)
+                },
+                firstExecutionIndex: lifetime?.lowerBound,
+                lastExecutionIndex: lifetime?.upperBound,
+                aliasSlot: plan.transientSlots[handle]
+            )
+        }
+
+        // Re-derive edges among scheduled passes the same way `topologicallyOrdered` does: writer
+        // chains in add order (writeWrite), and writer→pure-reader (writeRead).
+        let live = Set(plan.order)
+        var edges: [RenderGraphInspectionSnapshot.Edge] = []
+        for resourceIndex in resources.indices {
+            let resourceName = resources[resourceIndex].name
+            var writersHere: [Int] = []
+            var readersHere: [Int] = []
+            for (passIndex, pass) in passes.enumerated() where live.contains(passIndex) {
+                if pass.writes.contains(where: { $0.index == resourceIndex }) { writersHere.append(passIndex) }
+                if pass.reads.contains(where: { $0.index == resourceIndex }) { readersHere.append(passIndex) }
+            }
+            for (earlier, later) in zip(writersHere, writersHere.dropFirst()) {
+                edges.append(.init(from: passes[earlier].name, to: passes[later].name, resource: resourceName, hazard: .writeWrite))
+            }
+            let writerSet = Set(writersHere)
+            for reader in readersHere where !writerSet.contains(reader) {
+                for writer in writersHere {
+                    edges.append(.init(from: passes[writer].name, to: passes[reader].name, resource: resourceName, hazard: .writeRead))
+                }
+            }
+        }
+
+        return RenderGraphInspectionSnapshot(
+            passes: passSnapshots,
+            resources: resourceSnapshots,
+            edges: edges,
+            transientSlotCount: plan.slotDescriptors.count
+        )
     }
 
     // MARK: - Compilation steps

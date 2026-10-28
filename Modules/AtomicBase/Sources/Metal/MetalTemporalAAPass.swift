@@ -1,3 +1,5 @@
+// atomic-feature: environment.temporal_anti_aliasing sweep
+
 import Metal
 import simd
 

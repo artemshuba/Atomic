@@ -12,12 +12,24 @@ import simd
 /// one frame), and the buffers are per-frame-rewritten CPU-visible storage.
 final class MetalForwardLightTiling: @unchecked Sendable {
     private static let tileSizePixels = 32
-    private static let maxLightsPerTile = 64
+    /// The normal limit equals the submitted raster budget. Smaller internal limits exercise
+    /// overflow observation without making a lossy rendering option part of the public API.
+    private let tileCapacityLimit: Int
 
     private let device: MTLDevice
     private var forwardLightTileHeaders: [SIMD4<UInt32>] = []
     private var forwardLightTileIndices: [UInt32] = []
     private var forwardLightTileWriteCounts: [UInt32] = []
+    /// Lights this frame's CPU binning could not fit into a tile's `maxLightsPerTile` list, summed over
+    /// tiles (one light overflowing three tiles counts three times — the quantity that matters is how much
+    /// shading a dense frame lost, not how many distinct lights were involved). Reported so the drop is
+    /// visible: the per-tile list is the one place where raising the submitted-light budget can still lose
+    /// light silently. GPU-tiled frames leave this at zero — the kernel owns the clamp there.
+    private(set) var tileLightOverflowCount: Int = 0
+    /// Called only by the owner of current CPU encoding, before any grid in that frame is binned.
+    /// An unused grid must not keep the previous frame's overflow in aggregate diagnostics.
+    func resetOverflowDiagnostics() { tileLightOverflowCount = 0 }
+
     /// Number of independent per-frame buffer slots (see `init(device:frameSlotCount:)`).
     private let frameSlotCount: Int
     /// Per-slot light/tile buffers, ringed across frames in flight. These are rewritten every frame
@@ -40,8 +52,9 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     ///   frames). Callers pass their acquired `MetalFramesInFlight` slot to `updateTiles` /
     ///   `computeTilesGPU` / `uploadLights` so a slot is only rewritten after the GPU work that reads
     ///   it has completed.
-    init(device: MTLDevice, frameSlotCount: Int = 1) {
+    init(device: MTLDevice, frameSlotCount: Int = 1, tileCapacityLimit: Int = 512) {
         self.device = device
+        self.tileCapacityLimit = min(max(tileCapacityLimit, 1), MetalRenderer.maxRasterForwardLights)
         self.frameSlotCount = max(1, frameSlotCount)
         self.forwardLightTileHeaderBuffers = Array(repeating: nil, count: self.frameSlotCount)
         self.forwardLightTileIndexBuffers = Array(repeating: nil, count: self.frameSlotCount)
@@ -94,8 +107,11 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     ) -> Bindings? {
         let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
-        let maxLightsPerTile = Self.maxLightsPerTile
+        let maxLightsPerTile = min(tileCapacityLimit, max(64, lights.count))
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
+        // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
+        tileLightOverflowCount = 0
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -205,14 +221,18 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         viewProjection: simd_float4x4,
         viewportSize: CGSize,
         frameSlot: Int,
-        commandBuffer: MTLCommandBuffer
+        commandBuffer: MTLCommandBuffer,
+        overflowObservation: MetalLightTilingObservation? = nil
     ) -> Bindings? {
         guard let pipeline = forwardLightCullingPipeline else { return nil }
 
         let slot = clampedFrameSlot(frameSlot)
         let tileSize = Self.tileSizePixels
-        let maxLightsPerTile = Self.maxLightsPerTile
+        let maxLightsPerTile = min(tileCapacityLimit, max(64, lights.count))
         let lightCount = min(lights.count, MetalRenderer.maxRasterForwardLights)
+        // Per-frame quantity: reset before binning so a CPU-tiled frame's count never leaks into the next
+        // frame (including a GPU-tiled one, where the kernel owns the clamp and this stays zero).
+        tileLightOverflowCount = 0
         let width = max(Int(ceil(Double(viewportSize.width))), 1)
         let height = max(Int(ceil(Double(viewportSize.height))), 1)
         let columns = max(1, (width + tileSize - 1) / tileSize)
@@ -265,7 +285,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             return nil
         }
 
-        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), UInt32(maxLightsPerTile))
+        // Internal culling word: low 31 bits are capacity; the high bit enables overflow
+        // counting. Shading options below retain the ordinary capacity with no flag bits.
+        let capacityAndFlags = UInt32(maxLightsPerTile) | (overflowObservation == nil ? 0 : 0x8000_0000)
+        var params = SIMD4<UInt32>(UInt32(columns), UInt32(rows), UInt32(lightCount), capacityAndFlags)
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(boundsBuffer, offset: 0, index: 0)
         encoder.setBytes(&params, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
@@ -277,6 +300,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: threadgroupWidth, height: 1, depth: 1)
         )
         encoder.endEncoding()
+        overflowObservation?.register(headers: headerBuffer, tileCount: tileCount)
 
         return Bindings(
             headerBuffer: headerBuffer,
@@ -298,7 +322,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
     private func countForwardLight(tileX: Int, tileY: Int, columns: Int) {
         let tileIndex = tileY * columns + tileX
         let currentCount = forwardLightTileHeaders[tileIndex].y
-        guard currentCount < UInt32(Self.maxLightsPerTile) else { return }
+        guard currentCount < UInt32(tileCapacityLimit) else {
+            tileLightOverflowCount += 1
+            return
+        }
 
         forwardLightTileHeaders[tileIndex].y = currentCount + 1
     }
@@ -315,7 +342,10 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         forwardLightTileWriteCounts[tileIndex] = writtenCount + 1
     }
 
-    private func tileBounds(
+    /// Internal (not private) so the near-light footprint contract can be tested directly: the
+    /// conservative-bounds argument in `projectedPixelBounds` is a geometric claim, and a render-level
+    /// test cannot distinguish "binned into too few tiles" from ordinary shading falloff.
+    func tileBounds(
         for light: RenderLight,
         viewProjection: simd_float4x4,
         width: Int,
@@ -333,14 +363,25 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         if light.type == .area {
             radius += 0.5 * Vector3(light.areaWidth, light.areaHeight, 0).length()
         }
-        guard let pixelBounds = projectedPixelBounds(
+        let pixelBounds: (minX: Float, maxX: Float, minY: Float, maxY: Float)
+        switch projectedPixelBounds(
             center: light.position,
             radius: radius,
             viewProjection: viewProjection,
             width: width,
             height: height
-        ) else {
+        ) {
+        case .bounds(let box):
+            pixelBounds = box
+        case .straddlesEyePlane:
+            // Part of the volume is behind the eye: no screen-space box is valid, and the visible part
+            // can cover anything. Bin conservatively.
             return allTiles
+        case .fullyBehindEyePlane:
+            // The whole volume is behind the eye plane, so it cannot light any visible fragment.
+            // Distinguishing this from the straddling case keeps a light the camera turned away from
+            // out of every tile list instead of into all of them.
+            return nil
         }
 
         guard pixelBounds.maxX >= 0,
@@ -358,27 +399,52 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         return (minTileX, maxTileX, minTileY, maxTileY)
     }
 
+    /// Conservative screen-space bounds of a light's influence sphere.
+    ///
+    /// The samples are the **eight corners of the sphere's world AABB**, not points on the sphere.
+    /// That distinction is the whole correctness argument: a perspective projection maps a convex body
+    /// in front of the eye to a convex region, and the projection of a polytope's hull is the hull of
+    /// its projected vertices — so the 2D bounding box of the projected corners provably *contains* the
+    /// projected sphere. Sampling points *on* the sphere (`center ± radius` along each axis) does not:
+    /// a sphere's silhouette from a nearby eye is the tangent cone, whose angular radius `asin(r/d)`
+    /// exceeds what the axis points reach. At `r = 0.7d` that under-estimates the footprint by ~40%,
+    /// so a light the camera stands near — the "turn in place next to a torch" case — was binned into
+    /// too few tiles and stopped lighting surfaces that were still in view.
+    ///
+    /// Corners at or behind the eye plane split the result three ways — see ``ProjectedPixelBounds``.
+    private enum ProjectedPixelBounds {
+        /// Every corner projected: a valid, conservative screen-space box.
+        case bounds((minX: Float, maxX: Float, minY: Float, maxY: Float))
+        /// Some corners in front, some behind: no screen-space box is valid for the volume.
+        case straddlesEyePlane
+        /// No corner in front. The eye half-space is convex and the AABB is the hull of its corners, so
+        /// the whole volume — and the sphere inside it — lies behind the eye and lights nothing.
+        case fullyBehindEyePlane
+    }
+
     private func projectedPixelBounds(
         center: Vector3,
         radius: Float,
         viewProjection: simd_float4x4,
         width: Int,
         height: Int
-    ) -> (minX: Float, maxX: Float, minY: Float, maxY: Float)? {
+    ) -> ProjectedPixelBounds {
         let samples = [
-            center,
-            center + Vector3(radius, 0, 0),
-            center - Vector3(radius, 0, 0),
-            center + Vector3(0, radius, 0),
-            center - Vector3(0, radius, 0),
-            center + Vector3(0, 0, radius),
-            center - Vector3(0, 0, radius)
+            center + Vector3(-radius, -radius, -radius),
+            center + Vector3(radius, -radius, -radius),
+            center + Vector3(-radius, radius, -radius),
+            center + Vector3(radius, radius, -radius),
+            center + Vector3(-radius, -radius, radius),
+            center + Vector3(radius, -radius, radius),
+            center + Vector3(-radius, radius, radius),
+            center + Vector3(radius, radius, radius)
         ]
 
         var minX = Float.greatestFiniteMagnitude
         var maxX = -Float.greatestFiniteMagnitude
         var minY = Float.greatestFiniteMagnitude
         var maxY = -Float.greatestFiniteMagnitude
+        var projectedCount = 0
 
         for sample in samples {
             guard let pixel = projectToPixel(
@@ -387,15 +453,19 @@ final class MetalForwardLightTiling: @unchecked Sendable {
                 width: width,
                 height: height
             ) else {
-                return nil
+                continue
             }
+            projectedCount += 1
             minX = min(minX, pixel.x)
             maxX = max(maxX, pixel.x)
             minY = min(minY, pixel.y)
             maxY = max(maxY, pixel.y)
         }
 
-        return (minX, maxX, minY, maxY)
+        if projectedCount == samples.count {
+            return .bounds((minX, maxX, minY, maxY))
+        }
+        return projectedCount == 0 ? .fullyBehindEyePlane : .straddlesEyePlane
     }
 
     private func projectToPixel(
@@ -423,11 +493,28 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         uploadForwardValues(forwardLightTileIndices, into: &forwardLightTileIndexBuffers[slot])
     }
 
-    /// Uploads the frame's GPU light array into `frameSlot`'s light buffer (CPU-written per frame,
-    /// so it rings across frames in flight like the tile buffers).
-    func uploadLights(_ lights: [GPULight], frameSlot: Int) -> MTLBuffer? {
-        uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+    /// Writes one unique light version. The first version uses the acquired frame slot; additional
+    /// versions in the same frame allocate independently so earlier encoded readers stay immutable.
+    func uploadLights(_ lights: [GPULight], frameSlot: Int, reusesSlotBuffer: Bool = true) -> MTLBuffer? {
+        let buffer: MTLBuffer?
+        if reusesSlotBuffer {
+            buffer = uploadForwardValues(lights, into: &forwardLightBuffers[clampedFrameSlot(frameSlot)])
+        } else {
+            var fresh: MTLBuffer?
+            buffer = uploadForwardValues(lights, into: &fresh)
+        }
+        if buffer != nil { lightRingWriteCount += 1 }
+        return buffer
     }
+
+    /// Successful unique light writes since the last read, including exceptional additional versions.
+    /// Read-and-clear when the renderer publishes frame stats. Failed allocations do not count.
+    func takeLightRingWriteCount() -> Int {
+        defer { lightRingWriteCount = 0 }
+        return lightRingWriteCount
+    }
+
+    private var lightRingWriteCount = 0
 
     /// Test hook: the per-slot bounds buffer the GPU culling kernel reads (CPU-written each frame).
     func debugLightBoundsBuffer(frameSlot: Int) -> MTLBuffer? {

@@ -288,14 +288,10 @@ final class RasterTemporalStabilityProbeTests: XCTestCase {
         try await super.tearDown()
     }
 
-    /// The new graph passes must be visible in the per-pass GPU timing diagnostics: with TAA on
-    /// and timing collection opted in, `velocity` and `taa` buckets appear alongside the standard
-    /// passes. Device-gated like the other timing tests.
-    func testVelocityAndTAAPassesAppearInPassTimings() throws {
+    /// TAA/HDR rendering remains active while unsupported pass attribution stays unavailable.
+    func testTemporalRenderingDoesNotFabricatePassTimingBuckets() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        try XCTSkipUnless(
-            MetalPassTimingSampler.make(device: device) != nil,
-            "device does not support GPU-timestamp counter sampling at a stage boundary")
+
 
         let rect = NSRect(x: 0, y: 0, width: 256, height: 256)
         let view = MTKView(frame: rect, device: device)
@@ -324,7 +320,7 @@ final class RasterTemporalStabilityProbeTests: XCTestCase {
         for _ in 0..<6 {
             let frameDone = expectation(description: "frame")
             driver.onDraw = { [weak renderer] in
-                renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+                renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
             }
             view.draw()
             wait(for: [frameDone], timeout: 15)
@@ -338,9 +334,8 @@ final class RasterTemporalStabilityProbeTests: XCTestCase {
         // fall back to the display-referred path.
         XCTAssertTrue(stats.usedHDRSceneColor,
                       "TAA frames must run the scene-referred HDR pipeline (HDR ordering)")
-        let names = Set(stats.passTimingsMilliseconds.map(\.name))
-        XCTAssertTrue(names.contains("velocity"), "velocity pass must be visible in timings; got \(names)")
-        XCTAssertTrue(names.contains("taa"), "taa pass must be visible in timings; got \(names)")
+        XCTAssertEqual(stats.passTimingsMilliseconds, [],
+                       "Temporal encoders must not be attributed using unrelated blit boundaries")
     }
 
     // MARK: - Helpers

@@ -111,6 +111,133 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         XCTAssertEqual(first.nodes.first?.mesh?.id, second.nodes.first?.mesh?.id)
     }
 
+    /// ModelIO reports USD `inputs:file` references as strings it has already resolved against the
+    /// layer (absolute paths or `file:` URLs); only genuinely relative strings anchor at the model's
+    /// folder. Appending an absolute path to the folder produced `<folder>/Users/...` and lost textures.
+    func testStringTextureReferencesResolveAbsoluteAndRelativePaths() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let asset = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(
+                name: "baseColor", semantic: .baseColor, string: "/abs/textures/albedo.png"
+            ))
+            material.setProperty(MDLMaterialProperty(
+                name: "normal", semantic: .tangentSpaceNormal, string: "textures/normal.png"
+            ))
+            material.setProperty(MDLMaterialProperty(
+                name: "roughness", semantic: .roughness, string: "file:///abs/textures/roughness.png"
+            ))
+        }
+        let sourceURL = URL(fileURLWithPath: "/tmp/models/fixture.usdc")
+
+        let sceneAsset = try loader.makeSceneAsset(from: asset, sourceURL: sourceURL)
+
+        guard case .textured(let material) = try XCTUnwrap(sceneAsset.nodes.first?.material) else {
+            return XCTFail("Expected string texture references to import as a textured material")
+        }
+        XCTAssertEqual(
+            material.diffuseTexture,
+            TextureReference.file(URL(fileURLWithPath: "/abs/textures/albedo.png"), colorEncoding: .sRGB)
+        )
+        XCTAssertEqual(
+            material.normalTexture,
+            TextureReference.file(URL(fileURLWithPath: "/tmp/models/textures/normal.png"), colorEncoding: .linear)
+        )
+        XCTAssertEqual(
+            material.roughnessTexture,
+            TextureReference.file(URL(fileURLWithPath: "/abs/textures/roughness.png"), colorEncoding: .linear)
+        )
+    }
+
+    /// A metallic-roughness image reported for both the roughness and the metallic semantic is the
+    /// packed G/B layout whose channel selection ModelIO dropped; it must be imported through the ORM
+    /// slot (with occlusion strength off, since R is not an authored AO map) rather than sampled as
+    /// two `.r` grayscale maps. Distinct files keep the separate slots.
+    func testSharedMetallicRoughnessTextureImportsAsPackedORM() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let sourceURL = URL(fileURLWithPath: "/tmp/models/fixture.usdc")
+
+        let packed = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, string: "/abs/textures/mr.png"))
+            material.setProperty(MDLMaterialProperty(name: "metallic", semantic: .metallic, string: "/abs/textures/mr.png"))
+        }
+        guard case .textured(let orm) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: packed, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a textured material")
+        }
+        XCTAssertEqual(
+            orm.occlusionRoughnessMetallicTexture,
+            TextureReference.file(URL(fileURLWithPath: "/abs/textures/mr.png"), colorEncoding: .linear)
+        )
+        XCTAssertNil(orm.roughnessTexture)
+        XCTAssertNil(orm.metallicTexture)
+        XCTAssertEqual(orm.textureFactors.ambientOcclusionStrength, 0)
+
+        let separate = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "roughness", semantic: .roughness, string: "/abs/textures/roughness.png"))
+            material.setProperty(MDLMaterialProperty(name: "metallic", semantic: .metallic, string: "/abs/textures/metallic.png"))
+        }
+        guard case .textured(let split) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: separate, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a textured material")
+        }
+        XCTAssertNil(split.occlusionRoughnessMetallicTexture)
+        XCTAssertNotNil(split.roughnessTexture)
+        XCTAssertNotNil(split.metallicTexture)
+        XCTAssertEqual(split.textureFactors.ambientOcclusionStrength, 1)
+    }
+
+    /// ModelIO materialises `.specular` as a `.float` `0` on every USD material that does not author
+    /// one (UsdPreviewSurface has no scalar specular input). That placeholder must keep the engine's
+    /// default dielectric specular rather than switching reflections off; authored values still win.
+    func testUnauthoredZeroSpecularKeepsDefaultStrength() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let sourceURL = URL(fileURLWithPath: "/tmp/models/fixture.usdc")
+
+        let placeholder = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "specular", semantic: .specular, float: 0))
+        }
+        guard case .basic(let defaulted) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: placeholder, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a basic material")
+        }
+        XCTAssertEqual(defaulted.specularStrength, 0.5, accuracy: 0.001)
+
+        let authored = makeBoxAsset { material in
+            material.setProperty(MDLMaterialProperty(name: "specular", semantic: .specular, float: 0.3))
+        }
+        guard case .basic(let kept) = try XCTUnwrap(
+            try loader.makeSceneAsset(from: authored, sourceURL: sourceURL).nodes.first?.material
+        ) else {
+            return XCTFail("Expected a basic material")
+        }
+        XCTAssertEqual(kept.specularStrength, 0.3, accuracy: 0.001)
+    }
+
+    /// ModelIO shares one vertex buffer across a mesh's material submeshes. Each split `MeshAsset`
+    /// must carry only the vertices its own indices reference (remapped), not the whole buffer —
+    /// otherwise mesh memory scales with the submesh count.
+    func testMultiSubmeshMeshesCompactVerticesPerSubmesh() throws {
+        let loader = ModelIOSceneAssetLoader()
+        let asset = makeTwoSubmeshBoxAsset()
+        let sourceURL = URL(fileURLWithPath: "/tmp/models/fixture.usdc")
+
+        let sceneAsset = try loader.makeSceneAsset(from: asset, sourceURL: sourceURL)
+
+        let root = try XCTUnwrap(sceneAsset.nodes.first)
+        let meshes = root.children.compactMap(\.mesh)
+        XCTAssertEqual(meshes.count, 2)
+        // A unit box has 24 vertices and 36 indices; each half references 3 faces = 12 vertices.
+        for mesh in meshes {
+            XCTAssertEqual(mesh.vertices.count, 12)
+            XCTAssertEqual(mesh.indices.count, 18)
+            XCTAssertTrue(mesh.indices.allSatisfy { Int($0) < mesh.vertices.count })
+        }
+        XCTAssertEqual(meshes.reduce(0) { $0 + $1.indices.count } / 3, 12)
+    }
+
     func testInvalidUSDZReportsActionableError() throws {
         let directory = try makeTemporaryDirectory()
         let invalidURL = directory.appendingPathComponent("broken.usdz")
@@ -125,6 +252,72 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
             XCTAssertTrue(description.contains("broken.usdz"), description)
             XCTAssertFalse(description.isEmpty)
         }
+    }
+
+    /// One-material unit box whose `MDLMaterial` is configured by the caller.
+    private func makeBoxAsset(configure: (MDLMaterial) -> Void) -> MDLAsset {
+        let allocator = MDLMeshBufferDataAllocator()
+        let mesh = MDLMesh(
+            boxWithExtent: SIMD3<Float>(1, 1, 1),
+            segments: SIMD3<UInt32>(1, 1, 1),
+            inwardNormals: false,
+            geometryType: .triangles,
+            allocator: allocator
+        )
+        mesh.name = "Fixture Box"
+        let material = MDLMaterial(name: "Fixture Material", scatteringFunction: MDLScatteringFunction())
+        configure(material)
+        for case let submesh as MDLSubmesh in mesh.submeshes ?? [] {
+            submesh.material = material
+        }
+        let asset = MDLAsset(bufferAllocator: allocator)
+        asset.add(mesh)
+        return asset
+    }
+
+    /// Unit box whose single index buffer is split into two material submeshes over the same
+    /// vertex buffer, the layout ModelIO produces for multi-material USD/OBJ meshes.
+    private func makeTwoSubmeshBoxAsset() -> MDLAsset {
+        let allocator = MDLMeshBufferDataAllocator()
+        let mesh = MDLMesh(
+            boxWithExtent: SIMD3<Float>(1, 1, 1),
+            segments: SIMD3<UInt32>(1, 1, 1),
+            inwardNormals: false,
+            geometryType: .triangles,
+            allocator: allocator
+        )
+        mesh.name = "Split Box"
+        let original = mesh.submeshes![0] as! MDLSubmesh
+        let map = original.indexBuffer.map()
+        var indices: [UInt32] = []
+        switch original.indexType {
+        case .uInt16:
+            let pointer = map.bytes.assumingMemoryBound(to: UInt16.self)
+            indices = (0..<original.indexCount).map { UInt32(pointer[$0]) }
+        case .uInt32:
+            let pointer = map.bytes.assumingMemoryBound(to: UInt32.self)
+            indices = (0..<original.indexCount).map { pointer[$0] }
+        default:
+            XCTFail("Unexpected box index type \(original.indexType.rawValue)")
+        }
+        let half = indices.count / 2
+        let submeshes = [Array(indices[..<half]), Array(indices[half...])].enumerated().map { index, part in
+            let data = part.withUnsafeBufferPointer { Data(buffer: $0) }
+            let buffer = allocator.newBuffer(with: data, type: .index)
+            let material = MDLMaterial(name: "Material \(index)", scatteringFunction: MDLScatteringFunction())
+            return MDLSubmesh(
+                name: "Part \(index)",
+                indexBuffer: buffer,
+                indexCount: part.count,
+                indexType: .uInt32,
+                geometryType: .triangles,
+                material: material
+            )
+        }
+        mesh.submeshes = NSMutableArray(array: submeshes)
+        let asset = MDLAsset(bufferAllocator: allocator)
+        asset.add(mesh)
+        return asset
     }
 
     private func makeInMemoryModelIOAsset() -> MDLAsset {
@@ -166,6 +359,34 @@ final class ModelIOSceneAssetLoaderTests: XCTestCase {
         let asset = MDLAsset(bufferAllocator: allocator)
         asset.add(mesh)
         return asset
+    }
+
+    func testImportFlipsBottomLeftTextureCoordinatesToTopLeftOrigin() throws {
+        let directory = try makeTemporaryDirectory()
+        let objURL = directory.appendingPathComponent("triangle.obj")
+        try Data(Self.triangleOBJ.utf8).write(to: objURL)
+        let loader = ModelIOSceneAssetLoader()
+
+        let sceneAsset = try loader.loadSceneAsset(at: objURL)
+
+        // OBJ `vt` (like USD `st`) is bottom-left based: (0,0), (1,0), (0,1). Atomic samples textures with
+        // v = 0 at the top of the image, so the imported coordinates must be mirrored in v: (0,1), (1,1), (0,0).
+        let vertices = try XCTUnwrap(firstMeshVertices(in: sceneAsset.nodes))
+        let imported = Set(vertices.map { "\(Int(round($0.uv.x * 10))),\(Int(round($0.uv.y * 10)))" })
+        XCTAssertEqual(imported, ["0,10", "10,10", "0,0"])
+
+        // Tiled coordinates keep their period; only the orientation changes.
+        let tiled = ModelIOSceneAssetLoader.flippedTextureCoordinate(Vector2(0.25, 2.5))
+        XCTAssertEqual(tiled.x, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(tiled.y, -1.5, accuracy: 0.0001)
+    }
+
+    private func firstMeshVertices(in nodes: [SceneNodeAsset]) -> [Vertex]? {
+        for node in nodes {
+            if let mesh = node.mesh { return mesh.vertices }
+            if let vertices = firstMeshVertices(in: node.children) { return vertices }
+        }
+        return nil
     }
 
     private func makeTemporaryDirectory() throws -> URL {

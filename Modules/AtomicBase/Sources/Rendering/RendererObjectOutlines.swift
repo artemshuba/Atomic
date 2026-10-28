@@ -1,3 +1,5 @@
+// atomic-feature: editor.selection_outlines
+
 import Foundation
 
 /// A stable, `Sendable` identifier for a scene ``Node``, used to mark which objects the renderer

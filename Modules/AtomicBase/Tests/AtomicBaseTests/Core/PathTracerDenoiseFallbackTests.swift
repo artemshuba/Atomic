@@ -13,6 +13,9 @@ import simd
 /// The frames are driven directly through one `MetalPathTracerPass` (as `PathTracerPerObjectMotionTests`
 /// does), so the pass's per-frame temporal history (motion AOV + denoise accumulation) builds up across the
 /// path exactly like the live preview.
+///
+/// `verify_atomic.sh` runs the noise-under-motion measurement only in its extended tier (`--self-check`,
+/// `--clean`, `--extended-tests`); the determinism test runs on every verification.
 @MainActor
 final class PathTracerDenoiseFallbackTests: XCTestCase {
 

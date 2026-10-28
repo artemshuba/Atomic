@@ -105,6 +105,17 @@ public struct AxisAlignedBoundingBox: Sendable, Equatable {
         return 2 * (dx * dy + dy * dz + dz * dx)
     }
 
+    /// This box grown by `amount` on every axis in both directions.
+    ///
+    /// Used to cover geometry that reaches outside its authored bounds at draw time — vertex
+    /// displacement in a host shader material (see ``MeshComponent/boundsPadding``). A non-positive
+    /// `amount` returns the box unchanged.
+    public func expanded(by amount: Float) -> AxisAlignedBoundingBox {
+        guard amount > 0 else { return self }
+        let delta = Vector3(amount, amount, amount)
+        return AxisAlignedBoundingBox(min: min - delta, max: max + delta)
+    }
+
     /// The AABB enclosing this box's corners after applying `matrix` (a re-fitted, still
     /// axis-aligned box, generally larger than a true oriented transform).
     public func transformed(by matrix: Matrix4x4) -> AxisAlignedBoundingBox {

@@ -75,7 +75,7 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
     ) -> RendererStats {
         let frameDone = expectation(description: "frame completion")
         driver.onDraw = { [weak renderer] in
-            renderer?.render(scene: scene, cameraOverride: nil) { frameDone.fulfill() }
+            renderer?.render(scene: scene, cameraOverride: nil) { _ in frameDone.fulfill() }
         }
         view.draw()
         wait(for: [frameDone], timeout: timeout)

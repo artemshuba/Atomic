@@ -64,6 +64,9 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var subsurfaceColor: [Float]?
     /// Optional subsurface scatter radius.
     public var subsurfaceRadius: Float?
+    /// Optional alpha-cutout threshold in `0...1`; omitted or `0` means the material does not
+    /// alpha-test (see ``SurfaceProperties/opacityThreshold``).
+    public var opacityThreshold: Float?
     /// Whether the material should contribute emissive light/color.
     public var isEmissive: Bool
     /// Whether renderer lighting should affect this material.
@@ -93,6 +96,9 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     public var lightmapTexture: String?
     /// Optional displacement/height texture path relative to the material document.
     public var displacementTexture: String?
+    /// Optional dedicated alpha-cutout mask path relative to the material document. Omitted means the
+    /// cutout reads the base-colour texture's alpha (see ``TextureMaterial/opacityTexture``).
+    public var opacityTexture: String?
     /// Optional UV transform applied to all texture maps.
     public var uvTransform: TextureUVTransform?
     /// Optional per-map scalar factors.
@@ -195,6 +201,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         subsurface: Float? = nil,
         subsurfaceColor: [Float]? = nil,
         subsurfaceRadius: Float? = nil,
+        opacityThreshold: Float? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -209,6 +216,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         emissionTexture: String? = nil,
         lightmapTexture: String? = nil,
         displacementTexture: String? = nil,
+        opacityTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
         textureFactors: TextureFactors? = nil,
         graphDocument: GraphAuthoringDocument? = nil
@@ -237,6 +245,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.subsurface = subsurface
         self.subsurfaceColor = subsurfaceColor
         self.subsurfaceRadius = subsurfaceRadius
+        self.opacityThreshold = opacityThreshold
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -251,6 +260,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.emissionTexture = emissionTexture
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
+        self.opacityTexture = opacityTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.graphDocument = graphDocument
@@ -258,12 +268,18 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
 
     /// Creates a document from a runtime material, preserving supported Atomic material families.
     ///
-    /// - Important: This captures surface scalars only — it does **not** serialize texture references
-    ///   (diffuse, normal, emission, lightmap, …), because relativizing a texture's file URL needs the
-    ///   target `.amaterial` directory, which this value-only initializer does not have. There is no
-    ///   caller today (documents are authored field-by-field or via the scene serializer, which does
-    ///   relativize). If a live→document texture path is needed, add a `baseURL`-aware variant.
-    public init(material: any Material) {
+    /// - Parameter targetDirectoryURL: The directory the resulting `.amaterial` will live in. When
+    ///   supplied, a ``TextureMaterial``'s **file-backed** texture references are serialized as paths
+    ///   relative to that directory (the same convention scenes and ``makeMaterialAsset(baseURL:)`` use),
+    ///   so a promote / product snapshot round-trips its texture set. Pass `nil` (the legacy default) to
+    ///   capture surface scalars only — textures are dropped because there is no directory to relativize
+    ///   against.
+    /// - Important: **Generated (in-memory) textures cannot round-trip.** A ``TextureReference`` backed by
+    ///   `.generated` pixels has no file on disk, so it is serialized as `nil` rather than an
+    ///   unresolvable path — a host that needs it preserved must first write it to a file next to the
+    ///   document and rebind the reference. File-backed references always survive when `targetDirectoryURL`
+    ///   is supplied.
+    public init(material: any Material, targetDirectoryURL: URL? = nil) {
         switch material {
         case let basic as BasicMaterial:
             self.init(
@@ -309,6 +325,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                     basic.surface.subsurfaceColor.z
                 ],
                 subsurfaceRadius: basic.surface.subsurfaceRadius,
+                opacityThreshold: basic.surface.opacityThreshold,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -316,6 +333,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             )
         case let textured as TextureMaterial:
             self.init(
+                type: "textured",
                 color: [
                     textured.surface.baseColor.x,
                     textured.surface.baseColor.y,
@@ -358,16 +376,85 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                     textured.surface.subsurfaceColor.z
                 ],
                 subsurfaceRadius: textured.surface.subsurfaceRadius,
+                opacityThreshold: textured.surface.opacityThreshold,
                 lightingEnabled: textured.lightingEnabled,
-                cullMode: textured.cullMode
+                usesVertexColor: textured.usesVertexColor,
+                cullMode: textured.cullMode,
+                diffuseTexture: Self.relativeTexturePath(textured.diffuseTexture, from: targetDirectoryURL),
+                specularTexture: Self.relativeTexturePath(textured.specularTexture, from: targetDirectoryURL),
+                normalTexture: Self.relativeTexturePath(textured.normalTexture, from: targetDirectoryURL),
+                roughnessTexture: Self.relativeTexturePath(textured.roughnessTexture, from: targetDirectoryURL),
+                metallicTexture: Self.relativeTexturePath(textured.metallicTexture, from: targetDirectoryURL),
+                ambientOcclusionTexture: Self.relativeTexturePath(textured.ambientOcclusionTexture, from: targetDirectoryURL),
+                occlusionRoughnessMetallicTexture: Self.relativeTexturePath(
+                    textured.occlusionRoughnessMetallicTexture, from: targetDirectoryURL
+                ),
+                emissionTexture: Self.relativeTexturePath(textured.emissionTexture, from: targetDirectoryURL),
+                lightmapTexture: Self.relativeTexturePath(textured.lightmapTexture, from: targetDirectoryURL),
+                displacementTexture: Self.relativeTexturePath(textured.displacementTexture, from: targetDirectoryURL),
+                opacityTexture: Self.relativeTexturePath(textured.opacityTexture, from: targetDirectoryURL),
+                uvTransform: Self.uvTransformDocument(textured.uvTransform),
+                textureFactors: Self.textureFactorsDocument(textured.textureFactors)
             )
         default:
             self.init()
         }
     }
 
-    /// - Parameter baseURL: directory the texture paths resolve against (the `.amaterial`
-    ///   file's own directory). Required for `type == "textured"`; ignored for basic.
+    /// Relativizes a **file-backed** texture reference to a path relative to `baseDirectoryURL` (the
+    /// target `.amaterial` file's directory). Returns nil for a generated/in-memory texture (no file to
+    /// point at) or when no base directory is supplied — such references cannot round-trip and are
+    /// dropped rather than written as an unresolvable path.
+    private static func relativeTexturePath(_ reference: TextureReference?, from baseDirectoryURL: URL?) -> String? {
+        guard let reference, let baseDirectoryURL else { return nil }
+        guard case .file(let textureURL) = reference.source else { return nil }
+        return relativePath(from: baseDirectoryURL, to: textureURL)
+    }
+
+    /// A path for `targetURL` relative to `baseDirectoryURL`, using `..` to ascend to a common ancestor,
+    /// so `baseDirectoryURL.appendingPathComponent(result).standardizedFileURL == targetURL`. Nil when the
+    /// two share no common path prefix.
+    private static func relativePath(from baseDirectoryURL: URL, to targetURL: URL) -> String? {
+        let baseComponents = baseDirectoryURL.standardizedFileURL.pathComponents
+        let targetComponents = targetURL.standardizedFileURL.pathComponents
+        var common = 0
+        while common < baseComponents.count,
+              common < targetComponents.count,
+              baseComponents[common] == targetComponents[common] {
+            common += 1
+        }
+        guard common > 0 else { return nil }
+        let ascend = Array(repeating: "..", count: baseComponents.count - common)
+        let descend = targetComponents.dropFirst(common)
+        return (ascend + descend).joined(separator: "/")
+    }
+
+    /// Serializes a UV transform only when it differs from the identity, so a promoted material with no
+    /// tiling stays free of a redundant `uvTransform` block.
+    private static func uvTransformDocument(_ transform: MaterialUVTransform) -> TextureUVTransform? {
+        guard transform != MaterialUVTransform() else { return nil }
+        return TextureUVTransform(
+            offset: [transform.offset.x, transform.offset.y],
+            scale: [transform.scale.x, transform.scale.y]
+        )
+    }
+
+    /// Serializes per-map scalar factors only when they differ from the defaults.
+    private static func textureFactorsDocument(_ factors: MaterialTextureFactors) -> TextureFactors? {
+        guard factors != MaterialTextureFactors() else { return nil }
+        return TextureFactors(
+            roughness: factors.roughness,
+            metallic: factors.metallic,
+            ambientOcclusionStrength: factors.ambientOcclusionStrength,
+            displacementScale: factors.displacementScale
+        )
+    }
+
+    /// Converts the document to a material descriptor. Texture references inherit the current
+    /// registry load's containment policy, including every optional map, and violations throw a
+    /// path-aware ``AtomicSceneAssetLoaderError``. Outside a scoped load this remains unrestricted.
+    /// - Parameter baseURL: the material document's directory for relative texture paths; absolute
+    ///   paths stand alone. Required for `type == "textured"`; ignored for basic.
     public func makeMaterialAsset(baseURL: URL? = nil) throws -> MaterialAsset {
         guard version == Self.currentVersion else {
             throw AtomicMaterialAssetDocumentError.unsupportedVersion(version)
@@ -386,19 +473,20 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 surface: makeSurfaceProperties()
             ))
         case "textured":
-            return .textured(TextureMaterialDescriptor(
-                diffuseTexture: textureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
-                specularTexture: textureReference(specularTexture, baseURL: baseURL, colorEncoding: .linear),
-                normalTexture: textureReference(normalTexture, baseURL: baseURL, colorEncoding: .linear),
-                roughnessTexture: textureReference(roughnessTexture, baseURL: baseURL, colorEncoding: .linear),
-                metallicTexture: textureReference(metallicTexture, baseURL: baseURL, colorEncoding: .linear),
-                ambientOcclusionTexture: textureReference(ambientOcclusionTexture, baseURL: baseURL, colorEncoding: .linear),
+            return try .textured(TextureMaterialDescriptor(
+                diffuseTexture: textureReference(diffuseTexture, field: "diffuseTexture", baseURL: baseURL, colorEncoding: .sRGB),
+                specularTexture: textureReference(specularTexture, field: "specularTexture", baseURL: baseURL, colorEncoding: .linear),
+                normalTexture: textureReference(normalTexture, field: "normalTexture", baseURL: baseURL, colorEncoding: .linear),
+                roughnessTexture: textureReference(roughnessTexture, field: "roughnessTexture", baseURL: baseURL, colorEncoding: .linear),
+                metallicTexture: textureReference(metallicTexture, field: "metallicTexture", baseURL: baseURL, colorEncoding: .linear),
+                ambientOcclusionTexture: textureReference(ambientOcclusionTexture, field: "ambientOcclusionTexture", baseURL: baseURL, colorEncoding: .linear),
                 occlusionRoughnessMetallicTexture: textureReference(
-                    occlusionRoughnessMetallicTexture, baseURL: baseURL, colorEncoding: .linear
-                ),
-                emissionTexture: textureReference(emissionTexture, baseURL: baseURL, colorEncoding: .linear),
-                lightmapTexture: textureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
-                displacementTexture: textureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
+                    occlusionRoughnessMetallicTexture, field: "occlusionRoughnessMetallicTexture",
+                    baseURL: baseURL, colorEncoding: .linear),
+                emissionTexture: textureReference(emissionTexture, field: "emissionTexture", baseURL: baseURL, colorEncoding: .linear),
+                lightmapTexture: textureReference(lightmapTexture, field: "lightmapTexture", baseURL: baseURL, colorEncoding: .linear),
+                displacementTexture: textureReference(displacementTexture, field: "displacementTexture", baseURL: baseURL, colorEncoding: .linear),
+                opacityTexture: textureReference(opacityTexture, field: "opacityTexture", baseURL: baseURL, colorEncoding: .linear),
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),
                 lightingEnabled: lightingEnabled,
@@ -416,10 +504,10 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         try makeMaterialAsset(baseURL: baseURL).makeMaterial()
     }
 
-    private func textureReference(_ path: String?, baseURL: URL?, colorEncoding: ColorEncoding) -> TextureReference? {
+    private func textureReference(_ path: String?, field: String, baseURL: URL?, colorEncoding: ColorEncoding) throws -> TextureReference? {
         guard let path, !path.isEmpty, let baseURL else { return nil }
         return TextureReference(
-            url: baseURL.appendingPathComponent(path).standardizedFileURL,
+            url: try SceneAssetReferenceContainment.resolveURL(reference: path, baseURL: baseURL, path: "material.\(field)"),
             colorEncoding: colorEncoding
         )
     }
@@ -467,7 +555,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             attenuationDistance: attenuationDistance ?? .infinity,
             subsurface: subsurface ?? 0,
             subsurfaceColor: optionalVector(subsurfaceColor),
-            subsurfaceRadius: subsurfaceRadius ?? 0
+            subsurfaceRadius: subsurfaceRadius ?? 0,
+            opacityThreshold: opacityThreshold ?? 0
         )
     }
 
@@ -498,16 +587,31 @@ public final class AtomicMaterialAssetLoader: AssetLoader {
         self.supportedFileExtensions = supportedFileExtensions
     }
 
-    /// Loads a material asset from an `.amaterial` file.
+    /// Loads a material asset and applies the effective request/parent containment root to every
+    /// texture map. Path violations propagate with their field and reference instead of decode errors.
+    /// I/O, decoding and value construction use the shared serial native preparation queue, with
+    /// cancellation checks before and after the synchronous operation.
     public func load(_ request: AssetLoadRequest, context: AssetLoadingContext) async throws -> LoadedAsset {
+        try await SceneAssetReferenceContainment.$rootURL.withValue(try SceneAssetReferenceContainment.effectiveRoot(request.referenceContainmentRootURL)) {
+            try await .material(NativeAssetPreparation.shared.run {
+                try Self.loadWithEffectivePolicy(request)
+            })
+        }
+    }
+
+    private nonisolated static func loadWithEffectivePolicy(_ request: AssetLoadRequest) throws -> MaterialAsset {
+        let document: AtomicMaterialAssetDocument
         do {
             let data = try Data(contentsOf: request.url)
-            let document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
-            return try .material(document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent()))
-        } catch let error as AtomicMaterialAssetDocumentError {
-            throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
+            document = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: data)
         } catch {
             throw AtomicMaterialAssetLoaderError.decodingFailed(request.url)
         }
+        do {
+            return try document.makeMaterialAsset(baseURL: request.url.deletingLastPathComponent())
+        } catch let error as AtomicMaterialAssetDocumentError {
+            throw AtomicMaterialAssetLoaderError.invalidDocument(request.url, error)
+        }
+        // Dependency resolution errors (including filesystem errors with a path) propagate intact.
     }
 }
