@@ -105,6 +105,21 @@ public final class RenderLoop {
     var renderRequestHandler: (@MainActor () -> Void)?
     var continuousRenderingRequestHandler: (@MainActor (TimeInterval) -> Void)?
 
+    /// While `true`, every ``tick(_:)`` re-arms a continuous-render window so the loop keeps drawing —
+    /// and therefore keeps stepping the scene — indefinitely, **without** relying on the host toggling
+    /// the view's render mode.
+    ///
+    /// Set by a host that needs guaranteed continuous stepping, e.g. the editor while a physics
+    /// simulation is *playing*: the on-demand→continuous switch normally rides a SwiftUI-observed render
+    /// mode down to the `MTKView`, and if that propagation is delayed or dropped (notably right after a
+    /// Pause→Resume) the one-shot continuous window lapses and the run silently stalls. Keeping this set
+    /// while playing makes the run robust to that: the loop re-arms itself each frame. Clear it on
+    /// pause/stop so the viewport can idle again.
+    ///
+    /// - Important: this only keeps an *already-drawing* loop alive; the host must still kick one frame
+    ///   (e.g. `requestContinuousRendering()`) when it sets this, so the first tick runs.
+    public var keepsSteppingContinuously = false
+
     /// Fires once per render tick, after the renderer has produced a frame (so `renderer.stats` is
     /// current). Internal multicast; hosts subscribe via `SceneRuntime.addRenderObserver(_:)`.
     let frameRendered = EventSource<Void>()
@@ -184,6 +199,13 @@ public final class RenderLoop {
     /// proceeds. Finite stalls are capped at 100 ms, so a resumed host does not simulate the whole pause.
     public func tick(_ deltaTime: Float) {
         guard let scene = scene else { return }
+
+        // A host that needs guaranteed continuous stepping (e.g. the editor while a physics run is
+        // playing) keeps `keepsSteppingContinuously` set; re-arm the window each tick so the loop can't
+        // stall waiting on a delayed render-mode change to the view.
+        if keepsSteppingContinuously {
+            requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
+        }
 
         // --- Update (fixed step) ---
         // Accumulate elapsed real time and drain it one fixed step at a time. The remainder

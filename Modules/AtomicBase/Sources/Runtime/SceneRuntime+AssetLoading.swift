@@ -148,10 +148,11 @@ public extension SceneRuntime {
     /// materialized here on the main actor.
     func makeScene(
         from product: SceneBuildProduct,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil
     ) throws -> Scene {
         let scene = Scene()
-        scene.commitSceneBuildProduct(product)
+        scene.commitSceneBuildProduct(product, componentBuilders: componentBuilders)
         try configure?(scene, product.sceneAsset)
         return scene
     }
@@ -163,16 +164,18 @@ public extension SceneRuntime {
     func makeScene(
         from product: SceneBuildProduct,
         commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
-        try await materializeScene(from: product, commitOptions: commitOptions,
+        try await materializeScene(from: product, commitOptions: commitOptions, componentBuilders: componentBuilders,
                                    configure: configure, progress: progress, continuingWhile: { true })
     }
 
     private func materializeScene(
         from product: SceneBuildProduct,
         commitOptions: SceneBuildCommitOptions,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator?,
         progress: SceneBuildProgressHandler?,
         continuingWhile isCurrent: @escaping @MainActor () -> Bool
@@ -181,8 +184,8 @@ public extension SceneRuntime {
         guard isCurrent() else { throw CancellationError() }
         let scene = Scene()
         await scene.addSceneAsset(
-            product.sceneAsset, commitOptions: commitOptions, progress: progress,
-            continuingWhile: { !Task.isCancelled && isCurrent() }
+            product.sceneAsset, commitOptions: commitOptions, componentBuilders: componentBuilders,
+            progress: progress, continuingWhile: { !Task.isCancelled && isCurrent() }
         )
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
@@ -197,6 +200,7 @@ public extension SceneRuntime {
         cachePolicy: AssetCachePolicy = .useCached,
         referenceContainmentRootURL: URL? = nil,
         commitOptions: SceneBuildCommitOptions = .responsive,
+        componentBuilders: SceneComponentBuilderRegistry = SceneComponentBuilderRegistry(),
         configure: LoadedSceneConfigurator? = nil,
         progress: SceneBuildProgressHandler? = nil
     ) async throws -> Scene {
@@ -209,6 +213,7 @@ public extension SceneRuntime {
         return try await makeScene(
             from: product,
             commitOptions: commitOptions,
+            componentBuilders: componentBuilders,
             configure: configure,
             progress: progress
         )
