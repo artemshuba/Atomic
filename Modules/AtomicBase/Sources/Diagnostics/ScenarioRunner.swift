@@ -33,14 +33,14 @@ extension Scene: ScenarioSteppable {
 /// gameplay meaning lives in the host's probe values and command handlers. This in-process runner is
 /// the core that a JSON script parser, launch contract, and CLI wrap in later slices.
 ///
-/// - Important: ``run(_:)`` releases all input at start and end (including on abort), so a run begins
-///   and ends from a clean input baseline.
+/// - Important: ``run(_:)`` releases all input on its scope at start and end (including on abort),
+///   pointer lock included, so a run begins and ends from a clean input baseline.
 @MainActor
 public final class ScenarioRunner {
     private let steppable: any ScenarioSteppable
     private let probes: TelemetryProbeRegistry
     private let commands: ScenarioCommandRegistry
-    private let input = VirtualInputSource()
+    private let input: VirtualInputSource
     private let fixedDelta: Float
 
     /// The trace recorded by the most recent ``run(_:)`` (baseline tick 0 plus one record per tick).
@@ -51,16 +51,20 @@ public final class ScenarioRunner {
     ///   - steppable: What to advance each tick (a ``Scene`` or a ``RenderLoop``).
     ///   - probes: The probes sampled every tick.
     ///   - commands: The host command registry (empty by default; input alone is fully scriptable).
+    ///   - input: The scope script input is written to — pass the `Input` the host's controllers
+    ///     read (a viewport scope); defaults to the legacy ``Input/shared`` scope.
     ///   - fixedDelta: The simulation step in seconds (defaults to 60 Hz).
     public init(
         steppable: any ScenarioSteppable,
         probes: TelemetryProbeRegistry,
         commands: ScenarioCommandRegistry = ScenarioCommandRegistry(),
+        input: Input = .shared,
         fixedDelta: Float = 1.0 / 60.0
     ) {
         self.steppable = steppable
         self.probes = probes
         self.commands = commands
+        self.input = VirtualInputSource(input: input)
         self.fixedDelta = fixedDelta
     }
 
@@ -91,6 +95,8 @@ public final class ScenarioRunner {
                 input.setMouseButton(button, pressed: pressed)
             case .click(let click):
                 input.postClick(click)
+            case .pointerLocked(let locked):
+                input.setPointerLocked(locked)
             case .command(let name, let arguments):
                 _ = try commands.dispatch(name, arguments)
             case .advance(let ticks, let mouseDelta, let scrollDelta):

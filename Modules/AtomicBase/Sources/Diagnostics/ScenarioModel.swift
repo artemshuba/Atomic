@@ -96,6 +96,9 @@ public enum ScenarioStep: Sendable {
     case mouseButton(MouseButton, pressed: Bool)
     /// Post a pending primary click, consumed by the next tick.
     case click(PointerClick)
+    /// Set whether the input scope reports pointer lock (``Input/isPointerLocked``), held until set
+    /// again or the run ends. See ``VirtualInputSource/setPointerLocked(_:)``.
+    case pointerLocked(Bool)
     /// Dispatch a registered host command with arguments.
     case command(name: String, arguments: ScenarioCommandArguments)
     /// Advance `ticks` fixed steps, contributing the optional transient input on each tick.

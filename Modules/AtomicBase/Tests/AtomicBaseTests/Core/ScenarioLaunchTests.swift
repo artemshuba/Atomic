@@ -101,6 +101,54 @@ final class ScenarioLaunchTests: XCTestCase {
         XCTAssertEqual(header?["schema"] as? String, "atomic.trace")
     }
 
+    /// A JSON script drives a viewport scope through the launch contract, pointer lock included.
+    @MainActor
+    func testRunDrivesTheSuppliedScopeWithPointerLock() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let scriptURL = dir.appendingPathComponent("script.json")
+        let resultURL = dir.appendingPathComponent("result.json")
+
+        let json = """
+        {
+          "schema": "atomic.scenario-script",
+          "schemaVersion": { "major": 1, "minor": 1 },
+          "steps": [
+            { "advance": { "ticks": 2, "perTick": { "mouseDelta": [2, 0] } } },
+            { "assert": { "id": "ignored-while-unlocked", "probe": "pos.x", "equals": 0 } },
+            { "input": { "pointerLocked": true } },
+            { "advance": { "ticks": 4, "perTick": { "mouseDelta": [2, 0] } } },
+            { "assert": { "id": "looked", "probe": "pos.x", "equals": 8 } },
+            { "input": { "pointerLocked": false } },
+            { "advance": { "ticks": 2, "perTick": { "mouseDelta": [2, 0] } } },
+            { "assert": { "id": "stopped", "probe": "pos.x", "equals": 8 } }
+          ]
+        }
+        """
+        try Data(json.utf8).write(to: scriptURL)
+
+        let scope = Input()
+        let scene = Scene()
+        let look = InputMoverComponent()
+        look.target = scene.root
+        look.input = scope
+        look.requiresPointerLock = true
+        scene.root.addComponent(look)
+        let registry = TelemetryProbeRegistry()
+        registry.register(ClosureTelemetryProbe(id: "pos.x") { [weak root = scene.root] _ in
+            guard let root else { return nil }
+            return .double(Double(root.worldPosition.x))
+        })
+
+        let request = ScenarioLaunch.Request(scriptPath: scriptURL.path, resultPath: resultURL.path, tracePath: nil)
+        let code = ScenarioLaunch.run(request, steppable: scene, probes: registry, input: scope)
+
+        let resultObject = try JSONSerialization.jsonObject(with: Data(contentsOf: resultURL)) as? [String: Any]
+        XCTAssertEqual(code, .passed, "\(resultObject ?? [:])")
+        XCTAssertEqual(resultObject?["status"] as? String, "passed")
+        XCTAssertEqual((resultObject?["assertions"] as? [[String: Any]])?.count, 3)
+    }
+
     @MainActor
     func testRunReturnsUnavailableAndWritesErrorOnMissingProbe() throws {
         let dir = try makeTempDir()
@@ -141,11 +189,16 @@ final class ScenarioLaunchTests: XCTestCase {
 private final class InputMoverComponent: Component {
     weak var node: Node?
     weak var target: Node?
+    /// The scope read each step.
+    var input: Input = .shared
+    /// Applies motion only while the scope reports pointer lock (first-person look gating); motion
+    /// is still drained while unlocked.
+    var requiresPointerLock = false
 
     func update(deltaTime: Float) {
         guard let target else { return }
-        let dx = Input.shared.getMouseDelta().x
-        guard dx != 0 else { return }
+        let dx = input.getMouseDelta().x
+        guard dx != 0, !requiresPointerLock || input.isPointerLocked else { return }
         target.position = Vector3(target.position.x + dx, target.position.y, target.position.z)
     }
 }

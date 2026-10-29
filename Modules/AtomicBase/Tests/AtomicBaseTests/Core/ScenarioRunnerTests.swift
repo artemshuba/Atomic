@@ -57,6 +57,69 @@ final class ScenarioRunnerTests: XCTestCase {
         XCTAssertEqual(result.assertions[0].observed, .double(30))
     }
 
+    // MARK: - Input scope
+
+    /// Script input reaches a controller bound to a viewport scope; the legacy shared scope stays
+    /// untouched.
+    @MainActor
+    func testRunWritesInputToTheSuppliedScopeNotShared() throws {
+        Input.shared.releaseAllInputs()
+        let scope = Input()
+        let scene = Scene()
+        let mover = InputMoverComponent()
+        mover.target = scene.root
+        mover.input = scope
+        scene.root.addComponent(mover)
+        let probes = makeProbes(root: scene.root)
+        probes.register(ClosureTelemetryProbe(id: "scope.w") { _ in .bool(scope.isKeyPressed(KeyCode.w)) })
+        probes.register(ClosureTelemetryProbe(id: "shared.w") { _ in .bool(Input.shared.isKeyPressed(KeyCode.w)) })
+        let runner = ScenarioRunner(steppable: scene, probes: probes, input: scope)
+
+        let result = try runner.run([
+            .keyDown(KeyCode.w),
+            .advance(ticks: 3, perTickMouseDelta: Vector2(3, 0)),
+            .assert(id: "scope-key-held", probeID: "scope.w", .equalsBool(true)),
+            .assert(id: "shared-key-untouched", probeID: "shared.w", .equalsBool(false)),
+            .assert(id: "scope-mover-moved", probeID: "pos.x", .equalsDouble(9)),
+        ])
+
+        XCTAssertEqual(result.status, .passed, "\(result.assertions)")
+        XCTAssertFalse(scope.isKeyPressed(KeyCode.w), "the run releases its scope at the end")
+        XCTAssertEqual(Input.shared.getMouseDelta(), .zero, "no motion was written to the shared scope")
+    }
+
+    /// `pointerLocked` latches until set again, gates a lock-only look, and the run end releases it.
+    @MainActor
+    func testPointerLockedStepLatchesAndRunEndReleasesIt() throws {
+        let scope = Input()
+        let scene = Scene()
+        let look = InputMoverComponent()
+        look.target = scene.root
+        look.input = scope
+        look.requiresPointerLock = true
+        scene.root.addComponent(look)
+        let probes = makeProbes(root: scene.root)
+        probes.register(ClosureTelemetryProbe(id: "locked") { _ in .bool(scope.isPointerLocked) })
+        let runner = ScenarioRunner(steppable: scene, probes: probes, input: scope)
+
+        let result = try runner.run([
+            .advance(ticks: 2, perTickMouseDelta: Vector2(5, 0)),
+            .assert(id: "ignored-while-unlocked", probeID: "pos.x", .equalsDouble(0)),
+            .pointerLocked(true),
+            .advance(ticks: 2, perTickMouseDelta: Vector2(5, 0)),
+            .assert(id: "locked", probeID: "locked", .equalsBool(true)),
+            .assert(id: "looks-while-locked", probeID: "pos.x", .equalsDouble(10)),
+            .pointerLocked(false),
+            .advance(ticks: 1, perTickMouseDelta: Vector2(5, 0)),
+            .assert(id: "unlocked", probeID: "locked", .equalsBool(false)),
+            .assert(id: "stops-when-unlocked", probeID: "pos.x", .equalsDouble(10)),
+            .pointerLocked(true),
+        ])
+
+        XCTAssertEqual(result.status, .passed, "\(result.assertions)")
+        XCTAssertFalse(scope.isPointerLocked, "a lock the script left engaged is released at run end")
+    }
+
     // MARK: - Invariants
 
     @MainActor
@@ -189,11 +252,16 @@ final class ScenarioRunnerTests: XCTestCase {
 private final class InputMoverComponent: Component {
     weak var node: Node?
     weak var target: Node?
+    /// The scope read each step.
+    var input: Input = .shared
+    /// Applies motion only while the scope reports pointer lock (first-person look gating); motion
+    /// is still drained while unlocked.
+    var requiresPointerLock = false
 
     func update(deltaTime: Float) {
         guard let target else { return }
-        let dx = Input.shared.getMouseDelta().x
-        guard dx != 0 else { return }
+        let dx = input.getMouseDelta().x
+        guard dx != 0, !requiresPointerLock || input.isPointerLocked else { return }
         target.position = Vector3(target.position.x + dx, target.position.y, target.position.z)
     }
 }

@@ -62,12 +62,15 @@ public struct InputCaptureView: View {
     ///   viewports need separate scopes. Pass `.shared` for a legacy single-viewport host.
     /// - Parameter onFocusLost: Called after held/transient input is released on focus loss or detach.
     ///   End host gestures here; this does not invoke the Escape/deselect callback.
-    /// - Parameter onKeyDown: Called on key-down with the platform `keyCode` (see ``KeyCode``) while
-    ///   the capture view is first responder. Return `true` to consume the key. Returning `false` or
+    /// - Parameter onKeyDown: Called once per key press with the platform `keyCode` (see ``KeyCode``)
+    ///   while the capture view is first responder. Auto-repeat while the key is held does not call it
+    ///   again, so a toggle bound here flips once per press; poll ``Input/isKeyPressed(_:)`` for
+    ///   behavior that lasts while a key is held. Return `true` to consume the key. Returning `false` or
     ///   omitting the closure consumes normal keys after updating the supplied `Input` so AppKit does not
     ///   treat WASD-style camera controls as invalid text input; unhandled Command-modified events
-    ///   still forward to the responder chain for menu shortcuts. `Escape` is handled by
-    ///   `onCancelGesture` and is not delivered here.
+    ///   still forward to the responder chain for menu shortcuts. A repeat is consumed or forwarded
+    ///   the way its press was. `Escape` is handled by `onCancelGesture` and is not delivered here,
+    ///   repeats included.
     /// - Parameters onCopyCommand/onPasteCommand: Wired to the responder-chain `copy:`/`paste:` actions
     ///   so the host's standard Edit ▸ Copy / Paste menu items (and ⌘C / ⌘V) drive a viewport clipboard
     ///   while the capture view is first responder — without stealing those shortcuts from text fields,
@@ -320,6 +323,8 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
     /// How far engaging the lock warped the cursor, in points (x right, y down). AppKit folds a warp
     /// into the next mouse event's delta, so the first locked motion subtracts it.
     private var pendingPointerWarpDelta: Vector2 = .zero
+    /// Keys whose latest press went up the responder chain; their repeats follow it there.
+    private var forwardedKeyDowns: Set<UInt16> = []
 
     init(
         input: Input = .shared,
@@ -369,7 +374,16 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
         updateModifierKeys(with: event)
         notifyInputEvent()
         input.setKeyPressed(event.keyCode, pressed: true)
-        if event.keyCode == KeyCode.escape && !event.isARepeat {
+        // Auto-repeat is not a new press: host callbacks run once per press, and a repeat is consumed
+        // or forwarded the way its press was.
+        if event.isARepeat {
+            if forwardedKeyDowns.contains(event.keyCode) {
+                super.keyDown(with: event)
+            }
+            return
+        }
+        forwardedKeyDowns.remove(event.keyCode)
+        if event.keyCode == KeyCode.escape {
             if isPointerLockEngaged {
                 releasePointerLock(reportingToHost: true)
                 return
@@ -381,6 +395,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
             return
         }
         if shouldForwardUnhandledKeyDown(event) {
+            forwardedKeyDowns.insert(event.keyCode)
             super.keyDown(with: event)
         }
     }
@@ -388,6 +403,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
     override func keyUp(with event: NSEvent) {
         notifyInputEvent()
         input.setKeyPressed(event.keyCode, pressed: false)
+        forwardedKeyDowns.remove(event.keyCode)
     }
 
     // MARK: - Clipboard (responder chain)

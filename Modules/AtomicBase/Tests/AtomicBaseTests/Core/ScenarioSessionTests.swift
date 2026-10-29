@@ -41,6 +41,33 @@ final class ScenarioSessionTests: XCTestCase {
         XCTAssertEqual(session.trace.records.count, 4, "baseline + 3 ticks")
     }
 
+    /// Applied input, pointer lock included, reaches a controller bound to a viewport scope.
+    @MainActor
+    func testStepWritesTheSuppliedScopeIncludingPointerLock() {
+        Input.shared.releaseAllInputs()
+        let scope = Input()
+        let scene = Scene()
+        let chaser = Node(name: "chaser")
+        scene.root.addChild(chaser)
+        let look = InputMoverComponent()
+        look.target = chaser
+        look.input = scope
+        look.requiresPointerLock = true
+        chaser.addComponent(look)
+        let session = ScenarioSession(steppable: scene, probes: makeProbes(scene: scene), input: scope)
+
+        session.step(applying: [.mouseDelta(Vector2(4, 0))], ticks: 2)
+        XCTAssertEqual(session.observation.vector("chaser"), [0, 0, 0], "an unlocked look ignores motion")
+
+        session.step(applying: [.pointerLocked(true), .mouseDelta(Vector2(4, 0))], ticks: 3)
+        XCTAssertEqual(session.observation.vector("chaser"), [12, 0, 0])
+        XCTAssertTrue(scope.isPointerLocked)
+        XCTAssertFalse(Input.shared.isPointerLocked, "the shared scope is untouched")
+
+        session.releaseAllInput()
+        XCTAssertFalse(scope.isPointerLocked)
+    }
+
     /// The flagship: a static script cannot hit a moving target, but a closed loop can — the caller
     /// computes each input from the position it just observed.
     @MainActor
@@ -100,11 +127,16 @@ final class ScenarioSessionTests: XCTestCase {
 private final class InputMoverComponent: Component {
     weak var node: Node?
     weak var target: Node?
+    /// The scope read each step.
+    var input: Input = .shared
+    /// Applies motion only while the scope reports pointer lock (first-person look gating); motion
+    /// is still drained while unlocked.
+    var requiresPointerLock = false
 
     func update(deltaTime: Float) {
         guard let target else { return }
-        let dx = Input.shared.getMouseDelta().x
-        guard dx != 0 else { return }
+        let dx = input.getMouseDelta().x
+        guard dx != 0, !requiresPointerLock || input.isPointerLocked else { return }
         target.position = Vector3(target.position.x + dx, target.position.y, target.position.z)
     }
 }

@@ -126,6 +126,71 @@ final class InputCaptureViewContractTests: XCTestCase {
         XCTAssertEqual(observedKeyCodes, [KeyCode.delete])
     }
 
+    /// `onKeyDown` is a press callback: auto-repeat neither calls it again nor reaches Escape's
+    /// path, the held state stays current, and a repeat goes up the responder chain only when its
+    /// press did.
+    func testKeyRepeatIsNotAPressAndFollowsItsPressThroughTheResponderChain() throws {
+        resetInputState()
+        defer { resetInputState() }
+        var observedKeyCodes: [UInt16] = []
+        var cancelCount = 0
+        let view = InputCaptureNSView(
+            onInputEvent: nil,
+            onNavigationInput: nil,
+            onPointerMove: nil,
+            onCancelGesture: {
+                cancelCount += 1
+                return true
+            },
+            onSecondaryClick: nil,
+            onPrimaryDrag: nil,
+            onTrackpadPan: nil,
+            onMagnify: nil,
+            onRotate: nil,
+            onKeyDown: { keyCode in
+                observedKeyCodes.append(keyCode)
+                return keyCode == KeyCode.f
+            }
+        )
+        let responderChain = KeyDownRecorder()
+        view.nextResponder = responderChain
+        func send(_ keyCode: UInt16, repeat isARepeat: Bool, _ modifierFlags: NSEvent.ModifierFlags = []) throws {
+            view.keyDown(with: try XCTUnwrap(keyEvent(
+                type: .keyDown, keyCode: keyCode, isARepeat: isARepeat, modifierFlags: modifierFlags)))
+        }
+
+        // A consumed toggle key held down: one callback, still held, nothing forwarded.
+        try send(KeyCode.f, repeat: false)
+        try send(KeyCode.f, repeat: true)
+        try send(KeyCode.f, repeat: true)
+        XCTAssertEqual(observedKeyCodes, [KeyCode.f])
+        XCTAssertTrue(Input.shared.isKeyPressed(KeyCode.f))
+
+        // A consumed Command key stays consumed while repeating.
+        try send(KeyCode.f, repeat: false, [.command])
+        try send(KeyCode.f, repeat: true, [.command])
+        XCTAssertEqual(observedKeyCodes, [KeyCode.f, KeyCode.f])
+
+        // Escape repeats reach neither onCancelGesture nor onKeyDown.
+        try send(KeyCode.escape, repeat: false)
+        try send(KeyCode.escape, repeat: true)
+        XCTAssertEqual(cancelCount, 1)
+        XCTAssertEqual(observedKeyCodes, [KeyCode.f, KeyCode.f])
+
+        // An unhandled Command key: the host sees the press; press and repeat go up the chain.
+        try send(KeyCode.w, repeat: false, [.command])
+        try send(KeyCode.w, repeat: true, [.command])
+        XCTAssertEqual(observedKeyCodes, [KeyCode.f, KeyCode.f, KeyCode.w])
+        XCTAssertEqual(responderChain.keyCodes, [KeyCode.w, KeyCode.w])
+
+        // Release and press again: a new press.
+        view.keyUp(with: try XCTUnwrap(keyEvent(type: .keyUp, keyCode: KeyCode.f, isARepeat: false)))
+        XCTAssertFalse(Input.shared.isKeyPressed(KeyCode.f))
+        try send(KeyCode.f, repeat: false)
+        XCTAssertEqual(observedKeyCodes, [KeyCode.f, KeyCode.f, KeyCode.w, KeyCode.f])
+        XCTAssertEqual(responderChain.keyCodes, [KeyCode.w, KeyCode.w])
+    }
+
     func testUnhandledNormalKeyDownIsConsumedButCommandKeyDownForwards() throws {
         resetInputState()
         defer { resetInputState() }
@@ -358,6 +423,18 @@ final class InputCaptureViewContractTests: XCTestCase {
         Input.shared.setKeyPressed(KeyCode.option, pressed: false)
         Input.shared.setKeyPressed(KeyCode.control, pressed: false)
         Input.shared.setKeyPressed(KeyCode.w, pressed: false)
+        Input.shared.setKeyPressed(KeyCode.f, pressed: false)
         Input.shared.resetTransientState()
     }
 }
+
+#if os(macOS)
+/// Stands in for the responder chain above a capture view and records the key-downs forwarded to it.
+private final class KeyDownRecorder: NSResponder {
+    private(set) var keyCodes: [UInt16] = []
+
+    override func keyDown(with event: NSEvent) {
+        keyCodes.append(event.keyCode)
+    }
+}
+#endif

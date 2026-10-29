@@ -156,6 +156,11 @@ public enum ScenarioScriptDecoder {
             return .mouseButton(button, pressed: op == "mouseButtonDown")
         case "click":
             return .click(try decodeClick(dict[op], index: index))
+        case "pointerLocked":
+            guard let flag = dict[op] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                throw ScenarioScriptError.invalidValue(index: index, reason: "pointerLocked must be true or false")
+            }
+            return .pointerLocked(flag.boolValue)
         default:
             throw ScenarioScriptError.malformedStep(index: index, reason: "unknown input operation '\(op)'")
         }

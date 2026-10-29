@@ -10,9 +10,10 @@ import Foundation
 /// The env-driven launch contract that lets any host become scriptable with a few startup lines.
 ///
 /// A host checks ``requested(from:)`` at startup; when the scenario environment is set it builds its
-/// own scene, probes, and commands (its domain vocabulary), calls ``run(_:steppable:probes:commands:defaultFixedDelta:)``,
-/// and exits with the returned code. The engine supplies decoding, running, result/trace writing, and
-/// the exit-code mapping; the host supplies meaning.
+/// own scene, probes, and commands (its domain vocabulary), calls
+/// ``run(_:steppable:probes:commands:input:defaultFixedDelta:)``, and exits with the returned code. The
+/// engine supplies decoding, running, result/trace writing, and the exit-code mapping; the host
+/// supplies meaning.
 ///
 /// ```swift
 /// if let request = ScenarioLaunch.requested() {
@@ -66,12 +67,16 @@ public enum ScenarioLaunch {
     /// Decodes the script, runs it against the host-supplied scene/probes/commands, writes the result
     /// (and trace, if requested), and returns the contract exit code. The script's `ticksPerSecond`
     /// sets the tick rate, falling back to `defaultFixedDelta`.
+    ///
+    /// - Parameter input: The scope the script's input is written to — the `Input` the host's
+    ///   controllers read; defaults to the legacy ``Input/shared`` scope.
     @MainActor
     public static func run(
         _ request: Request,
         steppable: any ScenarioSteppable,
         probes: TelemetryProbeRegistry,
         commands: ScenarioCommandRegistry = ScenarioCommandRegistry(),
+        input: Input = .shared,
         defaultFixedDelta: Float = 1.0 / 60.0
     ) -> ExitCode {
         // Decode.
@@ -96,6 +101,7 @@ public enum ScenarioLaunch {
             steppable: steppable,
             probes: probes,
             commands: commands,
+            input: input,
             fixedDelta: script.fixedDelta ?? defaultFixedDelta
         )
         let result: ScenarioResult

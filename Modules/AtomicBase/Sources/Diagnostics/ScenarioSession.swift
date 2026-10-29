@@ -8,8 +8,8 @@
 import Foundation
 
 /// One imperative input contribution applied to a ``ScenarioSession`` tick. Persistent ops
-/// (``keyDown``/``keyUp``/``mouseButton``) latch; transient ops (``mouseDelta``/``scroll``/``click``)
-/// are contributed on each advanced tick they accompany.
+/// (``keyDown``/``keyUp``/``mouseButton``/``pointerLocked``) latch; transient ops
+/// (``mouseDelta``/``scroll``/``click``) are contributed on each advanced tick they accompany.
 public enum ScenarioInput: Sendable, Equatable {
     case keyDown(UInt16)
     case keyUp(UInt16)
@@ -17,6 +17,9 @@ public enum ScenarioInput: Sendable, Equatable {
     case mouseDelta(Vector2)
     case scroll(Float)
     case click(PointerClick)
+    /// Sets the scope's reported pointer lock (``Input/isPointerLocked``); see
+    /// ``VirtualInputSource/setPointerLocked(_:)``.
+    case pointerLocked(Bool)
 }
 
 /// A snapshot of every probe value at one tick, with typed accessors.
@@ -57,7 +60,7 @@ public final class ScenarioSession {
     private let steppable: any ScenarioSteppable
     private let probes: TelemetryProbeRegistry
     private let commands: ScenarioCommandRegistry
-    private let input = VirtualInputSource()
+    private let input: VirtualInputSource
     private let fixedDelta: Float
     private let recordsTrace: Bool
 
@@ -73,18 +76,22 @@ public final class ScenarioSession {
     ///   - steppable: What to advance each tick (a ``Scene`` or ``RenderLoop``).
     ///   - probes: The probes sampled after every tick.
     ///   - commands: Host commands the caller may dispatch.
+    ///   - input: The scope applied ``ScenarioInput`` is written to — pass the `Input` the host's
+    ///     controllers read (a viewport scope); defaults to the legacy ``Input/shared`` scope.
     ///   - fixedDelta: The simulation step in seconds.
     ///   - recordTrace: Whether to record each tick into ``trace``.
     public init(
         steppable: any ScenarioSteppable,
         probes: TelemetryProbeRegistry,
         commands: ScenarioCommandRegistry = ScenarioCommandRegistry(),
+        input: Input = .shared,
         fixedDelta: Float = 1.0 / 60.0,
         recordTrace: Bool = true
     ) {
         self.steppable = steppable
         self.probes = probes
         self.commands = commands
+        self.input = VirtualInputSource(input: input)
         self.fixedDelta = fixedDelta
         self.recordsTrace = recordTrace
 
@@ -126,7 +133,7 @@ public final class ScenarioSession {
         try commands.dispatch(name, arguments)
     }
 
-    /// Releases all held keys and buttons and clears transient input.
+    /// Releases all held keys and buttons, ends pointer lock and clears transient input.
     public func releaseAllInput() {
         input.releaseAll()
     }
@@ -140,6 +147,7 @@ public final class ScenarioSession {
             case .mouseDelta(let delta): input.addMouseDelta(delta)
             case .scroll(let amount): input.addScrollDelta(amount)
             case .click(let click): input.postClick(click)
+            case .pointerLocked(let locked): input.setPointerLocked(locked)
             }
         }
     }

@@ -77,6 +77,30 @@ final class ScenarioJSONTests: XCTestCase {
         XCTAssertEqual(endID, "cam-finite")
     }
 
+    func testDecodePointerLockedInputOperation() throws {
+        let script = try decode("""
+        { "steps": [ { "input": { "pointerLocked": true } }, { "input": { "pointerLocked": false } } ] }
+        """)
+
+        XCTAssertEqual(script.steps.count, 2)
+        guard case .pointerLocked(let first) = script.steps[0] else { return XCTFail("step 0 should lock") }
+        guard case .pointerLocked(let second) = script.steps[1] else { return XCTFail("step 1 should unlock") }
+        XCTAssertTrue(first)
+        XCTAssertFalse(second)
+    }
+
+    func testDecodeRejectsNonBooleanPointerLocked() {
+        let json = """
+        { "steps": [ { "advance": { "ticks": 1 } }, { "input": { "pointerLocked": 1 } } ] }
+        """
+        XCTAssertThrowsError(try decode(json)) { error in
+            guard case ScenarioScriptError.invalidValue(let index, _) = error else {
+                return XCTFail("expected invalidValue, got \(error)")
+            }
+            XCTAssertEqual(index, 1)
+        }
+    }
+
     func testDecodeRejectsCaptureStepAsUnsupported() {
         let json = """
         { "steps": [ { "capture": { "id": "x", "kind": "world" } } ] }
