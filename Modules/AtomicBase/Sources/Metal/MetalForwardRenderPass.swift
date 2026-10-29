@@ -381,8 +381,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             shadowOptions: SIMD4<Float>(
                 shadowFrame.isEnabled && shadowSettings.isEnabled ? 1.0 : 0.0,
                 1.0 / Float(shadowSettings.mapSize),
-                shadowSettings.bias,
-                shadowSettings.slopeBias
+                shadowSettings.depthBias,
+                shadowSettings.slopeDepthBias
             ),
             shadowParameters: SIMD4<Float>(
                 shadowSettings.strength,

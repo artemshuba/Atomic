@@ -107,7 +107,7 @@ struct FrameUniforms {
     float4x4 shadowCascadeViewProj[4]; // one light view-projection per cascade
     float4 shadowCascadeSplits; // far view-depth of each cascade (x..w)
     float4 shadowCascadeTexelSizes; // world size of one shadow texel per cascade (x..w)
-    float4 shadowOptions; // x=enabled, y=texel size, z=constant bias, w=slope bias
+    float4 shadowOptions; // x=enabled, y=texel size, z=depth bias (texels), w=slope depth bias (kernel radii)
     float4 shadowParameters; // x=strength, y=softness texels, z=cascade count, w=normal bias texels
     float4 cameraForward; // xyz = camera forward (world), for view-depth cascade selection
     float4 iblParameters; // x=diffuse IBL, y=specular IBL, z=max specular mip, w=intensity

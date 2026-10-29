@@ -1785,10 +1785,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 1024,
-                    bias: 0.003,
-                    slopeBias: 0.0025,
                     strength: 0.85,
-                    softness: 3,
+                    softness: 1,
                     cascadeCount: 2,
                     spotShadowMapSize: 512
                 ),
@@ -1810,10 +1808,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 4096,
-                    bias: 0.001,
-                    slopeBias: 0.0015,
                     strength: 0.85,
-                    softness: 8,
+                    softness: 3,
                     spotShadowMapSize: 2048
                 ),
                 pathTracerSettings: RendererPathTracerSettings(
@@ -1826,10 +1822,8 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 shadowSettings: RendererShadowSettings(
                     isEnabled: true,
                     mapSize: 1024,
-                    bias: 0.003,
-                    slopeBias: 0.0025,
                     strength: 0.85,
-                    softness: 3,
+                    softness: 1,
                     cascadeCount: 2,
                     spotShadowMapSize: 512
                 ),
@@ -1858,24 +1852,44 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Directional cascade shadow-map resolution (per cascade slice). Quantized on init to one of
     /// ``supportedMapSizes``; an off-list value is not preserved.
     public var mapSize: Int
-    /// Constant depth bias used for shadow-map comparisons.
-    public var bias: Float
-    /// Slope-scaled depth bias used for shadow-map rendering.
-    public var slopeBias: Float
+    /// Constant depth bias in shadow-map texels: the lookup moves this many texels' world size toward
+    /// the light before the depth comparison. The texel is the directional cascade's, or for a spot
+    /// or point light the map's texel at the fragment's distance, so the bias in metres follows the
+    /// map's resolution and never the scene's caster extent or the light's range — the shadow stays
+    /// attached to the base of a thin caster. Clamped to `0...8`.
+    ///
+    /// Replaces the earlier `bias`, a fraction of normalized depth that grew with each cascade's
+    /// depth range and, for a spot, with the square of the distance (peter-panning).
+    public var depthBias: Float
+    /// Slope-scaled depth bias, in units of the soft-PCF kernel: the lookup also moves toward the light
+    /// by `slopeDepthBias × tan(angle between normal and light) × kernel radius`, where the kernel radius
+    /// is ``softness`` texels (at least one). At `1` that is exactly how far a flat receiver's own depth
+    /// drifts across the kernel, which is what otherwise turns soft shadows into acne on surfaces at an
+    /// angle to the light. Clamped to `0...4`; `tan` is capped at 4 for grazing surfaces.
+    ///
+    /// Replaces the earlier `slopeBias` (normalized-depth units, see ``depthBias``).
+    public var slopeDepthBias: Float
     /// Shadow darkness multiplier in `0...1`.
     public var strength: Float
     /// PCF kernel radius in shadow-map texels — the softness of the penumbra. 0 is a hard
     /// edge; larger values spread the soft falloff. Sampled as a fixed-tap Poisson disk, so
-    /// cost is constant regardless of radius.
+    /// cost is constant regardless of radius. Directional cascades measure it in cascade-0 texels so
+    /// the penumbra keeps its world width across cascades.
+    ///
+    /// The slope depth bias scales with this radius (see ``slopeDepthBias``), so a wider penumbra
+    /// also lifts a thin caster's shadow further off its base. The default 2 keeps the edge close to
+    /// a ray-traced hard sun's at the default map size; the old default 6 detached the shadow of a
+    /// 10 cm wall by several centimetres.
     public var softness: Float
     /// Number of cascaded shadow maps for the directional light (1...`maxCascades`). More
     /// cascades pack texel density near the camera, keeping shadows crisp when zoomed in; each
     /// adds one depth-only pass and one slice of the shadow map array.
     public var cascadeCount: Int
     /// Offsets the shadow lookup along the surface normal by this many shadow-map texels (resolution-
-    /// aware: scaled by each cascade's world texel size) to remove acne. Kept modest: because the
-    /// offset moves the sample sideways along the surface, too large a value leaks light at concave
-    /// corners (the thin-wall-joint artifact), so it is tuned just high enough to clear acne.
+    /// aware: scaled by each cascade's world texel size, a point light's cube texel at the fragment's
+    /// distance, or a spot map's texel at its range) to remove acne. Kept modest: because the offset
+    /// moves the sample sideways along the surface, too large a value leaks light at concave corners
+    /// (the thin-wall-joint artifact), so it is tuned just high enough to clear acne.
     public var normalBias: Float
     /// Resolution of each shadow-casting spot light's perspective shadow map. Separate from the
     /// directional `mapSize` so a quality preset can budget local-light shadows independently.
@@ -2000,10 +2014,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
         isEnabled: Bool = true,
         technique: LightShadowTechnique = .shadowMap,
         mapSize: Int = 2048,
-        bias: Float = 0.0015,
-        slopeBias: Float = 0.002,
+        depthBias: Float = RendererShadowSettings.defaultDepthBias,
+        slopeDepthBias: Float = RendererShadowSettings.defaultSlopeDepthBias,
         strength: Float = 0.85,
-        softness: Float = 6,
+        softness: Float = 2,
         cascadeCount: Int = 3,
         normalBias: Float = 2.0,
         spotShadowMapSize: Int = 1024,
@@ -2016,8 +2030,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.isEnabled = isEnabled
         self.technique = technique == .inherit ? .shadowMap : technique
         self.mapSize = Self.clampedMapSize(mapSize)
-        self.bias = max(0, min(0.05, bias))
-        self.slopeBias = max(0, min(0.05, slopeBias))
+        self.depthBias = max(0, min(8, depthBias))
+        self.slopeDepthBias = max(0, min(4, slopeDepthBias))
         self.strength = max(0, min(1, strength))
         self.softness = max(0, min(16, softness))
         self.cascadeCount = max(1, min(Self.maxCascades, cascadeCount))
@@ -2036,8 +2050,51 @@ public struct RendererShadowSettings: Equatable, Sendable {
             isEnabled: isEnabled,
             technique: technique,
             mapSize: mapSize,
-            bias: bias,
-            slopeBias: slopeBias,
+            depthBias: depthBias,
+            slopeDepthBias: slopeDepthBias,
+            strength: strength,
+            softness: softness,
+            cascadeCount: cascadeCount,
+            normalBias: normalBias,
+            spotShadowMapSize: spotShadowMapSize,
+            maxPointShadowLights: maxPointShadowLights,
+            maxSpotShadowLights: maxSpotShadowLights,
+            allowsRayTracedShadows: allowsRayTracedShadows,
+            rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
+            rayTracedShadowDenoise: rayTracedShadowDenoise
+        )
+    }
+
+    /// Default ``depthBias``, in shadow-map texels.
+    public static let defaultDepthBias: Float = 0.5
+    /// Default ``slopeDepthBias``, in soft-PCF kernel radii.
+    public static let defaultSlopeDepthBias: Float = 1
+
+    /// Source compatibility for the normalized-depth `bias`/`slopeBias` initializer. Those values do
+    /// not convert — their size in metres depended on each cascade's depth range — so they are
+    /// ignored and ``depthBias``/``slopeDepthBias`` take their defaults.
+    @available(*, deprecated, message: "bias/slopeBias were normalized-depth values and are ignored; use depthBias (texels) and slopeDepthBias (kernel radii)")
+    public init(
+        isEnabled: Bool = true,
+        technique: LightShadowTechnique = .shadowMap,
+        mapSize: Int = 2048,
+        bias: Float,
+        slopeBias: Float,
+        strength: Float = 0.85,
+        softness: Float = 2,
+        cascadeCount: Int = 3,
+        normalBias: Float = 2.0,
+        spotShadowMapSize: Int = 1024,
+        maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
+        maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights,
+        allowsRayTracedShadows: Bool = true,
+        rayTracedShadowSamplesPerLight: Int = 2,
+        rayTracedShadowDenoise: Bool = true
+    ) {
+        self.init(
+            isEnabled: isEnabled,
+            technique: technique,
+            mapSize: mapSize,
             strength: strength,
             softness: softness,
             cascadeCount: cascadeCount,
@@ -2094,10 +2151,10 @@ extension RendererShadowSettings: RenderSettingsProviding {
                 values: RendererShadowSettings.supportedMapSizes,
                 title: "Map Size", visibleWhen: \.isEnabled
             ),
-            .infer("bias", \.bias, min: 0, max: 0.05, step: 0.0001, visibleWhen: \.isEnabled),
+            .infer("depthBias", \.depthBias, min: 0, max: 8, step: 0.01, visibleWhen: \.isEnabled),
             .infer(
-                "slopeBias", \.slopeBias,
-                min: 0, max: 0.05, step: 0.0001, visibleWhen: \.isEnabled
+                "slopeDepthBias", \.slopeDepthBias,
+                min: 0, max: 4, step: 0.01, visibleWhen: \.isEnabled
             ),
             .infer("strength", \.strength, min: 0, max: 1, step: 0.01, visibleWhen: \.isEnabled),
             .infer("softness", \.softness, min: 0, max: 16, step: 0.1, visibleWhen: \.isEnabled),

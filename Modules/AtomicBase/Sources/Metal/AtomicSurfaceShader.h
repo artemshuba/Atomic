@@ -152,14 +152,24 @@ static float shadow_rotation_noise(float2 p) {
 static float sample_shadow_cascade(int cascade,
                             float3 worldPos,
                             float3 surfaceNormal,
+                            float3 toLight,
                             depth2d_array<float> shadowTexture,
                             sampler shadowSampler,
                             constant FrameUniforms& frame,
                             float slopeFactor) {
     float worldPerTexel = max(frame.shadowCascadeTexelSizes[cascade], 1e-6);
     float referencePerTexel = max(frame.shadowCascadeTexelSizes[0], 1e-6);
+    // Soft PCF kernel radius in this cascade's texels: `softness` cascade-0 texels, so the penumbra
+    // stays ~constant in world space across cascades; the ~1-texel floor keeps a hard shadow anti-aliased.
+    float kernelTexels = max(max(frame.shadowParameters.y, 0.0) * (referencePerTexel / worldPerTexel), 1.0);
 
-    float3 biasedPos = worldPos + surfaceNormal * (frame.shadowParameters.w * worldPerTexel);
+    // Both offsets are world distances measured in this cascade's texels, so they track the map's
+    // resolution and never the cascade's depth range (which the caster bounds stretch to the whole
+    // scene). Normal offset: `normalBias` texels along the normal. Depth bias: `depthBias` texels plus
+    // `slopeDepthBias` x tan(N, L) x the kernel radius — how far a flat receiver's own depth drifts
+    // across the PCF kernel — applied toward the light, which moves only the compared depth.
+    float depthBias = worldPerTexel * (frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor * kernelTexels);
+    float3 biasedPos = worldPos + surfaceNormal * (frame.shadowParameters.w * worldPerTexel) + toLight * depthBias;
     float4 shadowPosition = frame.shadowCascadeViewProj[cascade] * float4(biasedPos, 1.0);
     float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
     if (projected.x < -1.0 || projected.x > 1.0 ||
@@ -172,14 +182,10 @@ static float sample_shadow_cascade(int cascade,
     uv.y = 1.0 - uv.y;
 
     float texelSize = max(frame.shadowOptions.y, 0.000001);
-    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
-    float compareDepth = projected.z - depthBias;
+    float compareDepth = projected.z;
 
-    // Soft PCF: a Poisson disk whose radius is `softness` texels, rotated per pixel so the penumbra
-    // dithers smoothly. Scale by referencePerTexel/worldPerTexel so the soft falloff stays ~constant
-    // in world space across cascades; the ~1-texel floor keeps even a hard shadow anti-aliased.
-    float softnessTexels = max(frame.shadowParameters.y, 0.0) * (referencePerTexel / worldPerTexel);
-    float radius = max(softnessTexels, 1.0) * texelSize;
+    // Soft PCF: a Poisson disk of `kernelTexels` radius, rotated per pixel so the penumbra dithers smoothly.
+    float radius = kernelTexels * texelSize;
     float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
     float cosA = cos(angle);
     float sinA = sin(angle);
@@ -204,7 +210,8 @@ static float sample_directional_shadow(float3 worldPos,
     }
 
     float3 N = normalize(surfaceNormal);
-    float NdotL = dot(N, normalize(lightDir));
+    float3 L = normalize(lightDir);
+    float NdotL = dot(N, L);
     if (NdotL <= 0.0) {
         return 1.0;
     }
@@ -222,7 +229,7 @@ static float sample_directional_shadow(float3 worldPos,
     float nearSplit = (cascade == 0) ? 0.0 : frame.shadowCascadeSplits[cascade - 1];
     float farSplit = frame.shadowCascadeSplits[cascade];
 
-    float visibility = sample_shadow_cascade(cascade, worldPos, N, shadowTexture, shadowSampler,
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
                                              frame, slopeFactor);
 
     // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
@@ -232,13 +239,21 @@ static float sample_directional_shadow(float3 worldPos,
         float bandStart = farSplit - band;
         if (viewDepth > bandStart) {
             float t = saturate((viewDepth - bandStart) / band);
-            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, shadowTexture,
+            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
                                                          shadowSampler, frame, slopeFactor);
             visibility = mix(visibility, nextVisibility, t);
         }
     }
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+}
+
+// World size of one spot shadow-map texel at view depth `viewDepth` (a perspective clip w). Row 1 of
+// the view-projection is the projection's y scale (1 / tan(fovY / 2)) times the view's unit up axis,
+// so its length recovers that scale without another uniform.
+static float spot_shadow_texel_world_size(float4x4 viewProjection, float viewDepth, float texelSize) {
+    float yScale = length(float3(viewProjection[0][1], viewProjection[1][1], viewProjection[2][1]));
+    return 2.0 * viewDepth * texelSize / max(yScale, 1e-6);
 }
 
 static float sample_spot_shadow(float3 worldPos,
@@ -249,7 +264,8 @@ static float sample_spot_shadow(float3 worldPos,
                          constant FrameUniforms& frame,
                          uint slice) {
     float3 N = normalize(surfaceNormal);
-    float NdotL = dot(N, normalize(lightDir));
+    float3 L = normalize(lightDir);
+    float NdotL = dot(N, L);
     if (NdotL <= 0.0) {
         return 1.0;
     }
@@ -259,6 +275,17 @@ static float sample_spot_shadow(float3 worldPos,
     // Normal-offset bias (world units) to suppress acne, then project into the spot's clip space.
     float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
     float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    // The directional cascade's texel-measured depth bias, with the texel's world size taken at this
+    // fragment's depth in the spot frustum (a perspective depth bias would grow with distance squared).
+    // `L` points at the projection centre, so the move changes only the compared depth.
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float kernelTexels = max(max(frame.shadowParameters.y, 0.0), 1.0);
+    float depthBias = spot_shadow_texel_world_size(frame.spotShadowViewProj[slice], shadowPosition.w, texelSize)
+        * (frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor * kernelTexels);
+    shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos + L * depthBias, 1.0);
     if (shadowPosition.w <= 0.0) {
         return 1.0;
     }
@@ -272,13 +299,10 @@ static float sample_spot_shadow(float3 worldPos,
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
 
-    float texelSize = max(frame.spotShadowParams.x, 0.000001);
-    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
-    float compareDepth = projected.z - depthBias;
+    float compareDepth = projected.z;
 
     // Same rotated Poisson-disk PCF as the directional cascade, sharing the softness texel control.
-    float softnessTexels = max(frame.shadowParameters.y, 0.0);
-    float radius = max(softnessTexels, 1.0) * texelSize;
+    float radius = kernelTexels * texelSize;
     float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
     float cosA = cos(angle);
     float sinA = sin(angle);
@@ -319,7 +343,8 @@ static float sample_spot_shadow_pcss(float3 worldPos,
     }
 
     float3 N = normalize(surfaceNormal);
-    float NdotL = dot(N, normalize(lightDir));
+    float3 L = normalize(lightDir);
+    float NdotL = dot(N, L);
     if (NdotL <= 0.0) {
         return 1.0;
     }
@@ -328,6 +353,17 @@ static float sample_spot_shadow_pcss(float3 worldPos,
 
     float3 biasedPos = worldPos + N * frame.spotShadowParams.z;
     float4 shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos, 1.0);
+    if (shadowPosition.w <= 0.0) {
+        return 1.0;
+    }
+    // The directional cascade's texel-measured depth bias, with the texel's world size taken at this
+    // fragment's depth in the spot frustum (a perspective depth bias would grow with distance squared).
+    // `L` points at the projection centre, so the move changes only the compared depth.
+    float texelSize = max(frame.spotShadowParams.x, 0.000001);
+    float kernelTexels = max(max(frame.shadowParameters.y, 0.0), 1.0);
+    float depthBias = spot_shadow_texel_world_size(frame.spotShadowViewProj[slice], shadowPosition.w, texelSize)
+        * (frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor * kernelTexels);
+    shadowPosition = frame.spotShadowViewProj[slice] * float4(biasedPos + L * depthBias, 1.0);
     if (shadowPosition.w <= 0.0) {
         return 1.0;
     }
@@ -341,15 +377,12 @@ static float sample_spot_shadow_pcss(float3 worldPos,
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
 
-    float texelSize = max(frame.spotShadowParams.x, 0.000001);
-    float depthBias = frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor;
-    float compareDepth = projected.z - depthBias;
+    float compareDepth = projected.z;
     if (compareDepth <= 0.0) {
         return 1.0;
     }
 
-    float softnessTexels = max(frame.shadowParameters.y, 0.0);
-    float baseRadius = max(softnessTexels, 1.0) * texelSize;
+    float baseRadius = kernelTexels * texelSize;
     float sourceRadiusUV = clamp(sourceRadiusCoefficient / max(shadowPosition.w, 0.001),
                                  baseRadius, 0.10);
 
@@ -401,16 +434,34 @@ static float sample_spot_shadow_pcss(float3 worldPos,
 constant float pointShadowFaceSize = 1024.0;
 
 static float sample_point_shadow(float3 worldPos,
+                          float3 surfaceNormal,
                           float3 lightPosition,
                           float range,
                           uint slice,
-                          float softness,
+                          constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
                           sampler pointShadowSampler) {
     float3 toFragment = worldPos - lightPosition;
-    float currentDistance = length(toFragment) / max(range, 0.0001);
-    float3 direction = normalize(toFragment);
-    const float bias = 0.02;     // normalized; tuned against acne vs peter-panning
+    float distanceToLight = length(toFragment);
+    if (distanceToLight < 1e-5) {
+        return 1.0;
+    }
+    // The directional/spot bias contract with the cube face's texel: a 90-degree face of
+    // `pointShadowFaceSize` texels spans 2 x distance, so one texel covers this many metres here.
+    // The normal is turned toward the light so a surface lit from behind (the unlit overlay's
+    // orientation-free lighting) is offset the same way.
+    float3 L = -toFragment / distanceToLight;
+    float3 N = normalize(surfaceNormal);
+    N = dot(N, L) < 0.0 ? -N : N;
+    float NdotL = saturate(dot(N, L));
+    float slopeFactor = min(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 0.1), 4.0);
+    float softness = max(frame.shadowParameters.y, 0.0);
+    float texelWorld = distanceToLight * 2.0 / pointShadowFaceSize;
+    float3 biasedPos = worldPos + N * (frame.shadowParameters.w * texelWorld);
+    float depthBias = texelWorld * (frame.shadowOptions.z + frame.shadowOptions.w * slopeFactor * max(softness, 1.0));
+    float3 toBiased = biasedPos - lightPosition;
+    float currentDistance = (length(toBiased) - depthBias) / max(range, 0.0001);
+    float3 direction = normalize(toBiased);
     // Penumbra of `softness` cube-texels expressed as an angular offset (90° per face); the ~1
     // texel floor keeps softness 0 a crisp edge, matching the directional shadow.
     float diskRadius = max(softness, 1.0) * (pi * 0.5 / pointShadowFaceSize);
@@ -429,7 +480,7 @@ static float sample_point_shadow(float3 worldPos,
         float2 offset = (rotation * shadowPoissonDisk[i]) * diskRadius;
         float3 sampleDirection = normalize(direction + tangent * offset.x + bitangent * offset.y);
         float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
-        visibility += (currentDistance - bias > storedDistance) ? 0.0 : 1.0;
+        visibility += (currentDistance > storedDistance) ? 0.0 : 1.0;
     }
     return visibility / 16.0;
 }

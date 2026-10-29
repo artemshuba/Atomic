@@ -19,8 +19,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.specularAntialiasing.maxRoughnessIncrease, 0.25, accuracy: 0.000001)
         XCTAssertTrue(configuration.shadowSettings.isEnabled)
         XCTAssertEqual(configuration.shadowSettings.mapSize, 2048)
-        XCTAssertEqual(configuration.shadowSettings.bias, 0.0015, accuracy: 0.000001)
-        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.002, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.depthBias, RendererShadowSettings.defaultDepthBias)
+        XCTAssertEqual(configuration.shadowSettings.slopeDepthBias, RendererShadowSettings.defaultSlopeDepthBias)
         XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.red, 0.005981, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.green, 0.005981, accuracy: 0.000001)
@@ -42,8 +42,8 @@ final class RendererStatsTests: XCTestCase {
             shadowSettings: RendererShadowSettings(
                 isEnabled: false,
                 mapSize: 4096,
-                bias: 0.004,
-                slopeBias: 0.006,
+                depthBias: 0.4,
+                slopeDepthBias: 0.6,
                 strength: 0.5
             )
         )
@@ -57,8 +57,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
         XCTAssertFalse(configuration.shadowSettings.isEnabled)
         XCTAssertEqual(configuration.shadowSettings.mapSize, 4096)
-        XCTAssertEqual(configuration.shadowSettings.bias, 0.004, accuracy: 0.000001)
-        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.006, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.depthBias, 0.4, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.slopeDepthBias, 0.6, accuracy: 0.000001)
         XCTAssertEqual(configuration.shadowSettings.strength, 0.5, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.red, 0.2, accuracy: 0.000001)
         XCTAssertEqual(configuration.clearColor.green, 0.3, accuracy: 0.000001)
@@ -69,15 +69,16 @@ final class RendererStatsTests: XCTestCase {
         let settings = RendererShadowSettings(
             isEnabled: true,
             mapSize: 3000,
-            bias: -1,
-            slopeBias: 1,
+            depthBias: -1,
+            slopeDepthBias: 10,
             strength: 2
         )
 
         XCTAssertTrue(settings.isEnabled)
         XCTAssertEqual(settings.mapSize, 2048)
-        XCTAssertEqual(settings.bias, 0)
-        XCTAssertEqual(settings.slopeBias, 0.05)
+        XCTAssertEqual(settings.depthBias, 0)
+        XCTAssertEqual(settings.slopeDepthBias, 4)
+        XCTAssertEqual(RendererShadowSettings(depthBias: 20).depthBias, 8)
         XCTAssertEqual(settings.strength, 1)
     }
 
@@ -145,8 +146,8 @@ final class RendererStatsTests: XCTestCase {
             shadowSettings: RendererShadowSettings(
                 isEnabled: false,
                 mapSize: 1024,
-                bias: 0.02,
-                slopeBias: 0.03,
+                depthBias: 3,
+                slopeDepthBias: 3,
                 strength: 0.1
             )
         )
@@ -156,8 +157,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(configuration.toneMappingMode, .acesApproximation)
         XCTAssertTrue(configuration.shadowSettings.isEnabled)
         XCTAssertEqual(configuration.shadowSettings.mapSize, 4096)
-        XCTAssertEqual(configuration.shadowSettings.bias, 0.001, accuracy: 0.000001)
-        XCTAssertEqual(configuration.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(configuration.shadowSettings.depthBias, RendererQualityPreset.quality.settings.shadowSettings.depthBias)
+        XCTAssertEqual(configuration.shadowSettings.slopeDepthBias, RendererQualityPreset.quality.settings.shadowSettings.slopeDepthBias)
         XCTAssertEqual(configuration.shadowSettings.strength, 0.85, accuracy: 0.000001)
         XCTAssertEqual(configuration.pathTracerSettings.denoiseStrength, 0.55, accuracy: 0.000001)
         XCTAssertEqual(
@@ -291,10 +292,12 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertLessThan(performance.shadowSettings.mapSize, balanced.shadowSettings.mapSize)
         XCTAssertLessThan(balanced.shadowSettings.mapSize, quality.shadowSettings.mapSize)
-        XCTAssertGreaterThan(performance.shadowSettings.bias, balanced.shadowSettings.bias)
-        XCTAssertGreaterThan(balanced.shadowSettings.bias, quality.shadowSettings.bias)
-        XCTAssertGreaterThan(performance.shadowSettings.slopeBias, balanced.shadowSettings.slopeBias)
-        XCTAssertGreaterThan(balanced.shadowSettings.slopeBias, quality.shadowSettings.slopeBias)
+        // Depth biases are measured in each tier's own texels, so the same values shrink in metres as
+        // the map sharpens; the tiers must not compensate by hand.
+        for tier in [performance, quality] {
+            XCTAssertEqual(tier.shadowSettings.depthBias, balanced.shadowSettings.depthBias)
+            XCTAssertEqual(tier.shadowSettings.slopeDepthBias, balanced.shadowSettings.slopeDepthBias)
+        }
 
         XCTAssertLessThan(
             performance.pathTracerSettings.materialTextureBindingLimit,
@@ -992,8 +995,8 @@ final class RendererStatsTests: XCTestCase {
             shadowSettings: RendererShadowSettings(
                 isEnabled: false,
                 mapSize: 1024,
-                bias: 0.02,
-                slopeBias: 0.03,
+                depthBias: 3,
+                slopeDepthBias: 3,
                 strength: 0.25
             )
         ))
@@ -1014,8 +1017,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(renderer.pathTracerSettings.upscalerMode, .native)
         XCTAssertTrue(renderer.shadowSettings.isEnabled)
         XCTAssertEqual(renderer.shadowSettings.mapSize, 4096)
-        XCTAssertEqual(renderer.shadowSettings.bias, 0.001, accuracy: 0.000001)
-        XCTAssertEqual(renderer.shadowSettings.slopeBias, 0.0015, accuracy: 0.000001)
+        XCTAssertEqual(renderer.shadowSettings.depthBias, RendererQualityPreset.quality.settings.shadowSettings.depthBias)
+        XCTAssertEqual(renderer.shadowSettings.slopeDepthBias, RendererQualityPreset.quality.settings.shadowSettings.slopeDepthBias)
         XCTAssertEqual(renderer.shadowSettings.strength, 0.85, accuracy: 0.000001)
     }
 
@@ -1099,8 +1102,8 @@ final class RendererStatsTests: XCTestCase {
         XCTAssertEqual(erased.exposure, -0.5)
         XCTAssertEqual(erased.toneMappingMode, .acesApproximation)
         XCTAssertEqual(erased.shadowSettings.mapSize, 1024)
-        XCTAssertEqual(erased.shadowSettings.bias, 0.003, accuracy: 0.000001)
-        XCTAssertEqual(erased.shadowSettings.slopeBias, 0.0025, accuracy: 0.000001)
+        XCTAssertEqual(erased.shadowSettings.depthBias, RendererQualityPreset.performance.settings.shadowSettings.depthBias)
+        XCTAssertEqual(erased.shadowSettings.slopeDepthBias, RendererQualityPreset.performance.settings.shadowSettings.slopeDepthBias)
         XCTAssertEqual(erased.shadowSettings.strength, 0.85, accuracy: 0.000001)
         XCTAssertTrue(erased.shadowSettings.isEnabled)
         XCTAssertFalse(erased.collectsDetailedStats)

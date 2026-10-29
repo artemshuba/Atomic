@@ -165,10 +165,11 @@ float sample_directional_shadow(float3 worldPos,
 
 // Point-light cube shadow visibility. Defined in Shadows.metal; called by f_main.
 float sample_point_shadow(float3 worldPos,
+                          float3 surfaceNormal,
                           float3 lightPosition,
                           float range,
                           uint slice,
-                          float softness,
+                          constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
                           sampler pointShadowSampler);
 

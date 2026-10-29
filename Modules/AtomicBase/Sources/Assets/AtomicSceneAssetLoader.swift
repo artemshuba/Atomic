@@ -566,8 +566,10 @@ private struct RendererAntiAliasingSettingsFile: Decodable, Sendable {
 private struct RendererShadowSettingsFile: Decodable, Sendable {
     var isEnabled: Bool?
     var mapSize: Int?
-    var bias: Float?
-    var slopeBias: Float?
+    /// Texel-measured depth biases. The older normalized-depth keys `bias`/`slopeBias` do not
+    /// convert and are ignored, so such a document gets the default biases.
+    var depthBias: Float?
+    var slopeDepthBias: Float?
     var strength: Float?
     var softness: Float?
     var cascadeCount: Int?
@@ -597,8 +599,8 @@ private struct RendererShadowSettingsFile: Decodable, Sendable {
             isEnabled: isEnabled ?? defaults.isEnabled,
             technique: sceneTechnique,
             mapSize: mapSize ?? defaults.mapSize,
-            bias: bias ?? defaults.bias,
-            slopeBias: slopeBias ?? defaults.slopeBias,
+            depthBias: depthBias ?? defaults.depthBias,
+            slopeDepthBias: slopeDepthBias ?? defaults.slopeDepthBias,
             strength: strength ?? defaults.strength,
             softness: softness ?? defaults.softness,
             cascadeCount: cascadeCount ?? defaults.cascadeCount,

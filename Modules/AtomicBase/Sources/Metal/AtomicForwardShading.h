@@ -137,10 +137,11 @@ static float3 volumetric_light_radiance(float3 samplePosition,
         }
     } else if (light.shadowData.x >= 0.0) {
         visibility = sample_point_shadow(samplePosition,
+                                         lightDirection,
                                          light.positionAndType.xyz,
                                          light.directionAndRange.w,
                                          uint(light.shadowData.x),
-                                         frame.shadowParameters.y,
+                                         frame,
                                          pointShadowTexture,
                                          textureSampler);
     }
@@ -784,10 +785,9 @@ static float3 additive_light_overlay(float3 albedo,
                                                       shadowSampler, frame, uint(light.shadowData.y));
             }
         } else if (light.shadowData.x >= 0.0) {
-            shadowVisibility = sample_point_shadow(worldPos, light.positionAndType.xyz,
+            shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame.shadowParameters.y,
-                                                   pointShadowTexture, textureSampler);
+                                                   frame, pointShadowTexture, textureSampler);
         }
 
         float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
@@ -1264,10 +1264,9 @@ static float4 shade_surface(ForwardSurface surface,
                                                       shadowSampler, frame, uint(light.shadowData.y));
             }
         } else if (light.shadowData.x >= 0.0) {
-            shadowVisibility = sample_point_shadow(worldPos, light.positionAndType.xyz,
+            shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame.shadowParameters.y,
-                                                   pointShadowTexture, textureSampler);
+                                                   frame, pointShadowTexture, textureSampler);
         }
         radiance *= shadowVisibility;
 
