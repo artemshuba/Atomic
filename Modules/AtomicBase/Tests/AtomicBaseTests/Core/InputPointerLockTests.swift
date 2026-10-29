@@ -42,6 +42,9 @@ final class InputPointerLockTests: XCTestCase {
     }
 
     private var cancelGestures = 0
+    private var primaryDragPhases: [PointerDragPhase] = []
+    private var capturesPrimaryDrag = false
+    private var secondaryClicks = 0
 
     private func makeFixture() -> Fixture {
         _ = NSApplication.shared
@@ -53,7 +56,12 @@ final class InputPointerLockTests: XCTestCase {
                                       onPointerMove: nil, onCancelGesture: { [unowned self] in
                                           cancelGestures += 1
                                           return true
-                                      }, onSecondaryClick: nil, onPrimaryDrag: nil,
+                                      }, onSecondaryClick: { [unowned self] _ in
+                                          secondaryClicks += 1
+                                      }, onPrimaryDrag: { [unowned self] drag in
+                                          primaryDragPhases.append(drag.phase)
+                                          return capturesPrimaryDrag
+                                      },
                                       onTrackpadPan: nil, onMagnify: nil, onRotate: nil, onKeyDown: nil)
         let cursor = CursorRecorder()
         view.pointerLockSystem = cursor
@@ -82,6 +90,12 @@ final class InputPointerLockTests: XCTestCase {
         let event = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
         XCTAssertEqual(event.deltaX, CGFloat(delta.x), "fixture: NSEvent reads the Quartz delta")
         return event
+    }
+
+    private func click(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
     }
 
     private func escapeKeyDown(in window: NSWindow) throws -> NSEvent {
@@ -229,6 +243,45 @@ final class InputPointerLockTests: XCTestCase {
             try mouseEvent(.leftMouseDragged, delta: (3, 4)))
 
         XCTAssertEqual(fixture.input.getMouseDelta(), Vector2(4, 6))
+    }
+
+    func testThePressThatEngagesTheLockIsNotAClick() throws {
+        let fixture = makeFixture()
+        defer { fixture.window.close() }
+        let window = fixture.window
+        let offCenter = NSPoint(x: 40, y: 50)
+        let center = NSPoint(x: 160, y: 120)
+
+        // A captured primary drag still ends, but the activating press reports no click.
+        capturesPrimaryDrag = true
+        fixture.view.mouseDown(with: try click(.leftMouseDown, at: offCenter, in: window))
+        requestLock(fixture, true)
+        fixture.view.mouseUp(with: try click(.leftMouseUp, at: center, in: window))
+        XCTAssertEqual(primaryDragPhases, [.began, .ended])
+        XCTAssertNil(fixture.input.getPrimaryClick())
+
+        // Uncaptured, the activating press reports no click either.
+        requestLock(fixture, false)
+        capturesPrimaryDrag = false
+        fixture.view.mouseDown(with: try click(.leftMouseDown, at: offCenter, in: window))
+        requestLock(fixture, true)
+        fixture.view.mouseUp(with: try click(.leftMouseUp, at: center, in: window))
+        XCTAssertNil(fixture.input.getPrimaryClick())
+
+        // A secondary press that engages the lock reports no secondary click.
+        requestLock(fixture, false)
+        fixture.view.rightMouseDown(with: try click(.rightMouseDown, at: offCenter, in: window))
+        requestLock(fixture, true)
+        fixture.view.rightMouseUp(with: try click(.rightMouseUp, at: center, in: window))
+        XCTAssertEqual(secondaryClicks, 0)
+
+        // Clicks pressed while locked arrive as usual, at the view's center.
+        fixture.view.mouseDown(with: try click(.leftMouseDown, at: center, in: window))
+        fixture.view.mouseUp(with: try click(.leftMouseUp, at: center, in: window))
+        XCTAssertEqual(fixture.input.getPrimaryClick()?.position, Vector2(160, 120))
+        fixture.view.rightMouseDown(with: try click(.rightMouseDown, at: center, in: window))
+        fixture.view.rightMouseUp(with: try click(.rightMouseUp, at: center, in: window))
+        XCTAssertEqual(secondaryClicks, 1)
     }
 }
 #endif
