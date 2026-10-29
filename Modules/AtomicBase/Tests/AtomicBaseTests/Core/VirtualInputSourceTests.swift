@@ -92,4 +92,28 @@ final class VirtualInputSourceTests: XCTestCase {
         XCTAssertEqual(Input.shared.getScrollDelta(), 0)
         XCTAssertNil(Input.shared.getPrimaryClick())
     }
+
+    @MainActor
+    func testPointerLockedStateIsOffByDefaultAndEndsOnReleaseAll() {
+        let scope = Input()
+        let input = VirtualInputSource(input: scope)
+        XCTAssertFalse(scope.isPointerLocked)
+
+        input.setPointerLocked(true)
+        XCTAssertTrue(scope.isPointerLocked)
+        XCTAssertTrue(scope.isPointerLocked, "Pointer lock is a mode, not a transient value.")
+
+        input.releaseAll()
+        XCTAssertFalse(scope.isPointerLocked)
+    }
+
+    func testNamedKeysResolveQEAndArrows() {
+        XCTAssertEqual(KeyCode.named("Q"), KeyCode.q)
+        XCTAssertEqual(KeyCode.named("e"), KeyCode.e)
+        XCTAssertEqual(KeyCode.named("upArrow"), 126)
+        XCTAssertEqual(KeyCode.named("downarrow"), 125)
+        XCTAssertEqual(KeyCode.named("leftArrow"), 123)
+        XCTAssertEqual(KeyCode.named("rightArrow"), 124)
+        XCTAssertEqual([KeyCode.q, KeyCode.e], [12, 14])
+    }
 }
