@@ -149,6 +149,15 @@ static float shadow_rotation_noise(float2 p) {
     return fract(52.9829189 * fract(dot(p, float2(0.06711056, 0.00583715))));
 }
 
+// PCF disk rotation (radians) for screen pixel `pixel` (fragCoord.xy), so a soft penumbra dithers
+// into per-pixel grain. Seeded from continuous shadow-map coordinates instead, the noise is a smooth
+// sawtooth across the map that a magnified penumbra (a camera near the ground) draws as streaks.
+// `frame.volumetricRender.y` is the temporal dither frame: non-zero only under TAA, it slides the
+// pattern each frame so the history averages the grain away; zero keeps the pattern static.
+static float shadow_disk_rotation(float2 pixel, constant FrameUniforms& frame) {
+    return shadow_rotation_noise(pixel + 5.588238 * frame.volumetricRender.y) * 6.2831853;
+}
+
 static float sample_shadow_cascade(int cascade,
                             float3 worldPos,
                             float3 surfaceNormal,
@@ -156,7 +165,8 @@ static float sample_shadow_cascade(int cascade,
                             depth2d_array<float> shadowTexture,
                             sampler shadowSampler,
                             constant FrameUniforms& frame,
-                            float slopeFactor) {
+                            float slopeFactor,
+                            float diskRotation) {
     float worldPerTexel = max(frame.shadowCascadeTexelSizes[cascade], 1e-6);
     float referencePerTexel = max(frame.shadowCascadeTexelSizes[0], 1e-6);
     // Soft PCF kernel radius in this cascade's texels: `softness` cascade-0 texels, so the penumbra
@@ -186,9 +196,8 @@ static float sample_shadow_cascade(int cascade,
 
     // Soft PCF: a Poisson disk of `kernelTexels` radius, rotated per pixel so the penumbra dithers smoothly.
     float radius = kernelTexels * texelSize;
-    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
-    float cosA = cos(angle);
-    float sinA = sin(angle);
+    float cosA = cos(diskRotation);
+    float sinA = sin(diskRotation);
     float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
 
     float visibility = 0.0;
@@ -204,7 +213,8 @@ static float sample_directional_shadow(float3 worldPos,
                                 sampler shadowSampler,
                                 constant FrameUniforms& frame,
                                 float3 surfaceNormal,
-                                float3 lightDir) {
+                                float3 lightDir,
+                                float2 pixel) {
     if (frame.shadowOptions.x <= 0.5) {
         return 1.0;
     }
@@ -229,8 +239,9 @@ static float sample_directional_shadow(float3 worldPos,
     float nearSplit = (cascade == 0) ? 0.0 : frame.shadowCascadeSplits[cascade - 1];
     float farSplit = frame.shadowCascadeSplits[cascade];
 
+    float diskRotation = shadow_disk_rotation(pixel, frame);
     float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
-                                             frame, slopeFactor);
+                                             frame, slopeFactor, diskRotation);
 
     // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
     // the change in resolution/penumbra is a gradient instead of a hard seam.
@@ -240,7 +251,7 @@ static float sample_directional_shadow(float3 worldPos,
         if (viewDepth > bandStart) {
             float t = saturate((viewDepth - bandStart) / band);
             float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
-                                                         shadowSampler, frame, slopeFactor);
+                                                         shadowSampler, frame, slopeFactor, diskRotation);
             visibility = mix(visibility, nextVisibility, t);
         }
     }
@@ -262,7 +273,8 @@ static float sample_spot_shadow(float3 worldPos,
                          depth2d_array<float> spotShadowTexture,
                          sampler shadowSampler,
                          constant FrameUniforms& frame,
-                         uint slice) {
+                         uint slice,
+                         float2 pixel) {
     float3 N = normalize(surfaceNormal);
     float3 L = normalize(lightDir);
     float NdotL = dot(N, L);
@@ -303,7 +315,7 @@ static float sample_spot_shadow(float3 worldPos,
 
     // Same rotated Poisson-disk PCF as the directional cascade, sharing the softness texel control.
     float radius = kernelTexels * texelSize;
-    float angle = shadow_rotation_noise(uv / texelSize) * 6.2831853;
+    float angle = shadow_disk_rotation(pixel, frame);
     float cosA = cos(angle);
     float sinA = sin(angle);
     float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
@@ -336,10 +348,11 @@ static float sample_spot_shadow_pcss(float3 worldPos,
                               sampler shadowSampler,
                               constant FrameUniforms& frame,
                               uint slice,
-                              float sourceRadiusCoefficient) {
+                              float sourceRadiusCoefficient,
+                              float2 pixel) {
     if (sourceRadiusCoefficient <= 0.0) {
         return sample_spot_shadow(worldPos, surfaceNormal, lightDir, spotShadowTexture,
-                                  shadowSampler, frame, slice);
+                                  shadowSampler, frame, slice, pixel);
     }
 
     float3 N = normalize(surfaceNormal);
@@ -440,7 +453,8 @@ static float sample_point_shadow(float3 worldPos,
                           uint slice,
                           constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
-                          sampler pointShadowSampler) {
+                          sampler pointShadowSampler,
+                          float2 pixel) {
     float3 toFragment = worldPos - lightPosition;
     float distanceToLight = length(toFragment);
     if (distanceToLight < 1e-5) {
@@ -472,7 +486,7 @@ static float sample_point_shadow(float3 worldPos,
     float3 up = abs(direction.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 tangent = normalize(cross(up, direction));
     float3 bitangent = cross(direction, tangent);
-    float angle = shadow_rotation_noise(direction.xy * 37.0 + direction.z) * 6.2831853;
+    float angle = shadow_disk_rotation(pixel, frame);
     float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
 
     float visibility = 0.0;

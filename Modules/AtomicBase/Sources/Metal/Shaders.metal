@@ -1014,6 +1014,7 @@ fragment VolumetricFragmentOut f_volumetric(VolumetricVSOut in [[stage_in]],
 
     float4 medium = integrate_volumetric_medium(worldPos,
                                                 volumetric_step_offset(in.position.xy, frame),
+                                                in.position.xy,
                                                 frame,
                                                 lights,
                                                 shadowTexture,

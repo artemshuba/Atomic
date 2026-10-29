@@ -69,6 +69,7 @@ static float volumetric_hg_phase(float cosTheta, float anisotropy) {
 
 static float3 volumetric_light_radiance(float3 samplePosition,
                                         float3 viewRayDirection,
+                                        float2 pixel,
                                         uint lightIndex,
                                         constant FrameUniforms& frame,
                                         constant SceneLight* lights,
@@ -123,7 +124,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
                                                    shadowSampler,
                                                    frame,
                                                    lightDirection,
-                                                   lightDirection);
+                                                   lightDirection,
+                                                   pixel);
         }
     } else if (isSpot) {
         if (light.shadowData.y >= 0.0) {
@@ -133,7 +135,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
                                             spotShadowTexture,
                                             shadowSampler,
                                             frame,
-                                            uint(light.shadowData.y));
+                                            uint(light.shadowData.y),
+                                            pixel);
         }
     } else if (light.shadowData.x >= 0.0) {
         visibility = sample_point_shadow(samplePosition,
@@ -143,7 +146,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
                                          uint(light.shadowData.x),
                                          frame,
                                          pointShadowTexture,
-                                         textureSampler);
+                                         textureSampler,
+                                         pixel);
     }
 
     float phase = volumetric_hg_phase(dot(lightDirection, -viewRayDirection), frame.volumetricParams.w);
@@ -175,12 +179,14 @@ static inline float volumetric_step_offset(float2 pixel, constant FrameUniforms&
 
 // Single-scattering volumetric integral along camera -> worldPos: Beer-style extinction, constant
 // ambient in-scatter, per-light phase/shadowed injection, optional exponential height falloff.
-// `stepOffset01` places each sample within its step (0.5 = centered; see volumetric_step_offset).
+// `stepOffset01` places each sample within its step (0.5 = centered; see volumetric_step_offset);
+// `pixel` is the screen pixel, which seeds the shadow lookups' PCF disk rotation.
 // Returns float4(in-scattered radiance, surface transmittance). Shared by the inline forward path
 // (`apply_volumetric_medium`) and the deferred reduced-resolution pass (`f_volumetric`), so both
 // evaluate the identical integral.
 static float4 integrate_volumetric_medium(float3 worldPos,
                                           float stepOffset01,
+                                          float2 pixel,
                                           constant FrameUniforms& frame,
                                           constant SceneLight* lights,
                                           depth2d_array<float> shadowTexture,
@@ -225,6 +231,7 @@ static float4 integrate_volumetric_medium(float3 worldPos,
         for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex) {
             source += volumetric_light_radiance(samplePosition,
                                                 rayDirection,
+                                                pixel,
                                                 lightIndex,
                                                 frame,
                                                 lights,
@@ -259,6 +266,7 @@ static float4 integrate_volumetric_medium(float3 worldPos,
 static float3 apply_volumetric_medium(float3 linearColor,
                                       float3 worldPos,
                                       float stepOffset01,
+                                      float2 pixel,
                                       constant FrameUniforms& frame,
                                       constant SceneLight* lights,
                                       depth2d_array<float> shadowTexture,
@@ -272,6 +280,7 @@ static float3 apply_volumetric_medium(float3 linearColor,
 
     float4 medium = integrate_volumetric_medium(worldPos,
                                                 stepOffset01,
+                                                pixel,
                                                 frame,
                                                 lights,
                                                 shadowTexture,
@@ -718,7 +727,7 @@ static float3 additive_light_overlay(float3 albedo,
                 uint spotSlice = uint(light.shadowData.y);
                 rectShadowVisibility = sample_spot_shadow_pcss(
                     worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
-                    frame.spotShadowAreaRadii[spotSlice]);
+                    frame.spotShadowAreaRadii[spotSlice], fragCoord.xy);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;
@@ -782,12 +791,13 @@ static float3 additive_light_overlay(float3 albedo,
         } else if (isSpot) {
             if (light.shadowData.y >= 0.0) {
                 shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
-                                                      shadowSampler, frame, uint(light.shadowData.y));
+                                                      shadowSampler, frame, uint(light.shadowData.y),
+                                                      fragCoord.xy);
             }
         } else if (light.shadowData.x >= 0.0) {
             shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame, pointShadowTexture, textureSampler);
+                                                   frame, pointShadowTexture, textureSampler, fragCoord.xy);
         }
 
         float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
@@ -949,7 +959,8 @@ static float4 shade_surface(ForwardSurface surface,
             shadowSampler,
             frame,
             N,
-            shadowLightDir
+            shadowLightDir,
+            fragCoord.xy
         );
         return float4(float3(shadowVisibility), baseColor.a);
     }
@@ -996,6 +1007,7 @@ static float4 shade_surface(ForwardSurface surface,
         float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission + overlay,
                                                         worldPos,
                                                         volumetric_step_offset(fragCoord.xy, frame),
+                                                        fragCoord.xy,
                                                         frame,
                                                         lights,
                                                         shadowTexture,
@@ -1179,7 +1191,7 @@ static float4 shade_surface(ForwardSurface surface,
                 float3 toRectCenter = normalize(rectCenter - worldPos);
                 rectShadowVisibility = sample_spot_shadow_pcss(
                     worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
-                    frame.spotShadowAreaRadii[spotSlice]);
+                    frame.spotShadowAreaRadii[spotSlice], fragCoord.xy);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;
@@ -1256,17 +1268,19 @@ static float4 shade_surface(ForwardSurface surface,
             shadowVisibility = rtShadowMask.read(maskCoord, uint(rtLayer)).r;
         } else if (isDirectional) {
             if (lightIndex == shadowedLightIndex) {
-                shadowVisibility = sample_directional_shadow(worldPos, shadowTexture, shadowSampler, frame, N, lightDir);
+                shadowVisibility = sample_directional_shadow(worldPos, shadowTexture, shadowSampler, frame, N, lightDir,
+                                                             fragCoord.xy);
             }
         } else if (isSpot) {
             if (light.shadowData.y >= 0.0) {
                 shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
-                                                      shadowSampler, frame, uint(light.shadowData.y));
+                                                      shadowSampler, frame, uint(light.shadowData.y),
+                                                      fragCoord.xy);
             }
         } else if (light.shadowData.x >= 0.0) {
             shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame, pointShadowTexture, textureSampler);
+                                                   frame, pointShadowTexture, textureSampler, fragCoord.xy);
         }
         radiance *= shadowVisibility;
 
@@ -1328,6 +1342,7 @@ static float4 shade_surface(ForwardSurface surface,
     float3 shaded = apply_volumetric_medium(litColor + explicitEmission,
                                             worldPos,
                                             volumetric_step_offset(fragCoord.xy, frame),
+                                            fragCoord.xy,
                                             frame,
                                             lights,
                                             shadowTexture,

@@ -361,7 +361,8 @@ extension RendererVolumetricSettings {
     }
 
     /// `FrameUniforms.volumetricRender`: x=jitter strength; y is patched at frame assembly with
-    /// the temporal dither frame (animated march noise under TAA, 0 otherwise); zw=reserved.
+    /// the temporal dither frame (animated march noise and shadow PCF rotation under TAA, 0
+    /// otherwise); zw=reserved.
     var gpuRender: SIMD4<Float> {
         SIMD4<Float>(max(0, min(1, jitterStrength)), 0, 0, 0)
     }

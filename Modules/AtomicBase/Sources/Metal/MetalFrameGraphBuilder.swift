@@ -360,9 +360,10 @@ struct MetalFrameGraphBuilder {
                     0
                 )
             }
-            // Animated volumetric dither: slide the march's gradient-noise pattern per frame so the
-            // TAA history averages it out (a static pattern converges to the same noise — the
-            // viewport shimmer). Zero when TAA is off, keeping TAA-off frames byte-identical.
+            // Animated dither: slide the volumetric march's and the shadow PCF rotation's
+            // gradient-noise patterns per frame so the TAA history averages them out (a static
+            // pattern converges to the same noise — the viewport shimmer). Zero when TAA is off,
+            // keeping TAA-off frames byte-identical.
             context.frameUniforms.volumetricRender.y = inputs.temporalDitherFrame
             // SSGI injection: bind *last* frame's accumulated bounce (the `ssgi` node writes
             // this frame's output after the TAA resolve, for the next frame). No output yet

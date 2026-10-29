@@ -156,12 +156,14 @@ float3 fresnel_schlick(float cosTheta, float3 F0);
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame);
 
 // Cascaded directional shadow visibility. Defined in Shadows.metal; called by f_main (Shaders.metal).
+// Every shadow sampler takes the screen pixel (fragCoord.xy) that seeds its PCF disk rotation.
 float sample_directional_shadow(float3 worldPos,
                                 depth2d_array<float> shadowTexture,
                                 sampler shadowSampler,
                                 constant FrameUniforms& frame,
                                 float3 surfaceNormal,
-                                float3 lightDir);
+                                float3 lightDir,
+                                float2 pixel);
 
 // Point-light cube shadow visibility. Defined in Shadows.metal; called by f_main.
 float sample_point_shadow(float3 worldPos,
@@ -171,7 +173,8 @@ float sample_point_shadow(float3 worldPos,
                           uint slice,
                           constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
-                          sampler pointShadowSampler);
+                          sampler pointShadowSampler,
+                          float2 pixel);
 
 // Spot-light perspective shadow visibility. Defined in Shadows.metal; called by f_main.
 float sample_spot_shadow(float3 worldPos,
@@ -180,7 +183,8 @@ float sample_spot_shadow(float3 worldPos,
                          depth2d_array<float> spotShadowTexture,
                          sampler shadowSampler,
                          constant FrameUniforms& frame,
-                         uint slice);
+                         uint slice,
+                         float2 pixel);
 
 // Area-light shadow-map fallback: PCSS on the spot-like rect-center projection. Defined in
 // Shadows.metal; called by the area-light branch in f_main / shade_surface.
@@ -191,4 +195,5 @@ float sample_spot_shadow_pcss(float3 worldPos,
                               sampler shadowSampler,
                               constant FrameUniforms& frame,
                               uint slice,
-                              float sourceRadiusCoefficient);
+                              float sourceRadiusCoefficient,
+                              float2 pixel);
