@@ -178,8 +178,10 @@ public extension InputCaptureView {
     /// While the lock is engaged the system cursor is hidden and held at the view's center, the view
     /// is first responder, ``Input/isPointerLocked`` reports `true`, and every mouse movement — with or
     /// without a button held — reaches ``Input/getMouseDelta()`` as raw motion (x right, y down, in
-    /// points). Clicks and scroll still arrive as usual. Releasing restores the cursor where it was
-    /// before the lock.
+    /// points). Clicks and scroll still arrive as usual, at the view's center. The press that engages
+    /// the lock — a click whose handler sets `isLocked` — is not reported as a click when it is
+    /// released, although a captured `onPrimaryDrag` still receives `.ended`. Releasing restores the
+    /// cursor where it was before the lock.
     ///
     /// Release is explicit: the host sets `isLocked` to `false`. The view also releases on its own when
     /// keeping the lock would trap the cursor — Escape (consumed, so `onCancelGesture` does not run for
@@ -802,6 +804,9 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
         pointerLockSystem.lock(warpingTo: window.convertPoint(toScreen: convert(center, to: nil)))
         isPointerLockEngaged = true
         input.setPointerLocked(true)
+        // A press still held asked for the lock; its release is not a click at the locked cursor.
+        if leftMouseDownPoint != nil { didDragLeftMouse = true }
+        if rightMouseDownPoint != nil { didDragRightMouse = true }
         // Motion gathered before the lock is pointer travel, not look input.
         _ = input.getMouseDelta()
         updatePointerPosition(center)
