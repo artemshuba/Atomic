@@ -26,6 +26,7 @@ public struct InputCaptureView: View {
     private let canPaste: (() -> Bool)?
     #if os(macOS)
     private var externalDrags: ExternalDragHandlers?
+    private var pointerLockRequest: Binding<Bool>?
     #endif
 
     /// Creates a capture view for the legacy single-viewport ``Input/shared`` scope.
@@ -127,14 +128,17 @@ public struct InputCaptureView: View {
             onPasteCommand: onPasteCommand,
             canCopy: canCopy,
             canPaste: canPaste,
-            externalDrags: platformExternalDrags
+            externalDrags: platformExternalDrags,
+            pointerLock: platformPointerLock
         )
     }
 
     #if os(macOS)
     private var platformExternalDrags: ExternalDragHandlers? { externalDrags }
+    private var platformPointerLock: Binding<Bool>? { pointerLockRequest }
     #else
     private var platformExternalDrags: Void? { nil }
+    private var platformPointerLock: Void? { nil }
     #endif
 }
 
@@ -167,6 +171,30 @@ public extension InputCaptureView {
         view.externalDrags = ExternalDragHandlers(types: types, onUpdate: onUpdate, onExit: onExit, onDrop: onDrop)
         return view
     }
+
+    /// Requests relative-mouse mode (pointer lock) while `isLocked` is `true`. Off unless a host
+    /// applies this modifier.
+    ///
+    /// While the lock is engaged the system cursor is hidden and held at the view's center, the view
+    /// is first responder, ``Input/isPointerLocked`` reports `true`, and every mouse movement — with or
+    /// without a button held — reaches ``Input/getMouseDelta()`` as raw motion (x right, y down, in
+    /// points). Clicks and scroll still arrive as usual. Releasing restores the cursor where it was
+    /// before the lock.
+    ///
+    /// Release is explicit: the host sets `isLocked` to `false`. The view also releases on its own when
+    /// keeping the lock would trap the cursor — Escape (consumed, so `onCancelGesture` does not run for
+    /// that press), focus loss to another responder, window, or app, removal from the window, and
+    /// ``VirtualInputSource/releaseAll()`` on the same scope — and then writes `false` back to
+    /// `isLocked` on the next main-queue turn. A request made while the view is not in the key window
+    /// of the active app is refused the same way, so request the lock in response to a user action in
+    /// the viewport, such as a click.
+    ///
+    /// - Parameter isLocked: Host-owned lock request; the view writes only `false` back.
+    func pointerLock(_ isLocked: Binding<Bool>) -> InputCaptureView {
+        var view = self
+        view.pointerLockRequest = isLocked
+        return view
+    }
 }
 
 private struct PlatformInputCaptureView: NSViewRepresentable {
@@ -187,6 +215,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
     let canCopy: (() -> Bool)?
     let canPaste: (() -> Bool)?
     let externalDrags: ExternalDragHandlers?
+    let pointerLock: Binding<Bool>?
 
     func makeNSView(context: Context) -> NSView {
         let view = InputCaptureNSView(
@@ -208,6 +237,7 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
             canPaste: canPaste
         )
         view.externalDrags = externalDrags
+        view.updatePointerLockRequest(pointerLock)
         return view
     }
 
@@ -229,11 +259,12 @@ private struct PlatformInputCaptureView: NSViewRepresentable {
         (nsView as? InputCaptureNSView)?.canCopy = canCopy
         (nsView as? InputCaptureNSView)?.canPaste = canPaste
         (nsView as? InputCaptureNSView)?.externalDrags = externalDrags
+        (nsView as? InputCaptureNSView)?.updatePointerLockRequest(pointerLock)
     }
 }
 
 // atomic-feature: editor.viewport_input_lifecycle
-final class InputCaptureNSView: NSView, NSMenuItemValidation {
+final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder {
     private(set) var input: Input = .shared
     var onFocusLost: (() -> Void)?
     private var leftMouseDownPoint: CGPoint?
@@ -274,6 +305,19 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
             }
         }
     }
+
+    /// System-cursor operations behind pointer lock; tests substitute a recorder.
+    var pointerLockSystem: any PointerLockSystem = SystemPointerLock()
+    private var pointerLockRequest: Binding<Bool>?
+    /// Whether this view holds the system pointer lock.
+    private(set) var isPointerLockEngaged = false
+    /// Set when the lock ends without the host asking (Escape, focus loss, refusal). A `true` request
+    /// is ignored until the host's binding reads `false`, so a stale `true` seen before the deferred
+    /// write-back lands cannot re-engage the lock.
+    private var awaitsHostPointerUnlock = false
+    /// How far engaging the lock warped the cursor, in points (x right, y down). AppKit folds a warp
+    /// into the next mouse event's delta, so the first locked motion subtracts it.
+    private var pendingPointerWarpDelta: Vector2 = .zero
 
     init(
         input: Input = .shared,
@@ -324,6 +368,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         notifyInputEvent()
         input.setKeyPressed(event.keyCode, pressed: true)
         if event.keyCode == KeyCode.escape && !event.isARepeat {
+            if isPointerLockEngaged {
+                releasePointerLock(reportingToHost: true)
+                return
+            }
             _ = onCancelGesture?()
             return
         }
@@ -383,7 +431,8 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         leftMouseDownPoint = point
         lastLeftDragPoint = point
         didDragLeftMouse = false
-        input.resetTransientState()
+        // Under pointer lock a click lands mid-motion; keep this tick's look delta.
+        if !isPointerLockEngaged { input.resetTransientState() }
         updatePointerPosition(point)
         input.setLeftMouseButtonPressed(true)
         let pointer = pointerPosition(from: point)
@@ -439,7 +488,7 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         rightMouseDownPoint = point
         lastRightDragPoint = point
         didDragRightMouse = false
-        input.resetTransientState()
+        if !isPointerLockEngaged { input.resetTransientState() }
         updatePointerPosition(point)
         input.setRightMouseButtonPressed(true)
     }
@@ -466,6 +515,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isKeyWindow == true else { return }
+        if isPointerLockEngaged {
+            handleLockedPointerMotion(event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         handlePointerMove(
             point: point,
@@ -499,6 +552,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
 
     override func mouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true, leftMouseDownPoint != nil else { return }
+        if isPointerLockEngaged {
+            handleLockedPointerMotion(event)
+            return
+        }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -528,6 +585,10 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
 
     override func rightMouseDragged(with event: NSEvent) {
         guard window?.isKeyWindow == true, rightMouseDownPoint != nil else { return }
+        if isPointerLockEngaged {
+            handleLockedPointerMotion(event)
+            return
+        }
         notifyInputEvent()
         updateModifierKeys(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -655,6 +716,8 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
     }
 
     private func releaseCapturedInput(notifyingHost: Bool = true) {
+        // Before the scope reset below, so the scope does not route the release back here.
+        releasePointerLock(reportingToHost: true)
         let ownsInput = input.captureOwner === self
         if ownsInput {
             input.releaseAllInputs()
@@ -705,6 +768,74 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         if window.firstResponder == nil || window.firstResponder === window {
             window.makeFirstResponder(self)
         }
+    }
+
+    // MARK: - Pointer lock
+
+    /// Applies the host's lock request (see ``InputCaptureView/pointerLock(_:)``). Called on every
+    /// SwiftUI update; a missing or `false` request releases a held lock without writing back.
+    func updatePointerLockRequest(_ request: Binding<Bool>?) {
+        pointerLockRequest = request
+        guard request?.wrappedValue == true else {
+            awaitsHostPointerUnlock = false
+            releasePointerLock(reportingToHost: false)
+            return
+        }
+        guard !isPointerLockEngaged, !awaitsHostPointerUnlock else { return }
+        if !engagePointerLock() {
+            reportPointerUnlockToHost()
+        }
+    }
+
+    func inputDidReleasePointerLock() {
+        releasePointerLock(reportingToHost: true, updatingInput: false)
+    }
+
+    private func engagePointerLock() -> Bool {
+        guard let window, pointerLockSystem.canLock(in: window) else { return false }
+        guard window.firstResponder === self || window.makeFirstResponder(self) else { return false }
+        claimInput()
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let cursor = convert(pointerLockSystem.cursorLocation(in: window), from: nil)
+        // View coordinates are y-up; mouse event deltas are y-down.
+        pendingPointerWarpDelta = Vector2(Float(center.x - cursor.x), Float(cursor.y - center.y))
+        pointerLockSystem.lock(warpingTo: window.convertPoint(toScreen: convert(center, to: nil)))
+        isPointerLockEngaged = true
+        input.setPointerLocked(true)
+        // Motion gathered before the lock is pointer travel, not look input.
+        _ = input.getMouseDelta()
+        updatePointerPosition(center)
+        return true
+    }
+
+    private func releasePointerLock(reportingToHost: Bool, updatingInput: Bool = true) {
+        guard isPointerLockEngaged else { return }
+        isPointerLockEngaged = false
+        pendingPointerWarpDelta = .zero
+        pointerLockSystem.unlock()
+        if updatingInput { input.setPointerLocked(false) }
+        if reportingToHost { reportPointerUnlockToHost() }
+    }
+
+    /// Writes `false` back to the host's request on the next main-queue turn: this can run inside a
+    /// SwiftUI update pass, where a synchronous state write is undefined.
+    private func reportPointerUnlockToHost() {
+        guard let request = pointerLockRequest else { return }
+        awaitsHostPointerUnlock = true
+        DispatchQueue.main.async {
+            request.wrappedValue = false
+        }
+    }
+
+    /// Feeds one locked mouse event's raw motion into the scope. The cursor is held in place, so
+    /// location-based deltas would read zero.
+    func handleLockedPointerMotion(_ event: NSEvent) {
+        notifyInputEvent()
+        updateModifierKeys(with: event)
+        let delta = Vector2(Float(event.deltaX), Float(event.deltaY)) - pendingPointerWarpDelta
+        pendingPointerWarpDelta = .zero
+        input.setMouseDelta(delta)
+        onNavigationInput?()
     }
 
     private func updatePointerPosition(_ point: CGPoint) {
@@ -814,6 +945,62 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation {
         )
     }
 }
+
+/// System-cursor operations behind pointer lock, separated so tests can record them without hiding
+/// or capturing the real cursor.
+@MainActor
+protocol PointerLockSystem: AnyObject {
+    /// Whether a lock may engage for a view in `window`.
+    func canLock(in window: NSWindow) -> Bool
+    /// The cursor location in `window`'s base coordinate space.
+    func cursorLocation(in window: NSWindow) -> CGPoint
+    /// Hides the cursor, warps it to `screenPoint` (AppKit screen space, bottom-left origin) and
+    /// detaches it from mouse motion.
+    func lock(warpingTo screenPoint: CGPoint)
+    /// Reattaches the cursor to mouse motion, returns it to where it was before the lock and shows it.
+    func unlock()
+}
+
+/// The real cursor: Quartz warp and mouse/cursor association plus `NSCursor` visibility. Each
+/// ``lock(warpingTo:)`` is balanced by exactly one ``unlock()``, which keeps `NSCursor`'s hide
+/// count balanced.
+@MainActor
+final class SystemPointerLock: PointerLockSystem {
+    private var restoreLocation: CGPoint?
+
+    func canLock(in window: NSWindow) -> Bool {
+        NSApplication.shared.isActive && window.isKeyWindow
+    }
+
+    func cursorLocation(in window: NSWindow) -> CGPoint {
+        window.mouseLocationOutsideOfEventStream
+    }
+
+    func lock(warpingTo screenPoint: CGPoint) {
+        restoreLocation = NSEvent.mouseLocation
+        _ = CGWarpMouseCursorPosition(Self.displayPoint(screenPoint))
+        _ = CGAssociateMouseAndMouseCursorPosition(0)
+        NSCursor.hide()
+    }
+
+    func unlock() {
+        _ = CGAssociateMouseAndMouseCursorPosition(1)
+        if let restoreLocation {
+            _ = CGWarpMouseCursorPosition(Self.displayPoint(restoreLocation))
+            // A warp holds back mouse events for a moment; reassociating ends that pause.
+            _ = CGAssociateMouseAndMouseCursorPosition(1)
+        }
+        restoreLocation = nil
+        NSCursor.unhide()
+    }
+
+    /// AppKit screen space has its origin at the primary display's bottom-left; Quartz display
+    /// space at its top-left.
+    private static func displayPoint(_ screenPoint: CGPoint) -> CGPoint {
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        return CGPoint(x: screenPoint.x, y: primaryHeight - screenPoint.y)
+    }
+}
 #else
 private struct PlatformInputCaptureView: View {
     let input: Input
@@ -833,6 +1020,7 @@ private struct PlatformInputCaptureView: View {
     let canCopy: (() -> Bool)?
     let canPaste: (() -> Bool)?
     let externalDrags: Void?
+    let pointerLock: Void?
 
     var body: some View {
         Color.clear

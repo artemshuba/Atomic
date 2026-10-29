@@ -72,8 +72,18 @@ public struct VirtualInputSource {
         input.addPrimaryClick(click)
     }
 
-    /// Releases all held keys and mouse buttons and clears every transient value, returning
-    /// ``Input`` to a clean baseline. Call on scenario end/abort or to isolate a test.
+    /// Sets whether the scope reports relative-mouse mode (``Input/isPointerLocked``), the state a
+    /// capture view with an engaged pointer lock reports. It persists until changed or
+    /// ``releaseAll()``.
+    ///
+    /// - Note: Only the scope's reported state changes; the system cursor is neither hidden nor
+    ///   captured. Headless runs use it to exercise consumers that look only while locked.
+    public func setPointerLocked(_ locked: Bool) {
+        input.setPointerLocked(locked)
+    }
+
+    /// Releases all held keys and mouse buttons, ends pointer lock and clears every transient value,
+    /// returning ``Input`` to a clean baseline. Call on scenario end/abort or to isolate a test.
     public func releaseAll() {
         input.releaseAllInputs()
     }

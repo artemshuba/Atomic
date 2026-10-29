@@ -145,14 +145,23 @@ public final class Input {
     public private(set) var isLeftMouseButtonPressed: Bool = false
     /// Whether the secondary mouse button is currently held.
     public private(set) var isRightMouseButtonPressed: Bool = false
-    
+    /// Whether this scope is in relative-mouse (pointer-lock) mode: the system cursor is hidden and
+    /// held in place, and every mouse movement reaches ``getMouseDelta()`` as raw motion, with or
+    /// without a button held.
+    ///
+    /// Written by an ``InputCaptureView`` whose `pointerLock(_:)` request is engaged, or by
+    /// ``VirtualInputSource/setPointerLocked(_:)`` in headless runs. Off by default. Consumers such as
+    /// first-person look read it to apply mouse motion only while the pointer is captured.
+    /// ``mousePosition`` stays frozen while the lock is held.
+    public private(set) var isPointerLocked: Bool = false
+
     /// Creates an independent viewport scope. Reuse it for the capture view and its consumers.
     public init() {}
 
     // A weak owner prevents an inactive capture from clearing a newer capture using the same scope.
     weak var captureOwner: AnyObject?
     private(set) var releaseGeneration: UInt64 = 0
-    
+
     /// Whether the key with the given ``KeyCode`` is currently held.
     public func isKeyPressed(_ keyCode: UInt16) -> Bool {
         return keysPressed.contains(keyCode)
@@ -195,6 +204,10 @@ public final class Input {
 
     func setRightMouseButtonPressed(_ pressed: Bool) {
         isRightMouseButtonPressed = pressed
+    }
+
+    func setPointerLocked(_ locked: Bool) {
+        isPointerLocked = locked
     }
 
     func addScrollDelta(_ delta: Float) {
@@ -251,17 +264,30 @@ public final class Input {
         primaryClick = nil
     }
 
-    /// Releases everything: held keys, both mouse buttons, and all transient per-frame values.
-    /// Returns this input to a clean baseline — used when a programmatic driver ends or
+    /// Releases everything: held keys, both mouse buttons, pointer lock, and all transient per-frame
+    /// values. Returns this input to a clean baseline — used when a programmatic driver ends or
     /// aborts (see ``VirtualInputSource/releaseAll()``) and to isolate input state between tests.
+    /// A pointer lock held by a capture view is handed back to the system cursor as well.
     /// Does not change ``mousePosition``/``viewportSize``, which are last-known-location, not input.
     func releaseAllInputs() {
+        if isPointerLocked {
+            isPointerLocked = false
+            (captureOwner as? PointerLockHolder)?.inputDidReleasePointerLock()
+        }
         releaseGeneration &+= 1
         keysPressed.removeAll(keepingCapacity: true)
         isLeftMouseButtonPressed = false
         isRightMouseButtonPressed = false
         resetTransientState()
     }
+}
+
+/// A capture surface that holds the system pointer lock for an ``Input`` scope. When the scope is
+/// reset (``Input/releaseAllInputs()``), it releases the system cursor without touching the scope
+/// again.
+@MainActor
+protocol PointerLockHolder: AnyObject {
+    func inputDidReleasePointerLock()
 }
 
 enum AtomicInputDiagnostics {
@@ -290,6 +316,10 @@ public enum KeyCode {
     public static let s: UInt16 = 1
     /// D key.
     public static let d: UInt16 = 2
+    /// Q key.
+    public static let q: UInt16 = 12
+    /// E key.
+    public static let e: UInt16 = 14
     /// F key.
     public static let f: UInt16 = 3
     /// C key.
@@ -316,6 +346,14 @@ public enum KeyCode {
     public static let delete: UInt16 = 51
     /// Forward delete key (⌦ / Fn+Delete).
     public static let forwardDelete: UInt16 = 117
+    /// Left arrow key.
+    public static let leftArrow: UInt16 = 123
+    /// Right arrow key.
+    public static let rightArrow: UInt16 = 124
+    /// Down arrow key.
+    public static let downArrow: UInt16 = 125
+    /// Up arrow key.
+    public static let upArrow: UInt16 = 126
 
     /// The key code for a symbolic key name (case-insensitive), or `nil` if unrecognized. Used to
     /// resolve keys named in scenario scripts (`"w"`, `"space"`, `"shift"`) into platform key codes.
@@ -325,6 +363,8 @@ public enum KeyCode {
         case "a": return a
         case "s": return s
         case "d": return d
+        case "q": return q
+        case "e": return e
         case "f": return f
         case "c": return c
         case "v": return v
@@ -338,6 +378,10 @@ public enum KeyCode {
         case "escape": return escape
         case "delete": return delete
         case "forwarddelete": return forwardDelete
+        case "leftarrow": return leftArrow
+        case "rightarrow": return rightArrow
+        case "downarrow": return downArrow
+        case "uparrow": return upArrow
         default: return nil
         }
     }
