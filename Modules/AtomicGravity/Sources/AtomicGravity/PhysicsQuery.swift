@@ -119,8 +119,9 @@ public struct PhysicsQueryCapsule: Sendable, Equatable {
 /// `fraction` is the time of impact in `0...1` along the cast (the ray's maximum distance, or the
 /// capsule's translation) and `distance` the same in world units. `normal` is the unit surface
 /// normal of the hit collider at `point`, facing the caster: move against it to stop, slide along
-/// the plane it defines to continue. Triangle-mesh hits report the face normal turned toward the
-/// caster; rounded and edge hits report the closest-feature direction.
+/// the plane it defines to continue. A ray reports the surface normal (a triangle's face normal turned
+/// toward the ray); a capsule cast reports the direction from the collider's closest feature to the
+/// capsule, which is the face normal for a face contact and rounds over edges and corners.
 ///
 /// A cast that starts inside or overlapping a collider reports it with `fraction == 0` and
 /// `isStartPenetrating == true`. For a capsule, `normal` and `penetrationDepth` then give the
