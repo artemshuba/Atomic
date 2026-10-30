@@ -11,8 +11,8 @@ public enum FirstPersonNavigationMode: Sendable, Equatable {
     /// controller moves the node itself.
     case fly
     /// Walking: movement keys become a `CharacterMovementIntent` along the heading, published each
-    /// step for a character controller to apply with collision. The controller never moves the
-    /// node in this mode.
+    /// step and handed to a `CharacterControllerComponent`, which applies it with collision on the
+    /// next step. The controller never moves the node in this mode.
     case walk
 }
 
@@ -37,7 +37,10 @@ public enum FirstPersonLookActivation: Sendable, Equatable {
 /// The controller has no gameplay semantics; a walkthrough host uses it as readily as a game. It
 /// writes only the node's local `orientation`, plus `position` in fly mode, so directions are in
 /// the node's parent space — world space for a root node. Applying a walk intent with collision
-/// belongs to a character controller from `AtomicGravity`, not to this component.
+/// belongs to a `CharacterControllerComponent` from `AtomicGravity`, not to this component: in walk
+/// mode it hands every intent to ``characterController``. The usual layout puts the character
+/// controller on a body node at the feet and this controller with the camera on a child at eye
+/// height, so the body stays upright while the view pitches.
 ///
 /// - Important: The controller consumes the scope's mouse delta (`Input.getMouseDelta()`) every
 ///   step, even while look is inactive, so motion gathered before look activates never arrives as a
@@ -68,8 +71,15 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
     /// Called with every walk-mode intent, once per step, including idle ones, so a consumer sees
     /// the character stop. Not called in the other modes.
     public var onMovementIntent: (@MainActor (CharacterMovementIntent) -> Void)?
+    /// The character controller that receives walk-mode intents. When `nil` (the default), each
+    /// walk step hands the intent to the nearest `CharacterControllerComponent` on this node or an
+    /// ancestor, if any. The character applies an intent on the step after it is published (see
+    /// `CharacterControllerComponent`). Leaving walk mode hands it `CharacterMovementIntent.idle`
+    /// once, so the character stops.
+    public weak var characterController: CharacterControllerComponent?
 
     private var wasJumpHeld = false
+    private var wasWalking = false
 
     /// Creates a first-person controller.
     ///
@@ -129,7 +139,10 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
         }
         let step = deltaTime.isFinite ? max(deltaTime, 0) : 0
         let isJumpHeld = isHeld(keyBindings.jump)
-        defer { wasJumpHeld = isJumpHeld }
+        defer {
+            wasJumpHeld = isJumpHeld
+            wasWalking = mode == .walk
+        }
 
         switch mode {
         case .look:
@@ -144,9 +157,24 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
                 jumpRequested: isJumpHeld && !wasJumpHeld,
                 isJumpHeld: isJumpHeld
             )
+            resolvedCharacterController?.movementIntent = movementIntent
             onMovementIntent?(movementIntent)
         }
+        if mode != .walk, wasWalking {
+            resolvedCharacterController?.movementIntent = .idle
+        }
         applyOrientationToNode()
+    }
+
+    /// ``characterController``, or the nearest character controller on this node or an ancestor.
+    private var resolvedCharacterController: CharacterControllerComponent? {
+        if let characterController { return characterController }
+        var candidate = node
+        while let current = candidate {
+            if let controller = current.getComponent(CharacterControllerComponent.self) { return controller }
+            candidate = current.parent
+        }
+        return nil
     }
 
     private func fly(step: Float) {

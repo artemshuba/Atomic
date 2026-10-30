@@ -6,8 +6,10 @@
 // how `Modules/AtomicGraph` is a standalone in-repo package consumed by the editor.
 //
 // Products:
-//   AtomicGravity      — rigid-body solver (PhysicsWorld/PhysicsSystem/RigidBody/Collider) and
-//                        scene queries (PhysicsQuery); uses AtomicCollision's triangle hierarchy.
+//   AtomicGravity      — rigid-body solver (PhysicsWorld/PhysicsSystem/RigidBody/Collider), scene
+//                        queries (PhysicsQuery) and the kinematic character controller
+//                        (CharacterMover/CharacterControllerComponent); uses AtomicCollision's
+//                        triangle hierarchy.
 //   AtomicDestruction  — Voronoi fracture; depends on AtomicGravity for rigid-body shards.
 //   AtomicCloth        — XPBD cloth; depends only on AtomicBase.
 //   AtomicCollision    — stateless filtering plus discrete and swept geometry queries.
