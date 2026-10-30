@@ -25,7 +25,7 @@ package struct StreamGridCameraSample: Sendable, Equatable {
     package let heading: Vector3
     /// Camera position: straight above ``focus``.
     package let position: Vector3
-    /// Camera up vector; travel runs across the screen's wide axis.
+    /// Camera up vector; travel runs left to right across the screen's wide axis.
     package let up: Vector3
     /// True on the first tick of a teleport leg: the pose jumps instead of moving continuously.
     package let isTeleport: Bool
@@ -123,7 +123,7 @@ package struct StreamGridCameraPath: Sendable {
         return StreamGridCameraSample(
             tick: wrapped, leg: leg, focus: focus, heading: heading,
             position: focus + Vector3(0, surveyHeight, 0),
-            up: Vector3(-heading.z, 0, heading.x),
+            up: Vector3(heading.z, 0, -heading.x),
             isTeleport: (leg == .teleportAway || leg == .teleportBack) && local == 0)
     }
 

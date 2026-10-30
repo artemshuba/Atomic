@@ -1,4 +1,5 @@
 import AppKit
+import AtomicStreamGrid
 import MetalKit
 import XCTest
 @testable import AtomicBase
@@ -564,6 +565,105 @@ final class ScaleBaselineTests: XCTestCase {
         }
     }
 
+    // MARK: - streamGrid (world-streaming referee)
+
+    /// Walks `streamGrid` with the naive driver through the live path: warm-up on the starting ring,
+    /// then one measured pass of the path (`StreamGridConfiguration.perfGate`: the full grid paced to
+    /// ``perfMeasuredFrames`` ticks). Unlike the static fixtures, the gate's frame-path, upload and index
+    /// counters are run totals over the pass, so streaming work shows up as exact counter changes; draw and
+    /// memory values come from the settled final frame after the teleport back. Exact per-frame
+    /// assertions live in `StreamGridNaiveDriverTests`; this asserts the run-level identities.
+    private func runStreamGridFixture() throws {
+        let configuration: StreamGridConfiguration = perfReportEnabled ? .perfGate : .reduced
+        let grid = StreamGrid(assets: try StreamGridAssets.prepare(configuration: configuration))
+        let path = StreamGridCameraPath(configuration: configuration)
+        let streaming = NaiveStreamingDriver(grid: grid)
+        if perfReportEnabled { XCTAssertEqual(path.tickCount, Self.perfMeasuredFrames) }
+
+        let viewSize = perfReportEnabled ? CGSize(width: 2560, height: 1440) : CGSize(width: 256, height: 144)
+        let view = try makeHostedView(size: viewSize)
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        if perfReportEnabled { renderer.collectsPassTimings = true }
+        grid.camera.getComponent(CameraComponent.self)?.setAspect(
+            width: Float(viewSize.width), height: Float(viewSize.height))
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        // Warm-up on the starting ring: pipelines, shadow targets and the first ring's resources.
+        let start = path.sample(at: 0)
+        path.apply(start, to: grid.camera)
+        streaming.update(cameraPosition: start.focus)
+        for _ in 0..<(perfReportEnabled ? Self.perfWarmupFrames : 4) {
+            renderFrame(renderer: renderer, scene: grid.scene, view: view, driver: driver)
+        }
+
+        var totals = StreamingCounters()
+        var meshUploads = 0
+        var textureUploads = 0
+        var cpuTimes: [Double] = []
+        var cpuActiveTimes: [Double] = []
+        var cpuWorkerTimes: [Double] = []
+        var gpuTimes: [Double] = []
+        var lastStats = RendererStats()
+        for tick in 0..<path.tickCount {
+            let sample = path.sample(at: tick)
+            path.apply(sample, to: grid.camera)
+            let update = streaming.update(cameraPosition: sample.focus)
+            let stats = renderFrame(renderer: renderer, scene: grid.scene, view: view, driver: driver)
+            XCTAssertEqual(stats.frameStatus, .rendered, "streamGrid tick \(tick)")
+            totals.record(update)
+            totals.record(stats)
+            meshUploads += stats.meshUploadCount
+            textureUploads += stats.textureUploadCount
+            cpuTimes.append(stats.cpuFrameTimeSeconds)
+            cpuActiveTimes.append(stats.cpuActiveFrameTimeSeconds)
+            cpuWorkerTimes.append(stats.cpuWorkerEncodeTimeSeconds)
+            if stats.gpuFrameTimeSeconds > 0 { gpuTimes.append(stats.gpuFrameTimeSeconds) }
+            lastStats = stats
+        }
+
+        // Run-level identities of the naive driver (both modes).
+        let texturesPerCell = StreamGridConfiguration.texturesPerCell
+        XCTAssertGreaterThan(totals.reattachedCells, 0, "the pass returns to released cells")
+        XCTAssertEqual(totals.indexRebuilds, totals.structuralTicks)
+        XCTAssertEqual(totals.synchronousTextureLoads, texturesPerCell * totals.attachedCells)
+        XCTAssertEqual(textureUploads, texturesPerCell * totals.attachedCells)
+        XCTAssertEqual(meshUploads, configuration.meshesPerCell * totals.attachedCells)
+        XCTAssertEqual(totals.textureRedecodes, texturesPerCell * totals.reattachedCells)
+        XCTAssertEqual(totals.meshReuploads, configuration.meshesPerCell * totals.reattachedCells)
+        XCTAssertEqual(lastStats.synchronousTextureLoadCount, 0, "the final hold is settled")
+
+        guard perfReportEnabled else { return }
+        print("PERF fixture streamGrid @\(Int(viewSize.width))x\(Int(viewSize.height)) "
+            + "[cells \(configuration.cellCount), attaches \(totals.attachedCells), "
+            + "returns \(totals.reattachedCells), structural ticks \(totals.structuralTicks)]: "
+            + StreamingCounters.reportHeader + "\n" + totals.reportRow("pass"))
+        try PerfGateMetrics.writeIfEnabled(PerfGateMetrics.capture(
+            fixture: "streamGrid",
+            stats: lastStats,
+            cpuActiveMs: cpuActiveTimes.map { $0 * 1000 },
+            cpuWorkerEncodeMs: cpuWorkerTimes.map { $0 * 1000 },
+            cpuFrameMs: cpuTimes.map { $0 * 1000 },
+            gpuMs: gpuTimes.map { $0 * 1000 },
+            deviceAllocatedBytes: renderer.device.currentAllocatedSize,
+            shadowMapLightCount: renderer.shadowDiagnostics.pointShadowActiveCount
+                + renderer.shadowDiagnostics.spotShadowActiveCount,
+            viewportSize: view.drawableSize, rasterResolutionScale: renderer.rasterResolutionScale,
+            warmupFrames: Self.perfWarmupFrames,
+            counterTotals: [
+                "synchronousTextureLoadCount": totals.synchronousTextureLoads,
+                "framePathUploadByteCount": totals.framePathUploadBytes,
+                "textureRedecodeCount": totals.textureRedecodes,
+                "meshBufferReuploadCount": totals.meshReuploads,
+                "indexRebuildCount": totals.indexRebuilds,
+                "meshUploadCount": meshUploads,
+                "textureUploadCount": textureUploads,
+            ]))
+    }
+
     // MARK: - Fixtures (T1, T2, T3, T4, T6)
 
     func testGrid10k() throws { try runFixture(.grid10k) }
@@ -572,4 +672,5 @@ final class ScaleBaselineTests: XCTestCase {
     func testLights512() throws { try runFixture(.lights512) }
     func testFarfield10km() throws { try runFixture(.farfield10km) }
     func testDeepHierarchy50k() throws { try runFixture(.deepHierarchy50k) }
+    func testStreamGrid() throws { try runStreamGridFixture() }
 }

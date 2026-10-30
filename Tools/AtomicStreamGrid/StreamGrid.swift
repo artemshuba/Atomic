@@ -46,6 +46,13 @@ package struct StreamGridConfiguration: Sendable, Equatable, Codable {
         columns: 16, rows: 16, cellSize: 32, groundSegments: 32, propsPerCell: 3, textureSize: 512,
         loadRadius: 80, legTicks: StreamGridLegTicks(run: 600, turn: 120, away: 120, back: 120),
         seed: 0x5743_0001)
+    /// ``full`` paced to 600 ticks — the performance gate's sample count — over the same grid,
+    /// textures and legs (fixture `streamGrid`).
+    package static let perfGate: StreamGridConfiguration = {
+        var configuration = full
+        configuration.legTicks = StreamGridLegTicks(run: 220, turn: 40, away: 60, back: 60)
+        return configuration
+    }()
     /// The `swift test` size: same shape, 64 cells, 64² textures, a short path.
     package static let reduced = StreamGridConfiguration(
         columns: 8, rows: 8, cellSize: 32, groundSegments: 4, propsPerCell: 3, textureSize: 64,

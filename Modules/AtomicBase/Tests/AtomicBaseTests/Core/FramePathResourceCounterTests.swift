@@ -33,6 +33,7 @@ final class FramePathResourceCounterTests: XCTestCase {
         XCTAssertEqual(stats.framePathUploadByteCount, 0, message, line: line)
         XCTAssertEqual(stats.textureRedecodeCount, 0, message, line: line)
         XCTAssertEqual(stats.meshBufferReuploadCount, 0, message, line: line)
+        XCTAssertEqual(stats.indexRebuildCount, 0, message, line: line)
     }
 
     func testFirstUseLoadsBothTexturesInTheFrameAndASettledFrameReportsNothing() async throws {
@@ -50,6 +51,7 @@ final class FramePathResourceCounterTests: XCTestCase {
         XCTAssertLessThan(textureBytes, StreamGridConfiguration.texturesPerCell * 64 * 64 * 4 * 4)
         XCTAssertEqual(first.textureRedecodeCount, 0, "a first load is not a re-decode")
         XCTAssertEqual(first.meshBufferReuploadCount, 0, "a first upload is not a re-upload")
+        XCTAssertEqual(first.indexRebuildCount, 1, "offscreen stats publish the cold index build")
 
         assertSettled(try await render(grid, with: renderer), "a settled frame does no frame-path resource work")
     }
@@ -62,7 +64,9 @@ final class FramePathResourceCounterTests: XCTestCase {
 
         cell.root.removeFromParent()
         let detached = try await render(grid, with: renderer)
-        assertSettled(detached, "detaching releases without loading")
+        XCTAssertEqual(detached.indexRebuildCount, 1, "a detach is a structural edit: the whole index rebuilds")
+        XCTAssertEqual(detached.synchronousTextureLoadCount, 0, "detaching releases without loading")
+        XCTAssertEqual(detached.framePathUploadByteCount, 0, "detaching releases without loading")
         XCTAssertEqual(detached.texturePruneCount, StreamGridConfiguration.texturesPerCell,
                        "residency equals scene membership: both textures are released at once")
 
@@ -72,6 +76,7 @@ final class FramePathResourceCounterTests: XCTestCase {
         XCTAssertEqual(returned.textureRedecodeCount, StreamGridConfiguration.texturesPerCell)
         XCTAssertEqual(returned.meshBufferReuploadCount, grid.configuration.meshesPerCell)
         XCTAssertGreaterThanOrEqual(returned.framePathUploadByteCount, cell.meshByteCount)
+        XCTAssertEqual(returned.indexRebuildCount, 1)
 
         assertSettled(try await render(grid, with: renderer), "one release is counted once")
     }

@@ -61,6 +61,7 @@ enum PerfGateMetrics {
         case footprintUnavailable(kern_return_t)
         case invalidFootprint
         case timingUnavailable(String)
+        case unknownCounter(String)
     }
 
     /// Separate validation permits deterministic failure tests without depending on kernel failures.
@@ -93,13 +94,14 @@ enum PerfGateMetrics {
         rasterResolutionScale: Float,
         warmupFrames: Int,
         controlCpuFrameMs: [Double] = [],
-        controlGpuMs: [Double] = []
+        controlGpuMs: [Double] = [],
+        counterTotals: [String: Int] = [:]
     ) throws -> FixtureMetrics {
         try validateTimingSamples(cpuWorkerEncodeMs, name: "cpuWorkerEncodeMs")
         try validateTimingSamples(cpuActiveMs, name: "cpuActiveMs")
         try validateTimingSamples(cpuFrameMs, name: "cpuFrameMs")
         try validateTimingSamples(gpuMs, name: "gpuMs")
-        let counters: [String: Int] = [
+        var counters: [String: Int] = [
             "forwardMeshDrawCallCount": stats.forwardMeshDrawCallCount,
             "instancedDrawCallCount": stats.instancedDrawCallCount,
             "drawnMeshInstanceCount": stats.drawnMeshInstanceCount,
@@ -121,7 +123,17 @@ enum PerfGateMetrics {
             "indexRebuildCount": stats.indexRebuildCount,
             "meshUploadCount": stats.meshUploadCount,
             "textureUploadCount": stats.textureUploadCount,
+            // Frame-path resource work (world-streaming referee): 0 on every settled static fixture.
+            "synchronousTextureLoadCount": stats.synchronousTextureLoadCount,
+            "framePathUploadByteCount": stats.framePathUploadByteCount,
+            "textureRedecodeCount": stats.textureRedecodeCount,
+            "meshBufferReuploadCount": stats.meshBufferReuploadCount,
         ]
+        // A moving workload gates its run totals instead of one settled frame (streamGrid).
+        for (name, total) in counterTotals {
+            guard counters[name] != nil else { throw CaptureError.unknownCounter(name) }
+            counters[name] = total
+        }
         let memory: [String: Int] = [
             "rendererCacheBytes": stats.totalResourceMemoryByteCount,
             "deviceAllocatedBytes": deviceAllocatedBytes,

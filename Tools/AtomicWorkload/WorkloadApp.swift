@@ -152,6 +152,10 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             window.center()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            // Activation is cooperative: a capture launched from a background shell is not activated,
+            // and its window would stay behind the active app (occluded, never presenting). Order it
+            // in front anyway; this takes no key focus and injects no input.
+            window.orderFrontRegardless()
             self.window = window
             self.view = view
             settings = ["drawableWidth": Int(view.drawableSize.width), "drawableHeight": Int(view.drawableSize.height),
