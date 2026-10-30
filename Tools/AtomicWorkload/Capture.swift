@@ -114,6 +114,15 @@ struct FrameStatsRow: Codable {
     var width = 0
     var height = 0
     var samples = 0
+    // Frame-path resource counters (world-streaming referee).
+    var syncTextureLoads = 0
+    var syncTextureLoadMilliseconds = 0.0
+    var framePathUploadBytes = 0
+    var textureRedecodes = 0
+    var meshReuploads = 0
+    var indexRebuilds = 0
+    var textureBytes = 0
+    var meshBufferBytes = 0
 
     init(_ stats: RendererStats) {
         statsFrameIndex = stats.frameIndex
@@ -149,6 +158,14 @@ struct FrameStatsRow: Codable {
         width = stats.rasterRenderWidth
         height = stats.rasterRenderHeight
         samples = stats.rasterSampleCount
+        syncTextureLoads = stats.synchronousTextureLoadCount
+        syncTextureLoadMilliseconds = stats.synchronousTextureLoadMilliseconds
+        framePathUploadBytes = stats.framePathUploadByteCount
+        textureRedecodes = stats.textureRedecodeCount
+        meshReuploads = stats.meshBufferReuploadCount
+        indexRebuilds = stats.indexRebuildCount
+        textureBytes = stats.textureResourceMemoryByteCount
+        meshBufferBytes = stats.meshBufferMemoryByteCount
     }
 }
 

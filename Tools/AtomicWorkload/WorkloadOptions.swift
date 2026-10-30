@@ -1,12 +1,14 @@
 import Foundation
 import AtomicBase
+import AtomicStreamGrid
 
-enum WorkloadKind: String { case planetary, dense, interior, assembly, classic }
+enum WorkloadKind: String { case planetary, dense, interior, assembly, classic, streaming }
 
 struct WorkloadAssets {
     var planetary: PlanetaryAssets? = nil
     var interior: InteriorAssets? = nil
     var classic: ClassicAssets? = nil
+    var streaming: StreamGridAssets? = nil
 }
 
 struct WorkloadOptions {
@@ -19,6 +21,7 @@ struct WorkloadOptions {
     let denseScenario: DenseScenario
     let assemblyScenario: AssemblyScenario
     let classicScenario: ClassicScenario
+    let streamingScenario: StreamingScenario
 
     var profileID: String {
         switch workload {
@@ -27,6 +30,7 @@ struct WorkloadOptions {
         case .interior: "textured-room"
         case .assembly: assemblyScenario.rawValue
         case .classic: classicScenario.rawValue
+        case .streaming: streamingScenario.rawValue
         }
     }
     var preferredFPS: Int { workload == .planetary ? 120 : 60 }
@@ -49,6 +53,11 @@ struct WorkloadOptions {
         case .classic:
             return WorkloadAssets(classic: try await ClassicAssets.prepare(
                 at: output.deletingPathExtension().appendingPathExtension("assets")))
+        case .streaming:
+            // Generated once per configuration into the shared cache and reused on later runs.
+            return WorkloadAssets(streaming: try await Task.detached(priority: .userInitiated) {
+                try StreamGridAssets.prepare(configuration: .full)
+            }.value)
         }
     }
 
@@ -63,6 +72,9 @@ struct WorkloadOptions {
         case .interior:
             guard let interior = assets.interior else { throw Invalid.arguments }
             return try InteriorFixture(assets: interior)
+        case .streaming:
+            guard let streaming = assets.streaming else { throw Invalid.arguments }
+            return StreamingFixture(scenario: streamingScenario, assets: streaming, renderer: renderer)
         }
     }
 
@@ -86,7 +98,9 @@ struct WorkloadOptions {
               let scenario = DenseScenario(rawValue: workload == .dense ? options["--scenario"] ?? "parked" : "parked"),
               let assembly = AssemblyScenario(rawValue: workload == .assembly ? options["--scenario"] ?? "unique" : "unique"),
               let classic = ClassicScenario(rawValue: workload == .classic ? options["--scenario"] ?? "parked" : "parked"),
-              workload == .dense || workload == .assembly || workload == .classic || options["--scenario"] == nil,
+              let streaming = StreamingScenario(rawValue: workload == .streaming ? options["--scenario"] ?? "naive" : "naive"),
+              workload == .dense || workload == .assembly || workload == .classic || workload == .streaming
+                || options["--scenario"] == nil,
               workload == .planetary || options["--profile"] == nil else { throw Invalid.arguments }
         output = URL(fileURLWithPath: path)
         countersOnly = options["--counter-output"] != nil
@@ -97,5 +111,6 @@ struct WorkloadOptions {
         denseScenario = scenario
         assemblyScenario = assembly
         classicScenario = classic
+        streamingScenario = streaming
     }
 }

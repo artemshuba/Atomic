@@ -81,9 +81,16 @@ let package = Package(
             dependencies: ["AtomicBase"],
             path: "Tools/AtomicCLI"
         ),
+        // World-streaming referee fixture (grid, camera path, naive driver, overlay), shared by the
+        // package tests and the workload tool. Not a product: hosts never link it.
+        .target(
+            name: "AtomicStreamGrid",
+            dependencies: ["AtomicBase"],
+            path: "Tools/AtomicStreamGrid"
+        ),
         .executableTarget(
             name: "AtomicWorkload",
-            dependencies: ["AtomicBase"],
+            dependencies: ["AtomicBase", "AtomicStreamGrid"],
             path: "Tools/AtomicWorkload"
         ),
         .testTarget(
@@ -93,7 +100,7 @@ let package = Package(
         ),
         .testTarget(
             name: "AtomicBaseTests",
-            dependencies: ["AtomicBase", "AtomicAssets"],
+            dependencies: ["AtomicBase", "AtomicAssets", "AtomicStreamGrid"],
             path: "Modules/AtomicBase/Tests/AtomicBaseTests",
             resources: [
                 .process("Resources")

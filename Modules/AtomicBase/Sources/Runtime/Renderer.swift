@@ -3098,6 +3098,41 @@ public struct RendererStats: Equatable, Sendable {
     /// separate path-tracing acceleration structures.
     public var indexRefitCount: Int = 0
 
+    // MARK: Frame-path resource counters
+    //
+    // Additive, default-zero per-frame counters for resource work that happens *inside* frame
+    // encoding: the world-streaming referee uses
+    // them to show where first use and re-entry of streamed content cost a frame. A settled static
+    // frame reports `0` for all of them. Dynamic textures (host-driven per-frame uploads), external
+    // textures and editor chrome buffers are outside these counters.
+
+    /// File-backed or generated textures read, decoded and uploaded synchronously while this frame
+    /// was encoded, because the renderer cache had no copy (every cache miss that reached the texture
+    /// loader, including failed loads). Each one stalls the encoding thread for disk I/O, decode, mip
+    /// generation and upload; ``synchronousTextureLoadMilliseconds`` is their summed cost.
+    public var synchronousTextureLoadCount: Int = 0
+    /// Wall-clock milliseconds the encoding thread spent in this frame's
+    /// ``synchronousTextureLoadCount`` loads. Measured around each load, so it includes disk I/O,
+    /// decode, mip generation and upload; it is CPU time on the frame path, not GPU time.
+    public var synchronousTextureLoadMilliseconds: Double = 0
+    /// Bytes this frame uploaded for first use of static resources: the lengths of newly created
+    /// immutable mesh vertex/index buffers (an unchanged allocation shared with an earlier generation
+    /// is not counted) plus the allocated size, mip chain included, of each synchronously loaded
+    /// texture. Upload traffic, not residency: compare ``meshBufferMemoryByteCount`` and
+    /// ``textureResourceMemoryByteCount`` for what stays resident.
+    public var framePathUploadByteCount: Int = 0
+    /// Synchronously loaded textures whose identity the renderer had loaded and then released earlier
+    /// in this run (since creation or the last ``Renderer/clearResourceCache()``): content that left
+    /// the scene, lost its cached copy, and paid the full decode again on return. The renderer
+    /// remembers at least the 4,096 most recent releases per kind; a texture released longer ago
+    /// reloads without being counted. Identities are remembered, never pixels.
+    public var textureRedecodeCount: Int = 0
+    /// Mesh generations uploaded again after the renderer pruned them earlier in this run because
+    /// their mesh had left the submission. A generation superseded by newer content of a mesh that is
+    /// still in the scene is replaced, not released, and is not counted. The same bounded history as
+    /// ``textureRedecodeCount`` applies.
+    public var meshBufferReuploadCount: Int = 0
+
     // MARK: Per-pass GPU timing (realtime raster)
 
     /// A backend's valid per-pass GPU breakdown, when available. Empty means unavailable, not zero

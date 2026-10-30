@@ -1,3 +1,4 @@
+import AtomicStreamGrid
 import Foundation
 @testable import AtomicBase
 
@@ -266,6 +267,22 @@ enum StressSceneFactory {
             rigJoints: rigJoints,
             sun: sunNode
         )
+    }
+
+    // MARK: streamGrid — world-streaming referee
+
+    /// The world-streaming referee: a grid of
+    /// cells, each with unique meshes and unique file-backed textures, that a streaming driver
+    /// attaches and detaches along ``StreamGridCameraPath``. The content is built by the shared
+    /// `AtomicStreamGrid` target so the `streaming` fixture in `Tools/AtomicWorkload` walks the same
+    /// cells. ``Scale/full`` builds the measured 16×16 grid with 512² textures; any other scale the
+    /// 8×8 reduced grid. Textures are written once per configuration to a per-user cache directory
+    /// and reused, so decode cost is real but generation is paid once.
+    ///
+    /// Unlike the ``Kind`` fixtures this is not a static scene: cells start detached.
+    static func streamGrid(scale: Scale) throws -> StreamGrid {
+        let configuration: StreamGridConfiguration = scale == .full ? .full : .reduced
+        return StreamGrid(assets: try StreamGridAssets.prepare(configuration: configuration))
     }
 
     // MARK: grid10k (T1) — ~10,000 instances, ~100 unique meshes, 16 shared materials

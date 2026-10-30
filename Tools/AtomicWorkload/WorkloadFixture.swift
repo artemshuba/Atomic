@@ -1,3 +1,4 @@
+import AppKit
 import AtomicBase
 import Foundation
 
@@ -19,6 +20,15 @@ protocol WorkloadFixture: AnyObject {
     func prepareVisual(_ step: WorkloadVisualStep, renderer: MetalRenderer)
     func editForLifecycle(cycle: Int, renderer: MetalRenderer)
     func contentDescriptor() throws -> [String: Any]
+    /// Receives every published native-window stats row (the renderer's statistics handler).
+    func observe(_ stats: RendererStats)
+    /// Optional window HUD text, refreshed a few times per second while the native capture runs.
+    var hudText: NSAttributedString? { get }
+}
+
+extension WorkloadFixture {
+    func observe(_ stats: RendererStats) {}
+    var hudText: NSAttributedString? { nil }
 }
 
 extension PlanetaryFixture: WorkloadFixture {
