@@ -95,6 +95,106 @@ struct TriangleAABBHierarchy: Sendable, Equatable {
         return candidates
     }
 
+    /// Outward bounds of every triangle, or `nil` for an empty surface.
+    var rootBounds: TriangleAABB? { root?.bounds }
+
+    /// Returns the ordinals whose outward AABB overlaps the closed box `minimum...maximum`, ascending.
+    func ordinals(overlappingMinimum minimum: SIMD3<Float>, maximum: SIMD3<Float>) -> [Int] {
+        guard let root else { return [] }
+        var result: [Int] = []
+        collectOverlapping(root, minimum: minimum, maximum: maximum, into: &result)
+        result.sort()
+        return result
+    }
+
+    /// Visits triangles whose outward AABB, grown by `halfExtents`, meets the segment
+    /// `origin + fraction * translation` for a fraction in `0...limit`. Nearer subtrees go first and
+    /// `visit` returns the limit to continue with, so a closest-hit caller prunes farther subtrees.
+    func sweep(
+        origin: SIMD3<Float>,
+        translation: SIMD3<Float>,
+        halfExtents: SIMD3<Float>,
+        limit: Float,
+        visit: (_ ordinal: Int, _ limit: Float) -> Float
+    ) {
+        guard let root else { return }
+        let ray = SweepRay(origin: origin, translation: translation, halfExtents: halfExtents)
+        var currentLimit = limit
+        guard let entry = ray.entryFraction(root.bounds, limit: currentLimit) else { return }
+        sweep(root, entry: entry, ray: ray, limit: &currentLimit, visit: visit)
+    }
+
+    private func collectOverlapping(
+        _ node: Node,
+        minimum: SIMD3<Float>,
+        maximum: SIMD3<Float>,
+        into result: inout [Int]
+    ) {
+        guard Self.overlaps(node.bounds, minimum: minimum, maximum: maximum) else { return }
+        switch node {
+        case .leaf(_, let ordinals):
+            for ordinal in ordinals
+            where triangles.indices.contains(ordinal)
+                && Self.overlaps(triangles[ordinal].aabb, minimum: minimum, maximum: maximum) {
+                result.append(ordinal)
+            }
+        case .branch(_, _, let left, let right):
+            collectOverlapping(left, minimum: minimum, maximum: maximum, into: &result)
+            collectOverlapping(right, minimum: minimum, maximum: maximum, into: &result)
+        }
+    }
+
+    private func sweep(
+        _ node: Node,
+        entry: Float,
+        ray: SweepRay,
+        limit: inout Float,
+        visit: (_ ordinal: Int, _ limit: Float) -> Float
+    ) {
+        guard entry <= limit else { return }
+        switch node {
+        case .leaf(_, let ordinals):
+            for ordinal in ordinals where triangles.indices.contains(ordinal) {
+                guard let triangleEntry = ray.entryFraction(triangles[ordinal].aabb, limit: limit) else {
+                    continue
+                }
+                if triangleEntry <= limit {
+                    limit = visit(ordinal, limit)
+                }
+            }
+        case .branch(_, _, let left, let right):
+            let leftEntry = ray.entryFraction(left.bounds, limit: limit)
+            let rightEntry = ray.entryFraction(right.bounds, limit: limit)
+            switch (leftEntry, rightEntry) {
+            case (nil, nil):
+                return
+            case (.some(let only), nil):
+                sweep(left, entry: only, ray: ray, limit: &limit, visit: visit)
+            case (nil, .some(let only)):
+                sweep(right, entry: only, ray: ray, limit: &limit, visit: visit)
+            case (.some(let leftValue), .some(let rightValue)):
+                // Nearer child first; an exact tie keeps the left child first for determinism.
+                if rightValue < leftValue {
+                    sweep(right, entry: rightValue, ray: ray, limit: &limit, visit: visit)
+                    sweep(left, entry: leftValue, ray: ray, limit: &limit, visit: visit)
+                } else {
+                    sweep(left, entry: leftValue, ray: ray, limit: &limit, visit: visit)
+                    sweep(right, entry: rightValue, ray: ray, limit: &limit, visit: visit)
+                }
+            }
+        }
+    }
+
+    private static func overlaps(
+        _ bounds: TriangleAABB,
+        minimum: SIMD3<Float>,
+        maximum: SIMD3<Float>
+    ) -> Bool {
+        bounds.minimum.x <= maximum.x && minimum.x <= bounds.maximum.x
+            && bounds.minimum.y <= maximum.y && minimum.y <= bounds.maximum.y
+            && bounds.minimum.z <= maximum.z && minimum.z <= bounds.maximum.z
+    }
+
     private static func makeNode(
         ordinals: [Int],
         triangles: [IndexedSurfaceTriangle],

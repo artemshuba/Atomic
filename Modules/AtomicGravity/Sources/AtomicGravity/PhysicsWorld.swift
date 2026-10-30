@@ -1,6 +1,7 @@
 import Foundation
 import simd
 import AtomicBase
+import AtomicCollision
 
 /// Tuning values for the reference physics world.
 public struct PhysicsWorldSettings: Sendable, Equatable {
@@ -322,7 +323,8 @@ public final class PhysicsWorld {
         let body = node.getComponent(RigidBodyComponent.self)
         let collider = node.getComponent(ColliderComponent.self)
 
-        if let body, let collider, body.bodyType == .dynamic {
+        // A triangle mesh is static-only: on a dynamic body it is synced as an immovable collider.
+        if let body, let collider, body.bodyType == .dynamic, !isTriangleMesh(collider.shape) {
             let slot = syncBody(
                 node: node, body: body, collider: collider, deltaTime: deltaTime,
                 seen: &seen, externallyWoken: &externallyWoken
@@ -641,9 +643,26 @@ public final class PhysicsWorld {
             hashableSlots.append(slot)
             if isSolvable(slot) { awakeDynamicCount += 1 }
         }
+        var meshSlots: [Int] = []
         for slot in staticSlots where !isPlaneShape(store.shape[slot]) {
             store.worldAABB[slot] = worldBounds(slot)
-            hashableSlots.append(slot)
+            // A triangle mesh is usually large (terrain, a room): hashing it would floor the grid cell to
+            // its extent. Like planes, meshes get a dedicated per-dynamic loop instead.
+            if isTriangleMesh(store.shape[slot]) {
+                meshSlots.append(slot)
+            } else {
+                hashableSlots.append(slot)
+            }
+        }
+
+        for meshSlot in meshSlots where !store.flags[meshSlot].contains(.trigger) {
+            for slot in dynamicSlots
+            where isSolvable(slot) && boundsOverlap(store.worldAABB[slot], store.worldAABB[meshSlot]) {
+                emitMeshConstraints(
+                    slot, meshSlot, into: &constraints,
+                    contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+                )
+            }
         }
 
         guard hashableSlots.count > 1, awakeDynamicCount > 0 else { return constraints }
@@ -910,6 +929,16 @@ public final class PhysicsWorld {
         return false
     }
 
+    private func isTriangleMesh(_ shape: CollisionShape) -> Bool {
+        if case .triangleMesh = shape { return true }
+        return false
+    }
+
+    private func isCapsule(_ shape: CollisionShape) -> Bool {
+        if case .capsule = shape { return true }
+        return false
+    }
+
     /// Wakes every dynamic member of the previous-step island of each slot in `slots`, restoring a
     /// solvable inverse mass/inertia so the whole group integrates and re-solves together this step.
     /// Used by both the external-wake path (§8, at sync-in) and the impact-wake path (mid-narrowphase).
@@ -969,6 +998,18 @@ public final class PhysicsWorld {
                 union = union.map { unionBounds($0, point) } ?? point
             }
             return union ?? (center, center)
+        case .capsule:
+            guard let core = shape.roundedCore else { return (center, center) }
+            let top = center + axes.y * core.end.y
+            let bottom = center + axes.y * core.start.y
+            let r = Vector3(core.radius, core.radius, core.radius)
+            return unionBounds((top - r, top + r), (bottom - r, bottom + r))
+        case let .triangleMesh(mesh):
+            let bounds = mesh.localBounds
+            let localCenter = (bounds.minimum + bounds.maximum) * 0.5
+            let half = (bounds.maximum - bounds.minimum) * 0.5
+            let worldCenter = center + axes.x * localCenter.x + axes.y * localCenter.y + axes.z * localCenter.z
+            return orientedBoxBounds(center: worldCenter, halfExtents: half.vector3, axes: axes)
         case .plane, .compound:
             return (center, center)
         }
@@ -1003,7 +1044,7 @@ public final class PhysicsWorld {
     private func isConvexChildShape(_ shape: CollisionShape) -> Bool {
         switch shape {
         case .sphere, .box, .convexHull: return true
-        case .plane, .compound: return false
+        case .plane, .compound, .capsule, .triangleMesh: return false
         }
     }
 
@@ -1315,7 +1356,7 @@ public final class PhysicsWorld {
                 )
                 return abs(Vector3.dot(worldNormal, normal)) >= settings.stableRestingAxisAlignment
             }
-        case .sphere, .plane, .compound:
+        case .sphere, .plane, .compound, .capsule, .triangleMesh:
             return false
         }
     }
@@ -1333,7 +1374,7 @@ public final class PhysicsWorld {
             return frame.faceNormals.contains { faceNormal in
                 abs(Vector3.dot(faceNormal, normal)) >= settings.stableRestingAxisAlignment
             }
-        case .sphere, .plane, .compound:
+        case .sphere, .plane, .compound, .capsule, .triangleMesh:
             // Compounds mark stable rest per resting child via `isChildAlignedWithSupport`; the whole
             // slot has no single face to align.
             return false
@@ -1444,6 +1485,10 @@ public final class PhysicsWorld {
         _ a: Int,
         _ b: Int
     ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        if isCapsule(store.shape[a]) || isCapsule(store.shape[b]) {
+            return roundedPairContact(subColliders(a)[0], subColliders(b)[0])
+        }
+
         if isBox(store.shape[a]), isBox(store.shape[b]) {
             guard let contact = boxBoxContact(first: a, second: b) else { return nil }
             return (contact.normal, contact.penetration, contact.points)
@@ -1533,6 +1578,10 @@ public final class PhysicsWorld {
         _ first: ChildCollider,
         _ second: ChildCollider
     ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        if isCapsule(first.shape) || isCapsule(second.shape) {
+            return roundedPairContact(first, second)
+        }
+
         if isBox(first.shape), isBox(second.shape) {
             guard let a = boxFrame(for: first), let b = boxFrame(for: second),
                   let contact = boxBoxContact(first: a, second: b) else { return nil }
@@ -1617,7 +1666,7 @@ public final class PhysicsWorld {
                 center: center, vertices: vertices, faceNormals: faceNormals,
                 facePoints: facePoints, edges: dedupedDirections(edges)
             )
-        case .sphere, .plane, .compound:
+        case .sphere, .plane, .compound, .capsule, .triangleMesh:
             return nil
         }
     }
@@ -1659,7 +1708,8 @@ public final class PhysicsWorld {
                 vertices, normal: normal, offset: offset, isAlignedWithSupport: aligned,
                 fallbackSupport: { ConvexFrame(vertices: vertices, faceNormals: faceNormals).supportPoint(along: -normal) }
             )
-        case .plane, .compound:
+        case .plane, .compound, .capsule, .triangleMesh:
+            // Capsules and meshes are never compound children; a whole capsule uses the slot path.
             return nil
         }
     }
@@ -1691,6 +1741,296 @@ public final class PhysicsWorld {
                 normal: normal, isAlignedWithSupport: isAlignedWithSupport, contactPointCount: points.count
             )
         )
+    }
+
+    // MARK: - Capsule and triangle-mesh contacts
+
+    /// A sphere or capsule core in world space: the segment between its cap centers and its radius.
+    private typealias RoundedCore = (start: SIMD3<Float>, end: SIMD3<Float>, radius: Float)
+
+    /// How much shallower another separating axis must be than a mesh triangle's own normal before a
+    /// body is pushed along it. Favoring the face normal keeps bodies that slide across a flat mesh
+    /// from catching on the internal edges between its triangles.
+    private static let meshFaceNormalSlop: Float = 0.01
+
+    private func worldRoundedCore(_ slot: Int) -> RoundedCore? {
+        guard let core = store.shape[slot].roundedCore else { return nil }
+        let center = colliderWorldCenter(slot).simdVector
+        let up = boxAxes(slot).y.simdVector
+        return (center + up * core.start.y, center + up * core.end.y, core.radius)
+    }
+
+    private func worldRoundedCore(_ child: ChildCollider) -> RoundedCore? {
+        guard let core = child.shape.roundedCore else { return nil }
+        let center = child.center.simdVector
+        let up = child.axes.y.simdVector
+        return (center + up * core.start.y, center + up * core.end.y, core.radius)
+    }
+
+    /// Whether a capsule's axis lies parallel to a contact plane within the resting alignment, so
+    /// both caps belong in the manifold.
+    private func isCapsuleAxisParallel(_ core: RoundedCore, to normal: SIMD3<Float>) -> Bool {
+        let axis = core.end - core.start
+        let length = simd_length(axis)
+        guard length > 1e-6 else { return false }
+        let alignment = settings.stableRestingAxisAlignment
+        return abs(simd_dot(axis / length, normal)) <= (1 - alignment * alignment).squareRoot()
+    }
+
+    /// Capsule-vs-plane contact: each cap whose sphere is within tolerance of the deepest one, so a
+    /// capsule lying on the plane rests on two points.
+    private func capsulePlaneContact(for slot: Int, normal: Vector3, offset: Float) -> PlaneContact? {
+        guard let core = worldRoundedCore(slot) else { return nil }
+        let planeNormal = normal.simdVector
+        let ends = [core.start, core.end]
+        let separations = ends.map { simd_dot(planeNormal, $0) - offset - core.radius }
+        guard let deepest = separations.min(), deepest < 0 else { return nil }
+        let tolerance = isCapsuleAxisParallel(core, to: planeNormal)
+            ? settings.stableRestingContactTolerance
+            : settings.activeContactTolerance
+        var points: [Vector3] = []
+        for index in ends.indices where separations[index] <= deepest + tolerance {
+            let end = ends[index]
+            points.append((end - planeNormal * (simd_dot(planeNormal, end) - offset)).vector3)
+        }
+        return PlaneContact(
+            penetration: -deepest,
+            points: uniqueContactPoints(points),
+            isStableRestingContact: normal.y > 0.5
+        )
+    }
+
+    /// Contact between two sub-colliders where at least one is a capsule, from the shared collision
+    /// kernels. The returned normal points first→second.
+    private func roundedPairContact(
+        _ first: ChildCollider,
+        _ second: ChildCollider
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        if let core = worldRoundedCore(first) {
+            guard let contact = roundedContact(core, against: second) else { return nil }
+            return ((-contact.normal).vector3, contact.depth, contact.points.map(\.vector3))
+        }
+        guard let core = worldRoundedCore(second), let contact = roundedContact(core, against: first) else {
+            return nil
+        }
+        return (contact.normal.vector3, contact.depth, contact.points.map(\.vector3))
+    }
+
+    /// Penetration of a rounded core into a sphere, capsule, box, or convex-hull sub-collider, in
+    /// world space, with its manifold. The normal pushes the core out of the target.
+    private func roundedContact(
+        _ core: RoundedCore,
+        against target: ChildCollider
+    ) -> (normal: SIMD3<Float>, depth: Float, points: [SIMD3<Float>])? {
+        if let targetCore = worldRoundedCore(target) {
+            guard let penetration = CollisionGeometry.penetration(
+                segmentFrom: core.start, to: core.end, radius: core.radius,
+                roundedFrom: targetCore.start, to: targetCore.end, targetRadius: targetCore.radius
+            ) else { return nil }
+            return (penetration.normal, penetration.depth, [penetration.point])
+        }
+
+        let polytope: CollisionPolytope
+        switch target.shape {
+        case let .box(size):
+            polytope = .box(halfExtents: simd_abs(size.simdVector) * 0.5)
+        case let .convexHull(hull):
+            guard let hullPolytope = CollisionPolytope.hull(hull) else { return nil }
+            polytope = hullPolytope
+        case .sphere, .capsule, .plane, .compound, .triangleMesh:
+            return nil
+        }
+        let rotation = simd_float3x3(target.axes.x.simdVector, target.axes.y.simdVector, target.axes.z.simdVector)
+        let center = target.center.simdVector
+        let start = rotation.transpose * (core.start - center)
+        let end = rotation.transpose * (core.end - center)
+        guard let penetration = CollisionGeometry.penetration(
+            segmentFrom: start, to: end, radius: core.radius, polytope: polytope
+        ) else { return nil }
+        let points = roundedManifold((start, end, core.radius), penetration: penetration, polytope: polytope)
+        return (rotation * penetration.normal, penetration.depth, points.map { rotation * $0 + center })
+    }
+
+    /// Manifold for a rounded core resting on a polytope or triangle face: both cap feet when the
+    /// axis lies parallel to the face (or within the active tolerance) and each foot lands on the
+    /// face; otherwise the single deepest point.
+    private func roundedManifold(
+        _ core: RoundedCore,
+        penetration: CollisionPenetration,
+        polytope: CollisionPolytope
+    ) -> [SIMD3<Float>] {
+        let normal = penetration.normal
+        let top = polytope.projection(onto: normal).maximum
+        let ends = [core.start, core.end]
+        let separations = ends.map { simd_dot(normal, $0) - core.radius - top }
+        guard let deepest = separations.min(), simd_distance_squared(core.start, core.end) > 1e-12 else {
+            return [penetration.point]
+        }
+        let tolerance = isCapsuleAxisParallel(core, to: normal)
+            ? settings.stableRestingContactTolerance
+            : settings.activeContactTolerance
+        var feet: [SIMD3<Float>] = []
+        for index in ends.indices where separations[index] <= deepest + tolerance {
+            let foot = ends[index] - normal * (simd_dot(normal, ends[index]) - top)
+            if polytope.isOnSurface(foot, tolerance: 1e-3) { feet.append(foot) }
+        }
+        return feet.count == 2 ? feet : [penetration.point]
+    }
+
+    /// Builds a dynamic body's contacts with a static triangle mesh. Each triangle under a
+    /// sub-collider's bounds that the sub-collider penetrates gives a contact; contacts whose normals
+    /// agree within the resting alignment (adjacent coplanar triangles) merge into one manifold, so a
+    /// body on a flat mesh gets the same single four-point constraint it gets on a box floor. A merged
+    /// constraint is keyed by its lowest triangle ordinal, so warm starting follows the surface.
+    private func emitMeshConstraints(
+        _ slot: Int,
+        _ meshSlot: Int,
+        into constraints: inout [ContactConstraint],
+        contactedSlots: inout Set<Int>,
+        stableRestingSlots: inout Set<Int>
+    ) {
+        guard case let .triangleMesh(mesh) = store.shape[meshSlot] else { return }
+        let axes = boxAxes(meshSlot)
+        let rotation = simd_float3x3(axes.x.simdVector, axes.y.simdVector, axes.z.simdVector)
+        let inverse = rotation.transpose
+        let absoluteInverse = simd_float3x3(
+            simd_abs(inverse.columns.0), simd_abs(inverse.columns.1), simd_abs(inverse.columns.2)
+        )
+        let center = colliderWorldCenter(meshSlot).simdVector
+
+        for child in subColliders(slot) {
+            let worldMinimum = child.worldBounds.min.simdVector
+            let worldMaximum = child.worldBounds.max.simdVector
+            let localCenter = inverse * ((worldMinimum + worldMaximum) * 0.5 - center)
+            let localHalf = absoluteInverse * ((worldMaximum - worldMinimum) * 0.5)
+            var manifolds: [(ordinal: Int, normal: Vector3, penetration: Float, points: [Vector3])] = []
+            for ordinal in mesh.spatialIndex.triangleOrdinals(
+                overlappingMinimum: localCenter - localHalf,
+                maximum: localCenter + localHalf
+            ) {
+                let (a, b, c) = mesh.triangle(ordinal)
+                guard let contact = triangleContact(
+                    child, rotation * a + center, rotation * b + center, rotation * c + center
+                ) else { continue }
+                if let index = manifolds.firstIndex(where: {
+                    Vector3.dot($0.normal, contact.normal) >= settings.stableRestingAxisAlignment
+                }) {
+                    manifolds[index].penetration = max(manifolds[index].penetration, contact.penetration)
+                    manifolds[index].points += contact.points
+                } else {
+                    manifolds.append((ordinal, contact.normal, contact.penetration, contact.points))
+                }
+            }
+            for manifold in manifolds {
+                let points = reduceContactPoints(uniqueContactPoints(manifold.points), maximumCount: 4)
+                let contact = (normal: manifold.normal, penetration: manifold.penetration, points: points)
+                appendStaticSubContact(
+                    slot: slot, staticSlot: meshSlot, childA: child.childIndex,
+                    childB: Int32(clamping: manifold.ordinal),
+                    stableAligned: isStableStaticRestingContact(
+                        aligned: isChildAlignedWithSupport(child, normal: -contact.normal),
+                        firstToSecondNormal: contact.normal, points: contact.points
+                    ),
+                    contact: contact, into: &constraints,
+                    contactedSlots: &contactedSlots, stableRestingSlots: &stableRestingSlots
+                )
+            }
+        }
+    }
+
+    /// Contact between a sub-collider and one world-space mesh triangle. The normal points from the
+    /// sub-collider toward the triangle.
+    private func triangleContact(
+        _ child: ChildCollider,
+        _ a: SIMD3<Float>,
+        _ b: SIMD3<Float>,
+        _ c: SIMD3<Float>
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        guard let triangle = CollisionPolytope.triangle(a, b, c) else { return nil }
+        if let core = worldRoundedCore(child) {
+            guard let penetration = CollisionGeometry.penetration(
+                segmentFrom: core.start, to: core.end, radius: core.radius, polytope: triangle
+            ) else { return nil }
+            let points = roundedManifold(core, penetration: penetration, polytope: triangle)
+            return ((-penetration.normal).vector3, penetration.depth, points.map(\.vector3))
+        }
+        guard let frame = polyhedronFrame(for: child) else { return nil }
+        return polyhedronTriangleContact(frame, triangle)
+    }
+
+    /// Separating-axis contact between a convex polyhedron (body A) and a two-sided triangle (B).
+    ///
+    /// Axes are the triangle normal (oriented to push the body back to the side its center is on),
+    /// the polyhedron's face normals, and the edge cross products. The triangle normal is kept unless
+    /// another axis overlaps by more than ``meshFaceNormalSlop`` less. A face contact's manifold is
+    /// the body vertices within tolerance of the deepest whose foot lands on the triangle, plus the
+    /// triangle corners inside the body; an edge contact uses one point between the supports.
+    private func polyhedronTriangleContact(
+        _ frame: PolyhedronFrame,
+        _ triangle: CollisionPolytope
+    ) -> (normal: Vector3, penetration: Float, points: [Vector3])? {
+        let plane = triangle.planes[0]
+        let bodyCenter = frame.center.simdVector
+        let outward = plane.signedDistance(bodyCenter) >= 0 ? plane.normal : -plane.normal
+        let planePosition = simd_dot(outward, triangle.vertices[0])
+        let faceSupport = frame.support(along: outward.vector3)
+        let faceDepth = planePosition - faceSupport.min
+        guard faceDepth > 0 else { return nil }
+
+        var axes = frame.faceNormals.map(\.simdVector)
+        for edge in frame.edges {
+            for triangleEdge in triangle.edgeDirections {
+                let axis = simd_cross(edge.simdVector, triangleEdge)
+                let length = simd_length(axis)
+                if length > 1e-4 { axes.append(axis / length) }
+            }
+        }
+        var otherDepth = Float.greatestFiniteMagnitude
+        var otherNormal = -outward
+        for axis in axes {
+            let body = frame.support(along: axis.vector3)
+            let projection = triangle.projection(onto: axis)
+            // The smaller of the two pushes that separate the intervals. A flat triangle often projects
+            // inside the body's interval, where the intervals' intersection length would understate it.
+            let pushAlong = projection.maximum - body.min
+            let pushAgainst = body.max - projection.minimum
+            if pushAlong <= 0 || pushAgainst <= 0 { return nil }
+            if pushAlong < otherDepth {
+                otherDepth = pushAlong
+                otherNormal = -axis
+            }
+            if pushAgainst < otherDepth {
+                otherDepth = pushAgainst
+                otherNormal = axis
+            }
+        }
+
+        guard otherDepth < faceDepth - Self.meshFaceNormalSlop else {
+            let aligned = frame.faceNormals.contains {
+                abs(simd_dot($0.simdVector, outward)) >= settings.stableRestingAxisAlignment
+            }
+            let tolerance = aligned ? settings.stableRestingContactTolerance : settings.activeContactTolerance
+            var points: [Vector3] = []
+            for vertex in frame.vertices {
+                let world = vertex.simdVector
+                let distance = simd_dot(outward, world) - planePosition
+                guard distance <= -faceDepth + tolerance else { continue }
+                let foot = world - outward * distance
+                if triangle.isOnSurface(foot, tolerance: 1e-3) { points.append(foot.vector3) }
+            }
+            for corner in triangle.vertices where frame.contains(corner.vector3, tolerance: 0.01) {
+                points.append(corner.vector3)
+            }
+            let unique = uniqueContactPoints(points)
+            let deepestPoint = frame.support(along: (-outward).vector3).point.simdVector
+            let manifold = unique.isEmpty
+                ? [(deepestPoint + outward * (faceDepth * 0.5)).vector3]
+                : reduceContactPoints(unique, maximumCount: 4)
+            return ((-outward).vector3, faceDepth, manifold)
+        }
+
+        let bodyPoint = frame.support(along: otherNormal.vector3).point.simdVector
+        return (otherNormal.vector3, otherDepth, [(bodyPoint - otherNormal * (otherDepth * 0.5)).vector3])
     }
 
     // MARK: - TGS soft-constraint substepping solve
@@ -1972,7 +2312,7 @@ public final class PhysicsWorld {
             return boxFrame(slot)?.vertices ?? []
         case let .convexHull(hull):
             return convexFrame(slot, hull: hull).vertices
-        case .sphere, .plane, .compound:
+        case .sphere, .plane, .compound, .capsule, .triangleMesh:
             return []
         }
     }
@@ -2098,7 +2438,10 @@ public final class PhysicsWorld {
                 )
             )
 
-        case .plane, .compound:
+        case .capsule:
+            return capsulePlaneContact(for: slot, normal: normal, offset: offset)
+
+        case .plane, .compound, .triangleMesh:
             // A compound-vs-plane contact is expanded to per-child plane sub-contacts in
             // `emitPlaneConstraints` (via the child-frame `planeContact(for:normal:offset:)`), so the
             // whole-slot path never resolves a compound directly.
@@ -2120,7 +2463,12 @@ public final class PhysicsWorld {
             return frame.supportPoint(along: direction)
         case let .convexHull(hull):
             return convexFrame(slot, hull: hull).supportPoint(along: direction)
-        case .plane, .compound:
+        case .capsule:
+            guard let core = worldRoundedCore(slot) else { return center }
+            let unit = direction.normalized().simdVector
+            let end = simd_dot(core.end, unit) > simd_dot(core.start, unit) ? core.end : core.start
+            return (end + unit * core.radius).vector3
+        case .plane, .compound, .triangleMesh:
             return center
         }
     }
@@ -2148,7 +2496,10 @@ public final class PhysicsWorld {
             return absVector(size) * 0.5
         case let .convexHull(hull):
             return convexLocalHalfExtents(hull)
-        case .plane, .compound:
+        case let .capsule(radius, height):
+            let safeRadius = max(0, radius)
+            return Vector3(safeRadius, max(safeRadius, height * 0.5), safeRadius)
+        case .plane, .compound, .triangleMesh:
             // A compound has no single half-extent; the AABB-fallback narrowphase never sees one (it is
             // expanded to per-child sub-pairs first).
             return .zero
@@ -2342,7 +2693,7 @@ public final class PhysicsWorld {
     private func isPolyhedron(_ shape: CollisionShape) -> Bool {
         switch shape {
         case .box, .convexHull: return true
-        case .sphere, .plane, .compound: return false
+        case .sphere, .plane, .compound, .capsule, .triangleMesh: return false
         }
     }
 
@@ -2398,7 +2749,7 @@ public final class PhysicsWorld {
                 center: center, vertices: vertices, faceNormals: faceNormals,
                 facePoints: facePoints, edges: dedupedDirections(edges)
             )
-        case .sphere, .plane, .compound:
+        case .sphere, .plane, .compound, .capsule, .triangleMesh:
             // A compound is expanded to per-child frames in the narrowphase, never built as one hull.
             return nil
         }
@@ -2655,9 +3006,24 @@ public final class PhysicsWorld {
                 safeInverse(mass * (xSquared + zSquared) / 12),
                 safeInverse(mass * (xSquared + ySquared) / 12)
             )
-        case .plane, .compound:
+        case let .capsule(radius, height):
+            // Solid capsule: a cylinder plus two hemispheres, mass split by volume; the hemispheres'
+            // moments about the center use the parallel-axis offset of their centroids.
+            let r = max(0, radius)
+            let cylinderHeight = max(0, height - 2 * r)
+            let cylinderVolume = Float.pi * r * r * cylinderHeight
+            let capsVolume = (4.0 / 3.0) * Float.pi * r * r * r
+            let totalVolume = cylinderVolume + capsVolume
+            guard totalVolume > 0 else { return .zero }
+            let cylinderMass = mass * cylinderVolume / totalVolume
+            let capsMass = mass * capsVolume / totalVolume
+            let axial = cylinderMass * r * r * 0.5 + capsMass * r * r * 0.4
+            let transverse = cylinderMass * (r * r / 4 + cylinderHeight * cylinderHeight / 12)
+                + capsMass * (r * r * 0.4 + cylinderHeight * cylinderHeight / 4 + 3 * cylinderHeight * r / 8)
+            return Vector3(safeInverse(transverse), safeInverse(axial), safeInverse(transverse))
+        case .plane, .compound, .triangleMesh:
             // Compounds use the full-tensor `massProperties` path (their parallel-axis composition is
-            // not diagonal); the diagonal is left zero for them. Planes have no inertia.
+            // not diagonal); the diagonal is left zero for them. Planes and meshes have no inertia.
             return .zero
         }
     }
@@ -2740,7 +3106,7 @@ public final class PhysicsWorld {
         case let .convexHull(hull):
             let s = convexLocalHalfExtents(hull) * 2
             return s.x * s.y * s.z
-        case .plane, .compound:
+        case .plane, .compound, .capsule, .triangleMesh:
             return 0
         }
     }
@@ -2759,7 +3125,7 @@ public final class PhysicsWorld {
             return boxInertiaDiagonal(mass: m, size: absVector(size))
         case let .convexHull(hull):
             return boxInertiaDiagonal(mass: m, size: convexLocalHalfExtents(hull) * 2)
-        case .plane, .compound:
+        case .plane, .compound, .capsule, .triangleMesh:
             return simd_float3x3(diagonal: simd_float3(0, 0, 0))
         }
     }

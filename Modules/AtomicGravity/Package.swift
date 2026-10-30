@@ -6,7 +6,8 @@
 // how `Modules/AtomicGraph` is a standalone in-repo package consumed by the editor.
 //
 // Products:
-//   AtomicGravity      — rigid-body solver (PhysicsWorld/PhysicsSystem/RigidBody/Collider).
+//   AtomicGravity      — rigid-body solver (PhysicsWorld/PhysicsSystem/RigidBody/Collider) and
+//                        scene queries (PhysicsQuery); uses AtomicCollision's triangle hierarchy.
 //   AtomicDestruction  — Voronoi fracture; depends on AtomicGravity for rigid-body shards.
 //   AtomicCloth        — XPBD cloth; depends only on AtomicBase.
 //   AtomicCollision    — stateless filtering plus discrete and swept geometry queries.
@@ -44,7 +45,8 @@ let package = Package(
         .target(
             name: "AtomicGravity",
             dependencies: [
-                .product(name: "AtomicBase", package: "Atomic")
+                .product(name: "AtomicBase", package: "Atomic"),
+                "AtomicCollision"
             ],
             path: "Sources/AtomicGravity"
         ),

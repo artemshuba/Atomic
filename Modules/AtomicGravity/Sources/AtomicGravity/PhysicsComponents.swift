@@ -63,8 +63,9 @@ public struct ConvexHull: Sendable, Equatable {
 /// ``ColliderComponent/center``).
 ///
 /// - Important: `shape` must be a **convex primitive** — `sphere`, `box`, or `convexHull`. A nested
-///   `compound` or an infinite `plane` is unsupported and is **ignored** (skipped) by mass
-///   aggregation, broadphase, and narrowphase; do not author them. This keeps the child set flat so
+///   `compound`, an infinite `plane`, a `capsule`, or a `triangleMesh` is unsupported and is
+///   **ignored** (skipped) by mass aggregation, broadphase, narrowphase, and scene queries; do not
+///   author them. This keeps the child set flat so
 ///   Phase B3 (bond-graph destruction) can reference children by a stable index.
 /// - Note: There is **no per-child rotation** in this slice. Fracture chunks bake their orientation
 ///   into their hull vertices, so a child's orientation is the body's orientation and its only local
@@ -111,8 +112,40 @@ public enum CollisionShape: Sendable, Equatable {
     ///   parallel-axis shifted to the compound centre of mass, summed. The body's pose is still the
     ///   node origin (rotation is about the node origin, not the centre of mass) — the COM only affects
     ///   the inertia composition; this is a documented approximation.
-    /// - Children whose `shape` is a nested `compound` or a `plane` are ignored.
+    /// - Children whose `shape` is a nested `compound`, a `plane`, a `capsule`, or a `triangleMesh`
+    ///   are ignored.
     case compound(children: [CompoundChild])
+    /// A capsule centered on the owning node plus ``ColliderComponent/center``: a segment along the
+    /// collider's local +Y axis swept by `radius`. `height` is the total height including both
+    /// hemispherical caps (a 1.8 m character is `height: 1.8`); a height at or below `2 * radius` is
+    /// a sphere. Negative values are treated as zero.
+    ///
+    /// The reference solver gives capsules exact closest-feature contacts: a two-point manifold
+    /// against planes, one deepest point against other colliders.
+    case capsule(radius: Float, height: Float)
+    /// A static triangle mesh in collider-local space, relative to ``ColliderComponent/center``.
+    /// Triangles are two-sided surfaces with no inside; see ``TriangleMeshShape``.
+    ///
+    /// Static only: on a dynamic or kinematic body the solver treats the mesh as immovable. Dynamic
+    /// bodies collide with each triangle under their bounds (boxes and hulls by a separating-axis
+    /// test that prefers the face normal, spheres and capsules by closest features).
+    case triangleMesh(TriangleMeshShape)
+}
+
+extension CollisionShape {
+    /// The local-space core segment endpoints and radius of a sphere or capsule, or `nil`.
+    var roundedCore: (start: SIMD3<Float>, end: SIMD3<Float>, radius: Float)? {
+        switch self {
+        case let .sphere(radius):
+            return (.zero, .zero, max(0, radius))
+        case let .capsule(radius, height):
+            let safeRadius = max(0, radius)
+            let halfSegment = max(0, height * 0.5 - safeRadius)
+            return (SIMD3(0, -halfSegment, 0), SIMD3(0, halfSegment, 0), safeRadius)
+        case .box, .plane, .convexHull, .compound, .triangleMesh:
+            return nil
+        }
+    }
 }
 
 /// Attaches collision geometry to a scene node.

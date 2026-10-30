@@ -179,6 +179,22 @@ private extension PhysicsSceneComponentCodec {
                     ])
                 })
             ])
+        case let .capsule(radius, height):
+            return .object([
+                "type": .string("capsule"),
+                "radius": .number(Double(radius)),
+                "height": .number(Double(height))
+            ])
+        case let .triangleMesh(mesh):
+            // Inline flat arrays (x, y, z per vertex; three indices per triangle). Large meshes make
+            // large scene files; a mesh asset reference is the follow-up once collision assets exist.
+            return .object([
+                "type": .string("triangleMesh"),
+                "positions": .array(mesh.positions.flatMap { [
+                    .number(Double($0.x)), .number(Double($0.y)), .number(Double($0.z))
+                ] }),
+                "indices": .array(mesh.indices.map { .number(Double($0)) })
+            ])
         }
     }
 
@@ -214,6 +230,32 @@ private extension PhysicsSceneComponentCodec {
                 )
             }
             return .compound(children: children)
+        case "capsule":
+            return .capsule(
+                radius: optionalFloat(shapeObject["radius"]) ?? 0.5,
+                height: optionalFloat(shapeObject["height"]) ?? 2
+            )
+        case "triangleMesh":
+            let coordinates = try array(required(shapeObject["positions"], "positions")).map { payload in
+                guard let value = optionalFloat(payload) else {
+                    throw PhysicsSceneComponentCodecError.invalidPayload("Expected numeric mesh positions.")
+                }
+                return value
+            }
+            guard coordinates.count.isMultiple(of: 3) else {
+                throw PhysicsSceneComponentCodecError.invalidPayload("Mesh positions must be x, y, z triples.")
+            }
+            let positions = stride(from: 0, to: coordinates.count, by: 3).map {
+                Vector3(coordinates[$0], coordinates[$0 + 1], coordinates[$0 + 2])
+            }
+            let indices = try array(required(shapeObject["indices"], "indices")).map { try int($0) }
+            do {
+                return .triangleMesh(try TriangleMeshShape(positions: positions, indices: indices))
+            } catch {
+                throw PhysicsSceneComponentCodecError.invalidPayload(
+                    "Invalid triangle mesh: \(error.localizedDescription)"
+                )
+            }
         default:
             throw PhysicsSceneComponentCodecError.unsupportedShape(type)
         }
