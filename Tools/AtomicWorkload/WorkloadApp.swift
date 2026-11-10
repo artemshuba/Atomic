@@ -19,6 +19,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
     private var memory: [MemoryRow] = []
     private var timeout: Timer?
     private var progressTimeout: Timer?
+    private var hudTimer: Timer?
     private var captureStartedAt: Double = 0
     private var progressWatchdog: CaptureProgressWatchdog?
     private var windowObservation: [String: Any] = [:]
@@ -39,7 +40,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         let options: WorkloadOptions
         do { options = try WorkloadOptions(arguments: Array(CommandLine.arguments.dropFirst())) }
         catch {
-            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json | --counter-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly|classic] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
+            fputs("usage: atomic-workload (--output NEW.json | --offscreen-output NEW.json | --counter-output NEW.json) [--frames 10000] [--workload planetary|dense|interior|assembly|classic|streaming] [--profile minimum|host-extended] [--scenario NAME]\n", stderr)
             exit(2)
         }
         if options.offscreenOnly {
@@ -115,6 +116,7 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
                     return
                 }
                 self.statistics[stats.frameIndex] = FrameStatsRow(stats)
+                self.fixture?.observe(stats)
             }
             fixture = try options.makeFixture(renderer: renderer, assets: assets)
             content = try fixture!.contentDescriptor()
@@ -144,9 +146,16 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
             renderer.updateDrawableSize(to: view.drawableSize)
             view.delegate = self
             window.contentView = view
+            if let fixture, fixture.hudText != nil {
+                installHUD(in: view, fixture: fixture)
+            }
             window.center()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate()
+            // Activation is cooperative: a capture launched from a background shell is not activated,
+            // and its window would stay behind the active app (occluded, never presenting). Order it
+            // in front anyway; this takes no key focus and injects no input.
+            window.orderFrontRegardless()
             self.window = window
             self.view = view
             settings = ["drawableWidth": Int(view.drawableSize.width), "drawableHeight": Int(view.drawableSize.height),
@@ -231,12 +240,34 @@ final class WorkloadApp: NSObject, NSApplicationDelegate, MTKViewDelegate {
         }
     }
 
+    /// A fixture-provided text HUD over the top-left of the view, refreshed four times per second.
+    /// AppKit text, not renderer overlay geometry, so it adds no frame-path work to the measurement.
+    private func installHUD(in view: NSView, fixture: any WorkloadFixture) {
+        let label = NSTextField(labelWithAttributedString: fixture.hudText ?? NSAttributedString())
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.wantsLayer = true
+        label.layer?.backgroundColor = NSColor(white: 0, alpha: 0.55).cgColor
+        label.layer?.cornerRadius = 6
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            label.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
+        ])
+        hudTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self, weak label] _ in
+            Task { @MainActor in
+                guard let self, !self.finishing, let text = self.fixture?.hudText else { return }
+                label?.attributedStringValue = text
+            }
+        }
+    }
+
     private func finish(reason: String) {
         guard !finished else { return }
         finished = true
         finishing = true
         timeout?.invalidate()
         progressTimeout?.invalidate()
+        hudTimer?.invalidate()
         view?.isPaused = true
         renderer?.presentationHandler = nil
         renderer?.lightTilingHandler = nil

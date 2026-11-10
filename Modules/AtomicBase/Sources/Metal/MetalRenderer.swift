@@ -1183,6 +1183,17 @@ public final class MetalRenderer: @MainActor Renderer {
         lastPrunedSceneGeometryRevision = scene.revisions.geometryRevision
     }
 
+    /// Publishes the render-index work of the collect that produced `submission`. The cached
+    /// submission retains the diagnostics from the frame that produced it; a cache hit performs no
+    /// index work, so publishing those retained counters would make a static frame look like it
+    /// rebuilt/refit the index and would poison the perf gate. Shared by the live and offscreen paths.
+    private func recordIndexCounters(of submission: SceneRenderSubmission, into stats: inout RendererStats) {
+        let didIndexWork = !sceneRenderCollector.lastCollectWasCacheHit
+        stats.indexEntriesUpdatedCount = didIndexWork ? submission.indexEntriesUpdated : 0
+        stats.indexRebuildCount = didIndexWork ? submission.indexRebuildCount : 0
+        stats.indexRefitCount = didIndexWork ? submission.indexRefitCount : 0
+    }
+
     private func finalizeFrameStats(
         _ frameStats: inout RendererStats,
         previousStats: RendererStats,
@@ -1518,18 +1529,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
-        if sceneRenderCollector.lastCollectWasCacheHit {
-            // The cached submission retains the diagnostics from the frame that produced it. A cache
-            // hit performs no index work this frame, so publishing those retained counters would make
-            // a static frame look like it rebuilt/refit the index and would poison the perf gate.
-            frameStats.indexEntriesUpdatedCount = 0
-            frameStats.indexRebuildCount = 0
-            frameStats.indexRefitCount = 0
-        } else {
-            frameStats.indexEntriesUpdatedCount = submission.indexEntriesUpdated
-            frameStats.indexRebuildCount = submission.indexRebuildCount
-            frameStats.indexRefitCount = submission.indexRefitCount
-        }
+        recordIndexCounters(of: submission, into: &frameStats)
         frameStats.sceneVertexCount = submission.sceneVertexCount
         frameStats.sceneTriangleCount = submission.sceneTriangleCount
         frameStats.lightCount = submission.lights.count
@@ -3170,6 +3170,7 @@ public final class MetalRenderer: @MainActor Renderer {
             sceneRenderCollector.collectsSceneItems = true
             var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
             stats.sceneTriangleCount = submission.sceneTriangleCount
+            recordIndexCounters(of: submission, into: &stats)
             stats.rasterRenderWidth = target.renderWidth
             stats.rasterRenderHeight = target.renderHeight
             stats.rasterSampleCount = 1

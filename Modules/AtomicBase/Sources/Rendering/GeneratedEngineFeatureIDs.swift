@@ -57,6 +57,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case viewportInputLifecycle = "editor.viewport_input_lifecycle"
     case volumetrics = "environment.volumetrics"
     case wireframe = "editor.wireframe"
+    case worldStreaming = "runtime.world_streaming"
 }
 
 public extension EngineFeatureID {

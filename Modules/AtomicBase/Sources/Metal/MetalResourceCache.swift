@@ -2,6 +2,7 @@
 
 import Foundation
 import Metal
+import QuartzCore
 
 /// Lifetime domain for dynamic textures prepared onto a raster command buffer.
 ///
@@ -81,6 +82,14 @@ final class MetalResourceCache: @unchecked Sendable {
     private var dynamicTextureResourceCache: [TextureReference: DynamicTextureResourcePool] = [:]
     private var nextDynamicUploadToken: UInt64 = 0
     private var failedTextureReferences: Set<TextureReference> = []
+    /// Static texture identities and mesh generations this cache dropped, so reloading one reports a
+    /// re-decode / re-upload. Bounded; reset by ``clear()``.
+    private var releasedTextureIdentities = MetalResourceReleaseHistory<TextureReference>(
+        capacity: MetalResourceCache.releaseHistoryCapacity)
+    private var releasedMeshGenerations = MetalResourceReleaseHistory<RenderMeshResourceKey>(
+        capacity: MetalResourceCache.releaseHistoryCapacity)
+    /// Releases remembered per kind and history generation (see ``MetalResourceReleaseHistory``).
+    static let releaseHistoryCapacity = 4096
     /// Exact allocations preflighted for the command buffer currently being encoded on each render thread.
     /// This is a map, not a membership set: offscreen frames and separate live frame slots may bind different
     /// MTLTextures for the same stable logical reference.
@@ -151,6 +160,16 @@ final class MetalResourceCache: @unchecked Sendable {
         nextDynamicUploadToken = 0
         failedTextureReferences.removeAll()
         preparedDynamicTexturesByThread.removeAll()
+        releasedTextureIdentities.removeAll()
+        releasedMeshGenerations.removeAll()
+    }
+
+    /// Distinct released identities remembered for re-decode reporting. Diagnostic guard for tests:
+    /// the history must stay bounded however long a host streams.
+    var releaseHistoryCount: (textures: Int, meshGenerations: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (releasedTextureIdentities.count, releasedMeshGenerations.count)
     }
 
     /// Drops persistent dynamic allocations owned by a secondary render surface. Command buffers retain
@@ -205,11 +224,16 @@ final class MetalResourceCache: @unchecked Sendable {
         // Load outside the lock: texture loading is disk I/O + decode, and holding the cache
         // lock across it would stall every other cache client for the duration. Two threads may
         // race to load the same reference; the double-checked insert below keeps one winner.
+        // Every load here runs inside frame encoding, so it is reported as a synchronous
+        // frame-path load whether it succeeds or not; a loser of the race still paid for its copy.
         stats.textureCacheMissCount += 1
+        let loadStart = CACurrentMediaTime()
         let texture: MTLTexture
         do {
             texture = try textureLoader.loadTexture(reference)
+            Self.recordSynchronousTextureLoad(since: loadStart, uploadedByteCount: texture.allocatedSize, stats: &stats)
         } catch {
+            Self.recordSynchronousTextureLoad(since: loadStart, uploadedByteCount: 0, stats: &stats)
             lock.lock()
             let isFirstFailure = failedTextureReferences.insert(identity).inserted
             lock.unlock()
@@ -227,9 +251,21 @@ final class MetalResourceCache: @unchecked Sendable {
             return cached
         }
         textureResourceCache[identity] = texture
+        let isRedecode = releasedTextureIdentities.consumeRelease(of: identity)
         lock.unlock()
         stats.textureUploadCount += 1
+        if isRedecode { stats.textureRedecodeCount += 1 }
         return texture
+    }
+
+    private static func recordSynchronousTextureLoad(
+        since start: CFTimeInterval,
+        uploadedByteCount: Int,
+        stats: inout RendererStats
+    ) {
+        stats.synchronousTextureLoadCount += 1
+        stats.synchronousTextureLoadMilliseconds += max(0, CACurrentMediaTime() - start) * 1000
+        stats.framePathUploadByteCount += uploadedByteCount
     }
 
     private func resolveDynamicTexture(
@@ -513,6 +549,7 @@ final class MetalResourceCache: @unchecked Sendable {
 
         for reference in staleReferences {
             textureResourceCache.removeValue(forKey: reference)
+            releasedTextureIdentities.recordRelease(reference)
         }
         for reference in staleDynamicReferences {
             dynamicTextureResourceCache.removeValue(forKey: reference)
@@ -584,6 +621,7 @@ final class MetalResourceCache: @unchecked Sendable {
         meshBufferCache[request.key] = buffers
         latestMeshResourceKeys[request.key.meshID] = request.key
         stats.meshUploadCount += 1
+        if releasedMeshGenerations.consumeRelease(of: request.key) { stats.meshBufferReuploadCount += 1 }
         return buffers
     }
 
@@ -606,12 +644,20 @@ final class MetalResourceCache: @unchecked Sendable {
 
     /// Drops inactive generations from the cache. Already encoded command buffers retain their bound
     /// allocations. Legacy callers without generation sets retain every generation of an active ID.
+    ///
+    /// Only generations of meshes that left the submission entirely are remembered as released: a
+    /// generation superseded by newer content of a still-active mesh is replaced, not released, and
+    /// a deforming mesh must not fill the history.
     func pruneMeshBufferCache(retaining activeMeshIDs: Set<UUID>,
                               generations: Set<RenderMeshResourceKey>? = nil) {
         lock.lock()
         defer { lock.unlock() }
         meshBufferCache = meshBufferCache.filter { key, _ in
-            generations?.contains(key) ?? activeMeshIDs.contains(key.meshID)
+            let retained = generations?.contains(key) ?? activeMeshIDs.contains(key.meshID)
+            if !retained && !activeMeshIDs.contains(key.meshID) {
+                releasedMeshGenerations.recordRelease(key)
+            }
+            return retained
         }
         latestMeshResourceKeys.removeAll(keepingCapacity: true)
         for key in meshBufferCache.keys {
@@ -642,6 +688,7 @@ final class MetalResourceCache: @unchecked Sendable {
                 return nil
             }
             vertexBuffer = updated
+            stats.framePathUploadByteCount += updated.length
         }
         let indexBuffer: MTLBuffer?
         if indices.isEmpty {
@@ -657,6 +704,7 @@ final class MetalResourceCache: @unchecked Sendable {
             }
             indexBuffer = updated
             stats.meshIndexUploadCount += 1
+            stats.framePathUploadByteCount += updated.length
         }
         return GPUMeshBuffers(
             vertexBuffer: vertexBuffer,
