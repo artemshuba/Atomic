@@ -1715,7 +1715,8 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
 /// optional texture references, culling, and a standard fallback surface. The Metal backend executes
 /// custom code only after a host registers a matching ``MetalShaderMaterialDefinition`` with
 /// ``MetalRenderer/registerShaderMaterial(_:)``. Non-Metal renderers, RT/PT paths, shadow/depth
-/// passes, and unregistered shader IDs use ``fallbackSurface``.
+/// passes, and unregistered shader IDs use ``fallbackSurface``; RT/PT paths use
+/// ``nonRasterFallback`` instead when one is set.
 ///
 /// - Important: Do not store raw Metal objects or shader source strings in the material. Register
 ///   compiled Metal functions on the renderer and keep the material as serializable scene data.
@@ -1740,6 +1741,16 @@ public final class ShaderMaterial: Material {
     public var fallbackLightingEnabled: Bool
     /// Whether vertex colours modulate the fallback surface.
     public var fallbackUsesVertexColor: Bool
+    /// Optional textured stand-in for render paths that cannot run the raster fragment: the path
+    /// tracer, ray-traced passes, and CPU acceleration structures snapshot this material instead of
+    /// the scalar ``fallbackSurface`` — typically PBR maps baked from the same procedural shader, so a
+    /// path-traced frame keeps its pattern instead of a flat colour.
+    ///
+    /// The realtime raster path ignores it: a registered shader draws its fragment, and an
+    /// unregistered shader ID, depth, and shadow passes keep using ``fallbackSurface``. When set, the
+    /// non-raster paths also take their cull mode from this material, so keep the two in agreement.
+    /// Nil (the default) preserves the scalar-fallback behaviour.
+    public var nonRasterFallback: TextureMaterial?
     /// Raster blending policy used when a registered shader fragment is available.
     public var rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode for raster, depth, and shadow passes.
@@ -1758,6 +1769,7 @@ public final class ShaderMaterial: Material {
         fallbackIsEmissive: Bool = false,
         fallbackLightingEnabled: Bool = true,
         fallbackUsesVertexColor: Bool = false,
+        nonRasterFallback: TextureMaterial? = nil,
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back,
         reducedResolution: RendererReducedResolutionSettings? = nil
@@ -1769,6 +1781,7 @@ public final class ShaderMaterial: Material {
         self.fallbackIsEmissive = fallbackIsEmissive
         self.fallbackLightingEnabled = fallbackLightingEnabled
         self.fallbackUsesVertexColor = fallbackUsesVertexColor
+        self.nonRasterFallback = nonRasterFallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
         self.reducedResolution = reducedResolution

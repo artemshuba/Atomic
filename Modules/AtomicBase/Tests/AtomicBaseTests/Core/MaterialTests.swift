@@ -282,6 +282,40 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(fallbackSnapshot.cullMode, .front)
     }
 
+    func testShaderMaterialNonRasterFallbackReplacesScalarFallbackOnlyOffRaster() {
+        let baked = TextureReference.file(URL(fileURLWithPath: "/tmp/baked-base.png"), colorEncoding: .sRGB)
+        let textured = TextureMaterial(diffuse: baked)
+        textured.cullMode = .none
+        let material = ShaderMaterial(
+            shaderID: "example.baked",
+            fallbackSurface: SurfaceProperties(baseColor: Vector3(0.2, 0.3, 0.4)),
+            nonRasterFallback: textured,
+            rasterBlendMode: .opaque,
+            cullMode: .none
+        )
+
+        // Non-raster paths (path tracer, RT, CPU BVH) see the baked maps, not the scalar surface.
+        guard case .texture(let nonRaster) = RenderMaterialSnapshot(material: material) else {
+            return XCTFail("Expected the textured stand-in for non-raster paths")
+        }
+        XCTAssertEqual(nonRaster.diffuseTexture, baked)
+        XCTAssertEqual(nonRaster.cullMode, .none)
+
+        // The raster path still runs the shader, and its own fallback stays the scalar surface.
+        guard case .shader(let raster) = RasterMaterialSnapshot(material: material) else {
+            return XCTFail("Expected shader raster snapshot")
+        }
+        XCTAssertEqual(raster.shaderID, "example.baked")
+        XCTAssertEqual(raster.fallback.surface.baseColor, Vector3(0.2, 0.3, 0.4))
+
+        // Clearing it restores the scalar fallback.
+        material.nonRasterFallback = nil
+        guard case .basic(let scalar) = RenderMaterialSnapshot(material: material) else {
+            return XCTFail("Expected scalar fallback once the stand-in is cleared")
+        }
+        XCTAssertEqual(scalar.surface.baseColor, Vector3(0.2, 0.3, 0.4))
+    }
+
     func testShaderMaterialRasterBlendModeClassifiesTransparencyIndependentOfFallback() {
         let transparentFallback = SurfaceProperties(transmission: 0.35)
 
