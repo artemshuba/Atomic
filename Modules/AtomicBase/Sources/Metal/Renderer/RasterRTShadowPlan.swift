@@ -13,6 +13,12 @@ struct RasterRTShadowPlan {
 
     static let inactive = RasterRTShadowPlan(lights: [], layerForLightIndex: [])
 
+    /// Mask layers one frame may trace: one directional plus the local budget. Bounds the whole
+    /// plan, directional lights included, because `rt_shadow_denoise` filters at most
+    /// `RT_SHADOW_MAX_MASK_LAYERS` (which must equal this) — a layer above it would reach the forward
+    /// pass unwritten. Ray-traced lights past the bound fall back to their shadow map.
+    static let maxMaskLayers = RendererShadowSettings.maxRayTracedShadowLights + 1
+
     static func make(
         lights: [RenderLight],
         settings: RendererShadowSettings,
@@ -35,6 +41,7 @@ struct RasterRTShadowPlan {
         for (index, light) in forwardLights.enumerated() {
             guard light.castsShadows, light.shadowTechnique == .rayTraced else { continue }
             if light.type == .ambient { continue }
+            guard packed.count < maxMaskLayers else { break }
             let isDirectional = light.type == .directional
             if !isDirectional {
                 guard localCount < localBudget else { continue }

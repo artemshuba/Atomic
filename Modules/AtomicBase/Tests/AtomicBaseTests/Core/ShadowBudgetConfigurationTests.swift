@@ -5,6 +5,7 @@
 //  Created on 02/07/2026.
 //
 
+import CoreGraphics
 import XCTest
 @testable import AtomicBase
 
@@ -155,6 +156,34 @@ final class ShadowBudgetConfigurationTests: XCTestCase {
         XCTAssertEqual(renderer.shadowSettings.mapSize, 4096, "preset shadow quality applies")
         XCTAssertEqual(renderer.shadowSettings.maxPointShadowLights, 8, "preset keeps the point budget")
         XCTAssertEqual(renderer.shadowSettings.maxSpotShadowLights, 2, "preset keeps the spot budget")
+    }
+
+    /// The cascade count is a live setting like the map size: a change to it alone must reach the
+    /// directional pass and its depth array. The observer once compared only `mapSize`, so a scene that
+    /// asked for four cascades at the renderer's current map size kept the old count.
+    func testCascadeCountChangeAppliesWithoutAMapSizeChange() async throws {
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(
+            shadowSettings: RendererShadowSettings(mapSize: 2048, cascadeCount: 2)
+        ))
+        // Render once first: the pass is sized when the renderer loads its resources, which re-reads
+        // the settings and would hide the defect for a change made before the first frame.
+        let scene = Scene()
+        let camera = scene.addCamera(position: Vector3(0, 2, 5), lookAt: .zero)
+        scene.addLight(type: .directional, castsShadows: true, rotation: Vector3(-0.9, 0.4, 0))
+        scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1))
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 32, height: 32), supersampleFactor: 1)
+        XCTAssertNotNil(rendered)
+        XCTAssertEqual(renderer.activeDirectionalCascades.count, 2)
+        XCTAssertEqual(renderer.activeDirectionalCascades.arrayLength, 2)
+
+        renderer.shadowSettings = RendererShadowSettings(mapSize: 2048, cascadeCount: 4)
+        XCTAssertEqual(renderer.activeDirectionalCascades.count, 4, "a count-only change must apply")
+        XCTAssertEqual(renderer.activeDirectionalCascades.arrayLength, 4, "the depth array must hold every cascade")
+
+        renderer.shadowSettings = RendererShadowSettings(mapSize: 2048, cascadeCount: 1)
+        XCTAssertEqual(renderer.activeDirectionalCascades.count, 1)
+        XCTAssertEqual(renderer.activeDirectionalCascades.arrayLength, 1)
     }
 
     /// `RenderConfiguration(qualityPreset:shadowSettings:)` overrides shadow quality from the preset

@@ -7,6 +7,7 @@
 //  RT-shadow plan (layer assignment, local budget, and the documented shadow-map fallback).
 //
 
+import CoreGraphics
 import XCTest
 import simd
 @testable import AtomicBase
@@ -162,6 +163,71 @@ final class RayTracedShadowTests: XCTestCase {
         XCTAssertEqual(assigned, 1 + budget)
         // Layers are unique and contiguous from 0.
         XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<(1 + budget)))
+    }
+
+    /// The plan bounds the whole mask, directional lights included: the denoise kernel filters at
+    /// most `maxMaskLayers`, so a layer above it would reach the forward pass unwritten.
+    func testPlanBoundsTotalMaskLayersIncludingDirectionals() throws {
+        let renderer = try requireRenderer()
+        guard renderer.device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+        let budget = RendererShadowSettings.maxRayTracedShadowLights
+        var lights: [RenderLight] = [directionalRTLight(), directionalRTLight(direction: Vector3(1, -1, 0))]
+        for i in 0..<budget {
+            lights.append(RenderLight(
+                type: .point, position: Vector3(Float(i), 2, 0), direction: .zero,
+                color: Vector3(1, 1, 1), intensity: 1, range: 8, sourceRadius: 0.2,
+                castsShadows: true, shadowTechnique: .rayTraced))
+        }
+        let plan = renderer.planRayTracedShadows(lights: lights, settings: RendererShadowSettings())
+        XCTAssertEqual(RasterRTShadowPlan.maxMaskLayers, budget + 1)
+        XCTAssertEqual(plan.lights.count, RasterRTShadowPlan.maxMaskLayers)
+        XCTAssertEqual(Set(plan.lights.map { Int($0.params.z) }), Set(0..<RasterRTShadowPlan.maxMaskLayers))
+        // Both directionals and the first local lights get layers in submission order; the last
+        // local light is the one past the bound and keeps its shadow map.
+        XCTAssertEqual(plan.layerForLightIndex, [0, 1, 2, 3, 4, -1])
+    }
+
+    /// A full-depth mask (one directional + the whole local budget) must shade identically with the
+    /// denoise on and off when nothing occludes. The denoise once wrote only four layers, so the light
+    /// on the fifth read an unwritten layer and dropped out (the sun alone: 27 684 vs 4 661 208 summed
+    /// 8-bit RGB) with the default settings.
+    func testFullDepthMaskRendersEveryLayerWithDenoise() async throws {
+        let device = MTLCreateSystemDefaultDevice()
+        guard let device else { throw XCTSkip("Metal device unavailable") }
+        guard device.supportsRaytracing else { throw XCTSkip("No hardware ray tracing") }
+
+        func render(denoise: Bool) async throws -> Int {
+            let renderer = try MetalRenderer()
+            renderer.shadowSettings = RendererShadowSettings(rayTracedShadowDenoise: denoise)
+            let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+            let camera = scene.addCamera(position: Vector3(0, 3.5, 6), lookAt: Vector3(0, 0.3, 0), fov: 55)
+            scene.addMesh(name: "Ground", mesh: Primitives.plane(width: 12, depth: 12),
+                          material: BasicMaterial(color: Vector3(0.7, 0.7, 0.7)))
+            // Every light contributes visibly, so whichever one the collector's ordering puts on the
+            // last layer, losing that layer changes the image.
+            scene.addLight(type: .directional, intensity: 3, castsShadows: true, shadowTechnique: .rayTraced,
+                           rotation: Vector3(-0.9, 0.6, 0))
+            for position in [Vector3(-2, 2, -1), Vector3(2, 2, -1), Vector3(-2, 2, 2), Vector3(2, 2, 2)] {
+                scene.addLight(type: .point, intensity: 1, range: 25, castsShadows: true,
+                               shadowTechnique: .rayTraced, position: position)
+            }
+            let rendered = await renderer.renderImage(
+                scene: scene, camera: camera, size: CGSize(width: 96, height: 96), supersampleFactor: 1)
+            let image = try XCTUnwrap(rendered)
+            var total = 0
+            for i in stride(from: 0, to: image.rgba8Pixels.count, by: 4) {
+                total += Int(image.rgba8Pixels[i]) + Int(image.rgba8Pixels[i + 1]) + Int(image.rgba8Pixels[i + 2])
+            }
+            return total
+        }
+
+        let undenoised = try await render(denoise: false)
+        let denoised = try await render(denoise: true)
+        XCTAssertGreaterThan(undenoised, 1_000_000, "the fixture must be lit")
+        XCTAssertLessThanOrEqual(
+            abs(denoised - undenoised), undenoised / 1000,
+            "with no occluder every layer reads fully lit, so the denoise must not change the image "
+                + "(denoised \(denoised), undenoised \(undenoised))")
     }
 
     // MARK: - Scene-wide technique

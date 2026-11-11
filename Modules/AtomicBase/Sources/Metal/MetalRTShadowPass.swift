@@ -196,7 +196,9 @@ final class MetalRTShadowPass {
         dispatch2D(traceEncoder, pipeline: tracePipeline, width: width, height: height)
         traceEncoder.endEncoding()
 
-        if denoise {
+        // The denoise kernel filters at most `RasterRTShadowPlan.maxMaskLayers`; a larger mask (a plan
+        // the bound did not come from) keeps the traced layers rather than reading unwritten ones.
+        if denoise && layerCount <= RasterRTShadowPlan.maxMaskLayers {
             let denoiseDescriptor = MTLComputePassDescriptor()
             attachTiming(to: denoiseDescriptor, sampleBuffer: timingBuffer, startIndex: 2, endIndex: 3)
             guard let denoiseEncoder = commandBuffer.makeComputeCommandEncoder(descriptor: denoiseDescriptor) else {

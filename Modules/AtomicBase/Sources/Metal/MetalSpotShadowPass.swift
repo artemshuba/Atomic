@@ -192,15 +192,17 @@ final class MetalSpotShadowPass: @unchecked Sendable {
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
             let hasClipPlane = snapshot.clipPlane != nil
 
-            // Spot casters are filtered by lighting/emissive policy, which lives in the cold material;
-            // iterate the hot array and consult the parallel cold entry by index.
+            // Same caster rule as the directional and point passes (`RasterRenderItemHot.castsShadow`):
+            // `MeshComponent.castsShadows` decides, and only transmissive surfaces and portal
+            // backdrops are dropped. Emissive and unlit solids cast — a light-proxy mesh that should
+            // not shadow its own light opts out with `castsShadows = false`.
             let shadowItems = snapshot.shadowItems
             // Masked casters swap to the alpha-tested pipeline; the tracker keeps an all-opaque slice
             // at its single original pipeline bind.
             var boundPipeline = ObjectIdentifier(pipeline)
             // One memo per encoder: a fresh slice encoder starts with nothing bound.
             var cutoutState = MetalAlphaCutoutEncoderState()
-            for item in shadowItems.hot where castsShadow(shadowItems.cold[item.coldIndex].material) {
+            for item in shadowItems.hot where item.castsShadow {
                 selectPipeline(
                     for: item,
                     cold: shadowItems.cold,
@@ -269,45 +271,14 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         ])
     }
 
+    /// The live-submission twin of `RasterRenderItemHot.castsShadow`, matching the directional and
+    /// point passes: only transmissive surfaces and portal backdrops are dropped.
     @MainActor
     private func castsShadow(_ item: RenderItem) -> Bool {
         if (item.material?.rasterTransmission ?? 0) > 0.001 {
             return false
         }
-        switch item.material {
-        case let material as BasicMaterial:
-            return material.lightingEnabled && !material.isEmissive
-        case let material as TextureMaterial:
-            return material.lightingEnabled
-        case let material as GridMaterial:
-            return material.lightingEnabled
-        case let material as ShaderMaterial:
-            return material.fallbackLightingEnabled && !material.fallbackIsEmissive
-        case _ as PortalBackdropMaterial:
-            return false
-        default:
-            return true
-        }
-    }
-
-    private func castsShadow(_ material: RasterMaterialSnapshot) -> Bool {
-        if material.rasterTransmission > 0.001 {
-            return false
-        }
-        switch material {
-        case .basic(let material):
-            return material.lightingEnabled && !material.isEmissive
-        case .texture(let material):
-            return material.lightingEnabled
-        case .grid(let material):
-            return material.lightingEnabled
-        case .shader(let material):
-            return material.fallback.lightingEnabled && !material.fallback.isEmissive
-        case .portalBackdrop:
-            return false
-        case .fallback:
-            return true
-        }
+        return !(item.material is PortalBackdropMaterial)
     }
 
     /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not

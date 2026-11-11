@@ -16,7 +16,7 @@ final class MetalShadowPass: @unchecked Sendable {
     /// A 2D array depth texture — one slice per cascade.
     private(set) var depthTexture: MTLTexture?
     private var mapSize = 0
-    private var cascadeCount = 1
+    private(set) var cascadeCount = 1
     /// Caster draw-uniform records, slot-isolated like the forward ring so a cascade never rewrites a
     /// slot the GPU is still reading.
     private let drawUniformRing: MetalDrawUniformRing

@@ -1954,6 +1954,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
     /// single frame. With the directional light this bounds the mask texture-array depth at
     /// `maxRayTracedShadowLights + 1`. Local RT lights beyond the budget fall back to their shadow map.
+    /// The depth is a hard bound on the whole frame: layers are granted in submission order, so a
+    /// second ray-traced directional light takes the place of the last local one and any light past
+    /// the bound falls back to its shadow map too.
     ///
     /// - Note: There is no hard tier boundary inside this budget — cost scales with the work each
     ///   half of the pass actually does, so N lights cost about N times one light. The **trace** is

@@ -66,10 +66,11 @@ enum DirectionalShadowFitting {
     }
 
     /// Fits a stabilized directional shadow ortho around a camera frustum slice. Uses the slice's
-    /// bounding sphere (rotation-invariant, so the map doesn't resize as the camera yaws) and snaps
-    /// the centre to shadow-map texels (translation-invariant, so it doesn't crawl as the camera
-    /// pans) — together these kill shadow-edge shimmer. The near plane is pulled back toward the
-    /// light to `casterBounds` so casters outside the slice still render into the map.
+    /// bounding sphere (rotation-invariant, so the map doesn't resize as the camera yaws) and keeps
+    /// the map's texel grid anchored to the world (a world point stays on the same sub-texel position
+    /// as the camera pans or turns, so edges don't crawl) — together these kill shadow-edge shimmer.
+    /// The window spans the sphere's diameter plus one texel per side. The near plane is pulled back
+    /// toward the light to `casterBounds` so casters outside the slice still render into the map.
     /// A fitted cascade: its light view-projection plus the world size one shadow-map texel covers,
     /// which the shader uses to keep the penumbra constant across cascades and to size normal bias.
     struct CascadeFit {
@@ -98,12 +99,27 @@ enum DirectionalShadowFitting {
         let eye = center - direction * (radius * 2 + 1)
         let view = Matrix4x4.lookAt(eye: eye, target: center, up: up)
 
-        // Snap the light-space centre to the texel grid for a stable footprint.
+        // The map's texel grid must stay fixed in the world while the slice moves. The view is built
+        // around the slice centre, so the centre itself is always at light-space (0, 0) and snapping
+        // it does nothing — the grid must instead be anchored to a fixed world point. The view's
+        // rotation depends only on the light direction, so the world origin's light-space position
+        // moves exactly with the eye; the projection window's edge is placed a whole number of
+        // texels from it.
+        //
+        // The window is one texel wider than the slice on each side (`mapSize - 2` texels span the
+        // slice diameter), so the at-most-half-texel shift the rounding introduces never pushes the
+        // slice out of the map.
         let centerLS4 = view * Vector4(center.x, center.y, center.z, 1)
         let centerLS = Vector3(centerLS4.x, centerLS4.y, centerLS4.z)
-        let unitsPerTexel = (2 * radius) / Float(mapSize)
-        let snappedX = (centerLS.x / unitsPerTexel).rounded(.down) * unitsPerTexel
-        let snappedY = (centerLS.y / unitsPerTexel).rounded(.down) * unitsPerTexel
+        let gridTexels = Float(max(mapSize - 2, 1))
+        let unitsPerTexel = (2 * radius) / gridTexels
+        let halfWidth = unitsPerTexel * Float(mapSize) / 2
+        let originLS4 = view * Vector4(0, 0, 0, 1)
+        func snappedMinimum(center: Float, origin: Float) -> Float {
+            origin - ((origin - (center - halfWidth)) / unitsPerTexel).rounded() * unitsPerTexel
+        }
+        let left = snappedMinimum(center: centerLS.x, origin: originLS4.x)
+        let bottom = snappedMinimum(center: centerLS.y, origin: originLS4.y)
 
         // Far tight to the slice; near pulled back to the casters toward the light. The near plane
         // may go negative: the eye sits only `radius * 2 + 1` from the slice, so a caster higher
@@ -115,8 +131,8 @@ enum DirectionalShadowFitting {
         let near = -casterLS.max.z - pad
         let far = max(near + 0.5, -centerLS.z + radius + pad)
 
-        let projection = orthographic(left: snappedX - radius, right: snappedX + radius,
-                                      bottom: snappedY - radius, top: snappedY + radius,
+        let projection = orthographic(left: left, right: left + 2 * halfWidth,
+                                      bottom: bottom, top: bottom + 2 * halfWidth,
                                       near: near, far: far)
         return CascadeFit(viewProjection: projection * view, worldUnitsPerTexel: unitsPerTexel)
     }

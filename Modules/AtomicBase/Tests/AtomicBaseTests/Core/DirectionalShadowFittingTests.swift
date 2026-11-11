@@ -110,6 +110,40 @@ final class DirectionalShadowFittingTests: XCTestCase {
         }
     }
 
+    /// Texel-grid stability: as the slice moves by a fraction of a texel (the camera panning), a fixed
+    /// world point must move in the map by a whole number of texels — 0 or 1, never a fraction —
+    /// otherwise every shadow edge crawls with the camera. The fit once snapped the slice centre in a
+    /// view built around that same centre (always light-space (0, 0)), so the snap did nothing: the
+    /// point drifted by the exact sub-texel shift, and an oblique light added whole-texel jumps.
+    func testCameraPanMovesTheMapByWholeTexelsOnly() throws {
+        let mapSize = 2048
+        let casters = AxisAlignedBoundingBox(min: Vector3(-50, -1, -50), max: Vector3(50, 20, 50))
+        let slice = AxisAlignedBoundingBox(min: Vector3(-4, 0, -4), max: Vector3(4, 2, 4)).corners
+        let worldPoint = Vector3(1.3, 0, -0.7)
+        for direction in [Vector3(0, -1, 0), Vector3(-0.4, -1, 0.6)] {
+            let base = try XCTUnwrap(DirectionalShadowFitting.fitStableCascade(
+                sliceCorners: slice, casterBounds: casters, lightDirection: direction, mapSize: mapSize))
+            let texel = base.worldUnitsPerTexel
+            let p0 = ndc(worldPoint, through: base.viewProjection)
+            for (axis, shift) in [(Vector3(1, 0, 0), Float(0.1)), (Vector3(1, 0, 0), 0.37),
+                                  (Vector3(1, 0, 0), 0.5), (Vector3(0, 0, 1), 0.25),
+                                  (Vector3(0, 0, 1), 0.9), (Vector3(1, 0, 1), 3.3)] {
+                let offset = axis * (texel * shift)
+                let moved = try XCTUnwrap(DirectionalShadowFitting.fitStableCascade(
+                    sliceCorners: slice.map { $0 + offset }, casterBounds: casters,
+                    lightDirection: direction, mapSize: mapSize))
+                XCTAssertEqual(moved.worldUnitsPerTexel, texel, "a pan must not resize the map")
+                let p1 = ndc(worldPoint, through: moved.viewProjection)
+                for delta in [(p1.x - p0.x) * Float(mapSize) / 2, (p1.y - p0.y) * Float(mapSize) / 2] {
+                    XCTAssertEqual(
+                        delta, delta.rounded(), accuracy: 0.01,
+                        "a fixed world point moved \(delta) texels for a \(shift)-texel pan along "
+                            + "\(axis) under light \(direction): the texel grid is not world-anchored")
+                }
+            }
+        }
+    }
+
     func testOrthographicMapsDepthIntoMetalClipRange() {
         let ortho = DirectionalShadowFitting.orthographic(
             left: -2, right: 2, bottom: -2, top: 2, near: 1, far: 5

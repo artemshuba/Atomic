@@ -290,7 +290,11 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
 // depth reads per layer into 25 for the whole pixel. The per-layer sums live in a fixed-size array
 // with a compile-time bound, which the compiler unrolls into registers — unlike a per-thread *tap
 // list*, which is what spills to scratch memory and measured worse.
-#define RT_SHADOW_MAX_MASK_LAYERS 4
+//
+// Must equal `RasterRTShadowPlan.maxMaskLayers` (Swift): the plan never assigns a layer at or above
+// it, and a layer the denoise did not write would be read as undefined (once, black) by the forward
+// pass. `RayTracedShadowTests` renders exactly this many layers with the denoise on.
+#define RT_SHADOW_MAX_MASK_LAYERS 5
 
 kernel void rt_shadow_denoise(texture2d<float, access::read> sceneDepth [[texture(0)]],
                               texture2d_array<float, access::read> maskIn [[texture(1)]],
@@ -312,7 +316,10 @@ kernel void rt_shadow_denoise(texture2d<float, access::read> sceneDepth [[textur
     }
 
     const int radius = 2;
-    float sums[RT_SHADOW_MAX_MASK_LAYERS] = { 0.0, 0.0, 0.0, 0.0 };
+    float sums[RT_SHADOW_MAX_MASK_LAYERS];
+    for (uint l = 0; l < (uint)RT_SHADOW_MAX_MASK_LAYERS; ++l) {
+        sums[l] = 0.0;
+    }
     float weight = 0.0;
     for (int dy = -radius; dy <= radius; ++dy) {
         for (int dx = -radius; dx <= radius; ++dx) {

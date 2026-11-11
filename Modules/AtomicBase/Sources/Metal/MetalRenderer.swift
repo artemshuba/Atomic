@@ -435,10 +435,14 @@ public final class MetalRenderer: @MainActor Renderer {
             sanitized.maxPointShadowLights = pointShadowPass.maxLights
             sanitized.maxSpotShadowLights = spotShadowPass.maxLights
             shadowSettings = sanitized
-            if shadowSettings.mapSize != previousMapSize || shadowSettings.spotShadowMapSize != previousSpotMapSize {
+            // The cascade count sizes the directional depth array, so it reallocates like the map size;
+            // comparing only `mapSize` once left a count-only change silently unapplied.
+            let directionalMapChanged = shadowSettings.mapSize != previousMapSize
+                || shadowSettings.cascadeCount != oldValue.cascadeCount
+            if directionalMapChanged || shadowSettings.spotShadowMapSize != previousSpotMapSize {
                 renderWorker.waitUntilIdleEncoding()
             }
-            if shadowSettings.mapSize != previousMapSize {
+            if directionalMapChanged {
                 shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
             }
             if shadowSettings.spotShadowMapSize != previousSpotMapSize {
@@ -529,6 +533,12 @@ public final class MetalRenderer: @MainActor Renderer {
     /// rebuilds the spatial index instead of incrementally updating + refitting it. Used by
     /// `ScaleBaselineTests` for a same-session incremental-vs-rebuild A/B; production leaves it `true`.
     var incrementalIndexUpdatesEnabled = true
+    /// Cascades the directional shadow pass renders and the depth-array slices it holds — what
+    /// ``shadowSettings`` actually applied, as opposed to what was requested. Test/diagnostic read.
+    var activeDirectionalCascades: (count: Int, arrayLength: Int) {
+        (shadowPass.cascadeCount, shadowPass.depthTexture?.arrayLength ?? 0)
+    }
+
     /// Test/diagnostic switch (see ``MetalShadowPass``): when `false`, directional cascades encode one
     /// draw per shadow caster instead of instanced runs. Used for a same-session instanced-vs-scalar
     /// A/B; production leaves it `true`.
