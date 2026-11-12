@@ -522,6 +522,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let usesVertexColor: Bool
     /// Face culling mode.
     public let cullMode: MaterialCullMode
+    /// How the raster path filters the maps.
+    public let textureFiltering: MaterialTextureFiltering
 
     /// Captures a live texture material.
     public init(material: TextureMaterial) {
@@ -558,6 +560,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightingEnabled = material.lightingEnabled
         self.usesVertexColor = material.usesVertexColor
         self.cullMode = material.cullMode
+        self.textureFiltering = material.textureFiltering
     }
 
     /// Cache-key projection that preserves material equality while dropping frame-owned historical
@@ -588,6 +591,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightingEnabled = snapshot.lightingEnabled
         self.usesVertexColor = snapshot.usesVertexColor
         self.cullMode = snapshot.cullMode
+        self.textureFiltering = snapshot.textureFiltering
     }
 }
 

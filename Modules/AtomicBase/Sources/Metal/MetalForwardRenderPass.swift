@@ -716,7 +716,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             }
 
             if pending.readsFragmentSampler(0), let sampler = pipelines.defaultSamplerState {
-                encoder.setFragmentSamplerState(sampler, index: 0)
+                // Through the state cache: draws of `.nearest` texture materials switch this slot.
+                drawEncoder.encoderState.setMaterialTextureSampler(sampler, on: encoder)
             }
             if pending.readsFragmentSampler(1), let shadowSamplerState = pipelines.shadowSamplerState {
                 encoder.setFragmentSamplerState(shadowSamplerState, index: 1)

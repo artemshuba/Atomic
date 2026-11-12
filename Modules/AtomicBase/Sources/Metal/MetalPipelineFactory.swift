@@ -991,6 +991,17 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
+    /// Point sampling of mip level 0, for materials with `MaterialTextureFiltering.nearest`.
+    static func makeNearestSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .nearest
+        descriptor.magFilter = .nearest
+        descriptor.mipFilter = .notMipmapped
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
     static func makeShadowSamplerState(device: MTLDevice) -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear

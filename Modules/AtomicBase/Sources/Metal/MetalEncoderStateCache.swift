@@ -28,6 +28,8 @@ final class MetalEncoderStateCache {
     private var cullMode: MTLCullMode?
     private var fillMode: MTLTriangleFillMode?
     private var depthStencilID: ObjectIdentifier?
+    /// Fragment sampler slot 0, the material-texture sampler; switched per draw by texture filtering.
+    private var fragmentSampler0ID: ObjectIdentifier?
     /// Outer `nil` = slot untouched on this encoder; inner value = identity of the bound texture
     /// (`.some(nil)` after an explicit nil bind).
     private var fragmentTextures = [ObjectIdentifier??](repeating: nil, count: trackedFragmentSlots)
@@ -56,6 +58,7 @@ final class MetalEncoderStateCache {
         cullMode = MTLCullMode.none
         fillMode = .fill
         depthStencilID = nil
+        fragmentSampler0ID = nil
         for index in fragmentTextures.indices {
             fragmentTextures[index] = nil
         }
@@ -161,6 +164,17 @@ final class MetalEncoderStateCache {
         if case .some(let cached) = fragmentTextures[index], cached == id { return }
         fragmentTextures[index] = .some(id)
         encoder.setFragmentTexture(texture, index: index)
+    }
+
+    /// Binds the material-texture sampler at fragment slot 0, skipping a repeat of the bound one.
+    /// Suppressed with the fragment textures (passes whose fragments read no material maps).
+    func setMaterialTextureSampler(_ sampler: MTLSamplerState, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        if suppressFragmentTextures { return }
+        let id = ObjectIdentifier(sampler)
+        if fragmentSampler0ID == id { return }
+        fragmentSampler0ID = id
+        encoder.setFragmentSamplerState(sampler, index: 0)
     }
 
     private func reuseOrBegin(_ encoder: MTLRenderCommandEncoder) {

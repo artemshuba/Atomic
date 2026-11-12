@@ -796,6 +796,27 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoderState.setFragmentTexture(cutout.texture, index: 0, on: encoder)
     }
 
+    /// Points sampler slot 0 at the draw's texture filtering: nearest for a `.nearest` texture
+    /// material, the default sampler for everything else that reads the slot (a host shader after a
+    /// nearest draw must not inherit it). Deduplicated by the state cache, so a frame without
+    /// nearest materials binds nothing beyond the frame resources.
+    private func bindMaterialTextureSampler(
+        for material: RasterMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard usage.readsFragmentSampler(0) else { return }
+        let sampler: MTLSamplerState?
+        if case .texture(let texture) = material, texture.textureFiltering == .nearest {
+            sampler = pipelines.nearestSamplerState
+        } else {
+            sampler = pipelines.defaultSamplerState
+        }
+        if let sampler {
+            encoderState.setMaterialTextureSampler(sampler, on: encoder)
+        }
+    }
+
     private func drawMesh(
         item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
@@ -850,13 +871,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
         if let material {
-            materialBinder.bind(
-                material,
-                usage: shaderPipeline?.bindingUsage ?? .all,
-                state: encoderState,
-                encoder: encoder,
-                stats: &stats
-            )
+            let usage = shaderPipeline?.bindingUsage ?? .all
+            materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
+            bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
         }
 
         var drawUniforms = GPUDrawUniforms(
@@ -935,13 +952,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
         if let material {
-            materialBinder.bind(
-                material,
-                usage: shaderPipeline?.bindingUsage ?? .all,
-                state: encoderState,
-                encoder: encoder,
-                stats: &stats
-            )
+            let usage = shaderPipeline?.bindingUsage ?? .all
+            materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
+            bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
         }
 
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)

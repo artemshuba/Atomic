@@ -2219,6 +2219,14 @@ public class TextureMaterial: Material {
     public var usesVertexColor: Bool
     /// Face culling mode for this material.
     public var cullMode: MaterialCullMode
+    /// How the raster path filters every map of this material. ``MaterialTextureFiltering/linear``
+    /// (default) is trilinear with mipmaps; ``MaterialTextureFiltering/nearest`` point-samples the
+    /// full-resolution texels for a pixel-art look.
+    ///
+    /// - Note: Raster-only and runtime-only: the path tracer filters its texture atlas linearly, the
+    ///   depth and shadow prepasses test alpha cutouts with linear filtering, and the value is not
+    ///   serialized to `.ascene` or `.amaterial`.
+    public var textureFiltering: MaterialTextureFiltering = .linear
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
