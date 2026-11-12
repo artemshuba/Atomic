@@ -66,7 +66,14 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
     public var rig: FirstPersonCameraRig
     /// How movement keys act. Switching away from ``FirstPersonNavigationMode/walk`` resets
     /// ``movementIntent`` to `CharacterMovementIntent.idle` on the next step.
-    public var mode: FirstPersonNavigationMode
+    ///
+    /// Setting ``FirstPersonNavigationMode/fly`` suspends the character at once, so it does not fall
+    /// or collide on the steps before this controller next updates.
+    public var mode: FirstPersonNavigationMode {
+        didSet {
+            if mode == .fly { suspendCharacterForFlight() }
+        }
+    }
     /// Keys for each movement action.
     public var keyBindings: FirstPersonKeyBindings
     /// When mouse movement turns the view.
@@ -137,9 +144,13 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
         }
     }
 
-    /// Writes the rig's orientation to the node as soon as it is attached, before the first step.
+    /// Writes the rig's orientation to the node as soon as it is attached, before the first step, and
+    /// in fly mode suspends the character it would drive, so a viewer that starts flying does not
+    /// drop or settle on the first step. That needs the character to resolve at attach time: attach
+    /// this controller after its node is under the body (or set ``mode`` once the layout is built).
     public func onAttach() {
         applyOrientationToNode()
+        if mode == .fly { suspendCharacterForFlight() }
     }
 
     /// Per-step update: consumes mouse movement into the rig, acts on held keys for the current
@@ -162,11 +173,7 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
             movementIntent = .idle
         case .fly:
             movementIntent = .idle
-            let character = resolvedCharacterController
-            if let character {
-                character.isEnabled = false
-                suspendedCharacter = character
-            }
+            let character = suspendCharacterForFlight()
             fly(moving: character?.node ?? node, step: step)
         case .walk:
             if let character = suspendedCharacter {
@@ -190,6 +197,16 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
             resolvedCharacterController?.movementIntent = .idle
         }
         applyOrientationToNode()
+    }
+
+    /// Disables the character this controller drives, if any, and remembers it so the next walk step
+    /// resumes it. Returns that character.
+    @discardableResult
+    private func suspendCharacterForFlight() -> CharacterControllerComponent? {
+        guard let character = resolvedCharacterController else { return nil }
+        character.isEnabled = false
+        suspendedCharacter = character
+        return character
     }
 
     /// ``characterController``, or the nearest character controller on this node or an ancestor.

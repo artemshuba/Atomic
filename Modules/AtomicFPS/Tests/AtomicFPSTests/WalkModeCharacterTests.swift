@@ -157,6 +157,28 @@ final class WalkModeCharacterTests: XCTestCase {
         XCTAssertTrue(rig.character.isGrounded)
     }
 
+    func testAViewerThatStartsFlyingSuspendsItsCharacterBeforeTheFirstStep() {
+        // Feet exactly on the ground: an enabled character would settle 1 cm up on the first step.
+        let rig = WalkingRig(mode: .fly, bodyHeight: 0)
+        XCTAssertFalse(rig.character.isEnabled, "suspended on attach")
+
+        // Walk on the very first step, before any fly step ran.
+        rig.controller.mode = .walk
+        rig.step()
+        XCTAssertTrue(rig.character.isEnabled, "the first walk step resumes it")
+        XCTAssertEqual(rig.body.position.y, 0, "no step moved it while suspended")
+        rig.step(30)
+        XCTAssertTrue(rig.character.isGrounded)
+        XCTAssertEqual(rig.body.position.y, 0.01, accuracy: 1e-4)
+    }
+
+    func testSettingFlySuspendsAtOnce() {
+        let rig = WalkingRig()
+        rig.step(2)
+        rig.controller.mode = .fly
+        XCTAssertFalse(rig.character.isEnabled, "suspended before the next step runs")
+    }
+
     func testWalkModeLeavesAHostDisabledCharacterAlone() {
         let rig = WalkingRig()
         rig.step(2)
@@ -195,17 +217,19 @@ private final class WalkingRig {
     let character = CharacterControllerComponent(walkSpeed: 4, acceleration: .infinity)
     let controller: FirstPersonControllerComponent
 
-    init(rig: FirstPersonCameraRig = FirstPersonCameraRig()) {
+    init(rig: FirstPersonCameraRig = FirstPersonCameraRig(), mode: FirstPersonNavigationMode = .walk,
+         bodyHeight: Float = 0.01) {
         let ground = Node(name: "Ground")
         ground.addComponent(ColliderComponent(shape: .plane()))
         scene.root.addChild(ground)
 
-        body.position = Vector3(0, 0.01, 0)
+        body.position = Vector3(0, bodyHeight, 0)
         body.addComponent(character)
-        controller = FirstPersonControllerComponent(rig: rig, mode: .walk, lookActivation: .always, input: input)
+        controller = FirstPersonControllerComponent(rig: rig, mode: mode, lookActivation: .always, input: input)
         eye.position = Vector3(0, 1.6, 0)
-        eye.addComponent(controller)
+        // Parented before the controller attaches, so a flying controller finds the character then.
         body.addChild(eye)
+        eye.addComponent(controller)
         scene.root.addChild(body)
         scene.addSystem(CharacterControllerSystem())
     }
