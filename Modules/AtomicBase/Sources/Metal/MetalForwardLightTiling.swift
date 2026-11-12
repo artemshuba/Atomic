@@ -364,24 +364,39 @@ final class MetalForwardLightTiling: @unchecked Sendable {
             radius += 0.5 * Vector3(light.areaWidth, light.areaHeight, 0).length()
         }
         let pixelBounds: (minX: Float, maxX: Float, minY: Float, maxY: Float)
-        switch projectedPixelBounds(
-            center: light.position,
-            radius: radius,
-            viewProjection: viewProjection,
-            width: width,
-            height: height
-        ) {
-        case .bounds(let box):
-            pixelBounds = box
-        case .straddlesEyePlane:
-            // Part of the volume is behind the eye: no screen-space box is valid, and the visible part
-            // can cover anything. Bin conservatively.
-            return allTiles
-        case .fullyBehindEyePlane:
-            // The whole volume is behind the eye plane, so it cannot light any visible fragment.
-            // Distinguishing this from the straddling case keeps a light the camera turned away from
-            // out of every tile list instead of into all of them.
+        // Perspective cameras take the exact bound of the sphere's part in front of the near plane.
+        // It replaced an "every tile" fallback for any sphere straddling the eye plane — which, for
+        // a camera standing inside a lit interior, described most nearby lights (measured:
+        // 48 of 77 binned lights covered the whole screen at a 6 m range). Orthographic and
+        // oblique projections keep the corner bound below.
+        switch Self.clippedSphereNDCBounds(center: light.position, radius: radius, viewProjection: viewProjection) {
+        case .outsideNearPlane:
             return nil
+        case let .bounds(ndcMinX, ndcMaxX, ndcMinY, ndcMaxY):
+            pixelBounds = (
+                minX: (ndcMinX * 0.5 + 0.5) * Float(width),
+                maxX: (ndcMaxX * 0.5 + 0.5) * Float(width),
+                minY: (0.5 - ndcMaxY * 0.5) * Float(height),
+                maxY: (0.5 - ndcMinY * 0.5) * Float(height)
+            )
+        case .unsupportedProjection:
+            switch projectedPixelBounds(
+                center: light.position,
+                radius: radius,
+                viewProjection: viewProjection,
+                width: width,
+                height: height
+            ) {
+            case .bounds(let box):
+                pixelBounds = box
+            case .straddlesEyePlane:
+                // Part of the volume is behind the eye: no screen-space box is valid, and the
+                // visible part can cover anything. Bin conservatively.
+                return allTiles
+            case .fullyBehindEyePlane:
+                // The whole volume is behind the eye plane, so it cannot light any visible fragment.
+                return nil
+            }
         }
 
         guard pixelBounds.maxX >= 0,
@@ -397,6 +412,117 @@ final class MetalForwardLightTiling: @unchecked Sendable {
         let minTileY = max(0, min(rows - 1, Int(floor(pixelBounds.minY / tileSize))))
         let maxTileY = max(0, min(rows - 1, Int(floor(pixelBounds.maxY / tileSize))))
         return (minTileX, maxTileX, minTileY, maxTileY)
+    }
+
+    enum ClippedSphereBounds: Equatable {
+        /// NDC extent (x right, y up) of the sphere's part in front of the near plane.
+        case bounds(minX: Float, maxX: Float, minY: Float, maxY: Float)
+        /// No part of the sphere is in front of the near plane: it lights nothing visible.
+        case outsideNearPlane
+        /// Not a perspective projection with a constant-depth near plane (orthographic, oblique, or
+        /// degenerate): the caller uses the corner bound.
+        case unsupportedProjection
+    }
+
+    /// Exact NDC bounds of the part of a world-space sphere in front of a perspective camera's near
+    /// plane, from the view-projection alone (Mara and McGuire, "2D Polyhedral Bounds of a Clipped,
+    /// Perspective-Projected 3D Sphere", generalised to clip-space rows).
+    ///
+    /// With clip rows `X`, `Y`, `Z`, `W` (affine in the world point), NDC x is `X / W` over the region
+    /// `sphere ∩ {Z ≥ 0}`. A ratio of affine functions over that convex region takes its extremes on
+    /// the boundary, at one of two kinds of point:
+    ///
+    /// - where a plane `X − k·W = 0` is tangent to the sphere, if the tangent point is in front of
+    ///   the near plane — the silhouette of a sphere in view;
+    /// - on the circle where the sphere crosses the near plane. A perspective near plane has constant
+    ///   depth, so `W` is constant on it and the extremes are the circle's own extent along `X`.
+    ///
+    /// The minimum and maximum over those candidates are the exact bounds. A camera inside the sphere
+    /// gets the near-plane circle, which covers the screen, as it should. Internal so the bound can be
+    /// tested against sampled sphere points directly.
+    static func clippedSphereNDCBounds(
+        center: Vector3,
+        radius: Float,
+        viewProjection: simd_float4x4
+    ) -> ClippedSphereBounds {
+        let rows = viewProjection.transpose
+        let xRow = rows.columns.0, yRow = rows.columns.1, zRow = rows.columns.2, wRow = rows.columns.3
+        let d = SIMD3<Float>(wRow.x, wRow.y, wRow.z)
+        let c = SIMD3<Float>(zRow.x, zRow.y, zRow.z)
+        let dLength = simd_length(d), cLength = simd_length(c)
+        // Perspective: W varies with depth, and the near plane (Z = 0) is a constant-W plane.
+        guard dLength > 1e-6, cLength > 1e-6,
+              simd_length(simd_cross(d, c)) <= 1e-4 * dLength * cLength,
+              radius.isFinite, radius > 0
+        else { return .unsupportedProjection }
+
+        let C = SIMD3<Float>(center.x, center.y, center.z)
+        func evaluate(_ row: SIMD4<Float>, _ point: SIMD3<Float>) -> Float {
+            row.x * point.x + row.y * point.y + row.z * point.z + row.w
+        }
+        // Signed distance of the centre to the near plane, positive in front.
+        let nearDistance = evaluate(zRow, C) / cLength
+        guard nearDistance > -radius else { return .outsideNearPlane }
+
+        let nearCircle: (center: SIMD3<Float>, radius: Float)? = nearDistance < radius
+            ? (C - (nearDistance / cLength) * c, (radius * radius - nearDistance * nearDistance).squareRoot())
+            : nil
+
+        func range(along row: SIMD4<Float>) -> (min: Float, max: Float)? {
+            let a = SIMD3<Float>(row.x, row.y, row.z)
+            let xc = evaluate(row, C), wc = evaluate(wRow, C)
+            var low = Float.greatestFiniteMagnitude
+            var high = -Float.greatestFiniteMagnitude
+            func consider(_ k: Float) {
+                guard k.isFinite else { return }
+                low = min(low, k)
+                high = max(high, k)
+            }
+
+            // Tangent planes X - k W = 0: (Xc - k Wc)^2 = r^2 |a - k d|^2, a quadratic in k.
+            let r2 = radius * radius
+            let qa = wc * wc - r2 * simd_length_squared(d)
+            let qb = xc * wc - r2 * simd_dot(a, d)
+            let qc = xc * xc - r2 * simd_length_squared(a)
+            func considerTangent(_ k: Float) {
+                let normal = a - k * d
+                let normalLength2 = simd_length_squared(normal)
+                guard k.isFinite, normalLength2 > 1e-12 else { return }
+                // The tangent point is the centre's projection onto the plane; it counts only when
+                // the near plane does not clip it away.
+                let point = C - ((xc - k * wc) / normalLength2) * normal
+                if evaluate(zRow, point) >= 0, evaluate(wRow, point) > 0 {
+                    consider(k)
+                }
+            }
+            if abs(qa) > 1e-8 {
+                let discriminant = qb * qb - qa * qc
+                if discriminant >= 0 {
+                    let root = discriminant.squareRoot()
+                    considerTangent((qb - root) / qa)
+                    considerTangent((qb + root) / qa)
+                }
+            } else if abs(qb) > 1e-8 {
+                considerTangent(qc / (2 * qb))
+            }
+
+            if let nearCircle {
+                let wq = evaluate(wRow, nearCircle.center)
+                if wq > 0 {
+                    let inPlane = a - (simd_dot(a, c) / (cLength * cLength)) * c
+                    let extent = nearCircle.radius * simd_length(inPlane)
+                    let xq = evaluate(row, nearCircle.center)
+                    consider((xq - extent) / wq)
+                    consider((xq + extent) / wq)
+                }
+            }
+            return low <= high ? (low, high) : nil
+        }
+
+        // A non-empty region always has candidates; none means numerical trouble, so let the caller
+        // fall back rather than drop the light.
+        guard let x = range(along: xRow), let y = range(along: yRow) else { return .unsupportedProjection }
+        return .bounds(minX: x.min, maxX: x.max, minY: y.min, maxY: y.max)
     }
 
     /// Conservative screen-space bounds of a light's influence sphere.

@@ -1257,6 +1257,15 @@ static float4 shade_surface(ForwardSurface surface,
         }
 
         float NdotL = max(dot(N, lightDir), 0.0);
+        // Skip lights that provably add nothing here, before the shadow lookup (up to 32 PCF taps
+        // or 16 cube samples) and the BRDF. Both tests are exact, not approximations: zero
+        // attenuation (beyond range, outside the cone) zeroes `radiance` and therefore every lobe;
+        // a back-facing light reaches only the subsurface wrap/back-scatter term, so it is skipped
+        // only when that term is off. Matters most where screen tiles list many lights a fragment
+        // is out of range of — inside a lit interior.
+        if (attenuation <= 0.0 || (NdotL <= 0.0 && subsurfaceAmount <= 0.0)) {
+            continue;
+        }
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         float shadowVisibility = 1.0;
         // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples
