@@ -8,7 +8,9 @@ public enum FirstPersonNavigationMode: Sendable, Equatable {
     case look
     /// Free flight without collision: forward and backward follow the full view direction including
     /// pitch, strafing follows the rig's right axis, and ascend/descend follow world up. The
-    /// controller moves the node itself.
+    /// controller moves its own node, or, when it drives a character (see
+    /// ``FirstPersonControllerComponent/characterController``), the character's node with the
+    /// character suspended, so walk mode resumes it wherever the flight ended.
     case fly
     /// Walking: movement keys become a `CharacterMovementIntent` along the heading, published each
     /// step and handed to a `CharacterControllerComponent`, which applies it with collision on the
@@ -41,6 +43,14 @@ public enum FirstPersonLookActivation: Sendable, Equatable {
 /// mode it hands every intent to ``characterController``. The usual layout puts the character
 /// controller on a body node at the feet and this controller with the camera on a child at eye
 /// height, so the body stays upright while the view pitches.
+///
+/// **Switching between fly and walk.** With a character, fly moves the character's node (the body)
+/// rather than this one and disables the character, so it neither falls nor collides while flying
+/// and the camera keeps its offset above the feet. The first walk step after flying re-enables the
+/// character where the body is, at rest, so it falls or settles from there. The camera's world pose
+/// is continuous across both switches, and the look mode leaves the character as it is. The body
+/// must be unrotated (the character controller requires it anyway), so this node's parent space and
+/// the body's agree.
 ///
 /// - Important: The controller consumes the scope's mouse delta (`Input.getMouseDelta()`) every
 ///   step, even while look is inactive, so motion gathered before look activates never arrives as a
@@ -75,11 +85,14 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
     /// walk step hands the intent to the nearest `CharacterControllerComponent` on this node or an
     /// ancestor, if any. The character applies an intent on the step after it is published (see
     /// `CharacterControllerComponent`). Leaving walk mode hands it `CharacterMovementIntent.idle`
-    /// once, so the character stops.
+    /// once, so the character stops. Fly mode moves this character's node and suspends the character
+    /// instead of moving this node (see ``FirstPersonNavigationMode/fly``).
     public weak var characterController: CharacterControllerComponent?
 
     private var wasJumpHeld = false
     private var wasWalking = false
+    /// The character fly mode disabled, re-enabled by the next walk step.
+    private weak var suspendedCharacter: CharacterControllerComponent?
 
     /// Creates a first-person controller.
     ///
@@ -149,8 +162,21 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
             movementIntent = .idle
         case .fly:
             movementIntent = .idle
-            fly(step: step)
+            let character = resolvedCharacterController
+            if let character {
+                character.isEnabled = false
+                suspendedCharacter = character
+            }
+            fly(moving: character?.node ?? node, step: step)
         case .walk:
+            if let character = suspendedCharacter {
+                // Resume at rest where flying left the body; it falls or settles from there.
+                if let body = character.node {
+                    character.teleport(to: body.position)
+                }
+                character.isEnabled = true
+                suspendedCharacter = nil
+            }
             movementIntent = CharacterMovementIntent(
                 direction: rig.planarDirection(forward: forwardAxis, right: rightAxis),
                 isSprinting: isHeld(keyBindings.sprint),
@@ -177,7 +203,7 @@ public final class FirstPersonControllerComponent: Component, ComponentAttachabl
         return nil
     }
 
-    private func fly(step: Float) {
+    private func fly(moving node: Node?, step: Float) {
         guard let node, step > 0 else { return }
         var direction = rig.forward * forwardAxis + rig.right * rightAxis + Vector3(0, 1, 0) * upAxis
         let length = direction.length()

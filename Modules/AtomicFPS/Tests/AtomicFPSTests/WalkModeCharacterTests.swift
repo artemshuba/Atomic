@@ -97,6 +97,74 @@ final class WalkModeCharacterTests: XCTestCase {
         XCTAssertEqual(stopped.z, -10 * Self.speed * Self.step, accuracy: 1e-3)
     }
 
+    func testFlyMovesTheSuspendedBodyAndKeepsTheEyeAboveTheFeet() {
+        let rig = WalkingRig()
+        let source = VirtualInputSource(input: rig.input)
+        rig.step(2)
+        rig.controller.mode = .fly
+
+        source.keyDown(KeyCode.e)
+        rig.step(60)
+        source.keyUp(KeyCode.e)
+        XCTAssertFalse(rig.character.isEnabled, "flying suspends the character")
+        XCTAssertEqual(rig.body.position.y, 0.01 + 5, accuracy: 1e-3, "fly moved the body at 5 m/s")
+        XCTAssertEqual(rig.eye.position, Vector3(0, 1.6, 0), "the eye keeps its offset above the feet")
+
+        rig.step(60)
+        XCTAssertEqual(rig.body.position.y, 0.01 + 5, accuracy: 1e-3, "no gravity while flying")
+    }
+
+    func testWalkAfterFlyingResumesWithTheCameraInPlace() {
+        let rig = WalkingRig()
+        let source = VirtualInputSource(input: rig.input)
+        rig.step(2)
+        rig.controller.mode = .fly
+        source.keyDown(KeyCode.e)
+        rig.step(30)
+        source.keyUp(KeyCode.e)
+        rig.step()
+        let eyeInFlight = rig.eye.worldPosition
+
+        rig.controller.mode = .walk
+        rig.step()
+        XCTAssertTrue(rig.character.isEnabled, "the first walk step resumes the character")
+        XCTAssertEqual(rig.eye.worldPosition, eyeInFlight, "the switch does not move the camera")
+        XCTAssertEqual(rig.character.velocity, .zero, "it resumes at rest")
+
+        rig.step(120)
+        XCTAssertTrue(rig.character.isGrounded)
+        XCTAssertEqual(rig.body.position.y, 0.01, accuracy: 1e-3, "it fell back onto the ground")
+        XCTAssertEqual(rig.eye.worldPosition.y, 1.61, accuracy: 1e-3)
+    }
+
+    func testLookAfterFlyingLeavesTheCharacterSuspendedUntilWalk() {
+        let rig = WalkingRig()
+        let source = VirtualInputSource(input: rig.input)
+        rig.step(2)
+        rig.controller.mode = .fly
+        source.keyDown(KeyCode.e)
+        rig.step(30)
+        source.keyUp(KeyCode.e)
+
+        rig.controller.mode = .look
+        rig.step(30)
+        XCTAssertFalse(rig.character.isEnabled)
+        XCTAssertEqual(rig.body.position.y, 0.01 + 2.5, accuracy: 1e-3, "look neither moves nor drops the body")
+
+        rig.controller.mode = .walk
+        rig.step(120)
+        XCTAssertTrue(rig.character.isEnabled)
+        XCTAssertTrue(rig.character.isGrounded)
+    }
+
+    func testWalkModeLeavesAHostDisabledCharacterAlone() {
+        let rig = WalkingRig()
+        rig.step(2)
+        rig.character.isEnabled = false
+        rig.step(10)
+        XCTAssertFalse(rig.character.isEnabled, "only a character fly mode suspended is resumed")
+    }
+
     func testAnExplicitCharacterControllerTakesPrecedence() {
         let rig = WalkingRig()
         let other = Node(name: "Other")
