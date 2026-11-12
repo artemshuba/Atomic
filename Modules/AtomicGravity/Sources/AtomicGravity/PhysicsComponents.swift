@@ -152,6 +152,11 @@ extension CollisionShape {
 ///
 /// A collider is deliberately separate from ``MeshComponent``. Render meshes are visual geometry;
 /// physics shapes should be simple, explicit approximations selected by the host/editor.
+///
+/// The solver and ``PhysicsQuery`` place a collider by its node's position and orientation and
+/// ignore the node's `scale`: a scaled node needs a shape sized in world units. For boxes,
+/// ``boxFittingMesh(of:material:isTrigger:)`` and ``boxFromMeshBounds(_:scale:material:isTrigger:)``
+/// bake the scale in.
 @MainActor
 public final class ColliderComponent: Component {
     public weak var node: Node?
@@ -186,13 +191,38 @@ public final class ColliderComponent: Component {
         material: PhysicsMaterial = PhysicsMaterial(),
         isTrigger: Bool = false
     ) -> ColliderComponent {
+        boxFromMeshBounds(mesh, scale: Vector3(1, 1, 1), material: material, isTrigger: isTrigger)
+    }
+
+    /// Creates a box collider from a mesh's local bounds multiplied by `scale`, normally the scale of
+    /// the node the collider goes on, which colliders otherwise ignore. Negative components mirror
+    /// the center and keep the size positive.
+    public static func boxFromMeshBounds(
+        _ mesh: Mesh,
+        scale: Vector3,
+        material: PhysicsMaterial = PhysicsMaterial(),
+        isTrigger: Bool = false
+    ) -> ColliderComponent {
         guard let bounds = mesh.bounds else {
             return ColliderComponent(shape: .box(size: Vector3(0, 0, 0)), material: material, isTrigger: isTrigger)
         }
 
-        let size = bounds.max - bounds.min
-        let center = (bounds.min + bounds.max) * 0.5
+        let extent = bounds.max - bounds.min
+        let size = Vector3(abs(extent.x * scale.x), abs(extent.y * scale.y), abs(extent.z * scale.z))
+        let middle = (bounds.min + bounds.max) * 0.5
+        let center = Vector3(middle.x * scale.x, middle.y * scale.y, middle.z * scale.z)
         return ColliderComponent(shape: .box(size: size), center: center, material: material, isTrigger: isTrigger)
+    }
+
+    /// A box collider fitting `node`'s mesh at the node's current `scale`, or `nil` when the node has
+    /// no ``MeshComponent``. The size is baked in: changing the scale later does not resize the box.
+    public static func boxFittingMesh(
+        of node: Node,
+        material: PhysicsMaterial = PhysicsMaterial(),
+        isTrigger: Bool = false
+    ) -> ColliderComponent? {
+        guard let mesh = node.getComponent(MeshComponent.self)?.mesh else { return nil }
+        return boxFromMeshBounds(mesh, scale: node.scale, material: material, isTrigger: isTrigger)
     }
 }
 
