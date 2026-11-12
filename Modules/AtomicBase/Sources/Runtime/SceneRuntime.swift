@@ -86,6 +86,14 @@ public final class SceneRuntime {
         renderLoop.setScene(scene)
     }
 
+    /// Whether the scene's ``Scene/renderSettings`` drive the renderer: when on, the loop applies
+    /// them before the next frame and again after every change to them or a scene swap. Off by
+    /// default; see ``RenderLoop/appliesSceneRenderSettings``.
+    public var appliesSceneRenderSettings: Bool {
+        get { renderLoop.appliesSceneRenderSettings }
+        set { renderLoop.appliesSceneRenderSettings = newValue }
+    }
+
     /// Requests a single redraw. No-op for views already rendering continuously.
     public func requestRender() {
         renderLoop.requestRender()

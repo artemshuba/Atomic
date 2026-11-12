@@ -32,6 +32,10 @@ public final class SceneRevisionClock {
     /// free-look navigation.
     public private(set) var renderTransformRevision: UInt64 = 0
 
+    /// Bumped whenever ``Scene/renderSettings`` is assigned, so a host loop that applies the
+    /// scene's look to its renderer re-applies only after an edit.
+    public private(set) var renderSettingsRevision: UInt64 = 0
+
     func bumpContentRevision() {
         contentRevision &+= 1
     }
@@ -42,6 +46,10 @@ public final class SceneRevisionClock {
 
     func bumpRenderTransformRevision() {
         renderTransformRevision &+= 1
+    }
+
+    func bumpRenderSettingsRevision() {
+        renderSettingsRevision &+= 1
     }
 }
 
@@ -74,6 +82,7 @@ public class Scene {
         didSet {
             renderSettings = renderSettings.sanitized()
             revisions.bumpContentRevision()
+            revisions.bumpRenderSettingsRevision()
         }
     }
 
