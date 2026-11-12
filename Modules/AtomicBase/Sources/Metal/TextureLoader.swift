@@ -167,6 +167,21 @@ public class TextureLoader {
                                colorEncoding: colorEncoding)
     }
 
+    /// Loads a static (file-backed or generated) reference for off-frame preparation into CPU-visible
+    /// staging storage. Decode, sRGB handling and mip generation are exactly those of
+    /// ``loadTexture(_:)``; only the storage differs, so a blit copy of every slice and level into a
+    /// private texture is pixel-identical to the frame-path load. Other sources load as usual.
+    func loadStagingTexture(_ reference: TextureReference) throws -> MTLTexture {
+        guard case .file(let url) = reference.source else { return try loadTexture(reference) }
+        let options: [MTKTextureLoader.Option: Any] = [
+            .generateMipmaps: true,
+            .SRGB: reference.colorEncoding == .sRGB,
+            .textureStorageMode: NSNumber(value: MTLStorageMode.shared.rawValue)
+        ]
+        return try decodedToLinear(try textureLoader.newTexture(URL: url, options: options),
+                                   colorEncoding: reference.colorEncoding)
+    }
+
     /// Loads the texture described by a ``TextureReference``.
     public func loadTexture(_ reference: TextureReference) throws -> MTLTexture {
         switch reference.source {

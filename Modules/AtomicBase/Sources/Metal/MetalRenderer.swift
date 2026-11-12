@@ -716,6 +716,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var lastFrameTimestamp: CFTimeInterval?
     private let sceneRenderCollector: SceneRenderCollector
     private let resourceCache: MetalResourceCache
+    /// Off-frame decode/upload for ``prepareResources(for:priority:)`` and deferred frame requests.
+    private let resourcePreparer: MetalResourcePreparer
     private let materialBinder: MetalMaterialBinder
     let forwardPass: MetalForwardRenderPass
     private let shadowPass: MetalShadowPass
@@ -851,6 +853,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device, meshBufferAllocator: meshBufferAllocator)
+        self.resourcePreparer = MetalResourcePreparer(device: device, cache: resourceCache)
         self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
         self.materialBinder = MetalMaterialBinder(resourceCache: resourceCache)
@@ -1129,10 +1132,74 @@ public final class MetalRenderer: @MainActor Renderer {
         presentationHandler = nil
         lightTilingHandler = nil
         statisticsHandler = nil
+        resourcePreparer.cancelAll()
         clearResourceCache()
         isTornDown = true
         pathTracerCoordinator.teardown()
         view = nil
+    }
+
+    /// Prepares `request`'s textures and meshes off the frame path.
+    ///
+    /// Each texture decodes as a separate item on bounded background work (at most half the cores,
+    /// four at most) into CPU-visible staging storage, with the same decode, sRGB handling and mip
+    /// chain as a frame-path load; meshes copy into staging buffers. One blit command buffer on a
+    /// dedicated queue then copies everything into private storage, and its completion publishes to the
+    /// resource cache and finishes the ticket. Resources already resident are pinned, not reloaded.
+    ///
+    /// Publication is ABA-safe (newest-request identities): a cancelled ticket, a ticket superseded
+    /// by a newer request for the same resource, or one in flight across ``clearResourceCache()``
+    /// never writes the cache, even when its upload completes later. Prepared resources stay resident
+    /// until a frame references all of them or the ticket is cancelled; cancel tickets for content you
+    /// detach or abandon.
+    ///
+    /// - Performance: Returns immediately. The main actor only walks the request; no I/O, decode or
+    ///   upload happens on it or on the frame path.
+    public func prepareResources(for request: ResourcePreparationRequest,
+                                 priority: ResourcePreparationPriority) -> ResourcePreparationTicket {
+        resourcePreparer.prepare(request, priority: priority)
+    }
+
+    /// What a frame does with a static texture or mesh that is not in the resource cache. Default
+    /// ``UnpreparedResourcePolicy/loadSynchronously``: the frame loads it (today's behavior, every
+    /// frame-path counter unchanged). ``UnpreparedResourcePolicy/deferWithPlaceholder`` starts
+    /// off-frame preparation instead, binds the material placeholder for the texture and skips the
+    /// mesh in every raster pass until it is published. Takes effect from the next encoded frame.
+    public var unpreparedResourcePolicy: UnpreparedResourcePolicy {
+        get { resourceCache.unpreparedResourcePolicy }
+        set { resourceCache.unpreparedResourcePolicy = newValue }
+    }
+
+    /// Test seam: runs preparation decode on `executor` (for example a manual one advanced per tick).
+    func setResourcePreparationExecutor(_ executor: any ResourcePreparationExecutor) {
+        resourcePreparer.setExecutor(executor)
+    }
+
+    /// Test seam: holds every preparation upload on the GPU until `event` reaches `value`.
+    func setResourcePreparationUploadGate(_ event: MTLSharedEvent?, value: UInt64 = 1) {
+        resourcePreparer.setUploadGate(event, value: value)
+    }
+
+    /// Test seam: waits until no preparation (host ticket or deferred frame request) has background or
+    /// GPU work outstanding. Pair with a manual executor that the caller drains first.
+    func waitForResourcePreparationIdle() async {
+        await resourcePreparer.waitUntilIdle()
+    }
+
+    /// Diagnostics for tests: preparation pins, pending publications and live jobs.
+    var resourcePreparationDiagnostics: (pins: Int, pendingTextures: Int, pendingMeshes: Int, liveJobs: Int) {
+        let counts = resourceCache.preparationStateCounts
+        return (counts.pins, counts.pendingTextures, counts.pendingMeshes, resourcePreparer.liveJobCount)
+    }
+
+    /// Diagnostics for tests: whether `reference` is resident in the texture cache.
+    func isTextureResident(_ reference: TextureReference) -> Bool {
+        resourceCache.hasCachedTexture(reference)
+    }
+
+    /// Diagnostics for tests: cached static/dynamic texture entries and mesh generations.
+    var resourceCacheEntryCounts: (textures: Int, meshGenerations: Int) {
+        (resourceCache.textureResourceCacheCount, resourceCache.meshBufferCacheCount)
     }
 
     /// Clears cached GPU resources and resets transient render state after admitted CPU encoding
@@ -1140,6 +1207,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// is not a GPU drain: submitted commands keep their retained resources until completion.
     public func clearResourceCache() {
         renderWorker.waitUntilIdleEncoding()
+        // Supersedes every pending preparation (late completions cannot refill the cleared cache) and
+        // drops the pins of prepared tickets.
         resourceEpoch = UUID()
         resourceCache.clear()
         pathTracerCoordinator.reset()
@@ -1173,7 +1242,16 @@ public final class MetalRenderer: @MainActor Renderer {
         stats: inout RendererStats
     ) {
         let contentRevision = scene.revisions.contentRevision
+        // Off-frame preparation published, was cancelled, or finished a pinned ticket since the last
+        // prune: this frame prunes even if the scene did not change, and finished pins whose resources
+        // this submission references all hand their ownership to the scene first.
+        let preparationRequestsPrune = resourceCache.consumePreparationPruneRequest()
+        resourceCache.handOffPreparationPins(activeTextureReferences: submission.activeTextureReferences,
+                                             activeMeshIDs: submission.activeMeshIDs,
+                                             activeMeshGenerations: submission.activeMeshResourceKeys)
+        resourceCache.drainOffFramePublicationCounters(into: &stats)
         let geometryMayBeStale = stats.meshUploadCount > 0
+            || preparationRequestsPrune
             || lastPrunedScene !== scene
             || lastPrunedSceneContentRevision != contentRevision
             || lastPrunedSceneGeometryRevision != scene.revisions.geometryRevision

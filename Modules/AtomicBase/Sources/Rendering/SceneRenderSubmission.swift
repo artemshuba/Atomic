@@ -730,9 +730,9 @@ public final class SceneRenderCollector {
         selectCollectedLights(into: &reusableSubmission)
         for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
         for material in collectedMaterials {
-            collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
+            Self.collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
         }
-        expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
+        Self.expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
         reusableSubmission.ambientLight = Vector3(
             min(reusableSubmission.ambientLight.x, 1),
             min(reusableSubmission.ambientLight.y, 1),
@@ -1177,10 +1177,13 @@ public final class SceneRenderCollector {
         }
     }
 
-    private func collectTextureReferences(from material: (any Material)?, into references: inout Set<TextureReference>) {
+    /// Inserts every texture `material` can bind into `references`: the set that keeps the renderer's
+    /// texture cache resident. Shared with ``ResourcePreparationRequest`` so off-frame preparation
+    /// covers exactly what a frame binds.
+    static func collectTextureReferences(from material: (any Material)?, into references: inout Set<TextureReference>) {
         switch material {
         case let material as TextureMaterial:
-            collectTextureMaterialReferences(from: material, into: &references)
+            Self.collectTextureMaterialReferences(from: material, into: &references)
         case let material as PortalBackdropMaterial:
             for layer in material.layers {
                 if let texture = layer.texture {
@@ -1198,7 +1201,7 @@ public final class SceneRenderCollector {
 
     /// Adds every frame of any animated reference already in `references`, so the texture cache retains
     /// the whole frame set while the animation runs.
-    private func expandAnimatedFrames(in references: inout Set<TextureReference>) {
+    static func expandAnimatedFrames(in references: inout Set<TextureReference>) {
         let animated = references.filter { $0.animatedTextureAsset != nil }
         guard !animated.isEmpty else { return }
         for reference in animated {
@@ -1206,7 +1209,7 @@ public final class SceneRenderCollector {
         }
     }
 
-    private func collectTextureMaterialReferences(from material: TextureMaterial, into references: inout Set<TextureReference>) {
+    private static func collectTextureMaterialReferences(from material: TextureMaterial, into references: inout Set<TextureReference>) {
         if let diffuseTexture = material.diffuseTexture {
             references.insert(diffuseTexture)
         }

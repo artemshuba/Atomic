@@ -122,7 +122,7 @@ public enum AssetRegistryError: Error, Equatable {
 public final class AssetRegistry {
     private var loaders: [any AssetLoader] = []
     private var cachedAssets: [AssetCacheKey: LoadedAsset] = [:]
-    private var pendingPublications: [AssetCacheKey: UUID] = [:]
+    private var pendingPublications = PendingPublicationRegistry<AssetCacheKey>()
 
     /// Creates a registry with optional initial loaders.
     public init(loaders: [any AssetLoader] = []) {
@@ -182,17 +182,14 @@ public final class AssetRegistry {
             throw AssetRegistryError.noLoader(request.url)
         }
 
-        let publication = UUID()
-        pendingPublications[cacheKey] = publication
-        defer {
-            if pendingPublications[cacheKey] == publication { pendingPublications[cacheKey] = nil }
-        }
+        let publication = pendingPublications.begin(cacheKey)
+        defer { pendingPublications.end(cacheKey, token: publication) }
         let asset = try await loader.load(request, context: context)
         try Task.checkCancellation()
         if let expected = request.requestedKind, expected != asset.kind {
             throw AssetRegistryError.loadedUnexpectedKind(expected: expected, actual: asset.kind)
         }
-        if pendingPublications[cacheKey] == publication {
+        if pendingPublications.isCurrent(cacheKey, token: publication) {
             cachedAssets[cacheKey] = asset
         }
         return asset

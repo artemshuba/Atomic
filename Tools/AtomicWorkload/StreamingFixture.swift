@@ -6,11 +6,15 @@ import Foundation
 enum StreamingScenario: String, CaseIterable, Sendable {
     /// Today's API: attach/detach by distance on the main actor (the "before" numbers).
     case naive
+    /// Prepare each wanted cell off the frame path, attach it once its ticket is prepared.
+    case prepared
 }
 
 /// The world-streaming referee in a native window.
-/// The full-size `streamGrid` is walked along its camera path by the naive driver, looping; the
-/// overlay colours every cell's bounds by state and the HUD shows the frame-path counters.
+/// The full-size `streamGrid` is walked along its camera path by the naive driver (or, with scenario
+/// `prepared`, the prepared driver on the renderer's background executor, so cells attach a few
+/// frames after they are wanted), looping; the overlay colours every cell's bounds by state and the HUD
+/// shows the frame-path counters.
 ///
 /// HUD and summary totals attribute each published stats row to the leg that is current when the row
 /// arrives, which can be a few frames after the tick that caused it. Exact per-frame attribution is
@@ -19,7 +23,10 @@ enum StreamingScenario: String, CaseIterable, Sendable {
 final class StreamingFixture: WorkloadFixture {
     let scenario: StreamingScenario
     let grid: StreamGrid
-    let driver: NaiveStreamingDriver
+    /// The naive driver (scenario `naive`); `nil` under `prepared`.
+    let driver: NaiveStreamingDriver?
+    /// The prepared driver (scenario `prepared`); `nil` under `naive`.
+    let preparedDriver: PreparedStreamingDriver?
     let path: StreamGridCameraPath
     var scene: Scene { grid.scene }
     var camera: Node { grid.camera }
@@ -33,7 +40,14 @@ final class StreamingFixture: WorkloadFixture {
     init(scenario: StreamingScenario, assets: StreamGridAssets, renderer: MetalRenderer) {
         self.scenario = scenario
         grid = StreamGrid(assets: assets)
-        driver = NaiveStreamingDriver(grid: grid)
+        switch scenario {
+        case .naive:
+            driver = NaiveStreamingDriver(grid: grid)
+            preparedDriver = nil
+        case .prepared:
+            driver = nil
+            preparedDriver = PreparedStreamingDriver(grid: grid, renderer: renderer)
+        }
         path = StreamGridCameraPath(configuration: assets.configuration)
         grid.camera.getComponent(CameraComponent.self)?.aspect = 2560.0 / 1440.0
         advance(tick: 0, measuredFrame: 0, measuredFrames: 10_000, renderer: renderer)
@@ -60,14 +74,22 @@ final class StreamingFixture: WorkloadFixture {
     func advance(tick: Int, measuredFrame: Int, measuredFrames: Int, renderer: MetalRenderer) {
         let sample = path.sample(at: tick)
         path.apply(sample, to: camera)
-        record[sample.leg].record(driver.update(cameraPosition: sample.focus))
+        if let driver {
+            record[sample.leg].record(driver.update(cameraPosition: sample.focus))
+        } else if let preparedDriver {
+            record[sample.leg].record(preparedDriver.update(cameraPosition: sample.focus).structural)
+        }
         currentLeg = sample.leg
         lastTick = tick
-        if driver.stateRevision != overlayRevision {
-            overlayRevision = driver.stateRevision
-            renderer.viewportOverlays = StreamGridOverlay.settings(for: driver)
+        if stateRevision != overlayRevision {
+            overlayRevision = stateRevision
+            if let driver { renderer.viewportOverlays = StreamGridOverlay.settings(for: driver) }
+            if let preparedDriver { renderer.viewportOverlays = StreamGridOverlay.settings(for: preparedDriver) }
         }
     }
+
+    private var stateRevision: Int { driver?.stateRevision ?? preparedDriver?.stateRevision ?? 0 }
+    private var states: [StreamGridCellID: StreamCellState] { driver?.states ?? preparedDriver?.states ?? [:] }
 
     func observe(_ stats: RendererStats) {
         latestStats = stats
@@ -101,13 +123,13 @@ final class StreamingFixture: WorkloadFixture {
 
     var hudText: NSAttributedString? {
         let stats = latestStats, run = record.total
-        let states = driver.states.values
+        let states = self.states.values
         func count(_ state: StreamCellState) -> Int { states.filter { $0 == state }.count }
         func mebibytes(_ bytes: Int) -> String { String(format: "%.1f MiB", Double(bytes) / 1_048_576) }
         let lines = [
-            "Streaming referee — \(scenario.rawValue) driver (S0)",
+            "Streaming referee — \(scenario.rawValue) driver (\(scenario == .naive ? "S0" : "S1"))",
             "leg \(currentLeg.rawValue)   tick \(lastTick % path.tickCount)/\(path.tickCount)   pass \(lastTick / path.tickCount + 1)",
-            "cells   attached \(count(.attached))   evicted \(count(.evicted))   unloaded \(count(.unloaded))",
+            "cells   attached \(count(.attached))   preparing \(count(.preparing))   evicted \(count(.evicted))   unloaded \(count(.unloaded))",
             String(format: "frame   sync loads %d (%.1f ms)   upload %@   re-decodes %d   mesh re-uploads %d   index rebuilds %d",
                    stats.synchronousTextureLoadCount, stats.synchronousTextureLoadMilliseconds,
                    mebibytes(stats.framePathUploadByteCount), stats.textureRedecodeCount,
@@ -117,6 +139,9 @@ final class StreamingFixture: WorkloadFixture {
                    run.maxFrameSynchronousTextureLoadMilliseconds, mebibytes(run.framePathUploadBytes),
                    run.textureRedecodes, run.indexRebuilds, run.structuralTicks),
             "resident textures \(mebibytes(stats.textureResourceMemoryByteCount))   meshes \(mebibytes(stats.meshBufferMemoryByteCount))",
+            String(format: "off-frame   published %d textures + %d meshes (%@)   rejected %d",
+                   stats.preparedTexturePublicationCount, stats.preparedMeshPublicationCount,
+                   mebibytes(stats.preparedUploadByteCount), stats.preparedPublicationRejectedCount),
         ]
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         let text = NSMutableAttributedString(string: lines.joined(separator: "\n") + "\n",

@@ -95,6 +95,49 @@ final class MetalResourceCache: @unchecked Sendable {
     /// MTLTextures for the same stable logical reference.
     private var preparedDynamicTexturesByThread: [ObjectIdentifier: [TextureReference: MTLTexture]] = [:]
 
+    // MARK: Off-frame preparation state
+
+    /// Newest-request-wins publication identities for off-frame texture and mesh preparation.
+    /// Cancellation withdraws a token and ``clear()`` supersedes them all, so a late GPU completion
+    /// can never publish stale or abandoned content.
+    private var pendingTexturePublications = PendingPublicationRegistry<TextureReference>()
+    private var pendingMeshPublications = PendingPublicationRegistry<RenderMeshResourceKey>()
+    /// Prepared resources kept resident for a ticket until a frame references all of them (hand-off to
+    /// scene ownership) or the ticket is cancelled. Without a pin, the first prune after publication
+    /// would release content that is prepared but not attached yet.
+    private struct PreparationPin {
+        var textures: Set<TextureReference>
+        var meshes: Set<RenderMeshResourceKey>
+        /// The ticket finished, so a frame referencing every resource takes ownership.
+        var canHandOff = false
+    }
+    private var preparationPins: [UInt64: PreparationPin] = [:]
+    /// A pin was released or became eligible for hand-off, or an unpinned preparation published: the
+    /// next frame must prune even if its scene did not change.
+    private var preparationNeedsPrune = false
+    /// Bumped by ``clear()``; a preparation that started in an older epoch was superseded.
+    private var preparationEpoch: UInt64 = 0
+    private var unpreparedPolicy: UnpreparedResourcePolicy = .loadSynchronously
+    /// Starts off-frame preparation for a resource a frame reached unprepared under
+    /// ``UnpreparedResourcePolicy/deferWithPlaceholder``. Installed by the renderer's preparer.
+    private var deferredPreparationRequester: (@Sendable (DeferredPreparation) -> Void)?
+    /// Publication counters accumulated since the last frame drained them.
+    private var offFramePublicationCounters = OffFramePublicationCounters()
+
+    enum DeferredPreparation: Sendable {
+        case texture(TextureReference)
+        case mesh(Mesh)
+    }
+
+    struct OffFramePublicationCounters: Equatable, Sendable {
+        var textures = 0
+        var meshes = 0
+        var uploadBytes = 0
+        var textureRedecodes = 0
+        var meshReuploads = 0
+        var rejected = 0
+    }
+
     init(device: MTLDevice,
          meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
         self.device = device
@@ -162,6 +205,12 @@ final class MetalResourceCache: @unchecked Sendable {
         preparedDynamicTexturesByThread.removeAll()
         releasedTextureIdentities.removeAll()
         releasedMeshGenerations.removeAll()
+        pendingTexturePublications.removeAll()
+        pendingMeshPublications.removeAll()
+        preparationPins.removeAll()
+        preparationNeedsPrune = false
+        preparationEpoch &+= 1
+        offFramePublicationCounters = OffFramePublicationCounters()
     }
 
     /// Distinct released identities remembered for re-decode reporting. Diagnostic guard for tests:
@@ -218,6 +267,16 @@ final class MetalResourceCache: @unchecked Sendable {
             stats.textureCacheHitCount += 1
             lock.unlock()
             return cached
+        }
+        if unpreparedPolicy == .deferWithPlaceholder {
+            // Off-frame preparation instead of a frame-path load: the material binds its placeholder
+            // until the prepared texture is published. One request per pending identity.
+            let requester = pendingTexturePublications.isPending(identity) ? nil : deferredPreparationRequester
+            lock.unlock()
+            stats.textureCacheMissCount += 1
+            stats.deferredTextureCount += 1
+            requester?(.texture(identity))
+            return nil
         }
         lock.unlock()
 
@@ -538,7 +597,10 @@ final class MetalResourceCache: @unchecked Sendable {
     func pruneTextureResourceCache(retaining activeTextureReferences: Set<TextureReference>, stats: inout RendererStats) {
         lock.lock()
         defer { lock.unlock() }
-        let staleReferences = textureResourceCache.keys.filter { !activeTextureReferences.contains($0) }
+        let pinned = pinnedTextureIdentities()
+        let staleReferences = textureResourceCache.keys.filter {
+            !activeTextureReferences.contains($0) && !pinned.contains($0)
+        }
         let staleDynamicReferences = dynamicTextureResourceCache.keys.filter {
             !activeTextureReferences.contains($0)
         }
@@ -567,6 +629,15 @@ final class MetalResourceCache: @unchecked Sendable {
             return cached
         }
         stats.meshCacheMissCount += 1
+        if unpreparedPolicy == .deferWithPlaceholder {
+            // Same contract as the snapshot path: start off-frame preparation, draw without it.
+            if !pendingMeshPublications.isPending(request.key), let requester = deferredPreparationRequester {
+                lock.unlock()
+                requester(.mesh(mesh))
+                lock.lock()
+            }
+            return nil
+        }
         return uploadImmutableBuffers(for: request, stats: &stats)
     }
 
@@ -652,8 +723,10 @@ final class MetalResourceCache: @unchecked Sendable {
                               generations: Set<RenderMeshResourceKey>? = nil) {
         lock.lock()
         defer { lock.unlock() }
+        let pinned = pinnedMeshGenerations()
         meshBufferCache = meshBufferCache.filter { key, _ in
-            let retained = generations?.contains(key) ?? activeMeshIDs.contains(key.meshID)
+            let retained = (generations?.contains(key) ?? activeMeshIDs.contains(key.meshID))
+                || pinned.contains(key)
             if !retained && !activeMeshIDs.contains(key.meshID) {
                 releasedMeshGenerations.recordRelease(key)
             }
@@ -726,5 +799,296 @@ final class MetalResourceCache: @unchecked Sendable {
             if let meshBufferAllocator { return meshBufferAllocator(source, byteCount) }
             return device.makeBuffer(bytes: source, length: byteCount, options: .storageModeShared)
         }
+    }
+}
+
+// MARK: - Off-frame preparation
+
+extension MetalResourceCache {
+    /// Resources a preparation still has to load, each with its publication token.
+    struct PreparationPlan {
+        var textureTokens: [(reference: TextureReference, token: UUID)] = []
+        var meshTokens: [(key: RenderMeshResourceKey, token: UUID)] = []
+        var epoch: UInt64 = 0
+
+        var isEmpty: Bool { textureTokens.isEmpty && meshTokens.isEmpty }
+    }
+
+    struct PreparedTexture {
+        let reference: TextureReference
+        let token: UUID
+        let texture: MTLTexture
+    }
+
+    struct PreparedMesh {
+        let key: RenderMeshResourceKey
+        let token: UUID
+        let buffers: GPUMeshBuffers
+    }
+
+    /// What one ``publishPreparation`` call did.
+    struct PublicationOutcome: Equatable {
+        var published = 0
+        var rejected = 0
+        var failedTextures: [TextureReference] = []
+        var failedMeshCount = 0
+        /// ``clear()`` ran after the preparation began.
+        var superseded = false
+    }
+
+    /// What a frame does with unprepared static resources. Read on the frame path under the lock.
+    var unpreparedResourcePolicy: UnpreparedResourcePolicy {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return unpreparedPolicy
+        }
+        set {
+            lock.lock()
+            unpreparedPolicy = newValue
+            lock.unlock()
+        }
+    }
+
+    func setDeferredPreparationRequester(_ requester: (@Sendable (DeferredPreparation) -> Void)?) {
+        lock.lock()
+        deferredPreparationRequester = requester
+        lock.unlock()
+    }
+
+    /// Frame-path hook for a mesh with no cached buffers. Under
+    /// ``UnpreparedResourcePolicy/deferWithPlaceholder`` it starts off-frame preparation (once per
+    /// pending generation) and returns `true`: the caller must not upload the mesh and every raster pass
+    /// skips it until its buffers are published. Returns `false` under the default policy.
+    ///
+    /// The mesh's material textures are requested in the same step, so they are not discovered one
+    /// frame later when the published mesh first binds its material. Main actor: reads the material.
+    @MainActor
+    func defersUnpreparedMesh(_ mesh: Mesh, key: RenderMeshResourceKey, material: (any Material)?) -> Bool {
+        lock.lock()
+        guard unpreparedPolicy == .deferWithPlaceholder else {
+            lock.unlock()
+            return false
+        }
+        let requester = deferredPreparationRequester
+        let requestsMesh = !pendingMeshPublications.isPending(key)
+        lock.unlock()
+        guard let requester else { return true }
+        if requestsMesh { requester(.mesh(mesh)) }
+        var references = Set<TextureReference>()
+        SceneRenderCollector.collectTextureReferences(from: material, into: &references)
+        SceneRenderCollector.expandAnimatedFrames(in: &references)
+        for reference in references {
+            guard reference.dynamicTextureAsset == nil, reference.externalTexture == nil,
+                  reference.animatedTextureAsset == nil else { continue }
+            let identity = reference.unpinnedIdentity
+            lock.lock()
+            let needed = textureResourceCache[identity] == nil
+                && !failedTextureReferences.contains(identity)
+                && !pendingTexturePublications.isPending(identity)
+            lock.unlock()
+            if needed { requester(.texture(identity)) }
+        }
+        return true
+    }
+
+    /// Plans a preparation. Resources already resident need no work; every other one receives a
+    /// publication token, superseding any older pending token for it (newest wins). With a `pinID`,
+    /// every requested resource (resident or not) is pinned against pruning until hand-off or cancel.
+    /// `skipPending` (deferred frame requests) leaves resources that already have a pending
+    /// publication to that preparation instead of superseding it.
+    func beginPreparation(
+        pinID: UInt64?,
+        textures: [TextureReference],
+        meshKeys: [RenderMeshResourceKey],
+        skipPending: Bool
+    ) -> PreparationPlan {
+        lock.lock()
+        defer { lock.unlock() }
+        var plan = PreparationPlan(epoch: preparationEpoch)
+        var seenTextures = Set<TextureReference>()
+        for reference in textures where seenTextures.insert(reference).inserted {
+            guard textureResourceCache[reference] == nil else { continue }
+            if skipPending, pendingTexturePublications.isPending(reference) { continue }
+            plan.textureTokens.append((reference, pendingTexturePublications.begin(reference)))
+        }
+        var seenMeshes = Set<RenderMeshResourceKey>()
+        for key in meshKeys where seenMeshes.insert(key).inserted {
+            guard meshBufferCache[key] == nil else { continue }
+            if skipPending, pendingMeshPublications.isPending(key) { continue }
+            plan.meshTokens.append((key, pendingMeshPublications.begin(key)))
+        }
+        if let pinID {
+            preparationPins[pinID] = PreparationPin(textures: seenTextures, meshes: seenMeshes)
+        }
+        return plan
+    }
+
+    /// Publishes a preparation's GPU-complete results. Each resource publishes only while its token is
+    /// still current (not cancelled, not superseded by a newer request or by ``clear()``); a resource a
+    /// frame loaded synchronously meanwhile keeps its existing copy. Failures are remembered like
+    /// failed synchronous loads. Call only after the upload command buffer completed.
+    func publishPreparation(
+        textures: [PreparedTexture],
+        meshes: [PreparedMesh],
+        failedTextures: [(reference: TextureReference, token: UUID)],
+        failedMeshes: [(key: RenderMeshResourceKey, token: UUID)],
+        epoch: UInt64
+    ) -> PublicationOutcome {
+        lock.lock()
+        var outcome = PublicationOutcome(superseded: epoch != preparationEpoch)
+        var newlyFailed: [TextureReference] = []
+        for prepared in textures {
+            guard pendingTexturePublications.isCurrent(prepared.reference, token: prepared.token) else {
+                outcome.rejected += 1
+                continue
+            }
+            pendingTexturePublications.end(prepared.reference, token: prepared.token)
+            outcome.published += 1
+            guard textureResourceCache[prepared.reference] == nil else { continue }
+            textureResourceCache[prepared.reference] = prepared.texture
+            failedTextureReferences.remove(prepared.reference)
+            offFramePublicationCounters.textures += 1
+            offFramePublicationCounters.uploadBytes += prepared.texture.allocatedSize
+            if releasedTextureIdentities.consumeRelease(of: prepared.reference) {
+                offFramePublicationCounters.textureRedecodes += 1
+            }
+        }
+        for prepared in meshes {
+            guard pendingMeshPublications.isCurrent(prepared.key, token: prepared.token) else {
+                outcome.rejected += 1
+                continue
+            }
+            pendingMeshPublications.end(prepared.key, token: prepared.token)
+            outcome.published += 1
+            guard meshBufferCache[prepared.key] == nil else { continue }
+            meshBufferCache[prepared.key] = prepared.buffers
+            if prepared.key.contentVersion >= (latestMeshResourceKeys[prepared.key.meshID]?.contentVersion ?? 0) {
+                latestMeshResourceKeys[prepared.key.meshID] = prepared.key
+            }
+            offFramePublicationCounters.meshes += 1
+            offFramePublicationCounters.uploadBytes += prepared.buffers.memoryByteCount
+            if releasedMeshGenerations.consumeRelease(of: prepared.key) {
+                offFramePublicationCounters.meshReuploads += 1
+            }
+        }
+        for failed in failedTextures where pendingTexturePublications.isCurrent(failed.reference, token: failed.token) {
+            pendingTexturePublications.end(failed.reference, token: failed.token)
+            outcome.failedTextures.append(failed.reference)
+            if failedTextureReferences.insert(failed.reference).inserted { newlyFailed.append(failed.reference) }
+        }
+        for failed in failedMeshes where pendingMeshPublications.isCurrent(failed.key, token: failed.token) {
+            pendingMeshPublications.end(failed.key, token: failed.token)
+            outcome.failedMeshCount += 1
+        }
+        offFramePublicationCounters.rejected += outcome.rejected
+        // A published resource no frame references yet (a deferred request whose content left, or a
+        // pinned one cancelled meanwhile) must not outlive the next frame's prune.
+        if outcome.published > 0 || outcome.rejected > 0 { preparationNeedsPrune = true }
+        lock.unlock()
+        for reference in newlyFailed {
+            Self.preparationLogger.error("Prepared texture load failed for \(Self.preparationLogName(for: reference))")
+        }
+        return outcome
+    }
+
+    /// Withdraws a cancelled preparation's tokens (its late results are rejected) and drops its pin, so
+    /// the next frame releases whatever it published that no frame references.
+    func cancelPreparation(
+        pinID: UInt64?,
+        textureTokens: [(reference: TextureReference, token: UUID)],
+        meshTokens: [(key: RenderMeshResourceKey, token: UUID)]
+    ) {
+        lock.lock()
+        for entry in textureTokens { pendingTexturePublications.withdraw(entry.reference, token: entry.token) }
+        for entry in meshTokens { pendingMeshPublications.withdraw(entry.key, token: entry.token) }
+        if let pinID, preparationPins.removeValue(forKey: pinID) != nil { preparationNeedsPrune = true }
+        lock.unlock()
+    }
+
+    /// The ticket finished: a frame that references every pinned resource now takes ownership.
+    func finishPreparation(pinID: UInt64) {
+        lock.lock()
+        if preparationPins[pinID] != nil {
+            preparationPins[pinID]?.canHandOff = true
+            preparationNeedsPrune = true
+        }
+        lock.unlock()
+    }
+
+    /// Hands finished pins over to the scene when this frame's submission references all of their
+    /// resources; from then on residency follows scene membership as for any other resource.
+    func handOffPreparationPins(
+        activeTextureReferences: Set<TextureReference>,
+        activeMeshIDs: Set<UUID>,
+        activeMeshGenerations: Set<RenderMeshResourceKey>?
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !preparationPins.isEmpty else { return }
+        for (pinID, pin) in preparationPins where pin.canHandOff {
+            let texturesOwned = pin.textures.allSatisfy { activeTextureReferences.contains($0) }
+            let meshesOwned = pin.meshes.allSatisfy {
+                activeMeshGenerations?.contains($0) ?? activeMeshIDs.contains($0.meshID)
+            }
+            if texturesOwned && meshesOwned { preparationPins.removeValue(forKey: pinID) }
+        }
+    }
+
+    /// Returns and clears whether preparation requires the next frame to prune.
+    func consumePreparationPruneRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let requested = preparationNeedsPrune
+        preparationNeedsPrune = false
+        return requested
+    }
+
+    /// Moves the publication counters accumulated since the previous frame into `stats`.
+    func drainOffFramePublicationCounters(into stats: inout RendererStats) {
+        lock.lock()
+        let counters = offFramePublicationCounters
+        offFramePublicationCounters = OffFramePublicationCounters()
+        lock.unlock()
+        guard counters != OffFramePublicationCounters() else { return }
+        stats.preparedTexturePublicationCount += counters.textures
+        stats.preparedMeshPublicationCount += counters.meshes
+        stats.preparedUploadByteCount += counters.uploadBytes
+        stats.preparedPublicationRejectedCount += counters.rejected
+        stats.textureRedecodeCount += counters.textureRedecodes
+        stats.meshBufferReuploadCount += counters.meshReuploads
+    }
+
+    /// Diagnostics for tests: live pins and pending publications.
+    var preparationStateCounts: (pins: Int, pendingTextures: Int, pendingMeshes: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (preparationPins.count, pendingTexturePublications.count, pendingMeshPublications.count)
+    }
+
+    /// Whether a static texture identity is resident (diagnostics for tests).
+    func hasCachedTexture(_ reference: TextureReference) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache[reference.unpinnedIdentity] != nil
+    }
+
+    /// Caller holds the lock.
+    private func pinnedTextureIdentities() -> Set<TextureReference> {
+        guard !preparationPins.isEmpty else { return [] }
+        return preparationPins.values.reduce(into: Set<TextureReference>()) { $0.formUnion($1.textures) }
+    }
+
+    /// Caller holds the lock.
+    private func pinnedMeshGenerations() -> Set<RenderMeshResourceKey> {
+        guard !preparationPins.isEmpty else { return [] }
+        return preparationPins.values.reduce(into: Set<RenderMeshResourceKey>()) { $0.formUnion($1.meshes) }
+    }
+
+    private static let preparationLogger = AtomicLog.logger("MetalResourcePreparation")
+
+    private static func preparationLogName(for reference: TextureReference) -> String {
+        if case .file(let url) = reference.source { return url.path }
+        return "generated texture"
     }
 }

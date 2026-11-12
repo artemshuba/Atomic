@@ -50,8 +50,19 @@ package enum StreamGridOverlay {
     /// revision, so the renderer rebuilds the line geometry only when a cell changes state.
     @MainActor
     package static func settings(for driver: NaiveStreamingDriver) -> RendererViewportOverlaySettings {
-        RendererViewportOverlaySettings(lines3D: lines(grid: driver.grid, states: driver.states),
-                                        lines3DRevision: driver.stateRevision + 1)
+        settings(grid: driver.grid, states: driver.states, revision: driver.stateRevision)
+    }
+
+    /// Overlay settings for the prepared driver's current states (preparing cells show in orange).
+    @MainActor
+    package static func settings(for driver: PreparedStreamingDriver) -> RendererViewportOverlaySettings {
+        settings(grid: driver.grid, states: driver.states, revision: driver.stateRevision)
+    }
+
+    @MainActor
+    private static func settings(grid: StreamGrid, states: [StreamGridCellID: StreamCellState],
+                                 revision: Int) -> RendererViewportOverlaySettings {
+        RendererViewportOverlaySettings(lines3D: lines(grid: grid, states: states), lines3DRevision: revision + 1)
     }
 
     private static func appendRectangle(

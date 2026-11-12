@@ -3124,17 +3124,45 @@ public struct RendererStats: Equatable, Sendable {
     /// texture. Upload traffic, not residency: compare ``meshBufferMemoryByteCount`` and
     /// ``textureResourceMemoryByteCount`` for what stays resident.
     public var framePathUploadByteCount: Int = 0
-    /// Synchronously loaded textures whose identity the renderer had loaded and then released earlier
-    /// in this run (since creation or the last ``Renderer/clearResourceCache()``): content that left
-    /// the scene, lost its cached copy, and paid the full decode again on return. The renderer
-    /// remembers at least the 4,096 most recent releases per kind; a texture released longer ago
-    /// reloads without being counted. Identities are remembered, never pixels.
+    /// Textures whose identity the renderer had loaded and then released earlier in this run (since
+    /// creation or the last ``Renderer/clearResourceCache()``) and loaded again: content that left the
+    /// scene, lost its cached copy, and paid the full decode again on return. Counts synchronous loads
+    /// in this frame plus off-frame preparations (``Renderer/prepareResources(for:priority:)``)
+    /// published since the previous frame, so moving a decode off the frame path does not hide it.
+    /// The renderer remembers at least the 4,096 most recent releases per kind; a texture released
+    /// longer ago reloads without being counted. Identities are remembered, never pixels.
     public var textureRedecodeCount: Int = 0
     /// Mesh generations uploaded again after the renderer pruned them earlier in this run because
-    /// their mesh had left the submission. A generation superseded by newer content of a mesh that is
-    /// still in the scene is replaced, not released, and is not counted. The same bounded history as
+    /// their mesh had left the submission, on the frame path or by an off-frame preparation published
+    /// since the previous frame. A generation superseded by newer content of a mesh that is still in
+    /// the scene is replaced, not released, and is not counted. The same bounded history as
     /// ``textureRedecodeCount`` applies.
     public var meshBufferReuploadCount: Int = 0
+
+    // MARK: Off-frame resource preparation
+    //
+    // Default-zero counters for ``Renderer/prepareResources(for:priority:)`` and
+    // ``Renderer/unpreparedResourcePolicy``. Publication counters cover the preparations whose GPU
+    // upload completed and published since the previous frame's stats; they are attributed to the next
+    // frame that runs, live or offscreen. None of this work is in the frame-path counters above.
+
+    /// Static textures this frame bound as the material placeholder because they were not prepared
+    /// and ``Renderer/unpreparedResourcePolicy`` is ``UnpreparedResourcePolicy/deferWithPlaceholder``
+    /// (one per binding, so a texture used by several draws counts once per draw).
+    public var deferredTextureCount: Int = 0
+    /// Distinct mesh generations this frame skipped because they were not prepared under
+    /// ``UnpreparedResourcePolicy/deferWithPlaceholder``.
+    public var deferredMeshCount: Int = 0
+    /// Textures off-frame preparation published to the cache since the previous frame.
+    public var preparedTexturePublicationCount: Int = 0
+    /// Mesh generations off-frame preparation published to the cache since the previous frame.
+    public var preparedMeshPublicationCount: Int = 0
+    /// Bytes off-frame preparation uploaded and published since the previous frame: each published
+    /// texture's allocated size plus each published mesh's vertex and index buffer lengths.
+    public var preparedUploadByteCount: Int = 0
+    /// Completed off-frame uploads since the previous frame that were **not** published because their
+    /// request had been cancelled or superseded meanwhile (the ABA guard working, not an error).
+    public var preparedPublicationRejectedCount: Int = 0
 
     // MARK: Per-pass GPU timing (realtime raster)
 
@@ -3553,6 +3581,20 @@ public protocol Renderer: AnyObject {
     func updateDrawableSize(to size: CGSize)
     /// Drops cached GPU resources (mesh buffers, textures); call when switching scenes.
     func clearResourceCache()
+    /// Starts loading, decoding and uploading `request`'s resources away from the frame path and
+    /// returns a ticket whose ``ResourcePreparationTicket/value`` returns once they are complete on
+    /// the GPU and published to the renderer's cache. Attach the content
+    /// after that, and its first frame does no load or upload work. Decode runs on bounded background
+    /// work; uploads use their own command queue. A default (for renderers that load on first use)
+    /// returns an already-prepared ticket.
+    ///
+    /// - Performance: Returns immediately; the calling actor only builds the ticket. Cheap to call for
+    ///   resources that are already resident (they are pinned, not reloaded).
+    func prepareResources(for request: ResourcePreparationRequest,
+                          priority: ResourcePreparationPriority) -> ResourcePreparationTicket
+    /// What a frame does with a static texture or mesh that is not prepared. Defaults to
+    /// ``UnpreparedResourcePolicy/loadSynchronously`` (byte-identical to a renderer without preparation).
+    var unpreparedResourcePolicy: UnpreparedResourcePolicy { get set }
     /// Releases everything the renderer holds for good — GPU resource caches, transient pass state, and
     /// any bound view — in preparation for the renderer being deallocated (document/window close). After
     /// this the renderer must not be used again. A default drops the resource caches; view-backed
@@ -4063,6 +4105,23 @@ public extension Renderer {
 
     /// Default resource cache clear is a no-op.
     func clearResourceCache() {}
+
+    /// Default: nothing to prepare ahead; the renderer loads on first use, so the ticket is prepared.
+    func prepareResources(for request: ResourcePreparationRequest,
+                          priority: ResourcePreparationPriority) -> ResourcePreparationTicket {
+        .alreadyPrepared(priority: priority)
+    }
+
+    /// ``prepareResources(for:priority:)`` at ``ResourcePreparationPriority/normal``.
+    func prepareResources(for request: ResourcePreparationRequest) -> ResourcePreparationTicket {
+        prepareResources(for: request, priority: .normal)
+    }
+
+    /// Default: renderers without off-frame preparation always load synchronously.
+    var unpreparedResourcePolicy: UnpreparedResourcePolicy {
+        get { .loadSynchronously }
+        set {}
+    }
 
     /// Default environment reference setter is a no-op for simple/stub renderers.
     func setEnvironment(_ reference: RendererEnvironmentReference?) throws {}

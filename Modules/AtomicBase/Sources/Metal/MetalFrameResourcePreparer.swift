@@ -62,6 +62,7 @@ final class MetalFrameResourcePreparer {
             }
             meshSlotVerdicts[slot] = appendUploadRequestIfNeeded(
                 for: item.mesh,
+                material: item.material,
                 requestedKeys: &requestedKeys,
                 requests: &requests,
                 stats: &stats
@@ -104,6 +105,7 @@ final class MetalFrameResourcePreparer {
             guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
             appendUploadRequestIfNeeded(
                 for: item.mesh,
+                material: item.material,
                 requestedKeys: &requestedKeys,
                 requests: &requests,
                 stats: &stats
@@ -120,6 +122,7 @@ final class MetalFrameResourcePreparer {
     @discardableResult
     private func appendUploadRequestIfNeeded(
         for mesh: Mesh,
+        material: (any Material)?,
         requestedKeys: inout Set<RenderMeshResourceKey>,
         requests: inout [MetalMeshBufferUploadRequest],
         stats: inout RendererStats
@@ -132,6 +135,12 @@ final class MetalFrameResourcePreparer {
 
         stats.meshCacheMissCount += 1
         guard requestedKeys.insert(key).inserted else { return false }
+        // Under `.deferWithPlaceholder` the mesh is prepared off the frame path instead; with no
+        // upload request its buffers stay absent and every raster pass skips it until published.
+        if resourceCache.defersUnpreparedMesh(mesh, key: key, material: material) {
+            stats.deferredMeshCount += 1
+            return false
+        }
         requests.append(MetalMeshBufferUploadRequest(mesh: mesh))
         return false
     }
