@@ -10,6 +10,8 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedLightIntensityUnit(path: String, unit: String, name: String?)
     case unsupportedLightDistanceFalloff(path: String, falloff: String, name: String?)
     case unsupportedLightShadowTechnique(path: String, technique: String, name: String?)
+    /// A camera's `fovAxis` is not `vertical`, `horizontal` or `fit`.
+    case unsupportedCameraFieldOfViewAxis(path: String, axis: String)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedSkyNoiseBlendMode(path: String, mode: String)
@@ -981,6 +983,7 @@ private struct SceneCameraFile: Decodable, Sendable {
     var rotation: Vector3Value?
     var lookAt: Vector3Value?
     var fov: Float?
+    var fovAxis: String?
     var near: Float?
     var far: Float?
     var aperture: Float?
@@ -994,6 +997,7 @@ private struct SceneCameraFile: Decodable, Sendable {
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             lookAt: lookAt?.makeVector(path: "\(path).lookAt"),
             fov: fov ?? 65,
+            fovAxis: makeCameraFieldOfViewAxis(fovAxis, path: "\(path).fovAxis"),
             near: near ?? 0.1,
             far: far ?? 1000,
             aperture: aperture ?? CameraComponent.defaultAperture,
@@ -1823,15 +1827,17 @@ struct SceneNodeFile: Decodable, Sendable {
 
 private struct SceneNodeCameraFile: Decodable, Sendable {
     var fov: Float?
+    var fovAxis: String?
     var near: Float?
     var far: Float?
     var aperture: Float?
     var focusDistance: Float?
     var active: Bool?
 
-    func makeCamera(path: String) -> SceneNodeCameraAsset {
-        SceneNodeCameraAsset(
+    func makeCamera(path: String) throws -> SceneNodeCameraAsset {
+        try SceneNodeCameraAsset(
             fov: fov ?? 65,
+            fovAxis: makeCameraFieldOfViewAxis(fovAxis, path: "\(path).fovAxis"),
             near: near ?? 0.1,
             far: far ?? 1000,
             aperture: aperture ?? CameraComponent.defaultAperture,
@@ -1907,6 +1913,16 @@ private func makeLightDistanceFalloff(
 }
 
 /// Decodes the optional per-light shadow technique. Absent → `.shadowMap`.
+/// Absent = `.vertical`, the only axis scenes written before `fovAxis` existed could mean.
+private func makeCameraFieldOfViewAxis(_ value: String?, path: String) throws -> CameraFieldOfViewAxis {
+    guard let value else { return .vertical }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard let axis = CameraFieldOfViewAxis(rawValue: normalized) else {
+        throw AtomicSceneAssetLoaderError.unsupportedCameraFieldOfViewAxis(path: path, axis: value)
+    }
+    return axis
+}
+
 private func makeLightShadowTechnique(
     _ value: String?, path: String, name: String?
 ) throws -> LightShadowTechnique {

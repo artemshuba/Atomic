@@ -77,6 +77,7 @@ public extension Scene {
                 lookAt: camera.lookAt,
                 rotation: camera.rotation,
                 fov: camera.fov,
+                fovAxis: camera.fovAxis,
                 near: camera.near,
                 far: camera.far,
                 aperture: camera.aperture,
@@ -202,6 +203,7 @@ public extension Scene {
                 lookAt: camera.lookAt,
                 rotation: camera.rotation,
                 fov: camera.fov,
+                fovAxis: camera.fovAxis,
                 near: camera.near,
                 far: camera.far,
                 aperture: camera.aperture,
@@ -352,7 +354,8 @@ public extension Scene {
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
-                fov: camera.fov,
+                fieldOfViewDegrees: camera.fov,
+                axis: camera.fovAxis,
                 near: camera.near,
                 far: camera.far,
                 aperture: camera.aperture,
@@ -438,7 +441,8 @@ public extension Scene {
 
         if let camera = asset.camera {
             node.addComponent(CameraComponent(
-                fov: camera.fov,
+                fieldOfViewDegrees: camera.fov,
+                axis: camera.fovAxis,
                 near: camera.near,
                 far: camera.far,
                 aperture: camera.aperture,

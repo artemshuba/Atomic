@@ -265,19 +265,39 @@ public class CameraComponent: Component {
     /// The projection (lens) parameters and resulting projection matrix.
     public var projection = CameraProjection()
 
-    /// Vertical field of view in degrees.
+    /// The axis the authored field of view spans (see ``CameraFieldOfViewAxis``).
+    public var fieldOfViewAxis: CameraFieldOfViewAxis {
+        get { projection.fieldOfViewAxis }
+        set { projection.fieldOfViewAxis = newValue }
+    }
+
+    /// The authored field of view in degrees, measured along ``fieldOfViewAxis``.
+    public var fieldOfViewDegrees: Float {
+        get { projection.fieldOfViewDegrees }
+        set { projection.fieldOfViewDegrees = newValue }
+    }
+
+    /// The authored field of view in radians, measured along ``fieldOfViewAxis``.
+    public var fieldOfViewRadians: Float {
+        get { projection.fieldOfViewRadians }
+        set { projection.fieldOfViewRadians = newValue }
+    }
+
+    /// The effective vertical field of view in degrees at the current ``aspect``
+    /// (see ``CameraProjection/fieldOfViewYRadians`` for how setting it treats other axes).
     public var fieldOfViewYDegrees: Float {
         get { projection.fieldOfViewYDegrees }
         set { projection.fieldOfViewYDegrees = newValue }
     }
 
-    /// Vertical field of view in radians.
+    /// The effective vertical field of view in radians at the current ``aspect``.
     public var fieldOfViewYRadians: Float {
         get { projection.fieldOfViewYRadians }
         set { projection.fieldOfViewYRadians = newValue }
     }
 
-    /// Backward-compatible degree-based field-of-view alias.
+    /// Backward-compatible degree-based alias of ``fieldOfViewYDegrees`` (the effective vertical
+    /// field of view).
     public var fov: Float {
         get { fieldOfViewYDegrees }
         set { fieldOfViewYDegrees = newValue }
@@ -369,6 +389,35 @@ public class CameraComponent: Component {
         )
         self.aperture = aperture
         self.focusDistance = focusDistance
+    }
+
+    /// Creates a camera component whose field of view is authored along `axis`.
+    ///
+    /// A `.horizontal` or `.fit` lens keeps `fieldOfViewDegrees` along that axis as the renderer
+    /// updates ``aspect`` from the view.
+    public convenience init(
+        fieldOfViewDegrees: Float,
+        axis: CameraFieldOfViewAxis,
+        near: Float = CameraProjection.defaultNearClip,
+        far: Float = CameraProjection.defaultFarClip,
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
+    ) {
+        self.init(
+            near: near,
+            far: far,
+            aspect: aspect,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
+        self.projection = CameraProjection(
+            fieldOfViewDegrees: fieldOfViewDegrees,
+            axis: axis,
+            aspectRatio: aspect,
+            nearClip: near,
+            farClip: far
+        )
     }
 
     /// Creates a camera component using the legacy `fov` parameter name.
