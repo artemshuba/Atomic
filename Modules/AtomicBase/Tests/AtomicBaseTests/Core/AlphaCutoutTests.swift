@@ -235,6 +235,51 @@ final class AlphaCutoutTests: XCTestCase {
                       "threshold 0 must not discard anything (got \(solid.right))")
     }
 
+    /// A masked texel must not write depth, whatever the draw order. The opaque queue is sorted by render
+    /// state, not scene order, so a card can be drawn before the surface behind it — two textured,
+    /// back-culled materials go by material slot. The forward fragment used to discard the section cut
+    /// and the cutout in two separate calls, and with that shape the GPU kept the depth of texels the
+    /// cutout rejected: a fully transparent card drawn first hid the red quad behind it and the blue
+    /// backdrop drawn before both showed through. Both scene orders run, so whichever one the sort draws
+    /// cutout-first is covered.
+    func testRasterMaskedTexelsDoNotOccludeSurfacesDrawnAfterThem() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let renderer = try MetalRenderer()
+        for cutoutAddedFirst in [false, true] {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+                ambientLight: .none))
+            let cameraNode = scene.addCamera(position: Vector3(0, 0, 2), lookAt: .zero, fov: 50)
+            scene.addMesh(name: "Backdrop", mesh: Primitives.quad(size: 8),
+                          material: BasicMaterial(color: Vector3(0, 0, 1), lightingEnabled: false),
+                          position: Vector3(0, 0, -4))
+
+            let surface = TextureMaterial(diffuse: Self.makeSolidTexture(alpha: 255), lightingEnabled: false)
+            surface.color = Vector3(1, 0, 0)
+            let card = TextureMaterial(diffuse: Self.makeSolidTexture(alpha: 0), lightingEnabled: false,
+                                       opacityThreshold: 0.5, cullMode: .back)
+            card.color = Vector3(0, 1, 0)
+            func addSurface() {
+                scene.addMesh(name: "Surface", mesh: Primitives.quad(size: 2), material: surface,
+                              position: Vector3(0, 0, -0.05))
+            }
+            func addCard() {
+                scene.addMesh(name: "Card", mesh: Primitives.quad(size: 2), material: card)
+            }
+            if cutoutAddedFirst { addCard(); addSurface() } else { addSurface(); addCard() }
+
+            let rendered = await renderer.renderImage(
+                scene: scene, camera: cameraNode,
+                size: CGSize(width: Self.renderSize, height: Self.renderSize), supersampleFactor: 1)
+            let regions = Self.regions(of: try XCTUnwrap(rendered))
+            for (side, color) in [("left", regions.left), ("right", regions.right)] {
+                XCTAssertTrue(color.isRed,
+                              "card added \(cutoutAddedFirst ? "first" : "second"): the surface behind a "
+                              + "fully masked card must stay visible on the \(side) (got \(color))")
+            }
+        }
+    }
+
     /// The same scene through the path tracer, on both backends: masked texels must be transparent to
     /// primary rays, and the hardware and software traversals must agree.
     func testPathTracerCutoutShowsBackgroundThroughTheMaskedHalf() async throws {
@@ -306,6 +351,16 @@ final class AlphaCutoutTests: XCTestCase {
 
     /// Left half opaque, right half fully transparent; RGB is white so the material's own base colour
     /// decides the visible tint.
+    /// A white texture with one alpha everywhere: 255 for an opaque surface, 0 for a card with nothing
+    /// left after the cutout.
+    private static func makeSolidTexture(alpha: UInt8) -> TextureReference {
+        let side = 8
+        var bytes = [UInt8](repeating: 255, count: side * side * 4)
+        for index in stride(from: 3, to: bytes.count, by: 4) { bytes[index] = alpha }
+        let asset = DynamicTextureAsset(width: side, height: side, mipmapped: false, initialBytes: bytes)
+        return TextureReference.dynamic(asset, colorEncoding: .sRGB).pinDynamicTextureForRenderFrame()
+    }
+
     private static func makeHalfMaskedTexture() -> TextureReference {
         let side = 8
         var bytes: [UInt8] = []

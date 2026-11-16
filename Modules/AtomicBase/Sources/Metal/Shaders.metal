@@ -349,6 +349,15 @@ static float3 height_bump_normal(float3 surfaceNormal,
 // Engine forward PBR lighting composition (shade_surface + its private helpers), shared verbatim with
 // host surface shaders via AtomicShaderMaterial.h so both light identically. Included here after the
 // forward pass leaf helpers (BRDF, tone map, portal/parallax) and ShaderCommon.h shadow decls are in scope.
+//
+// Discard contract: this evaluator never calls `discard_fragment()` itself. It reports a fragment the
+// caller must drop through `rejected` — one on the culled side of the section plane (`clipped`) or an
+// alpha-cutout texel below its threshold — and returns early without shading it. Each fragment entry
+// point then issues exactly one `discard_fragment()`. With the section-plane discard as a separate,
+// earlier call, the GPU wrote the depth of fragments the later texture-dependent cutout discard
+// rejected: a fully transparent card still occluded every surface drawn after it, leaving holes that
+// showed whatever was drawn before (see
+// `AlphaCutoutTests.testRasterMaskedTexelsDoNotOccludeSurfacesDrawnAfterThem`).
 #include "AtomicForwardShading.h"
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
@@ -390,7 +399,13 @@ static float4 shade_forward_main(VSOut in,
                                  constant FrameUniforms& frame,
                                  constant SceneLight* lights,
                                  constant uint4* lightTileHeaders,
-                                 constant uint* lightTileIndices) {
+                                 constant uint* lightTileIndices,
+                                 bool clipped,
+                                 thread bool& rejected) {
+    rejected = clipped;
+    if (clipped) {
+        return float4(0.0);
+    }
 
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
@@ -508,8 +523,9 @@ static float4 shade_forward_main(VSOut in,
     // Alpha cutout: hard-mask the texel before any lighting work. Runs after the diffuse sample (so
     // base-colour alpha is resolved) and after parallax (so the mask follows the displaced UV). The
     // threshold is 0 on every material without the channel, which short-circuits the branch and keeps
-    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — this discards
-    // rather than blends, so depth, early-Z and shadow casting all still behave like an opaque draw.
+    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — the caller
+    // discards rather than blends, so depth and shadow casting still behave like an opaque draw. The
+    // rejection is returned, not discarded here: see the discard contract above.
     {
         float opacity = atomic_alpha_cutout_opacity(baseColor.a,
                                                     material.alphaMask.y > 0.5,
@@ -517,7 +533,8 @@ static float4 shade_forward_main(VSOut in,
                                                     textureSampler,
                                                     materialUV);
         if (atomic_alpha_cutout_rejects(opacity, material.alphaMask.x)) {
-            discard_fragment();
+            rejected = true;
+            return float4(0.0);
         }
     }
 
@@ -731,14 +748,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        constant SceneLight* lights [[buffer(2)]],
                        constant uint4* lightTileHeaders [[buffer(3)]],
                        constant uint* lightTileIndices [[buffer(4)]]) {
-    // Section-cut: discard fragments on the culled side of the clip plane. With no plane set
-    // (frame.clipPlane == 0) this distance is 0 for every fragment, so the branch never discards and
-    // the default (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed
-    // clip plane on the CPU, so they are never cut here.
-    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
-        discard_fragment();
-    }
-    return shade_forward_main(
+    // Section-cut: fragments on the culled side of the clip plane are dropped. With no plane set
+    // (frame.clipPlane == 0) this distance is 0 for every fragment, so nothing is cut and the default
+    // (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed clip plane on
+    // the CPU, so they are never cut here. The cut and the alpha cutout share the single discard below
+    // (see the discard contract on `shade_forward_main`).
+    bool rejected;
+    float4 shaded = shade_forward_main(
         in,
         frontFacing,
         diffuseTexture,
@@ -779,8 +795,14 @@ fragment float4 f_main(VSOut in [[stage_in]],
         frame,
         lights,
         lightTileHeaders,
-        lightTileIndices
+        lightTileIndices,
+        clip_plane_signed_distance(in.worldPos, frame) < 0.0,
+        rejected
     );
+    if (rejected) {
+        discard_fragment();
+    }
+    return shaded;
 }
 
 fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
@@ -824,10 +846,8 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    constant SceneLight* lights [[buffer(2)]],
                                    constant uint4* lightTileHeaders [[buffer(3)]],
                                    constant uint* lightTileIndices [[buffer(4)]]) {
-    // Section-cut: discard transparent fragments on the culled side of the clip plane (see f_main).
-    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
-        discard_fragment();
-    }
+    // Section-cut and alpha cutout share one discard, as in f_main.
+    bool rejected;
     float4 shaded = shade_forward_main(
         in,
         frontFacing,
@@ -869,8 +889,13 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         frame,
         lights,
         lightTileHeaders,
-        lightTileIndices
+        lightTileIndices,
+        clip_plane_signed_distance(in.worldPos, frame) < 0.0,
+        rejected
     );
+    if (rejected) {
+        discard_fragment();
+    }
     return encode_weighted_oit(shaded, in.position.z);
 }
 
