@@ -150,6 +150,7 @@ public enum MaterialAsset: Sendable, Hashable {
                 lightmapTexture: descriptor.lightmapTexture,
                 displacementTexture: descriptor.displacementTexture,
                 opacityTexture: descriptor.opacityTexture,
+                subsurfaceTexture: descriptor.subsurfaceTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
@@ -410,6 +411,9 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
     /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` reads the base-colour
     /// texture's alpha instead. See ``TextureMaterial/opacityTexture``.
     public var opacityTexture: TextureReference?
+    /// Optional subsurface mask sampled from its red channel, weighting the subsurface amount per
+    /// texel; `nil` scatters uniformly. See ``TextureMaterial/subsurfaceTexture``.
+    public var subsurfaceTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar factors applied over sampled data maps.
@@ -580,6 +584,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         opacityTexture: TextureReference? = nil,
+        subsurfaceTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -646,6 +651,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.opacityTexture = opacityTexture
+        self.subsurfaceTexture = subsurfaceTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

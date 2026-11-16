@@ -99,6 +99,9 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     /// Optional dedicated alpha-cutout mask path relative to the material document. Omitted means the
     /// cutout reads the base-colour texture's alpha (see ``TextureMaterial/opacityTexture``).
     public var opacityTexture: String?
+    /// Optional subsurface mask path relative to the material document, read from its red channel
+    /// (see ``TextureMaterial/subsurfaceTexture``). Omitted means the material scatters uniformly.
+    public var subsurfaceTexture: String?
     /// Optional UV transform applied to all texture maps.
     public var uvTransform: TextureUVTransform?
     /// Optional per-map scalar factors.
@@ -217,6 +220,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         lightmapTexture: String? = nil,
         displacementTexture: String? = nil,
         opacityTexture: String? = nil,
+        subsurfaceTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
         textureFactors: TextureFactors? = nil,
         graphDocument: GraphAuthoringDocument? = nil
@@ -261,6 +265,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.opacityTexture = opacityTexture
+        self.subsurfaceTexture = subsurfaceTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.graphDocument = graphDocument
@@ -393,6 +398,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 lightmapTexture: Self.relativeTexturePath(textured.lightmapTexture, from: targetDirectoryURL),
                 displacementTexture: Self.relativeTexturePath(textured.displacementTexture, from: targetDirectoryURL),
                 opacityTexture: Self.relativeTexturePath(textured.opacityTexture, from: targetDirectoryURL),
+                subsurfaceTexture: Self.relativeTexturePath(textured.subsurfaceTexture, from: targetDirectoryURL),
                 uvTransform: Self.uvTransformDocument(textured.uvTransform),
                 textureFactors: Self.textureFactorsDocument(textured.textureFactors)
             )
@@ -487,6 +493,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 lightmapTexture: textureReference(lightmapTexture, field: "lightmapTexture", baseURL: baseURL, colorEncoding: .linear),
                 displacementTexture: textureReference(displacementTexture, field: "displacementTexture", baseURL: baseURL, colorEncoding: .linear),
                 opacityTexture: textureReference(opacityTexture, field: "opacityTexture", baseURL: baseURL, colorEncoding: .linear),
+                subsurfaceTexture: textureReference(
+                    subsurfaceTexture, field: "subsurfaceTexture", baseURL: baseURL, colorEncoding: .linear),
                 uvTransform: makeUVTransform(),
                 textureFactors: makeTextureFactors(),
                 lightingEnabled: lightingEnabled,

@@ -383,6 +383,7 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> ltcMagnitudeLUT,
                                  texture2d<float> ssgiTexture,
                                  texture2d<float> opacityTexture,
+                                 texture2d<float> subsurfaceTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
@@ -518,6 +519,12 @@ static float4 shade_forward_main(VSOut in,
         if (atomic_alpha_cutout_rejects(opacity, material.alphaMask.x)) {
             discard_fragment();
         }
+    }
+
+    // Subsurface mask: the red channel weights the scalar amount per texel (bare skin and cloth in
+    // one texture). The flag is 0 on every material without the map, so the scalar path is unchanged.
+    if (material.alphaMask.z > 0.5 && subsurfaceAmount > 0.0) {
+        subsurfaceAmount *= saturate(subsurfaceTexture.sample(textureSampler, materialUV).r);
     }
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
@@ -716,6 +723,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                        texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
                        texture2d<float> opacityTexture [[texture(30)]],
+                       texture2d<float> subsurfaceTexture [[texture(31)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -764,6 +772,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         ltcMagnitudeLUT,
         ssgiTexture,
         opacityTexture,
+        subsurfaceTexture,
         textureSampler,
         shadowSampler,
         material,
@@ -807,6 +816,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                                    texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
                                    texture2d<float> opacityTexture [[texture(30)]],
+                       texture2d<float> subsurfaceTexture [[texture(31)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -852,6 +862,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         ltcMagnitudeLUT,
         ssgiTexture,
         opacityTexture,
+        subsurfaceTexture,
         textureSampler,
         shadowSampler,
         material,

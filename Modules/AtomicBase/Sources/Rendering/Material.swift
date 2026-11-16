@@ -1828,7 +1828,8 @@ struct MaterialUniforms {
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
     var lightLayerWeights: SIMD4<Float> // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
-    // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), zw=reserved
+    // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r),
+    // z=has subsurface mask (texture 31, read .r), w=reserved
     var alphaMask: SIMD4<Float>
 
     static func surface(
@@ -1874,6 +1875,7 @@ struct MaterialUniforms {
         subsurfaceColor: Vector3? = nil,
         opacityThreshold: Float = 0,
         hasOpacityTexture: Bool = false,
+        hasSubsurfaceTexture: Bool = false,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -2034,7 +2036,7 @@ struct MaterialUniforms {
             alphaMask: SIMD4<Float>(
                 max(0, min(1, opacityThreshold)),
                 hasOpacityTexture ? 1 : 0,
-                0,
+                hasSubsurfaceTexture ? 1 : 0,
                 0
             )
         )
@@ -2209,6 +2211,15 @@ public class TextureMaterial: Material {
     /// and USD `opacityThreshold` surfaces normally want. Bind this only when the mask lives in a
     /// separate file from the base colour.
     public var opacityTexture: TextureReference?
+    /// Optional subsurface mask, linear (non-colour) encoded and sampled from its **red** channel:
+    /// the per-texel weight of ``SurfaceProperties/subsurface``. 0 removes scattering, 1 keeps the
+    /// scalar amount.
+    ///
+    /// Use it when one texture covers both scattering and non-scattering surface — bare skin and
+    /// cloth in one outfit texture, say. Only consulted (and only uploaded) when
+    /// ``SurfaceProperties/subsurface`` is positive; `nil` (default) scatters uniformly, exactly as
+    /// before the map existed.
+    public var subsurfaceTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar multipliers over the sampled data maps (and displacement height).
@@ -2389,6 +2400,7 @@ public class TextureMaterial: Material {
         lightLayerWeights: [Float] = [],
         displacementTexture: TextureReference? = nil,
         opacityTexture: TextureReference? = nil,
+        subsurfaceTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -2457,6 +2469,7 @@ public class TextureMaterial: Material {
         self.lightLayerWeights = lightLayerWeights
         self.displacementTexture = displacementTexture
         self.opacityTexture = opacityTexture
+        self.subsurfaceTexture = subsurfaceTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

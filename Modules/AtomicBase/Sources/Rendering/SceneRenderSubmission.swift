@@ -1240,6 +1240,9 @@ public final class SceneRenderCollector {
         if let displacementTexture = material.displacementTexture {
             references.insert(displacementTexture)
         }
+        if material.surface.subsurface > 0, let subsurfaceTexture = material.subsurfaceTexture {
+            references.insert(subsurfaceTexture)
+        }
     }
 
     private func materialCanCastShadows(_ material: (any Material)?) -> Bool {

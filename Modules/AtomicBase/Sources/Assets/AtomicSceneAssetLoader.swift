@@ -2003,6 +2003,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var lightmapTexture: String?
     var displacementTexture: String?
     var opacityTexture: String?
+    var subsurfaceTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
     var textureFactors: SceneMaterialTextureFactorsFile?
@@ -2149,6 +2150,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     lightmapTexture: try makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
                     displacementTexture: try makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     opacityTexture: try makeTextureReference(opacityTexture, baseURL: baseURL, colorEncoding: .linear),
+                    subsurfaceTexture: try makeTextureReference(subsurfaceTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,

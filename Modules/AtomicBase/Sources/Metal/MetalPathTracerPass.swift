@@ -2420,7 +2420,9 @@ final class MetalPathTracerPass {
             material.displacementTexture,
             // Only atlased when the material actually alpha-tests, so an unused mask never spends
             // atlas bytes (the atlas is byte-budgeted).
-            material.surface.opacityThreshold > 0 ? material.opacityTexture : nil
+            material.surface.opacityThreshold > 0 ? material.opacityTexture : nil,
+            // Likewise the subsurface mask, only for a material that scatters.
+            material.surface.subsurface > 0 ? material.subsurfaceTexture : nil
         ].compactMap { $0 }
         references.append(contentsOf: bakedLightingLayerReferences(for: material))
         return references
@@ -2506,7 +2508,11 @@ final class MetalPathTracerPass {
             material.surface.opacityThreshold > 0
                 ? textureSlot(for: material.opacityTexture, in: slotsByReference)
                 : -1,
-            -1,
+            // Subsurface mask (red channel weights the scalar subsurface amount); -1 = uniform.
+            // Previously an unused lane, so the record layout is unchanged.
+            material.surface.subsurface > 0
+                ? textureSlot(for: material.subsurfaceTexture, in: slotsByReference)
+                : -1,
             -1
         )
     }

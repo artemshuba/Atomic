@@ -512,6 +512,10 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     /// reads the base-colour texture's alpha. Only consulted when the surface has a positive
     /// ``SurfaceProperties/opacityThreshold``.
     public let opacityTexture: TextureReference?
+    /// Optional subsurface mask sampled from its red channel, weighting
+    /// ``SurfaceProperties/subsurface`` per texel; `nil` scatters uniformly. Only consulted when the
+    /// surface has a positive subsurface amount.
+    public let subsurfaceTexture: TextureReference?
     /// UV transform applied to texture lookups.
     public let uvTransform: MaterialUVTransform
     /// Scalar texture factors.
@@ -555,6 +559,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightmapLayerCount = resolvedLayers.count
         self.displacementTexture = texturePins.pin(material.displacementTexture)
         self.opacityTexture = texturePins.pin(material.opacityTexture)
+        self.subsurfaceTexture = texturePins.pin(material.subsurfaceTexture)
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors
         self.lightingEnabled = material.lightingEnabled
@@ -586,6 +591,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightmapLayerCount = snapshot.lightmapLayerCount
         self.displacementTexture = snapshot.displacementTexture?.unpinnedIdentity
         self.opacityTexture = snapshot.opacityTexture?.unpinnedIdentity
+        self.subsurfaceTexture = snapshot.subsurfaceTexture?.unpinnedIdentity
         self.uvTransform = snapshot.uvTransform
         self.textureFactors = snapshot.textureFactors
         self.lightingEnabled = snapshot.lightingEnabled

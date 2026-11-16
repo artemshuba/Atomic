@@ -173,6 +173,7 @@ public final class MaterialThumbnailRenderer {
                 "lmLayers:" + textured.lightmapLayerTextures.map { tex($0) }.joined(separator: ","),
                 "lmWeights:" + textured.lightLayerWeights.map { String($0) }.joined(separator: ","),
                 "disp:" + tex(textured.displacementTexture),
+                "ssTex:" + tex(textured.subsurfaceTexture),
                 "uv:\(textured.uvTransform.offset.x),\(textured.uvTransform.offset.y),"
                     + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)",
                 "f:\(textured.textureFactors.roughness),\(textured.textureFactors.metallic),"

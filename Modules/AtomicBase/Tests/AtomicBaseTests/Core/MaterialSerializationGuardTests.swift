@@ -16,7 +16,7 @@ final class MaterialSerializationGuardTests: XCTestCase {
     /// material-descriptor or `.ascene` mapping.
     func testMaterialDocumentFieldCountTripwire() {
         XCTAssertEqual(
-            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 43,
+            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 44,
             "AtomicMaterialAssetDocument field count changed — see the wiring checklist above")
     }
 
@@ -51,7 +51,8 @@ final class MaterialSerializationGuardTests: XCTestCase {
             emissionTexture: "emit.png",
             lightmapTexture: "lightmap.png",
             displacementTexture: "disp.png",
-            opacityTexture: "opacity.png")
+            opacityTexture: "opacity.png",
+            subsurfaceTexture: "subsurface.png")
         let material = try document.makeMaterial(
             baseURL: URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true))
         let textured = try XCTUnwrap(material as? TextureMaterial)
@@ -67,5 +68,6 @@ final class MaterialSerializationGuardTests: XCTestCase {
         XCTAssertNotNil(textured.lightmapTexture)
         XCTAssertNotNil(textured.displacementTexture)
         XCTAssertNotNil(textured.opacityTexture)
+        XCTAssertNotNil(textured.subsurfaceTexture)
     }
 }

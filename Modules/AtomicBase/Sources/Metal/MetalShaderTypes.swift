@@ -438,7 +438,8 @@ struct GPUPathTracerTriangle {
     var textureSlots: SIMD4<Float>
     /// x=packed ORM, y=specular, z=normal, w=displacement texture slot (-1 if absent).
     var textureSlots2: SIMD4<Float>
-    /// x=emission texture slot (-1 if absent), yzw=reserved.
+    /// x=emission texture slot, y=alpha-cutout mask slot, z=subsurface mask slot (-1 if absent),
+    /// w=reserved.
     var textureSlots3: SIMD4<Float>
     /// x=roughness factor, y=metallic factor, z=AO strength, w=displacement scale.
     var textureFactors: SIMD4<Float>
