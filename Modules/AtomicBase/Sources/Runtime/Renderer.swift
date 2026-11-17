@@ -2747,6 +2747,12 @@ public struct RendererStats: Equatable, Sendable {
     /// main preparation, worker encoding, and main completion; legacy/early-exit paths fall back to
     /// frame wall time minus known main drawable/throttle waits.
     public var cpuEncodeTimeSeconds: Double
+    /// Main-thread time a pipelined frame waited, after capturing its snapshot, for the previous
+    /// frame's encoding to finish (see ``MetalRenderer/overlapsFrameCaptureWithEncoding``). `0` when
+    /// the frame was not captured ahead.
+    public var cpuPipelineWaitTimeSeconds: Double = 0
+    /// Whether this frame was collected and captured while the previous frame still encoded.
+    public var pipelinedFrameCapture = false
     /// Active main-actor raster preparation before worker submission, excluding drawable and
     /// frame-throttle waits. Includes scene collection, immutable snapshot/resource planning, and
     /// render-graph compilation. `0` for paths that do not publish this split.

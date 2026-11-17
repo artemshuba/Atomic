@@ -71,6 +71,9 @@ final class MetalRenderWorker: @unchecked Sendable {
     private let asyncStateLock = NSLock()
     private var nextFrameIndex: UInt64 = 0
     private var asyncFrameInFlight = false
+    /// The admitted asynchronous job, kept so the main thread can finish it early
+    /// (``finishInFlightFrameNow()``).
+    private var inFlightJob: AsyncWorkerJob?
 
     private final class WorkerJob<T>: @unchecked Sendable {
         private let body: () -> T
@@ -116,12 +119,24 @@ final class MetalRenderWorker: @unchecked Sendable {
             self.didFinishOnMain = didFinishOnMain
         }
 
+        /// Whether the main-thread completion already ran. Read and written on the main thread only.
+        private var mainCompletionRan = false
+
         func perform() {
             body()
-            DispatchQueue.main.async { [completion, didFinishOnMain] in
-                defer { didFinishOnMain() }
-                completion()
+            DispatchQueue.main.async { [self] in
+                MainActor.assumeIsolated { runMainCompletionIfPending() }
             }
+        }
+
+        /// Runs the main-thread completion unless it already ran: from the main-queue hop after the
+        /// body, or earlier from ``MetalRenderWorker/finishInFlightFrameNow()`` once the body is done.
+        @MainActor
+        func runMainCompletionIfPending() {
+            guard !mainCompletionRan else { return }
+            mainCompletionRan = true
+            defer { didFinishOnMain() }
+            completion()
         }
     }
 
@@ -243,12 +258,29 @@ final class MetalRenderWorker: @unchecked Sendable {
             didFinishOnMain: { [self] in
                 asyncStateLock.lock()
                 asyncFrameInFlight = false
+                inFlightJob = nil
                 asyncStateLock.unlock()
             }
         )
+        asyncStateLock.lock()
+        inFlightJob = job
+        asyncStateLock.unlock()
         serialQueue.async {
             job.perform()
         }
         return true
+    }
+
+    /// Waits for the admitted asynchronous frame's encoding to finish, then runs its main-thread
+    /// completion now instead of on a later main-queue turn, so the caller can admit its next frame
+    /// at once. The main-queue hop scheduled by the job then does nothing. Completions therefore still
+    /// run on the main thread, once, in submission order, before the next frame is prepared.
+    @MainActor
+    func finishInFlightFrameNow() {
+        waitUntilIdleEncoding()
+        asyncStateLock.lock()
+        let job = inFlightJob
+        asyncStateLock.unlock()
+        job?.runMainCompletionIfPending()
     }
 }

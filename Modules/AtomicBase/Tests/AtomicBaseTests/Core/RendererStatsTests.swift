@@ -799,10 +799,13 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(source.contains("private let renderWorker: MetalRenderWorker"))
         XCTAssertTrue(source.contains("private let frameResourcePreparer: MetalFrameResourcePreparer"))
-        // The live snapshot capture is a two-way branch (collect-hit item-store reuse vs full
-        // capture); both assign the same `capturedRasterFrameSnapshot` that feeds the worker.
-        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot: RenderFrameSnapshot"))
-        XCTAssertTrue(source.contains("capturedRasterFrameSnapshot = RenderFrameSnapshot("))
+        // The live snapshot capture (`captureLiveFrame`, taken in line or ahead of admission while the
+        // previous frame encodes) is a two-way branch (collect-hit item-store reuse vs full capture);
+        // both assign the capture's snapshot, which becomes the `capturedRasterFrameSnapshot` that
+        // feeds the worker.
+        XCTAssertTrue(source.contains("private func captureLiveFrame("))
+        XCTAssertEqual(source.components(separatedBy: "snapshot = RenderFrameSnapshot(").count - 1, 2)
+        XCTAssertTrue(source.contains("guard let capturedRasterFrameSnapshot = capture.snapshot else {"))
         XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
         XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
         XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))
