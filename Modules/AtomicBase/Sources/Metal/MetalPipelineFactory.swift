@@ -71,6 +71,7 @@ enum MetalPipelineFactory {
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false,
+        isAdditive: Bool = false,
         mayDiscard: Bool = true
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
@@ -93,6 +94,13 @@ enum MetalPipelineFactory {
             descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
             descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            if isAdditive {
+                // `SurfaceBlendMode.additive`: the colour times its coverage (output alpha) adds to the
+                // target, whose alpha stays as it was.
+                descriptor.colorAttachments[0].sourceAlphaBlendFactor = .zero
+                descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+                descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+            }
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount

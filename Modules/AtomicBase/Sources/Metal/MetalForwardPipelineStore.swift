@@ -104,16 +104,21 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var ltcTablesLoaded = false
     private var cachedLTCTables: LTCLightTables?
 
-    /// What an opaque `f_main` pipeline was built for, so its twin that cannot discard can be built
-    /// (see ``nonDiscardingTwin(of:)``).
-    private struct OpaqueTarget: Hashable {
+    /// What a stock `f_main` pipeline was built for, so its twins can be built: the opaque one's that
+    /// cannot discard (``nonDiscardingTwin(of:)``), the alpha-blend one's that adds
+    /// (``additiveTwin(of:)``).
+    private struct ForwardTarget: Hashable {
         var colorFormat: MTLPixelFormat
         var depthFormat: MTLPixelFormat
         var sampleCount: Int
     }
     /// The opaque forward pipelines this store built, by identity, with their targets.
-    private var opaqueTargets: [ObjectIdentifier: OpaqueTarget] = [:]
-    private var nonDiscardingTwins: [OpaqueTarget: MTLRenderPipelineState] = [:]
+    private var opaqueTargets: [ObjectIdentifier: ForwardTarget] = [:]
+    private var nonDiscardingTwins: [ForwardTarget: MTLRenderPipelineState] = [:]
+    /// The alpha-blend (`f_main`, source-over) pipelines this store built, by identity, with their
+    /// targets, and their additive twins (see ``additiveTwin(of:)``).
+    private var transparentTargets: [ObjectIdentifier: ForwardTarget] = [:]
+    private var additiveTwins: [ForwardTarget: MTLRenderPipelineState] = [:]
 
     init(device: MTLDevice) {
         self.device = device
@@ -123,7 +128,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private func registerOpaque(_ pipeline: MTLRenderPipelineState?, colorFormat: MTLPixelFormat,
                                 depthFormat: MTLPixelFormat, sampleCount: Int) {
         guard let pipeline else { return }
-        opaqueTargets[ObjectIdentifier(pipeline)] = OpaqueTarget(
+        opaqueTargets[ObjectIdentifier(pipeline)] = ForwardTarget(
             colorFormat: colorFormat, depthFormat: depthFormat, sampleCount: max(1, sampleCount))
     }
 
@@ -139,6 +144,31 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
                   depthPixelFormat: target.depthFormat, sampleCount: target.sampleCount, mayDiscard: false)
         else { return nil }
         nonDiscardingTwins[target] = twin
+        return twin
+    }
+
+    /// Remembers what an alpha-blend forward pipeline was built for.
+    private func registerTransparent(_ pipeline: MTLRenderPipelineState?, colorFormat: MTLPixelFormat,
+                                     depthFormat: MTLPixelFormat, sampleCount: Int) {
+        guard let pipeline else { return }
+        transparentTargets[ObjectIdentifier(pipeline)] = ForwardTarget(
+            colorFormat: colorFormat, depthFormat: depthFormat, sampleCount: max(1, sampleCount))
+    }
+
+    /// The twin of an alpha-blend forward pipeline this store built that adds instead
+    /// (`SurfaceBlendMode.additive`): same targets and shading, blend one × coverage onto the target.
+    /// Built on first use and cached, so a scene without additive surfaces never builds one; `nil` for
+    /// any other pipeline.
+    func additiveTwin(of pipeline: MTLRenderPipelineState) -> MTLRenderPipelineState? {
+        guard let target = transparentTargets[ObjectIdentifier(pipeline)] else { return nil }
+        if let cached = additiveTwins[target] { return cached }
+        guard let library = defaultLibrary,
+              let twin = try? MetalPipelineFactory.makeForwardPipelineState(
+                  device: device, library: library, colorPixelFormat: target.colorFormat,
+                  depthPixelFormat: target.depthFormat, sampleCount: target.sampleCount,
+                  isBlendingEnabled: true, isAdditive: true)
+        else { return nil }
+        additiveTwins[target] = twin
         return twin
     }
 
@@ -183,6 +213,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         ) else {
             return nil
         }
+        registerTransparent(pipeline, colorFormat: key.colorFormat, depthFormat: depthPixelFormat,
+                            sampleCount: key.sampleCount)
         reducedTargetTransparentPipelines[key] = pipeline
         return pipeline
     }
@@ -353,6 +385,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             depthPixelFormat: .depth32Float,
             isBlendingEnabled: true
         )
+        registerTransparent(transparentPipeline, colorFormat: configuration.metalColorPixelFormat,
+                            depthFormat: .depth32Float, sampleCount: 1)
         transparentWeightedOITPipeline = try MetalPipelineFactory.makeForwardWeightedOITPipelineState(
             device: device,
             library: library,
@@ -402,6 +436,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
                 isBlendingEnabled: true
             )
             : nil
+        registerTransparent(transparentMultisamplePipeline, colorFormat: view.colorPixelFormat,
+                            depthFormat: view.depthStencilPixelFormat, sampleCount: sampleCount)
         viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
             device: device,
             library: library,

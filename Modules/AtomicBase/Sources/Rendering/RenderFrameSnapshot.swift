@@ -277,6 +277,7 @@ struct RasterMaterialProjection {
     let kind: RasterMaterialKind
     let depthPolicyHash: Int
     let reducesResolution: Bool
+    let isAdditive: Bool
 
     init(_ snapshot: RasterMaterialSnapshot) {
         self.box = RasterMaterialBox(snapshot)
@@ -286,6 +287,7 @@ struct RasterMaterialProjection {
         self.kind = snapshot.kind
         self.depthPolicyHash = snapshot.rasterDepthPolicyHash
         self.reducesResolution = snapshot.reducesRasterResolution
+        self.isAdditive = snapshot.rasterBlendsAdditively
     }
 }
 
@@ -397,6 +399,10 @@ public struct RasterRenderItemHot: Sendable {
     let isAlphaCutout: Bool
     /// Whether this item is a shader shell flagged for reduced-resolution transparent rendering.
     let reducesResolution: Bool
+    /// Whether this item's stock material blends additively (``SurfaceBlendMode/additive``). Selects
+    /// the additive twin of the transparent pipeline, and with weighted OIT moves the item out of the
+    /// OIT pass into its own draw into the scene colour.
+    let isAdditive: Bool
     /// Index of this item's ``RasterRenderItemCold`` sibling in the owning store. Travels with the
     /// hot value when passes reshuffle items into draw buckets, so cold material data stays reachable.
     let coldIndex: Int
@@ -449,6 +455,7 @@ public struct RasterRenderItemHot: Sendable {
         self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
         self.isAlphaCutout = material.opacityThreshold > 0
         self.reducesResolution = material.reducesResolution
+        self.isAdditive = material.isAdditive
         self.coldIndex = coldIndex
     }
 }
@@ -727,6 +734,17 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
     /// A cutout material is *opaque* for queueing purposes — it keeps depth writes, shadow casting
     /// and instance batching — so this is a separate signal from ``rasterTransmission`` rather than a
     /// transmission value.
+    /// Whether the material adds to what is behind it (``SurfaceBlendMode/additive``); stock
+    /// materials only.
+    public var rasterBlendsAdditively: Bool {
+        switch self {
+        case .basic(let material): return material.surface.blendMode == .additive
+        case .grid(let material): return material.surface.blendMode == .additive
+        case .texture(let material): return material.surface.blendMode == .additive
+        case .shader, .portalBackdrop, .fallback: return false
+        }
+    }
+
     public var rasterOpacityThreshold: Float {
         switch self {
         case .basic(let material):

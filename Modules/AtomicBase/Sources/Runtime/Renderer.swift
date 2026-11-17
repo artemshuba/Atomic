@@ -2677,6 +2677,9 @@ public struct RendererStats: Equatable, Sendable {
     /// fell back to the inline in-fragment march (no post pass / no readable depth / debug view).
     /// Diagnostics only.
     public var usedDeferredVolumetrics = false
+    /// True when this frame composited its transparent surfaces through weighted OIT; false when it
+    /// drew them sorted back to front, or had none. Diagnostics only.
+    public var usedWeightedOIT = false
     /// True when this frame evaluated SSAO in the reduced-resolution pass
     /// (``RendererAmbientOcclusionSettings/resolutionScale`` below `1`); false when AO was disabled,
     /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth

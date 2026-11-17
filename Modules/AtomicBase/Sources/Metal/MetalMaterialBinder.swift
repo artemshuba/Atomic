@@ -251,7 +251,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         // The dedicated opacity map is only resolved (and only uploaded) for a material that actually
         // alpha-tests or blends; otherwise the slot keeps the sanitize placeholder and the shader never
         // reads it.
-        let opacityTexture = material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
+        let opacityTexture = material.surface.opacityThreshold > 0 || material.surface.blendMode != .opaque
             ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
             : nil
         // Likewise the subsurface mask: only a material that scatters reads (or uploads) it.

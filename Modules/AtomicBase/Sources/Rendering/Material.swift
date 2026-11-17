@@ -125,7 +125,8 @@ public struct DynamicLightOverlay: Sendable, Equatable {
 /// How a stock material's surface composites over what is behind it in the raster passes.
 ///
 /// The glTF `alphaMode` counterpart: ``opaque`` is `OPAQUE` (or `MASK` together with
-/// ``SurfaceProperties/opacityThreshold``) and ``alphaBlend`` is `BLEND`.
+/// ``SurfaceProperties/opacityThreshold``) and ``alphaBlend`` is `BLEND`. ``additive`` has no glTF
+/// counterpart: it is the glow card of game content (light shafts, lamp halos, screen glows).
 // atomic-feature: materials.blend_modes
 public enum SurfaceBlendMode: String, Sendable, Equatable, Codable, CaseIterable {
     /// The surface hides what is behind it (default). A positive ``SurfaceProperties/transmission``
@@ -136,6 +137,12 @@ public enum SurfaceBlendMode: String, Sendable, Equatable, Codable, CaseIterable
     /// in the transparent queue (sorted or weighted-OIT), writes no depth and casts no shadow. No
     /// refraction or Fresnel term applies unless ``SurfaceProperties/transmission`` is positive.
     case alphaBlend
+    /// The surface adds its shaded colour times its coverage to what is behind it, so it only ever
+    /// brightens. It draws in the transparent queue, writes no depth and casts no shadow. With sorted
+    /// transparency it draws with the other transparent surfaces back to front; with weighted OIT it
+    /// draws into the scene colour first, so transparent surfaces in front still dim it. The path
+    /// tracer does not see it.
+    case additive
 }
 
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
@@ -253,7 +260,7 @@ public struct SurfaceProperties: Sendable, Equatable {
     ///
     /// With ``SurfaceBlendMode/alphaBlend`` a positive ``opacityThreshold`` still trims coverage
     /// below it. The path tracer approximates an alpha-blended surface as a cutout at half coverage
-    /// (or at ``opacityThreshold`` when that is higher).
+    /// (or at ``opacityThreshold`` when that is higher), and leaves an additive one out.
     public var blendMode: SurfaceBlendMode = .opaque
 
     /// Legacy shininess view derived from ``roughness``.
@@ -314,10 +321,11 @@ public struct SurfaceProperties: Sendable, Equatable {
         self.blendMode = blendMode
     }
 
-    /// The transmission the raster passes route by: an alpha-blended surface is transparent whatever
-    /// its physical transmission (the same convention as ``ShaderMaterialRasterBlendMode/alphaBlend``).
+    /// The transmission the raster passes route by: a blended (alpha or additive) surface is
+    /// transparent whatever its physical transmission (the same convention as
+    /// ``ShaderMaterialRasterBlendMode/alphaBlend``).
     var rasterRoutingTransmission: Float {
-        blendMode == .alphaBlend ? 1 : transmission
+        blendMode == .opaque ? transmission : 1
     }
 
     /// Creates a surface from legacy shininess-first material parameters.
@@ -2129,7 +2137,7 @@ struct MaterialUniforms {
                 max(0, min(1, opacityThreshold)),
                 hasOpacityTexture ? 1 : 0,
                 hasSubsurfaceTexture ? 1 : 0,
-                blendMode == .alphaBlend ? 1 : 0
+                blendMode == .opaque ? 0 : 1
             )
         )
     }

@@ -92,6 +92,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         /// target. Requires `separateReducedResolution: true` so those items were split out of the normal
         /// transparent bucket.
         case reducedResolutionOnly
+        /// Draws only the additive main items (``SurfaceBlendMode/additive``) into the scene colour:
+        /// with weighted OIT they cannot go into the OIT targets, so the frame draws them on their
+        /// own before the OIT composite. Pass the alpha-blend pipeline as `transparentPipeline`; each
+        /// draw binds its additive twin.
+        case additiveOnly
     }
 
     private let device: MTLDevice
@@ -277,6 +282,22 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    /// Whether `snapshot` has an additive main item (``SurfaceBlendMode/additive``), which a
+    /// weighted-OIT frame draws in its own `.additiveOnly` layer.
+    func hasRasterAdditiveMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        return snapshot.visibleItems.hot[ranges.main].contains { $0.isAdditive }
+    }
+
+    /// Whether `snapshot` has a transparent main item that is not additive: without one, weighted OIT
+    /// would open its targets for nothing, so the frame keeps sorted transparency.
+    func hasRasterNonAdditiveTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        return snapshot.visibleItems.hot[ranges.main].contains {
+            drawEncoder.isRasterTransparent($0) && !$0.isAdditive
+        }
     }
 
     /// Whether `snapshot` has any transparent main item flagged for reduced-resolution rendering — the
@@ -658,7 +679,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             includesClipCapRegion: snapshot.clipPlane != nil,
             usesInstancing: options.usesInstancedMeshDrawing
                 && layerMode != .transparentOnly
-                && layerMode != .reducedResolutionOnly,
+                && layerMode != .reducedResolutionOnly
+                && layerMode != .additiveOnly,
             stats: &stats
         )
         encoder.setFrontFacing(.counterClockwise)
@@ -785,6 +807,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
         let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
         let drawsReducedLayer = layerMode == .reducedResolutionOnly
+        let drawsAdditiveLayer = layerMode == .additiveOnly
 
         if drawsForegroundLayer {
             // Foreground meshes are camera-attached chrome/props already excluded from world picking
@@ -892,7 +915,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         if !mainItems.isEmpty {
             drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             drawEncoder.splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
-                                               separateReducedResolution: separateReducedResolution)
+                                               separateReducedResolution: separateReducedResolution,
+                                               separateAdditive: usesWeightedOIT || drawsAdditiveLayer)
             // Each segment binds frame resources/bytes only when its bucket actually draws, and only
             // the slots its draws' pipelines read — state that the next segment would replace
             // unconsumed is a validation warning. Pipelines bind per draw (`drawMesh`), so no segment
@@ -961,6 +985,33 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: transparentMode,
                     sampleCount: transparentSampleCount,
+                    shaderColorFormat: targetColorFormat
+                )
+            }
+
+            // Additive surfaces under weighted OIT: drawn on their own into the scene colour, each with
+            // its alpha-blend pipeline's additive twin, before the OIT composite dims them.
+            if drawsAdditiveLayer,
+               !drawEncoder.additiveMainItemSnapshots.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                let additiveUsage = drawEncoder.bindingUsage(
+                    of: drawEncoder.additiveMainItemSnapshots, cold: cold, mode: .alphaBlend,
+                    sampleCount: sampleCount, colorFormat: reducedColorFormat)
+                bindFragmentFrameResources(additiveUsage)
+                drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
+                bindFrameUniformBytes(additiveUsage)
+                drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
+                drawEncoder.drawRenderItemSnapshots(
+                    drawEncoder.additiveMainItemSnapshots,
+                    cold: cold,
+                    encoder: encoder,
+                    stats: &stats,
+                    frameSlot: frameSlot,
+                    instanceFrame: instanceFrame,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: .alphaBlend,
+                    sampleCount: sampleCount,
                     shaderColorFormat: targetColorFormat
                 )
             }

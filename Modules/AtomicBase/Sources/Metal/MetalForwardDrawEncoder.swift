@@ -50,6 +50,10 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// Transparent main items flagged for reduced-resolution rendering, split out of
     /// `transparentMainItemSnapshots` only when `separateReducedResolution` is set for the pass.
     private(set) var reducedResolutionMainItemSnapshots: [RasterRenderItemHot] = []
+    /// Additive main items (``SurfaceBlendMode/additive``), split out of
+    /// `transparentMainItemSnapshots` only when `separateAdditive` is set: a weighted-OIT pass draws
+    /// them into the scene colour on their own instead of into the OIT targets.
+    private(set) var additiveMainItemSnapshots: [RasterRenderItemHot] = []
     /// Opaque main items split by clip participation for the section-cut path (opted-out/background
     /// meshes render whole). Reused across frames like the other split buffers.
     private var clipParticipatingOpaqueItems: [RasterRenderItemHot] = []
@@ -131,16 +135,21 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     func splitMainItemSnapshots(
         _ items: ArraySlice<RasterRenderItemHot>,
         cameraPosition: SIMD4<Float>,
-        separateReducedResolution: Bool = false
+        separateReducedResolution: Bool = false,
+        separateAdditive: Bool = false
     ) {
         opaqueMainItemSnapshots.removeAll(keepingCapacity: true)
         transparentMainItemSnapshots.removeAll(keepingCapacity: true)
         reducedResolutionMainItemSnapshots.removeAll(keepingCapacity: true)
+        additiveMainItemSnapshots.removeAll(keepingCapacity: true)
 
         for item in items {
             if isRasterTransparent(item) {
                 if separateReducedResolution && isReducedResolutionTransparent(item) {
                     reducedResolutionMainItemSnapshots.append(item)
+                } else if separateAdditive && item.isAdditive {
+                    // Addition commutes, so this bucket needs no depth order.
+                    additiveMainItemSnapshots.append(item)
                 } else {
                     transparentMainItemSnapshots.append(item)
                 }
@@ -781,9 +790,13 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     }
     var opaquePipelines: OpaquePipelines?
 
-    /// `basePipeline`, or its discarding counterpart for a cutout draw (see ``opaquePipelines``).
+    /// `basePipeline`, its discarding counterpart for a cutout draw (see ``opaquePipelines``), or its
+    /// additive twin for an additive surface drawn with an alpha-blend pipeline.
     private func stockPipeline(for item: RasterRenderItemHot,
                                basePipeline: MTLRenderPipelineState?) -> MTLRenderPipelineState? {
+        if item.isAdditive, let basePipeline {
+            return pipelines.additiveTwin(of: basePipeline) ?? basePipeline
+        }
         guard item.isAlphaCutout, let pair = opaquePipelines, let basePipeline,
               basePipeline === pair.nonDiscarding else { return basePipeline }
         return pair.discarding

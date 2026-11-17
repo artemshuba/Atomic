@@ -536,9 +536,10 @@ static float4 shade_forward_main(VSOut in,
             rejected = true;
             return float4(0.0);
         }
-        // Alpha-blended surface (`SurfaceBlendMode.alphaBlend`): coverage is the resolved opacity, so
-        // a dedicated opacity map blends too, not only the base colour's alpha. Opaque materials keep
-        // w = 0 and their output alpha as before.
+        // Blended surface (`SurfaceBlendMode.alphaBlend` or `.additive`): coverage is the resolved
+        // opacity, so a dedicated opacity map blends too, not only the base colour's alpha. The
+        // pipeline's blend decides what coverage does: source-over, or one × coverage added. Opaque
+        // materials keep w = 0 and their output alpha as before.
         if (material.alphaMask.w > 0.5) {
             baseColor.a = opacity;
         }

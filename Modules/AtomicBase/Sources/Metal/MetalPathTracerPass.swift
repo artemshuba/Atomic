@@ -2054,7 +2054,17 @@ final class MetalPathTracerPass {
     /// Alpha-cutout threshold for a material, or `0` when it does not alpha-test. Portal backdrops and
     /// basic materials have no base-colour texture to read opacity from, so only textured materials
     /// can carry one.
+    ///
+    /// An additive surface (`SurfaceBlendMode.additive`) gets a threshold no opacity reaches, so every
+    /// ray passes through it: it only adds light, which the path tracer does not model for it.
     private static func opacityThreshold(for material: RenderMaterialSnapshot) -> Float {
+        let additiveThreshold: Float = 2
+        switch material {
+        case .basic(let basic) where basic.surface.blendMode == .additive: return additiveThreshold
+        case .grid(let grid) where grid.surface.blendMode == .additive: return additiveThreshold
+        case .texture(let texture) where texture.surface.blendMode == .additive: return additiveThreshold
+        default: break
+        }
         guard case .texture(let material) = material else { return 0 }
         // An alpha-blended surface is approximated as a cutout at half coverage: the path tracer has
         // no stochastic-opacity hit yet (see `SurfaceBlendMode.alphaBlend`).

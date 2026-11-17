@@ -1859,8 +1859,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         let hasRasterShaderAlphaBlendMainItems = forwardPass.hasRasterShaderAlphaBlendMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
+        // Additive surfaces never draw into the OIT targets (they get their own scene-colour draw), so
+        // a frame whose only transparent surfaces add keeps sorted transparency.
         let hasWeightedOITPipeline = !hasRasterShaderAlphaBlendMainItems
             && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+            && forwardPass.hasRasterNonAdditiveTransparentMainItems(in: rasterFrameSnapshot)
         // TAA replaces MSAA while requested: the frame renders single-sample with a
         // jittered projection and the TAA resolve provides the anti-aliasing.
         let taaRequested = antiAliasingStorage.isTemporal
