@@ -78,6 +78,44 @@ public final class InstanceSetComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Coarser meshes for distant clusters, as ``MeshComponent/levelsOfDetail``: each cluster draws
+    /// the level whose ``MeshLODLevel/minDistance`` is the largest not above the camera's distance to
+    /// the nearest point of the cluster's bounds (so its nearest instance decides), or ``mesh`` when
+    /// nearer than every level. Every raster pass draws the level the visible pass chose, shadows
+    /// included; ray tracing and the path tracer always see ``mesh``. Empty (default): ``mesh``
+    /// everywhere. The levels share ``material``.
+    public var levelsOfDetail: [MeshLODLevel] = [] {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
+    /// Camera distance beyond which a cluster is not drawn, measured like ``levelsOfDetail`` (to the
+    /// nearest point of the cluster's bounds), or `nil` (default) to draw at any distance. For props
+    /// too small to see from afar: a set's clusters vanish once their nearest instance is this far.
+    /// The raster passes only; ray tracing and the path tracer keep every instance.
+    public var drawDistance: Float? {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
+    /// Camera distance beyond which a cluster casts no shadow, measured as for ``drawDistance``, or
+    /// `nil` (default) to cast as far as it is drawn. A cluster never casts beyond ``drawDistance``.
+    public var shadowDistance: Float? {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
+    /// Whether clusters choose their mesh or visibility by camera distance.
+    var usesDistance: Bool { !levelsOfDetail.isEmpty || drawDistance != nil || shadowDistance != nil }
+
+    /// The mesh a cluster at `distance` draws (see ``levelsOfDetail``).
+    func resolvedMesh(forCameraDistance distance: Float) -> Mesh {
+        var chosen = mesh
+        var bestDistance = -Float.greatestFiniteMagnitude
+        for level in levelsOfDetail where level.minDistance <= distance && level.minDistance > bestDistance {
+            chosen = level.mesh
+            bestDistance = level.minDistance
+        }
+        return chosen
+    }
+
     /// Creates a set drawing `mesh` at every transform in `transforms` (relative to the node).
     public init(
         mesh: Mesh,

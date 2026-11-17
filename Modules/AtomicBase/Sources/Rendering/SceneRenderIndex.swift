@@ -43,6 +43,10 @@ final class SceneRenderIndex {
 
         /// Whether the live component resolves a level of detail per frame.
         @MainActor var hasLevelsOfDetail: Bool { !(meshComponent?.levelsOfDetail.isEmpty ?? true) }
+        /// Whether this instance-set cluster chooses its mesh or visibility by camera distance
+        /// (``InstanceSetComponent/levelsOfDetail``, `drawDistance`, `shadowDistance`). Unlike a mesh
+        /// component's levels, the collector's emission cache handles these.
+        @MainActor var usesInstanceDistance: Bool { instanceSet?.usesDistance ?? false }
         /// Read live (see the collector's index path).
         @MainActor var ignoresClipPlane: Bool { meshComponent?.ignoresClipPlane ?? instanceSet?.ignoresClipPlane ?? false }
         /// The cluster's instance range in ``instances``.

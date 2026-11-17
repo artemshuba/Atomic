@@ -177,5 +177,73 @@ final class InstanceSetTests: XCTestCase {
         let submission = SceneRenderCollector().collect(scene: set.scene, camera: camera)
         XCTAssertEqual(submission.shadowItems.filter { $0.instances != nil }.map(\.instanceCount), [10])
     }
-}
 
+    // MARK: - Levels of detail and distances
+
+    /// Each cluster draws the level its nearest point's distance reaches, is not drawn past
+    /// `drawDistance` and casts no shadow past `shadowDistance`; the path tracer still sees every
+    /// instance at full detail. The cached emission, the uncached index path and the graph walk agree.
+    func testClustersChooseLevelsAndDistancesByTheirNearestPoint() throws {
+        let coarse = Primitives.cube(size: 0.5)
+        enum Path: CaseIterable { case cachedIndex, uncachedIndex, graphWalk }
+        for path in Path.allCases {
+            let set = makeFixture(asSet: true)
+            let component = try XCTUnwrap(set.parent.getComponent(InstanceSetComponent.self))
+            let camera = try XCTUnwrap(set.camera.getComponent(CameraComponent.self))
+            let eye = set.camera.worldPosition
+            // Cluster distances without any distance settings, to place the thresholds between them.
+            let plain = SceneRenderCollector().collect(scene: set.scene, camera: camera)
+            let distances = Dictionary(uniqueKeysWithValues: plain.shadowItems.filter { $0.instances != nil }.map {
+                ($0.instanceCluster, SceneRenderCollector.nearestDistance(to: $0.worldBounds, from: eye))
+            })
+            let sorted = distances.values.sorted()
+            XCTAssertEqual(sorted.count, 3)
+            XCTAssertLessThan(sorted[0], sorted[1])
+            XCTAssertLessThan(sorted[1], sorted[2])
+            let coarseFrom = (sorted[0] + sorted[1]) / 2, beyondDrawn = (sorted[1] + sorted[2]) / 2
+            component.levelsOfDetail = [MeshLODLevel(minDistance: coarseFrom, mesh: coarse)]
+            component.drawDistance = beyondDrawn
+            component.shadowDistance = coarseFrom
+
+            let collector = SceneRenderCollector()
+            collector.collectsSceneItems = true
+            switch path {
+            case .cachedIndex: break
+            case .uncachedIndex: collector.usesIndexEmissionCache = false
+            case .graphWalk: collector.useSpatialIndex = false
+            }
+            let submission = collector.collect(scene: set.scene, camera: camera)
+            let drawn = submission.renderItems.filter { $0.instances != nil }
+            let casters = submission.shadowItems.filter { $0.instances != nil }
+            for (cluster, distance) in distances {
+                let item = drawn.first { $0.instanceCluster == cluster }
+                if distance > beyondDrawn {
+                    XCTAssertNil(item, "\(path): cluster \(cluster) at \(distance) m is past the draw distance")
+                } else {
+                    let expected = distance >= coarseFrom ? coarse.id : Self.cube.id
+                    XCTAssertEqual(item?.mesh.id, expected, "\(path): cluster \(cluster) at \(distance) m")
+                }
+                let caster = casters.first { $0.instanceCluster == cluster }
+                XCTAssertEqual(caster != nil, distance <= coarseFrom, "\(path): cluster \(cluster) casting at \(distance) m")
+            }
+            let traced = submission.sceneItems.filter { $0.node === set.parent }
+            XCTAssertEqual(traced.count, 150, "\(path): the path tracer sees every instance")
+            XCTAssertTrue(traced.allSatisfy { $0.mesh.id == Self.cube.id }, "\(path): at full detail")
+            XCTAssertTrue(submission.activeMeshIDs.contains(coarse.id), "\(path): the drawn level stays resident")
+        }
+    }
+
+    func testDistanceSettingsBumpContentAndDefaultToDrawingEverything() throws {
+        let set = makeFixture(asSet: true)
+        let component = try XCTUnwrap(set.parent.getComponent(InstanceSetComponent.self))
+        XCTAssertTrue(component.levelsOfDetail.isEmpty)
+        XCTAssertNil(component.drawDistance)
+        XCTAssertNil(component.shadowDistance)
+        var revision = set.scene.revisions.contentRevision
+        component.drawDistance = 5
+        XCTAssertGreaterThan(set.scene.revisions.contentRevision, revision)
+        revision = set.scene.revisions.contentRevision
+        component.levelsOfDetail = [MeshLODLevel(minDistance: 1, mesh: Primitives.cube(size: 0.2))]
+        XCTAssertGreaterThan(set.scene.revisions.contentRevision, revision)
+    }
+}

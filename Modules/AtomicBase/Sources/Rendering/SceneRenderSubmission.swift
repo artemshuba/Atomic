@@ -562,6 +562,51 @@ public final class SceneRenderCollector {
         var meshReferenceCounts: [Int]
         var sceneVertexCount: Int
         var sceneTriangleCount: Int
+        /// Per entry, how an instance-set cluster chooses its mesh and visibility by camera distance
+        /// (`nil` for every other entry). Resolved at emission against `items`, which keep the base mesh.
+        var distance: [EntryDistance?] = []
+    }
+
+    /// An instance-set cluster's levels of detail and distances, prepared once per content change.
+    private struct EntryDistance {
+        struct Level {
+            let minDistance: Float
+            let mesh: Mesh
+            let meshIdentitySlot: UInt32
+            let sortKey: RenderItemSortKey
+        }
+        /// Coarser than the entry's base item, in ascending `minDistance`.
+        let levels: [Level]
+        let drawDistance: Float
+        /// Never beyond `drawDistance`.
+        let shadowDistance: Float
+
+        @MainActor
+        init(set: InstanceSetComponent, levels: [Level]) {
+            self.levels = levels.sorted { $0.minDistance < $1.minDistance }
+            drawDistance = set.drawDistance ?? .infinity
+            shadowDistance = min(set.shadowDistance ?? .infinity, drawDistance)
+        }
+
+        /// `base` drawn at `distance`: the coarsest level whose minimum distance it reaches.
+        func item(_ base: RenderItem, at distance: Float) -> RenderItem {
+            guard let level = levels.last(where: { $0.minDistance <= distance }) else { return base }
+            var item = base
+            item.mesh = level.mesh
+            item.meshIdentitySlot = level.meshIdentitySlot
+            item.renderSortKey = level.sortKey
+            return item
+        }
+    }
+
+    /// Camera distance to the nearest point of a cluster's bounds (0 inside them or without bounds),
+    /// what instance-set levels of detail and distances are measured against.
+    static func nearestDistance(to bounds: AxisAlignedBoundingBox?, from point: Vector3) -> Float {
+        guard let bounds else { return 0 }
+        let dx = max(bounds.min.x - point.x, 0, point.x - bounds.max.x)
+        let dy = max(bounds.min.y - point.y, 0, point.y - bounds.max.y)
+        let dz = max(bounds.min.z - point.z, 0, point.z - bounds.max.z)
+        return (dx * dx + dy * dy + dz * dz).squareRoot()
     }
 
     /// When `false`, the persistent-index path rebuilds and re-sorts per-entry items every frame — the
@@ -590,6 +635,8 @@ public final class SceneRenderCollector {
     /// Scratch reused across frames: per-entry position among visible entries in entry order, or `-1`
     /// when culled. Kept as a member so the emission pass allocates nothing per frame.
     private var visibleEntrySequence: [Int] = []
+    /// Scratch: each entry's camera distance this emission, for entries that choose by distance.
+    private var entryCameraDistances: [Float] = []
     /// Diagnostic: whether the most recent ``collect`` emitted from the cache instead of rebuilding
     /// and sorting per-entry items. Test seam only; not read on the render path.
     public private(set) var lastCollectUsedEmissionCache = false
@@ -702,7 +749,7 @@ public final class SceneRenderCollector {
             reusableSubmission.indexRefitCount = sceneRenderIndex.updateStats.refitCount
             let itemsStart = CFAbsoluteTimeGetCurrent()
             if prepareIndexEmissionCache(scene: scene) {
-                emitFromIndexEmissionCache(frustum: frustum, submission: &reusableSubmission)
+                emitFromIndexEmissionCache(frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
                 lastCollectUsedEmissionCache = true
             } else {
                 for entry in sceneRenderIndex.entries {
@@ -723,7 +770,8 @@ public final class SceneRenderCollector {
                 }
 
                 if let instanceSet = node.getComponent(InstanceSetComponent.self) {
-                    collectInstanceSet(instanceSet, node: node, frustum: frustum, submission: &reusableSubmission)
+                    collectInstanceSet(instanceSet, node: node, frustum: frustum, cameraPosition: cameraPosition,
+                                       submission: &reusableSubmission)
                 }
                 if let meshComponent = node.getComponent(MeshComponent.self) {
                     collectMesh(from: meshComponent, node: node, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
@@ -912,6 +960,28 @@ public final class SceneRenderCollector {
             cache.items.append(item)
             cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
             cache.contributesToPathTracing.append(entry.contributesToPathTracing)
+
+            // An instance-set cluster that chooses by distance: its coarser meshes get their slots and
+            // keys now. The entry keeps its place in the emission order (the base mesh's key); a cluster
+            // drawing a coarser level sits with the rest of its set, which is what batching needs.
+            if let set = entry.instanceSet, set.usesDistance {
+                if cache.distance.count < entryIndex { cache.distance += Array(repeating: nil, count: entryIndex - cache.distance.count) }
+                let levels = set.levelsOfDetail.map { level -> EntryDistance.Level in
+                    let resourceKey = RenderMeshResourceKey(meshID: level.mesh.id, contentVersion: level.mesh.contentVersion)
+                    cache.activeMeshIDs.insert(level.mesh.id)
+                    cache.activeMeshResourceKeys.insert(resourceKey)
+                    return EntryDistance.Level(
+                        minDistance: level.minDistance, mesh: level.mesh, meshIdentitySlot: meshSortSlot(for: resourceKey),
+                        sortKey: makeRenderSortKey(
+                            mesh: level.mesh, materialKindRank: materialKey.kindRank,
+                            materialIdentitySlot: materialIdentitySlot, cullMode: material?.cullMode ?? .back,
+                            renderLayer: entry.renderLayer, traversalIndex: entryIndex))
+                }
+                cache.distance.append(EntryDistance(set: set, levels: levels))
+            }
+        }
+        if !cache.distance.isEmpty, cache.distance.count < entries.count {
+            cache.distance += Array(repeating: nil, count: entries.count - cache.distance.count)
         }
 
         cache.materials = collectedMaterials
@@ -1012,15 +1082,29 @@ public final class SceneRenderCollector {
     /// Emits the frame's items from the cache: one cheap culling pass in entry order (which also
     /// numbers the survivors exactly as the build-and-sort path numbered them), then one pass in
     /// cached sort order that appends the visible items already ordered.
-    private func emitFromIndexEmissionCache(frustum: Frustum, submission: inout SceneRenderSubmission) {
+    private func emitFromIndexEmissionCache(frustum: Frustum, cameraPosition: Vector3,
+                                            submission: inout SceneRenderSubmission) {
         guard let cache = indexEmissionCache else { return }
         let count = cache.items.count
+        let usesDistance = !cache.distance.isEmpty
 
         if visibleEntrySequence.count != count {
             visibleEntrySequence = Array(repeating: -1, count: count)
         }
+        if usesDistance, entryCameraDistances.count != count {
+            entryCameraDistances = Array(repeating: 0, count: count)
+        }
         var visibleCount = 0
         for entryIndex in 0..<count {
+            if usesDistance, let lod = cache.distance[entryIndex] {
+                let distance = Self.nearestDistance(to: cache.items[entryIndex].worldBounds, from: cameraPosition)
+                entryCameraDistances[entryIndex] = distance
+                if distance > lod.drawDistance {
+                    visibleEntrySequence[entryIndex] = -1
+                    submission.culledMeshCount += 1
+                    continue
+                }
+            }
             if let bounds = cache.items[entryIndex].worldBounds, !frustum.intersects(bounds) {
                 visibleEntrySequence[entryIndex] = -1
                 submission.culledMeshCount += 1
@@ -1043,7 +1127,13 @@ public final class SceneRenderCollector {
         // meshes and materials arbitrarily. Emitting in the same cached order the visible set uses
         // makes same-mesh, same-material casters contiguous for free.
         for entryIndex in cache.order where cache.castsShadowItem[entryIndex] {
-            submission.shadowItems.append(cache.items[entryIndex])
+            if usesDistance, let lod = cache.distance[entryIndex] {
+                let distance = entryCameraDistances[entryIndex]
+                guard distance <= lod.shadowDistance else { continue }
+                submission.shadowItems.append(lod.item(cache.items[entryIndex], at: distance))
+            } else {
+                submission.shadowItems.append(cache.items[entryIndex])
+            }
         }
 
         submission.renderItems.reserveCapacity(visibleCount)
@@ -1051,6 +1141,9 @@ public final class SceneRenderCollector {
             let sequence = visibleEntrySequence[entryIndex]
             guard sequence >= 0 else { continue }
             var item = cache.items[entryIndex]
+            if usesDistance, let lod = cache.distance[entryIndex] {
+                item = lod.item(item, at: entryCameraDistances[entryIndex])
+            }
             // The cached key carries the entry index as its tiebreak (which is what fixed this
             // emission order); the emitted item must carry the visible-order tiebreak the
             // build-and-sort path stamped, so downstream parity holds field for field.
@@ -1095,6 +1188,25 @@ public final class SceneRenderCollector {
         )
     }
 
+    /// What camera distance decides for one instance-set cluster.
+    private struct InstanceDistance {
+        var mesh: Mesh?
+        var isDrawn = true
+        var castsShadows = true
+        static let unlimited = InstanceDistance()
+
+        private init() {}
+
+        @MainActor
+        init(set: InstanceSetComponent, bounds: AxisAlignedBoundingBox?, cameraPosition: Vector3) {
+            let distance = SceneRenderCollector.nearestDistance(to: bounds, from: cameraPosition)
+            let drawDistance = set.drawDistance ?? .infinity
+            mesh = set.resolvedMesh(forCameraDistance: distance)
+            isDrawn = distance <= drawDistance
+            castsShadows = distance <= min(set.shadowDistance ?? .infinity, drawDistance)
+        }
+    }
+
     /// Camera distance to a renderable, measured to its world-bounds center (0 when it has no bounds, so
     /// boundless meshes always resolve to LOD0).
     private func cameraDistance(to worldBounds: AxisAlignedBoundingBox?, from cameraPosition: Vector3) -> Float {
@@ -1114,10 +1226,16 @@ public final class SceneRenderCollector {
     ) {
         // LOD is a per-frame, camera-relative choice, so it is resolved live off the entry's (live)
         // mesh component rather than cached in the index snapshot.
-        let mesh = entry.hasLevelsOfDetail
+        var mesh = entry.hasLevelsOfDetail
             ? entry.meshComponent?.resolvedMesh(
                 forCameraDistance: cameraDistance(to: entry.worldBounds, from: cameraPosition)) ?? entry.mesh
             : entry.mesh
+        // An instance-set cluster that chooses by distance (see `InstanceSetComponent.levelsOfDetail`).
+        var distance = InstanceDistance.unlimited
+        if let set = entry.instanceSet, set.usesDistance {
+            distance = InstanceDistance(set: set, bounds: entry.worldBounds, cameraPosition: cameraPosition)
+            mesh = distance.mesh ?? entry.mesh
+        }
         collectMeshItem(
             node: entry.node,
             mesh: mesh,
@@ -1125,7 +1243,9 @@ public final class SceneRenderCollector {
             worldMatrix: entry.worldMatrix,
             normalMatrix: entry.normalMatrix,
             worldBounds: entry.worldBounds,
-            castsShadows: entry.castsShadows,
+            castsShadows: entry.castsShadows && distance.castsShadows,
+            isWithinDrawDistance: distance.isDrawn,
+            sceneMesh: entry.instanceSet == nil ? nil : entry.mesh,
             contributesToPathTracing: entry.contributesToPathTracing,
             renderLayer: entry.renderLayer,
             // Read live off the (live) mesh component, like LOD above: an opt-out toggle then repaints
@@ -1144,19 +1264,25 @@ public final class SceneRenderCollector {
         _ instanceSet: InstanceSetComponent,
         node: Node,
         frustum: Frustum,
+        cameraPosition: Vector3,
         submission: inout SceneRenderSubmission
     ) {
         guard !instanceSet.transforms.isEmpty else { return }
         let block = instanceSet.block(worldMatrix: node.worldMatrix, transformVersion: node.worldTransformVersion)
         for cluster in block.clusterRanges.indices {
+            let distance = instanceSet.usesDistance
+                ? InstanceDistance(set: instanceSet, bounds: block.clusterWorldBounds[cluster], cameraPosition: cameraPosition)
+                : InstanceDistance.unlimited
             collectMeshItem(
                 node: node,
-                mesh: instanceSet.mesh,
+                mesh: distance.mesh ?? instanceSet.mesh,
                 material: instanceSet.material,
                 worldMatrix: node.worldMatrix,
                 normalMatrix: node.worldNormalMatrix,
                 worldBounds: block.clusterWorldBounds[cluster],
-                castsShadows: instanceSet.castsShadows,
+                castsShadows: instanceSet.castsShadows && distance.castsShadows,
+                isWithinDrawDistance: distance.isDrawn,
+                sceneMesh: instanceSet.mesh,
                 contributesToPathTracing: instanceSet.contributesToPathTracing,
                 renderLayer: instanceSet.renderLayer,
                 ignoresClipPlane: instanceSet.ignoresClipPlane,
@@ -1189,6 +1315,8 @@ public final class SceneRenderCollector {
         normalMatrix: simd_float3x3,
         worldBounds: AxisAlignedBoundingBox?,
         castsShadows: Bool,
+        isWithinDrawDistance: Bool = true,
+        sceneMesh: Mesh? = nil,
         contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
         ignoresClipPlane: Bool,
@@ -1237,7 +1365,16 @@ public final class SceneRenderCollector {
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
         if collectsSceneItems && contributesToPathTracing {
-            appendSceneItems(renderItem, to: &submission.sceneItems)
+            // Ray tracing and the path tracer see the full-detail mesh of a set drawing a coarser level.
+            if let sceneMesh, sceneMesh.id != mesh.id || sceneMesh.contentVersion != mesh.contentVersion {
+                var full = renderItem
+                full.mesh = sceneMesh
+                full.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: sceneMesh.id, contentVersion: sceneMesh.contentVersion))
+                submission.activeMeshIDs.insert(sceneMesh.id)
+                appendSceneItems(full, to: &submission.sceneItems)
+            } else {
+                appendSceneItems(renderItem, to: &submission.sceneItems)
+            }
         }
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
         // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
@@ -1246,6 +1383,10 @@ public final class SceneRenderCollector {
             submission.shadowItems.append(renderItem)
         }
 
+        if !isWithinDrawDistance {
+            submission.culledMeshCount += 1
+            return
+        }
         if let worldBounds, !frustum.intersects(worldBounds) {
             submission.culledMeshCount += 1
             return
