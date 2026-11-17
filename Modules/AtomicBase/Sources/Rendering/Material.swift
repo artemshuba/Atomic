@@ -122,6 +122,22 @@ public struct DynamicLightOverlay: Sendable, Equatable {
     }
 }
 
+/// How a stock material's surface composites over what is behind it in the raster passes.
+///
+/// The glTF `alphaMode` counterpart: ``opaque`` is `OPAQUE` (or `MASK` together with
+/// ``SurfaceProperties/opacityThreshold``) and ``alphaBlend`` is `BLEND`.
+// atomic-feature: materials.blend_modes
+public enum SurfaceBlendMode: String, Sendable, Equatable, Codable, CaseIterable {
+    /// The surface hides what is behind it (default). A positive ``SurfaceProperties/transmission``
+    /// still makes it transmissive glass.
+    case opaque
+    /// The surface's coverage (base-colour alpha, or the red channel of
+    /// ``TextureMaterial/opacityTexture`` when one is bound) blends it over what is behind it. It draws
+    /// in the transparent queue (sorted or weighted-OIT), writes no depth and casts no shadow. No
+    /// refraction or Fresnel term applies unless ``SurfaceProperties/transmission`` is positive.
+    case alphaBlend
+}
+
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
 /// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
 /// legacy `shininess` view mapped to/from `roughness`.
@@ -233,6 +249,12 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var opacityThreshold: Float {
         didSet { opacityThreshold = Self.saturate(opacityThreshold) }
     }
+    /// How the surface composites in the raster passes; ``SurfaceBlendMode/opaque`` by default.
+    ///
+    /// With ``SurfaceBlendMode/alphaBlend`` a positive ``opacityThreshold`` still trims coverage
+    /// below it. The path tracer approximates an alpha-blended surface as a cutout at half coverage
+    /// (or at ``opacityThreshold`` when that is higher).
+    public var blendMode: SurfaceBlendMode = .opaque
 
     /// Legacy shininess view derived from ``roughness``.
     public var shininess: Float {
@@ -263,7 +285,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
-        opacityThreshold: Float = 0
+        opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque
     ) {
         self.baseColor = baseColor
         self.colorEncoding = colorEncoding
@@ -288,6 +311,13 @@ public struct SurfaceProperties: Sendable, Equatable {
         self.subsurfaceColor = subsurfaceColor ?? baseColor
         self.subsurfaceRadius = Self.nonNegative(subsurfaceRadius)
         self.opacityThreshold = Self.saturate(opacityThreshold)
+        self.blendMode = blendMode
+    }
+
+    /// The transmission the raster passes route by: an alpha-blended surface is transparent whatever
+    /// its physical transmission (the same convention as ``ShaderMaterialRasterBlendMode/alphaBlend``).
+    var rasterRoutingTransmission: Float {
+        blendMode == .alphaBlend ? 1 : transmission
     }
 
     /// Creates a surface from legacy shininess-first material parameters.
@@ -315,7 +345,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
-        opacityThreshold: Float = 0
+        opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque
     ) {
         self.init(
             baseColor: color,
@@ -340,7 +371,8 @@ public struct SurfaceProperties: Sendable, Equatable {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
     }
 
@@ -418,11 +450,11 @@ extension Material {
     var rasterTransmission: Float {
         switch self {
         case let material as BasicMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as TextureMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as GridMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as ShaderMaterial:
             return material.rasterTransmission
         default:
@@ -583,6 +615,12 @@ public class BasicMaterial: Material {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -618,6 +656,7 @@ public class BasicMaterial: Material {
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -645,7 +684,8 @@ public class BasicMaterial: Material {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -1874,6 +1914,7 @@ struct MaterialUniforms {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         hasOpacityTexture: Bool = false,
         hasSubsurfaceTexture: Bool = false,
         grid: MaterialGridSettings? = nil
@@ -2037,7 +2078,7 @@ struct MaterialUniforms {
                 max(0, min(1, opacityThreshold)),
                 hasOpacityTexture ? 1 : 0,
                 hasSubsurfaceTexture ? 1 : 0,
-                0
+                blendMode == .alphaBlend ? 1 : 0
             )
         )
     }
@@ -2377,6 +2418,12 @@ public class TextureMaterial: Material {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -2427,6 +2474,7 @@ public class TextureMaterial: Material {
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -2454,7 +2502,8 @@ public class TextureMaterial: Material {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular

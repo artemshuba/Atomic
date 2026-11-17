@@ -2056,6 +2056,11 @@ final class MetalPathTracerPass {
     /// can carry one.
     private static func opacityThreshold(for material: RenderMaterialSnapshot) -> Float {
         guard case .texture(let material) = material else { return 0 }
+        // An alpha-blended surface is approximated as a cutout at half coverage: the path tracer has
+        // no stochastic-opacity hit yet (see `SurfaceBlendMode.alphaBlend`).
+        if material.surface.blendMode == .alphaBlend {
+            return max(material.surface.opacityThreshold, 0.5)
+        }
         return material.surface.opacityThreshold
     }
 
@@ -2420,7 +2425,8 @@ final class MetalPathTracerPass {
             material.displacementTexture,
             // Only atlased when the material actually alpha-tests, so an unused mask never spends
             // atlas bytes (the atlas is byte-budgeted).
-            material.surface.opacityThreshold > 0 ? material.opacityTexture : nil,
+            material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
+                ? material.opacityTexture : nil,
             // Likewise the subsurface mask, only for a material that scatters.
             material.surface.subsurface > 0 ? material.subsurfaceTexture : nil
         ].compactMap { $0 }
@@ -2505,7 +2511,7 @@ final class MetalPathTracerPass {
             textureSlot(for: material.emissionTexture, in: slotsByReference),
             // Dedicated alpha-cutout mask; -1 means the cutout reads the base-colour texture's alpha
             // (`pt_cutout_rejects`). Previously an unused lane, so the record layout is unchanged.
-            material.surface.opacityThreshold > 0
+            material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
                 ? textureSlot(for: material.opacityTexture, in: slotsByReference)
                 : -1,
             // Subsurface mask (red channel weights the scalar subsurface amount); -1 = uniform.

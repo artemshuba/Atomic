@@ -67,6 +67,9 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     /// Optional alpha-cutout threshold in `0...1`; omitted or `0` means the material does not
     /// alpha-test (see ``SurfaceProperties/opacityThreshold``).
     public var opacityThreshold: Float?
+    /// Optional blend mode (`"opaque"`, `"alphaBlend"`); omitted means opaque (see
+    /// ``SurfaceProperties/blendMode``). Opaque materials save without it.
+    public var blendMode: SurfaceBlendMode?
     /// Whether the material should contribute emissive light/color.
     public var isEmissive: Bool
     /// Whether renderer lighting should affect this material.
@@ -205,6 +208,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         subsurfaceColor: [Float]? = nil,
         subsurfaceRadius: Float? = nil,
         opacityThreshold: Float? = nil,
+        blendMode: SurfaceBlendMode? = nil,
         isEmissive: Bool = false,
         lightingEnabled: Bool = true,
         usesVertexColor: Bool = false,
@@ -250,6 +254,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.subsurfaceColor = subsurfaceColor
         self.subsurfaceRadius = subsurfaceRadius
         self.opacityThreshold = opacityThreshold
+        self.blendMode = blendMode
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
         self.usesVertexColor = usesVertexColor
@@ -331,6 +336,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 ],
                 subsurfaceRadius: basic.surface.subsurfaceRadius,
                 opacityThreshold: basic.surface.opacityThreshold,
+                blendMode: basic.surface.blendMode == .opaque ? nil : basic.surface.blendMode,
                 isEmissive: basic.isEmissive,
                 lightingEnabled: basic.lightingEnabled,
                 usesVertexColor: basic.usesVertexColor,
@@ -382,6 +388,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
                 ],
                 subsurfaceRadius: textured.surface.subsurfaceRadius,
                 opacityThreshold: textured.surface.opacityThreshold,
+                blendMode: textured.surface.blendMode == .opaque ? nil : textured.surface.blendMode,
                 lightingEnabled: textured.lightingEnabled,
                 usesVertexColor: textured.usesVertexColor,
                 cullMode: textured.cullMode,
@@ -564,7 +571,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
             subsurface: subsurface ?? 0,
             subsurfaceColor: optionalVector(subsurfaceColor),
             subsurfaceRadius: subsurfaceRadius ?? 0,
-            opacityThreshold: opacityThreshold ?? 0
+            opacityThreshold: opacityThreshold ?? 0,
+            blendMode: blendMode ?? .opaque
         )
     }
 

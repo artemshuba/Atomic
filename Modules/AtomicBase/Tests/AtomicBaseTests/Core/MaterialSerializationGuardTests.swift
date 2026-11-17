@@ -16,7 +16,7 @@ final class MaterialSerializationGuardTests: XCTestCase {
     /// material-descriptor or `.ascene` mapping.
     func testMaterialDocumentFieldCountTripwire() {
         XCTAssertEqual(
-            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 44,
+            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 45,
             "AtomicMaterialAssetDocument field count changed — see the wiring checklist above")
     }
 

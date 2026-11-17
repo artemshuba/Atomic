@@ -188,7 +188,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
-            opacityThreshold: material.surface.opacityThreshold
+            opacityThreshold: material.surface.opacityThreshold,
+            blendMode: material.surface.blendMode
         )
     }
 
@@ -247,9 +248,10 @@ final class MetalMaterialBinder: @unchecked Sendable {
         let emissionTexture = resourceCache.resolveTexture(material.emissionTexture, stats: &stats)
         let lightmapTexture = resourceCache.resolveTexture(material.lightmapTexture, stats: &stats)
         let displacementTexture = resourceCache.resolveTexture(material.displacementTexture, stats: &stats)
-        // The dedicated cutout mask is only resolved (and only uploaded) for a material that actually
-        // alpha-tests; otherwise the slot keeps the sanitize placeholder and the shader never reads it.
-        let opacityTexture = material.surface.opacityThreshold > 0
+        // The dedicated opacity map is only resolved (and only uploaded) for a material that actually
+        // alpha-tests or blends; otherwise the slot keeps the sanitize placeholder and the shader never
+        // reads it.
+        let opacityTexture = material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
             ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
             : nil
         // Likewise the subsurface mask: only a material that scatters reads (or uploads) it.
@@ -354,6 +356,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
             opacityThreshold: material.surface.opacityThreshold,
+            blendMode: material.surface.blendMode,
             hasOpacityTexture: opacityTexture != nil,
             hasSubsurfaceTexture: subsurfaceTexture != nil
         )

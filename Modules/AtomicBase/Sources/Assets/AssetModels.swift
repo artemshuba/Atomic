@@ -313,6 +313,12 @@ public struct BasicMaterialDescriptor: Sendable, Equatable {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -561,6 +567,12 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
     public var opacityThreshold: Float {
         get { surface.opacityThreshold }
         set { surface.opacityThreshold = newValue }
+    }
+
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
     }
 
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.

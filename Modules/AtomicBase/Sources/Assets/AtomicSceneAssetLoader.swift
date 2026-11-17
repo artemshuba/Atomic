@@ -18,6 +18,7 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedRenderSetting(path: String, value: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
+    case unsupportedMaterialBlendMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
     case loadedUnexpectedAssetKind(path: String, url: URL)
     case referenceOutsideContainmentRoot(path: String, reference: String)
@@ -2004,6 +2005,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var subsurfaceColor: Vector3Value?
     var subsurfaceRadius: Float?
     var opacityThreshold: Float?
+    var blendMode: String?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -2111,11 +2113,11 @@ private struct SceneMaterialFile: Decodable, Sendable {
         ownerName: String?
     ) throws -> MaterialAsset {
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
+        let materialBlendMode = try makeBlendMode(path: "\(path).blendMode", ownerName: ownerName)
 
         switch type ?? "basic" {
         case "basic":
-            return try .basic(
-                BasicMaterialDescriptor(
+            var basic = try BasicMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     isEmissive: isEmissive ?? false,
@@ -2145,10 +2147,10 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
-            )
+            basic.blendMode = materialBlendMode
+            return .basic(basic)
         case "textured":
-            return try .textured(
-                TextureMaterialDescriptor(
+            var textured = try TextureMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     diffuseTexture: try makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
@@ -2195,7 +2197,8 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
-            )
+            textured.blendMode = materialBlendMode
+            return .textured(textured)
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedMaterialType(
                 path: "\(path).type",
@@ -2203,6 +2206,14 @@ private struct SceneMaterialFile: Decodable, Sendable {
                 name: ownerName
             )
         }
+    }
+
+    private func makeBlendMode(path: String, ownerName: String?) throws -> SurfaceBlendMode {
+        guard let blendMode else { return .opaque }
+        guard let mode = SurfaceBlendMode(rawValue: blendMode) else {
+            throw AtomicSceneAssetLoaderError.unsupportedMaterialBlendMode(path: path, mode: blendMode, name: ownerName)
+        }
+        return mode
     }
 
     private func makeCullMode(path: String, ownerName: String?) throws -> MaterialCullMode {

@@ -447,11 +447,11 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
     public var rasterTransmission: Float {
         switch self {
         case .basic(let material):
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case .grid(let material):
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case .texture(let material):
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case .shader(let material):
             return material.rasterTransmission
         case .portalBackdrop, .fallback:

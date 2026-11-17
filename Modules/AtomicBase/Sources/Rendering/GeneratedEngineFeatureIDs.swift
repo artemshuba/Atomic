@@ -7,6 +7,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case ambientOcclusion = "environment.ambient_occlusion"
     case analyticLights = "lighting.analytic_lights"
     case atmosphere = "environment.atmosphere"
+    case blendModes = "materials.blend_modes"
     case cameraFieldOfViewAxis = "runtime.camera_field_of_view_axis"
     case clipPlanes = "editor.clip_planes"
     case cullingVisibility = "renderer.culling_visibility"
