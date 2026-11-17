@@ -2,6 +2,29 @@ import XCTest
 @testable import AtomicBase
 
 final class SceneRenderCollectorTests: XCTestCase {
+    /// An alpha-tested material's coverage map stays in the active set, including for a caster outside
+    /// the view, so the renderer's end-of-frame prune keeps it resident instead of reloading it.
+    @MainActor
+    func testOpacityTextureIsGatheredForVisibleAndShadowOnlyCasters() throws {
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero, fov: 60, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        func coverage() -> TextureReference {
+            .generated(.rgba8Unorm(id: UUID(), revision: 0, width: 1, height: 1, bytes: [255, 255, 255, 255]),
+                       colorEncoding: .linear)
+        }
+        let visible = coverage(), offscreen = coverage()
+        scene.addMesh(name: "Leaves", mesh: Primitives.cube(),
+                      material: TextureMaterial(opacityTexture: visible, opacityThreshold: 0.5))
+        scene.addMesh(name: "Hedge behind", mesh: Primitives.cube(),
+                      material: TextureMaterial(opacityTexture: offscreen, opacityThreshold: 0.5),
+                      position: Vector3(0, 0, 40), castsShadows: true)
+
+        let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
+        XCTAssertTrue(submission.activeTextureReferences.contains(visible))
+        XCTAssertTrue(submission.activeTextureReferences.contains(offscreen))
+    }
+
     @MainActor
     func testCollectsVisibleRenderItemsAndSceneGeometryStats() throws {
         let scene = Scene()

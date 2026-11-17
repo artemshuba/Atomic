@@ -1243,6 +1243,11 @@ public final class SceneRenderCollector {
         if material.surface.subsurface > 0, let subsurfaceTexture = material.subsurfaceTexture {
             references.insert(subsurfaceTexture)
         }
+        // Alpha-tested and blended coverage: the depth, shadow and velocity passes resolve it too, so
+        // leaving it out made the end-of-frame prune evict it and every frame reload it.
+        if let opacityTexture = material.opacityTexture {
+            references.insert(opacityTexture)
+        }
     }
 
     private func materialCanCastShadows(_ material: (any Material)?) -> Bool {
