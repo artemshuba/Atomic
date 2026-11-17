@@ -108,11 +108,12 @@ final class MetalShadowPass: @unchecked Sendable {
         let cameraFar = max(camera.far, cameraNear + 1)
 
         // Clamp the shadow far distance to the scene so cascades stay tight to real geometry
-        // (the camera far plane can sit far beyond anything that casts).
-        var sceneFar = cameraNear
-        for corner in sceneBounds.corners {
-            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
-        }
+        // (the camera far plane can sit far beyond anything that casts), but far enough for the
+        // shadows the casters throw onto the visible receivers behind them.
+        let sceneFar = max(cameraNear, DirectionalShadowFitting.shadowReach(
+            casterBounds: sceneBounds,
+            receiverBounds: shadowReceiverBounds(from: submission.renderItems),
+            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward))
         let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
 
         let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
@@ -167,10 +168,12 @@ final class MetalShadowPass: @unchecked Sendable {
         let cameraNear = max(camera.nearClip, 0.001)
         let cameraFar = max(camera.farClip, cameraNear + 1)
 
-        var sceneFar = cameraNear
-        for corner in sceneBounds.corners {
-            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
-        }
+        // Tight to the casters, but far enough for the shadows they throw onto visible receivers
+        // (see `DirectionalShadowFitting.shadowReach`).
+        let sceneFar = max(cameraNear, DirectionalShadowFitting.shadowReach(
+            casterBounds: sceneBounds,
+            receiverBounds: shadowReceiverBounds(from: snapshot.visibleItems.hot),
+            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward))
         let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
 
         let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
@@ -613,6 +616,27 @@ final class MetalShadowPass: @unchecked Sendable {
     private func shadowSceneBounds(from items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
         var bounds: AxisAlignedBoundingBox?
         for item in items where item.castsShadow {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
+    }
+
+    /// Bounds of the opaque main-layer items the camera sees: where shadows can land. Background and
+    /// foreground layers and transparent surfaces do not receive the cascaded shadow.
+    @MainActor
+    private func shadowReceiverBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where item.renderLayer == .main && (item.material?.rasterTransmission ?? 0) <= 0.001 {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
+    }
+
+    private func shadowReceiverBounds(from items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where item.renderLayer == .main && item.rasterTransmission <= 0.001 {
             guard let itemBounds = item.worldBounds else { continue }
             bounds = bounds?.union(itemBounds) ?? itemBounds
         }

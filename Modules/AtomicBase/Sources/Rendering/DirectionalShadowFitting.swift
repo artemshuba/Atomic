@@ -44,6 +44,65 @@ enum DirectionalShadowFitting {
         }
     }
 
+    /// The farthest camera depth (distance along `cameraForward` from `cameraPosition`) the cascades
+    /// must cover so that every shadow of `casterBounds` that can land on `receiverBounds` is mapped.
+    ///
+    /// A caster's shadow reaches past the caster itself: a standing figure lit from the front throws
+    /// its shadow on the floor behind it. The reach is therefore the caster box swept along the light
+    /// until each corner's ray passes the receiver box's first far face (beyond it no shadow can land
+    /// on a receiver, whether or not that particular ray hits one), clipped to the receiver box and
+    /// unioned with the caster box. Clipping keeps the reach tight: a shadow cannot fall beyond the
+    /// receivers. Without receivers (or with the light leading away from them) the caster box alone
+    /// decides, as before.
+    ///
+    /// - Parameter lightDirection: The direction the light travels.
+    static func shadowReach(casterBounds: AxisAlignedBoundingBox,
+                            receiverBounds: AxisAlignedBoundingBox?,
+                            lightDirection: Vector3,
+                            cameraPosition: Vector3,
+                            cameraForward: Vector3) -> Float {
+        func depth(_ point: Vector3) -> Float { Vector3.dot(point - cameraPosition, cameraForward) }
+        var reach = casterBounds.corners.map(depth).max() ?? 0
+        guard let receivers = receiverBounds else { return reach }
+        let direction = sanitizedDirection(lightDirection)
+        var swept = casterBounds
+        var reachesReceivers = false
+        for corner in casterBounds.corners {
+            guard let exit = Self.exitDistance(from: corner, along: direction, through: receivers) else { continue }
+            let landing = corner + direction * exit
+            swept = swept.union(AxisAlignedBoundingBox(min: landing, max: landing))
+            reachesReceivers = true
+        }
+        guard reachesReceivers else { return reach }
+        let low = Vector3(max(swept.min.x, receivers.min.x), max(swept.min.y, receivers.min.y),
+                          max(swept.min.z, receivers.min.z))
+        let high = Vector3(min(swept.max.x, receivers.max.x), min(swept.max.y, receivers.max.y),
+                           min(swept.max.z, receivers.max.z))
+        guard low.x <= high.x, low.y <= high.y, low.z <= high.z else { return reach }
+        for corner in AxisAlignedBoundingBox(min: low, max: high).corners {
+            reach = max(reach, depth(corner))
+        }
+        return reach
+    }
+
+    /// Distance along `direction` from `origin` to the first far face of `box` the ray crosses: past
+    /// it the ray cannot be inside the box, whether or not it ever entered. `nil` when that face lies
+    /// behind the origin, or the ray runs parallel to a slab it is outside of.
+    static func exitDistance(from origin: Vector3, along direction: Vector3,
+                             through box: AxisAlignedBoundingBox) -> Float? {
+        var exit = Float.greatestFiniteMagnitude
+        let o = [origin.x, origin.y, origin.z], d = [direction.x, direction.y, direction.z]
+        let lo = [box.min.x, box.min.y, box.min.z], hi = [box.max.x, box.max.y, box.max.z]
+        for axis in 0..<3 {
+            if abs(d[axis]) < 1e-8 {
+                if o[axis] < lo[axis] || o[axis] > hi[axis] { return nil }
+                continue
+            }
+            exit = min(exit, ((d[axis] > 0 ? hi[axis] : lo[axis]) - o[axis]) / d[axis])
+        }
+        return exit >= 0 && exit < .greatestFiniteMagnitude ? exit : nil
+    }
+
     /// Corners of the frustum sub-slice between view-space distances `[sliceNear, sliceFar]`,
     /// found by interpolating along the frustum's near→far edges (a point at view depth `d` sits a
     /// linear fraction `(d - near)/(far - near)` along each edge). Returns 8 corners like

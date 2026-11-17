@@ -155,4 +155,53 @@ final class DirectionalShadowFittingTests: XCTestCase {
         XCTAssertEqual(ndc(Vector3(-2, 0, -1), through: ortho).x, -1, accuracy: 1e-5)
         XCTAssertEqual(ndc(Vector3(2, 0, -1), through: ortho).x, 1, accuracy: 1e-5)
     }
+
+    // MARK: - Shadow reach
+
+    /// A 1.8 m figure at the origin lit from the front and above (light travelling toward −Z at 45°),
+    /// seen from 4 m in front: the top of its shadow lands about 2 m behind it on the floor.
+    private let figure = AxisAlignedBoundingBox(min: Vector3(-0.3, 0, -0.2), max: Vector3(0.3, 1.8, 0.2))
+    private let floor = AxisAlignedBoundingBox(min: Vector3(-10, -0.01, -10), max: Vector3(10, 0, 10))
+    private let light = Vector3(0, -1, -1)
+
+    func testShadowReachCoversTheShadowBehindTheCaster() {
+        let reach = DirectionalShadowFitting.shadowReach(
+            casterBounds: figure, receiverBounds: floor, lightDirection: light,
+            cameraPosition: Vector3(0, 1, 4), cameraForward: Vector3(0, 0, -1))
+        // The head's shadow reaches z = −0.2 − 1.81 (to the floor's underside): depth 4 + 2.01.
+        XCTAssertEqual(reach, 6.01, accuracy: 1e-3)
+        let castersOnly = DirectionalShadowFitting.shadowReach(
+            casterBounds: figure, receiverBounds: nil, lightDirection: light,
+            cameraPosition: Vector3(0, 1, 4), cameraForward: Vector3(0, 0, -1))
+        XCTAssertEqual(castersOnly, 4.2, accuracy: 1e-4, "without receivers only the casters count, as before")
+    }
+
+    func testShadowReachStopsAtTheReceivers() {
+        // A floor that ends 1 m behind the figure catches only part of the shadow.
+        let shortFloor = AxisAlignedBoundingBox(min: Vector3(-10, -0.01, -1), max: Vector3(10, 0, 10))
+        let reach = DirectionalShadowFitting.shadowReach(
+            casterBounds: figure, receiverBounds: shortFloor, lightDirection: light,
+            cameraPosition: Vector3(0, 1, 4), cameraForward: Vector3(0, 0, -1))
+        XCTAssertEqual(reach, 5, accuracy: 1e-4)
+        // Light travelling toward the camera throws the shadow forward: the casters still decide.
+        let toward = DirectionalShadowFitting.shadowReach(
+            casterBounds: figure, receiverBounds: floor, lightDirection: Vector3(0, -1, 1),
+            cameraPosition: Vector3(0, 1, 4), cameraForward: Vector3(0, 0, -1))
+        XCTAssertEqual(toward, 4.2, accuracy: 1e-4)
+    }
+
+    func testExitDistanceUsesTheSlabs() {
+        let box = AxisAlignedBoundingBox(min: Vector3(-1, -1, -1), max: Vector3(1, 1, 1))
+        XCTAssertEqual(try XCTUnwrap(DirectionalShadowFitting.exitDistance(
+            from: Vector3(0, 0, 0), along: Vector3(1, 0, 0), through: box)), 1, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(DirectionalShadowFitting.exitDistance(
+            from: Vector3(-3, 0, 0), along: Vector3(1, 0, 0), through: box)), 4, accuracy: 1e-6)
+        XCTAssertNil(DirectionalShadowFitting.exitDistance(
+            from: Vector3(-3, 3, 0), along: Vector3(1, 0, 0), through: box), "a ray parallel to a slab it is outside of")
+        XCTAssertEqual(try XCTUnwrap(DirectionalShadowFitting.exitDistance(
+            from: Vector3(-3, 3, 0), along: Vector3(1, -1, 0), through: box)), 4, accuracy: 1e-6,
+            "a ray that misses the box still crosses its far faces (x = 1 and y = −1, both after 4)")
+        XCTAssertNil(DirectionalShadowFitting.exitDistance(
+            from: Vector3(3, 0, 0), along: Vector3(1, 0, 0), through: box), "a box behind the origin does not count")
+    }
 }
