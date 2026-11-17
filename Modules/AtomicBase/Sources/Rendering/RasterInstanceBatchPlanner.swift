@@ -54,7 +54,8 @@ enum RasterInstanceRunMode: UInt8, Sendable, Equatable {
 ///
 /// `firstInstance` is the first item's immutable snapshot-level draw-uniform index. Culled or
 /// pass-filtered holes split ranges but never compact later offsets, allowing every pass to reuse one
-/// immutable uniform upload for the whole frame.
+/// immutable uniform upload for the whole frame. `instanceCount` counts draw records, not items: an
+/// instance-set cluster contributes its whole instance count.
 struct RasterInstanceBatchRun: Sendable, Equatable {
     let itemRange: Range<Int>
     let firstInstance: Int
@@ -114,14 +115,14 @@ enum RasterInstanceBatchPlanner {
 
         var pendingStart: Int?
         var pendingFirstInstance = 0
-        var pendingLastInstance = -1
+        var pendingNextInstance = 0
         var pendingKey: RasterInstanceBatchKey?
         var emittedInstanceCount = 0
         var fallbackCount = 0
 
         func flushPending(at endIndex: Int) {
             guard let startIndex = pendingStart, let key = pendingKey else { return }
-            let count = endIndex - startIndex
+            let count = pendingNextInstance - pendingFirstInstance
             let mode: RasterInstanceRunMode = count > 1 ? .instanced : .scalar
             if mode == .scalar {
                 fallbackCount += count
@@ -135,7 +136,6 @@ enum RasterInstanceBatchPlanner {
             ))
             pendingStart = nil
             pendingKey = nil
-            pendingLastInstance = -1
         }
 
         for index in items.indices {
@@ -151,29 +151,29 @@ enum RasterInstanceBatchPlanner {
                 runs.append(RasterInstanceBatchRun(
                     itemRange: index..<(index + 1),
                     firstInstance: item.instanceBufferIndex,
-                    instanceCount: 1,
+                    instanceCount: item.instanceCount,
                     key: key,
                     mode: .scalar
                 ))
-                emittedInstanceCount += 1
-                fallbackCount += 1
+                emittedInstanceCount += item.instanceCount
+                fallbackCount += item.instanceCount
                 continue
             }
 
             if let currentKey = pendingKey,
                currentKey == key,
-               item.instanceBufferIndex == pendingLastInstance + 1 {
-                pendingLastInstance = item.instanceBufferIndex
-                emittedInstanceCount += 1
+               item.instanceBufferIndex == pendingNextInstance {
+                pendingNextInstance = item.instanceBufferIndex + item.instanceCount
+                emittedInstanceCount += item.instanceCount
                 continue
             }
 
             flushPending(at: index)
             pendingStart = index
             pendingFirstInstance = item.instanceBufferIndex
-            pendingLastInstance = item.instanceBufferIndex
+            pendingNextInstance = item.instanceBufferIndex + item.instanceCount
             pendingKey = key
-            emittedInstanceCount += 1
+            emittedInstanceCount += item.instanceCount
         }
 
         flushPending(at: items.endIndex)

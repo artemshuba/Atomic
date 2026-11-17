@@ -15,8 +15,15 @@ final class SceneRenderIndex {
     struct Entry {
         let node: Node
         /// The live component, so the collector can drive the existing `collectMesh` from the index
-        /// (reading current transforms/bounds) instead of re-finding it via `getComponent`.
-        let meshComponent: MeshComponent
+        /// (reading current transforms/bounds) instead of re-finding it via `getComponent`. `nil` for
+        /// an instance-set cluster.
+        let meshComponent: MeshComponent?
+        /// The live set for an instance-set cluster entry (one entry per cluster), else `nil`.
+        let instanceSet: InstanceSetComponent?
+        /// The cluster's index within ``instanceSet``.
+        let instanceCluster: Int
+        /// The set's world-space instances for the entry's current transform.
+        var instances: RenderInstanceBlock?
         var mesh: Mesh
         let material: (any Material)?
         // Transform-derived fields: refreshed in place by an incremental transform update when only
@@ -33,6 +40,13 @@ final class SceneRenderIndex {
         /// `node.worldTransformVersion` at snapshot time; a mismatch means the mesh moved and the
         /// transform-derived fields above are stale.
         var transformVersion: UInt64
+
+        /// Whether the live component resolves a level of detail per frame.
+        @MainActor var hasLevelsOfDetail: Bool { !(meshComponent?.levelsOfDetail.isEmpty ?? true) }
+        /// Read live (see the collector's index path).
+        @MainActor var ignoresClipPlane: Bool { meshComponent?.ignoresClipPlane ?? instanceSet?.ignoresClipPlane ?? false }
+        /// The cluster's instance range in ``instances``.
+        var instanceRange: Range<Int> { instances?.clusterRanges[instanceCluster] ?? 0..<1 }
     }
 
     /// Per-update accounting for refreshed snapshots, not total scan cost. Reset each collect via
@@ -166,11 +180,36 @@ final class SceneRenderIndex {
         var stack: [Node] = [scene.root]
         while let node = stack.popLast() {
             guard node.isVisible else { continue }
+            if let set = node.getComponent(InstanceSetComponent.self), !set.transforms.isEmpty {
+                let block = set.block(worldMatrix: node.worldMatrix, transformVersion: node.worldTransformVersion)
+                for cluster in block.clusterRanges.indices {
+                    entries.append(Entry(
+                        node: node,
+                        meshComponent: nil,
+                        instanceSet: set,
+                        instanceCluster: cluster,
+                        instances: block,
+                        mesh: set.mesh,
+                        material: set.material,
+                        worldMatrix: node.worldMatrix,
+                        normalMatrix: node.worldNormalMatrix,
+                        worldBounds: block.clusterWorldBounds[cluster],
+                        boundsPadding: 0,
+                        castsShadows: set.castsShadows,
+                        contributesToPathTracing: set.contributesToPathTracing,
+                        renderLayer: set.renderLayer,
+                        transformVersion: node.worldTransformVersion
+                    ))
+                }
+            }
             if let component = node.getComponent(MeshComponent.self) {
                 let bounds = component.worldBounds
                 entries.append(Entry(
                     node: node,
                     meshComponent: component,
+                    instanceSet: nil,
+                    instanceCluster: 0,
+                    instances: nil,
                     mesh: component.mesh,
                     material: component.material,
                     worldMatrix: node.worldMatrix,
@@ -231,13 +270,28 @@ final class SceneRenderIndex {
             let worldMatrix = node.worldMatrix
             let version = node.worldTransformVersion
             let transformChanged = version != entries[entryIndex].transformVersion
+            // A set's mesh, transforms and padding change only by assignment, which is a content change
+            // (full rebuild); here only its node can have moved.
+            if let set = entries[entryIndex].instanceSet {
+                guard transformChanged else { continue }
+                updatedCount += 1
+                changedEntryIndices.append(entryIndex)
+                let block = set.block(worldMatrix: worldMatrix, transformVersion: version)
+                entries[entryIndex].instances = block
+                entries[entryIndex].worldMatrix = worldMatrix
+                entries[entryIndex].normalMatrix = node.worldNormalMatrix
+                entries[entryIndex].transformVersion = version
+                entries[entryIndex].worldBounds = block.clusterWorldBounds[entries[entryIndex].instanceCluster]
+                continue
+            }
+            guard let meshComponent = entries[entryIndex].meshComponent else { continue }
             var geometryChanged = false
             let currentPadding = mayHaveGeometryChange
-                ? entries[entryIndex].meshComponent.boundsPadding : entries[entryIndex].boundsPadding
+                ? meshComponent.boundsPadding : entries[entryIndex].boundsPadding
             let paddingChanged = mayHaveGeometryChange && currentPadding != entries[entryIndex].boundsPadding
             var currentMesh: Mesh?
             if mayHaveGeometryChange {
-                let mesh = entries[entryIndex].meshComponent.mesh
+                let mesh = meshComponent.mesh
                 geometryChanged = mesh.id != entries[entryIndex].mesh.id
                     || mesh.contentVersion != entries[entryIndex].mesh.contentVersion
                 currentMesh = mesh
@@ -254,7 +308,7 @@ final class SceneRenderIndex {
                 entries[entryIndex].normalMatrix = node.worldNormalMatrix
                 entries[entryIndex].transformVersion = version
             }
-            entries[entryIndex].worldBounds = entries[entryIndex].meshComponent.worldBounds
+            entries[entryIndex].worldBounds = meshComponent.worldBounds
             entries[entryIndex].boundsPadding = currentPadding
         }
 

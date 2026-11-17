@@ -188,45 +188,33 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// runs rather than compacting this array. A clip frame reserves a second whole-snapshot region
     /// up front so cap draws never overwrite normal uniforms or trigger a mid-command-buffer growth.
     func prepareInstanceFrame(
-        items: [RasterRenderItemHot],
+        items store: RasterRenderItemStore,
         frameSlot: Int,
         includesClipCapRegion: Bool,
         usesInstancing: Bool,
         stats: inout RendererStats
     ) -> InstanceFrameBinding? {
+        let items = store.hot
         guard usesInstancing, !items.isEmpty else { return nil }
-        var hasEligibleItem = false
-        for (index, item) in items.enumerated() {
-            guard item.instanceBufferIndex == index else {
-                // A manually assembled/corrupt snapshot cannot safely index one immutable upload.
-                // The scalar path still draws every item instead of guessing offsets.
-                return nil
-            }
-            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible
-        }
-        guard hasEligibleItem else { return nil }
+        // A manually assembled/corrupt snapshot cannot safely index one immutable upload. The scalar
+        // path still draws every item (and every instance of a cluster) instead of guessing offsets.
+        guard store.hasContiguousInstanceRecords else { return nil }
+        // Instance-set clusters always draw instanced, even when no ordinary item is batchable.
+        guard items.contains(where: { $0.isInstanceBatchEligible || $0.instanceCount > 1 }) else { return nil }
 
         let regionCount = includesClipCapRegion ? 2 : 1
-        let (uniformCount, overflow) = items.count.multipliedReportingOverflow(by: regionCount)
+        let records = store.instanceRecordCount
+        let (uniformCount, overflow) = records.multipliedReportingOverflow(by: regionCount)
         guard !overflow,
               let binding = drawUniformRing.prepare(instanceCount: uniformCount, frameSlot: frameSlot) else {
             return nil
         }
 
         let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
-        let capBaseInstance = includesClipCapRegion ? items.count : nil
-        for item in items {
-            destination[item.instanceBufferIndex] = GPUDrawUniforms(
-                model: item.worldMatrix.metalSIMD,
-                normalMatrix: item.normalMatrix
-            )
-            if let capBaseInstance {
-                destination[capBaseInstance + item.instanceBufferIndex] = GPUDrawUniforms(
-                    model: item.worldMatrix.metalSIMD,
-                    normalMatrix: item.normalMatrix,
-                    clipControl: SIMD4<Float>(1, 1, 0, 0)
-                )
-            }
+        let capBaseInstance = includesClipCapRegion ? records : nil
+        store.writeDrawUniforms(to: destination) { _ in .zero }
+        if let capBaseInstance {
+            store.writeDrawUniforms(to: destination, offset: capBaseInstance) { _ in SIMD4<Float>(1, 1, 0, 0) }
         }
         stats.forwardDrawBufferAllocationCount += binding.didAllocate ? 1 : 0
         stats.instanceBufferByteCount = max(stats.instanceBufferByteCount, binding.usedByteCount)
@@ -624,6 +612,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // to find there. No pipeline restore follows: every later draw binds its own.
         if encodeClipCapPass(
             items: clipParticipatingOpaqueItems,
+            cold: cold,
             frameUniforms: frameUniforms,
             encoder: encoder,
             stats: &stats,
@@ -639,12 +628,14 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
     /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid. The cap draw
-    /// reads only hot geometry, so it needs no cold material lookup.
+    /// binds no material; `cold` is read only for an instance-set cluster's transforms on the
+    /// scalar path.
     ///
     /// - Returns: `true` when the pass encoded, having bound its own copy of `frameUniforms` at
     ///   vertex/fragment index 1.
     private func encodeClipCapPass(
         items: [RasterRenderItemHot],
+        cold: [RasterRenderItemCold],
         frameUniforms: GPUFrameUniforms,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
@@ -669,7 +660,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         let capInstanceFrame = instanceFrame?.capBaseInstance == nil ? nil : instanceFrame
         drawRenderItemSnapshots(
             items,
-            cold: [],
+            cold: cold,
             encoder: encoder,
             stats: &stats,
             frameSlot: frameSlot,
@@ -876,36 +867,39 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
         }
 
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: clipControl
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-        // `setVertexBytes` replaces the index-2 binding out of band; drop the tracked instance
-        // buffer so a following instanced draw re-binds it.
-        encoderState.invalidateVertexBuffer(index: 2)
-
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
+        // An instance-set cluster on the scalar path draws each of its instances in turn.
+        for copy in 0..<item.instanceCount {
+            let transform = item.copyTransform(copy, cold: cold)
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: clipControl
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            // `setVertexBytes` replaces the index-2 binding out of band; drop the tracked instance
+            // buffer so a following instanced draw re-binds it.
+            encoderState.invalidateVertexBuffer(index: 2)
+
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
+            recordGeometryDraw(
+                item: item,
+                instanceCount: 1,
+                isInstanced: false,
+                isInstancingFallback: isInstancingFallback,
+                stats: &stats
+            )
         }
-        recordGeometryDraw(
-            item: item,
-            instanceCount: 1,
-            isInstanced: false,
-            isInstancingFallback: isInstancingFallback,
-            stats: &stats
-        )
     }
 
     private func drawInstancedMesh(

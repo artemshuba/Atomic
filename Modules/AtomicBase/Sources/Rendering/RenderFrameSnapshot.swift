@@ -152,8 +152,16 @@ public struct RasterRenderItemHot: Sendable {
     public let objectID: RendererObjectID
     let visibilityObjectID: UInt64
     /// Immutable position in the owning frame snapshot's draw-uniform array. Every raster pass uses
-    /// this same index as `baseInstance`, so a single upload can be reused for the whole frame.
+    /// this same index as `baseInstance`, so a single upload can be reused for the whole frame. An
+    /// instance-set cluster occupies ``instanceCount`` consecutive records from here, so this is the
+    /// running sum of the preceding items' instance counts.
     let instanceBufferIndex: Int
+    /// Mesh copies this item draws: 1, or an instance-set cluster's size. The cluster's transforms
+    /// live in the cold record's ``RasterRenderItemCold/instances``.
+    let instanceCount: Int
+    /// The instance block's generation (0 for an ordinary item); stands in for the per-instance
+    /// matrices in content signatures.
+    let instanceGeneration: UInt64
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
     /// Dense per-collect identity of ``mesh`` (see ``RenderItem/meshIdentitySlot``). A raster pass
@@ -210,21 +218,26 @@ public struct RasterRenderItemHot: Sendable {
     /// Projects a live ``RenderItem`` (plus its already-captured material snapshot) into hot data.
     @MainActor
     init(item: RenderItem, material: RasterMaterialSnapshot, coldIndex: Int) {
-        self.init(item: item, material: RasterMaterialProjection(material), coldIndex: coldIndex)
+        self.init(item: item, material: RasterMaterialProjection(material), coldIndex: coldIndex,
+                  instanceBufferIndex: coldIndex)
     }
 
     /// Projects a live ``RenderItem`` into hot data using a material whose derived scalars were
     /// computed once for every item sharing it.
     @MainActor
-    init(item: RenderItem, material: RasterMaterialProjection, coldIndex: Int) {
+    init(item: RenderItem, material: RasterMaterialProjection, coldIndex: Int, instanceBufferIndex: Int) {
         // One binding: `item.mesh` was read seven times here, and each read is a formal access to a
         // struct holding COW buffers.
         let mesh = item.mesh
         let isNonIndexed = mesh.indices.isEmpty
         let vertexCount = mesh.vertices.count
         self.objectID = RendererObjectID(node: item.node)
-        self.visibilityObjectID = item.node.visibilityID
-        self.instanceBufferIndex = coldIndex
+        // The items of one instance set share the node, but each needs its own occlusion history:
+        // node identities stay far below bit 40, and salts below 2^24.
+        self.visibilityObjectID = item.node.visibilityID ^ (item.visibilitySalt << 40)
+        self.instanceBufferIndex = instanceBufferIndex
+        self.instanceCount = item.instanceCount
+        self.instanceGeneration = item.instances?.generation ?? 0
         self.mesh = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
         self.meshSlot = item.meshIdentitySlot
         self.geometryKind = isNonIndexed ? .nonIndexed : .indexed
@@ -254,6 +267,15 @@ public struct RasterRenderItemHot: Sendable {
     }
 }
 
+extension RasterRenderItemHot {
+    /// World and normal matrices of copy `index`, read from the item's cold record when the pass has
+    /// the cold array; a pass without it (an empty array) can only see ordinary items.
+    func copyTransform(_ index: Int, cold: [RasterRenderItemCold]) -> (world: Matrix4x4, normal: simd_float3x3) {
+        guard cold.indices.contains(coldIndex) else { return (worldMatrix, normalMatrix) }
+        return cold[coldIndex].instanceTransform(index, hot: self)
+    }
+}
+
 /// Cold per-object render data reached by index from ``RasterRenderItemHot/coldIndex`` only where a
 /// pass genuinely needs it: material binding during draw encoding, and diagnostics/overlays.
 ///
@@ -264,11 +286,35 @@ public struct RasterRenderItemCold: Sendable {
     public let nodeName: String
     /// Value-type material snapshot consumed by the raster path when binding a draw.
     public let material: RasterMaterialSnapshot
+    /// For an instance-set cluster: the set's world-space instances (shared, immutable).
+    let instances: RenderInstanceBlock?
+    /// The cluster's range in ``instances``.
+    let instanceRange: Range<Int>
 
     /// Creates cold data directly from value payloads.
     public init(nodeName: String, material: RasterMaterialSnapshot) {
+        self.init(nodeName: nodeName, material: material, instances: nil, instanceRange: 0..<1)
+    }
+
+    init(nodeName: String, material: RasterMaterialSnapshot, instances: RenderInstanceBlock?,
+         instanceRange: Range<Int>) {
         self.nodeName = nodeName
         self.material = material
+        self.instances = instances
+        self.instanceRange = instanceRange
+    }
+
+    /// World and normal matrices of every copy the item draws.
+    func copyTransforms(hot: RasterRenderItemHot) -> [(world: Matrix4x4, normal: simd_float3x3)] {
+        (0..<hot.instanceCount).map { instanceTransform($0, hot: hot) }
+    }
+
+    /// World and normal matrices of copy `index` (0-based within this item) of an item whose hot
+    /// record is `hot`: the item's own for an ordinary mesh, the instance's for a set cluster.
+    func instanceTransform(_ index: Int, hot: RasterRenderItemHot) -> (world: Matrix4x4, normal: simd_float3x3) {
+        guard let instances else { return (hot.worldMatrix, hot.normalMatrix) }
+        let instance = instanceRange.lowerBound + index
+        return (instances.worldMatrices[instance], instances.normalMatrices[instance])
     }
 }
 
@@ -314,6 +360,8 @@ public struct RasterRenderItemSnapshot: Sendable {
     public var ignoresClipPlane: Bool { hot.ignoresClipPlane }
     /// Value-type material snapshot consumed by the raster path.
     public var material: RasterMaterialSnapshot { cold.material }
+    /// World and normal matrices of every copy the item draws (an instance-set cluster draws several).
+    var copyTransforms: [(world: Matrix4x4, normal: simd_float3x3)] { cold.copyTransforms(hot: hot) }
 
     /// Pairs an already-captured hot/cold item.
     init(hot: RasterRenderItemHot, cold: RasterRenderItemCold) {
@@ -343,11 +391,14 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
     public let hot: [RasterRenderItemHot]
     /// Parallel cold per-item data, 1:1 with ``hot`` by index.
     public let cold: [RasterRenderItemCold]
+    /// Draw-uniform records the store needs: the sum of its items' instance counts.
+    let instanceRecordCount: Int
 
     /// Creates an empty store.
     public init() {
         self.hot = []
         self.cold = []
+        self.instanceRecordCount = 0
     }
 
     /// Creates a store from parallel hot/cold arrays. The arrays must have equal counts and matching
@@ -356,6 +407,7 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
         precondition(hot.count == cold.count, "hot/cold render item arrays must be parallel")
         self.hot = hot
         self.cold = cold
+        self.instanceRecordCount = hot.reduce(0) { $0 + $1.instanceCount }
     }
 
     /// Captures live render items into parallel hot/cold storage.
@@ -385,13 +437,28 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
         var cold: [RasterRenderItemCold] = []
         hot.reserveCapacity(items.count)
         cold.reserveCapacity(items.count)
-        for (index, item) in items.enumerated() {
+        var records = 0
+        func append(_ item: RenderItem, _ material: RasterMaterialProjection) {
+            hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: hot.count,
+                                           instanceBufferIndex: records))
+            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material.snapshot,
+                                             instances: item.instances, instanceRange: item.instanceRange))
+            records += item.instanceCount
+        }
+        for item in items {
             let material = memo.projection(for: item, pinningWith: &texturePins)
-            hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: index))
-            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material.snapshot))
+            // A cluster whose material the instanced path cannot batch (transmissive, blended, reduced
+            // resolution) draws per instance through the scalar path, sorted with the other
+            // transparent items.
+            if item.instances != nil, material.transmission > 0.001 || material.reducesResolution {
+                for copy in item.expandedInstances() { append(copy, material) }
+            } else {
+                append(item, material)
+            }
         }
         self.hot = hot
         self.cold = cold
+        self.instanceRecordCount = records
     }
 
     public var startIndex: Int { hot.startIndex }

@@ -47,6 +47,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// Reused planning + packing scratch (caller-owned like the forward encoder's slots).
     private var runsScratch: [RasterInstanceBatchRun] = []
     private var uniformScratch: [GPUVelocityDrawUniforms] = []
+    /// Index of each item's first record in ``uniformScratch`` (an instance-set cluster has several).
+    private var recordBaseScratch: [Int] = []
     private var depthState: MTLDepthStencilState?
     /// The motion target written by the last ``encode`` (valid after a successful encode).
     private(set) var motionTexture: MTLTexture?
@@ -287,32 +289,40 @@ final class MetalVelocityPass: @unchecked Sendable {
                     encoder.setCullMode(cullMode)
                     encodedCullMode = cullMode
                 }
-                // prevModel = delta * model reconstructs the previous world transform for tracked
-                // rigid movers; everything else reprojects with its current transform (camera-only).
-                let model = item.worldMatrix
-                let prevModel = deltas[index].map { $0 * model } ?? model
-                var drawUniforms = GPUVelocityDrawUniforms(
-                    model: model.metalSIMD,
-                    prevModel: prevModel.metalSIMD,
-                    clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero
-                )
-                encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
                 if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
                     encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
                     boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
                 }
-                if let indexBuffer = buffers.indexBuffer {
-                    encoder.drawIndexedPrimitives(
-                        type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                        indexBuffer: indexBuffer, indexBufferOffset: 0)
-                } else {
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+                // An instance-set cluster draws each instance in turn.
+                for copy in 0..<item.instanceCount {
+                    var drawUniforms = velocityUniforms(item: item, copy: copy, cold: cold,
+                                                        delta: deltas[index], clipPlane: clipPlane)
+                    encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUVelocityDrawUniforms>.stride,
+                                           index: 2)
+                    if let indexBuffer = buffers.indexBuffer {
+                        encoder.drawIndexedPrimitives(
+                            type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                            indexBuffer: indexBuffer, indexBufferOffset: 0)
+                    } else {
+                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+                    }
+                    stats.drawCallCount += 1
                 }
-                stats.drawCallCount += 1
             }
         }
         encoder.endEncoding()
         return true
+    }
+
+    /// One copy's velocity uniforms. `prevModel = delta * model` reconstructs the previous world
+    /// transform for tracked rigid movers (an instance set's delta is its node's, which moves every
+    /// instance rigidly); everything else reprojects with its current transform (camera-only).
+    private func velocityUniforms(item: RasterRenderItemHot, copy: Int, cold: [RasterRenderItemCold],
+                                  delta: Matrix4x4?, clipPlane: ClipPlane?) -> GPUVelocityDrawUniforms {
+        let model = item.copyTransform(copy, cold: cold).world
+        let prevModel = delta.map { $0 * model } ?? model
+        return GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD,
+                                       clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero)
     }
 
     /// Background geometry is never section-clipped; main-layer opt-outs match forward drawing.
@@ -380,16 +390,23 @@ final class MetalVelocityPass: @unchecked Sendable {
         // coldIndex and instanceBufferIndex keep their original snapshot identities. Filtering
         // transparent items must not turn a valid subset into a scalar-only frame.
         var hasEligibleItem = false
-        for item in items { hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible }
+        for item in items {
+            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible || item.instanceCount > 1
+        }
         guard hasEligibleItem else { return false }
 
+        // One record per drawn copy, items in order: consecutive items stay consecutive here, so a
+        // planner run (consecutive items) is one contiguous record range starting at its first item's base.
         uniformScratch.removeAll(keepingCapacity: true)
+        recordBaseScratch.removeAll(keepingCapacity: true)
         uniformScratch.reserveCapacity(items.count)
+        recordBaseScratch.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
-            let model = item.worldMatrix
-            let prevModel = deltas[index].map { $0 * model } ?? model
-            uniformScratch.append(GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD,
-                clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero))
+            recordBaseScratch.append(uniformScratch.count)
+            for copy in 0..<item.instanceCount {
+                uniformScratch.append(velocityUniforms(item: item, copy: copy, cold: cold, delta: deltas[index],
+                                                       clipPlane: clipPlane))
+            }
         }
         guard let binding = uniformRing.upload(uniformScratch, frameSlot: frameSlot) else { return false }
 
@@ -439,11 +456,12 @@ final class MetalVelocityPass: @unchecked Sendable {
                         encoder.drawIndexedPrimitives(
                             type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
                             indexBuffer: indexBuffer, indexBufferOffset: 0,
-                            instanceCount: run.instanceCount, baseVertex: 0, baseInstance: run.itemRange.lowerBound)
+                            instanceCount: run.instanceCount, baseVertex: 0,
+                            baseInstance: recordBaseScratch[run.itemRange.lowerBound])
                     } else {
                         encoder.drawPrimitives(
                             type: .triangle, vertexStart: 0, vertexCount: firstItem.vertexCount,
-                            instanceCount: run.instanceCount, baseInstance: run.itemRange.lowerBound)
+                            instanceCount: run.instanceCount, baseInstance: recordBaseScratch[run.itemRange.lowerBound])
                     }
                     stats.drawCallCount += 1
                 case .scalar:
@@ -462,21 +480,24 @@ final class MetalVelocityPass: @unchecked Sendable {
                             resourceCache: resourceCache,
                             stats: &stats
                         )
-                        var draw = uniformScratch[index]
-                        encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride, index: 2)
-                        instanceUniformsBound = false
                         if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
                             encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
                             boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
                         }
-                        if let indexBuffer = buffers.indexBuffer {
-                            encoder.drawIndexedPrimitives(
-                                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                                indexBuffer: indexBuffer, indexBufferOffset: 0)
-                        } else {
-                            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.vertexCount)
+                        instanceUniformsBound = false
+                        for copy in 0..<item.instanceCount {
+                            var draw = uniformScratch[recordBaseScratch[index] + copy]
+                            encoder.setVertexBytes(&draw, length: MemoryLayout<GPUVelocityDrawUniforms>.stride,
+                                                   index: 2)
+                            if let indexBuffer = buffers.indexBuffer {
+                                encoder.drawIndexedPrimitives(
+                                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                                    indexBuffer: indexBuffer, indexBufferOffset: 0)
+                            } else {
+                                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.vertexCount)
+                            }
+                            stats.drawCallCount += 1
                         }
-                        stats.drawCallCount += 1
                     }
                 }
             }

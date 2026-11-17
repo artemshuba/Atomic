@@ -575,7 +575,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         let instanceFrame = drawEncoder.prepareInstanceFrame(
-            items: snapshot.visibleItems.hot,
+            items: snapshot.visibleItems,
             frameSlot: frameSlot,
             includesClipCapRegion: false,
             usesInstancing: snapshot.settings.usesInstancedMeshDrawing,
@@ -646,7 +646,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
         let instanceFrame = drawEncoder.prepareInstanceFrame(
-            items: snapshot.visibleItems.hot,
+            items: snapshot.visibleItems,
             frameSlot: frameSlot,
             includesClipCapRegion: snapshot.clipPlane != nil,
             usesInstancing: options.usesInstancedMeshDrawing

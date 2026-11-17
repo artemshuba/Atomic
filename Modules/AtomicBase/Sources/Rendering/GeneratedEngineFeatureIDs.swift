@@ -18,6 +18,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case frameDiagnostics = "renderer.frame_diagnostics"
     case gizmosOverlays = "editor.gizmos_overlays"
     case imageBasedLighting = "lighting.image_based_lighting"
+    case instanceSets = "geometry.instance_sets"
     case lightmaps = "materials.lightmaps"
     case materialSystem = "materials.architecture"
     case meshPipeline = "geometry.mesh_pipeline"

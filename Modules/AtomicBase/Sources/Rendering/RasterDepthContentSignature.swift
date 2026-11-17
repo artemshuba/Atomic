@@ -16,6 +16,9 @@ enum RasterDepthContentSignature {
             hasher.combine(columns.1)
             hasher.combine(columns.2)
             hasher.combine(columns.3)
+            // An instance-set cluster's instance transforms change exactly when its block generation does.
+            hasher.combine(item.instanceCount)
+            hasher.combine(item.instanceGeneration)
             hasher.combine(item.renderLayer.rawValue)
             hasher.combine(item.ignoresClipPlane)
             hasher.combine(item.cullMode.rawValue)

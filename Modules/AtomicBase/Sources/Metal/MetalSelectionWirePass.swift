@@ -223,13 +223,12 @@ final class MetalSelectionWirePass: @unchecked Sendable {
               let vertexBuffer = buffers.vertexBuffer,
               buffers.vertexCount > 0 else { return }
 
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
-        )
         encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-        encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: buffers.vertexCount)
+        for transform in item.copyTransforms {
+            var drawUniforms = GPUDrawUniforms(model: transform.world.metalSIMD, normalMatrix: transform.normal)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: buffers.vertexCount)
+        }
     }
 
     private func cachedFeatureEdgeBuffers(

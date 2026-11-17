@@ -291,7 +291,7 @@ final class MetalShadowPass: @unchecked Sendable {
         // draws from the same immutable records. `nil` (no eligible caster, or a ring allocation that
         // could not grow) falls back to the scalar path below rather than dropping shadows.
         let instanceBinding = prepareShadowInstanceFrame(
-            items: snapshot.shadowItems.hot,
+            items: snapshot.shadowItems,
             hasClipPlane: snapshot.clipPlane != nil,
             frameSlot: frameSlot,
             stats: &stats
@@ -361,6 +361,7 @@ final class MetalShadowPass: @unchecked Sendable {
                     )
                     drawShadowMesh(
                         item: item,
+                        cold: snapshot.shadowItems.cold,
                         participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
                         encoder: encoder,
                         resourceCache: resourceCache,
@@ -408,28 +409,28 @@ final class MetalShadowPass: @unchecked Sendable {
         stats: inout RendererStats
     ) {
         let mesh = item.mesh
-        guard !mesh.vertices.isEmpty else { return }
-
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
-        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        guard !mesh.vertices.isEmpty,
+              let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
+        // An instance-set cluster draws each of its instances in turn.
+        for transform in item.copyTransforms {
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
         }
     }
 
@@ -440,29 +441,25 @@ final class MetalShadowPass: @unchecked Sendable {
     /// `casters × cascades` times. Returns `nil` when there is nothing to batch or the ring could not
     /// grow, and the caller keeps the scalar path.
     private func prepareShadowInstanceFrame(
-        items: [RasterRenderItemHot],
+        items store: RasterRenderItemStore,
         hasClipPlane: Bool,
         frameSlot: Int,
         stats: inout RendererStats
     ) -> MetalDrawUniformRing.Binding? {
+        let items = store.hot
         guard usesInstancedSubmission, !items.isEmpty else { return nil }
-        for (index, item) in items.enumerated() where item.instanceBufferIndex != index {
-            // A manually assembled snapshot cannot safely index one immutable upload.
-            return nil
-        }
-        guard items.contains(where: { $0.castsShadow && $0.isInstanceBatchEligible }) else { return nil }
-        guard let binding = drawUniformRing.prepare(instanceCount: items.count, frameSlot: frameSlot) else {
+        // A manually assembled snapshot cannot safely index one immutable upload.
+        guard store.hasContiguousInstanceRecords else { return nil }
+        guard items.contains(where: { $0.castsShadow && ($0.isInstanceBatchEligible || $0.instanceCount > 1) })
+        else { return nil }
+        guard let binding = drawUniformRing.prepare(instanceCount: store.instanceRecordCount,
+                                                    frameSlot: frameSlot) else {
             return nil
         }
 
         let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
-        for item in items {
-            destination[item.instanceBufferIndex] = GPUDrawUniforms(
-                model: item.worldMatrix.metalSIMD,
-                normalMatrix: item.normalMatrix,
-                clipControl: SIMD4<Float>(
-                    shadowItemParticipatesInClip(item, hasClipPlane: hasClipPlane) ? 1 : 0, 0, 0, 0)
-            )
+        store.writeDrawUniforms(to: destination) { item in
+            SIMD4<Float>(shadowItemParticipatesInClip(item, hasClipPlane: hasClipPlane) ? 1 : 0, 0, 0, 0)
         }
         stats.shadowInstanceBufferByteCount = max(stats.shadowInstanceBufferByteCount, binding.usedByteCount)
         return binding
@@ -570,37 +567,40 @@ final class MetalShadowPass: @unchecked Sendable {
 
     private func drawShadowMesh(
         item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        guard item.vertexCount > 0 else { return }
-
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+        guard item.vertexCount > 0,
+              let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
+        // An instance-set cluster on the scalar path draws each of its instances in turn.
+        for copy in 0..<item.instanceCount {
+            let transform = item.copyTransform(copy, cold: cold)
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.0.metalSIMD,
+                normalMatrix: transform.1,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
+            // Counted on both paths: a draw counter that only the batched encoder incremented would
+            // report zero for the scalar encoding and make an A/B of the two unreadable.
+            stats.shadowDrawCallCount += 1
         }
-        // Counted on both paths: a draw counter that only the batched encoder incremented would report
-        // zero for the scalar encoding and make an A/B of the two unreadable.
-        stats.shadowDrawCallCount += 1
     }
 
     @MainActor

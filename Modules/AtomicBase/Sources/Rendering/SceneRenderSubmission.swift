@@ -98,6 +98,43 @@ public struct RenderItem {
     var isInstanceBatchEligible: Bool
     /// Precomputed render-state sort key, compared during sorting to avoid per-comparison work.
     var renderSortKey: RenderItemSortKey
+    /// For one cluster of an ``InstanceSetComponent``: the set's world-space instances. ``worldMatrix``
+    /// and ``normalMatrix`` are then the set node's and ``worldBounds`` covers the cluster;
+    /// ``instanceRange`` selects the cluster's instances. `nil` for an ordinary mesh.
+    var instances: RenderInstanceBlock?
+    /// The cluster's range in ``instances`` (`0..<1` for an ordinary mesh).
+    var instanceRange: Range<Int> = 0..<1
+    /// The cluster's index within its set, folded into its visibility identity.
+    var instanceCluster: Int = 0
+    /// Distinguishes the items one instance set produces (its clusters, or its instances when they
+    /// are drawn one by one) in per-object visibility bookkeeping, which needs one identity per
+    /// item. 0 for an ordinary mesh.
+    var visibilitySalt: UInt64 = 0
+
+    /// Number of mesh copies this item draws.
+    var instanceCount: Int { instances == nil ? 1 : instanceRange.count }
+
+    /// World and normal matrices of every copy this item draws (its own for an ordinary mesh).
+    var copyTransforms: [(world: Matrix4x4, normal: simd_float3x3)] {
+        guard let block = instances else { return [(worldMatrix, normalMatrix)] }
+        return instanceRange.map { (block.worldMatrices[$0], block.normalMatrices[$0]) }
+    }
+
+    /// One ordinary item per instance of an instance-set cluster, each at the instance's world
+    /// transform with its own bounds; `[self]` for an ordinary item.
+    func expandedInstances() -> [RenderItem] {
+        guard let block = instances else { return [self] }
+        return instanceRange.map { index in
+            var copy = self
+            copy.instances = nil
+            copy.instanceRange = 0..<1
+            copy.worldMatrix = block.worldMatrices[index]
+            copy.normalMatrix = block.normalMatrices[index]
+            copy.worldBounds = mesh.bounds?.transformed(by: copy.worldMatrix)
+            copy.visibilitySalt = (1 << 23) | UInt64(index)
+            return copy
+        }
+    }
 
     /// Creates a render item snapshot.
     public init(
@@ -673,6 +710,9 @@ public final class SceneRenderCollector {
                     continue
                 }
 
+                if let instanceSet = node.getComponent(InstanceSetComponent.self) {
+                    collectInstanceSet(instanceSet, node: node, frustum: frustum, submission: &reusableSubmission)
+                }
                 if let meshComponent = node.getComponent(MeshComponent.self) {
                     collectMesh(from: meshComponent, node: node, frustum: frustum, cameraPosition: cameraPosition, submission: &reusableSubmission)
                 }
@@ -776,7 +816,7 @@ public final class SceneRenderCollector {
         let entries = sceneRenderIndex.entries
         // Level-of-detail resolves the mesh per frame against the camera, which moves the mesh slot and
         // therefore the sort key. Such a scene keeps the per-frame build-and-sort path.
-        if entries.contains(where: { !$0.meshComponent.levelsOfDetail.isEmpty }) {
+        if entries.contains(where: { $0.hasLevelsOfDetail }) {
             indexEmissionCache = nil
             indexEmissionCacheKey = nil
             indexEmissionCacheScene = nil
@@ -818,8 +858,9 @@ public final class SceneRenderCollector {
             cache.activeMeshIDs.insert(mesh.id)
             cache.activeMeshResourceKeys.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
             noteMaterial(material)
-            cache.sceneVertexCount += mesh.vertices.count
-            cache.sceneTriangleCount += triangleCount(for: mesh)
+            let copies = entry.instances == nil ? 1 : entry.instanceRange.count
+            cache.sceneVertexCount += mesh.vertices.count * copies
+            cache.sceneTriangleCount += triangleCount(for: mesh) * copies
 
             let materialKey = materialSortKey(for: material)
             let materialIdentitySlot = materialSortSlot(for: materialKey.identity)
@@ -832,8 +873,12 @@ public final class SceneRenderCollector {
                 worldBounds: entry.worldBounds,
                 traversalIndex: entryIndex,
                 renderLayer: entry.renderLayer,
-                ignoresClipPlane: entry.meshComponent.ignoresClipPlane
+                ignoresClipPlane: entry.ignoresClipPlane
             )
+            item.instances = entry.instances
+            item.instanceRange = entry.instanceRange
+            item.instanceCluster = entry.instanceCluster
+            item.visibilitySalt = entry.instances == nil ? 0 : UInt64(entry.instanceCluster + 1)
             item.materialIdentitySlot = materialIdentitySlot
             item.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
             item.isInstanceBatchEligible = true
@@ -924,6 +969,7 @@ public final class SceneRenderCollector {
             cache.items[entryIndex].worldMatrix = entry.worldMatrix
             cache.items[entryIndex].normalMatrix = entry.normalMatrix
             cache.items[entryIndex].worldBounds = entry.worldBounds
+            cache.items[entryIndex].instances = entry.instances
         }
         // Hash iteration changes only set membership, never render or slot order.
         for (oldKey, replacement) in meshGenerationReplacements {
@@ -946,6 +992,7 @@ public final class SceneRenderCollector {
             cache.items[entryIndex].worldMatrix = entry.worldMatrix
             cache.items[entryIndex].normalMatrix = entry.normalMatrix
             cache.items[entryIndex].worldBounds = entry.worldBounds
+            cache.items[entryIndex].instances = entry.instances
         }
         indexEmissionCache = cache
     }
@@ -975,7 +1022,7 @@ public final class SceneRenderCollector {
         if collectsSceneItems {
             submission.sceneItems.reserveCapacity(count)
             for entryIndex in 0..<count where cache.contributesToPathTracing[entryIndex] {
-                submission.sceneItems.append(cache.items[entryIndex])
+                appendSceneItems(cache.items[entryIndex], to: &submission.sceneItems)
             }
         }
         // Shadow casters are emitted in render-state order, not entry order. The shadow passes write
@@ -1055,9 +1102,10 @@ public final class SceneRenderCollector {
     ) {
         // LOD is a per-frame, camera-relative choice, so it is resolved live off the entry's (live)
         // mesh component rather than cached in the index snapshot.
-        let mesh = entry.meshComponent.levelsOfDetail.isEmpty
-            ? entry.mesh
-            : entry.meshComponent.resolvedMesh(forCameraDistance: cameraDistance(to: entry.worldBounds, from: cameraPosition))
+        let mesh = entry.hasLevelsOfDetail
+            ? entry.meshComponent?.resolvedMesh(
+                forCameraDistance: cameraDistance(to: entry.worldBounds, from: cameraPosition)) ?? entry.mesh
+            : entry.mesh
         collectMeshItem(
             node: entry.node,
             mesh: mesh,
@@ -1071,10 +1119,51 @@ public final class SceneRenderCollector {
             // Read live off the (live) mesh component, like LOD above: an opt-out toggle then repaints
             // without a `SceneRenderIndex` rebuild (it bumps content revision, but even a stale index
             // reflects the current flag because the entry holds the live component).
-            ignoresClipPlane: entry.meshComponent.ignoresClipPlane,
+            ignoresClipPlane: entry.ignoresClipPlane,
+            instances: entry.instances,
+            instanceCluster: entry.instanceCluster,
             frustum: frustum,
             submission: &submission
         )
+    }
+
+    /// Live path (graph walk) for an instance set: one item per cluster, like the index path.
+    private func collectInstanceSet(
+        _ instanceSet: InstanceSetComponent,
+        node: Node,
+        frustum: Frustum,
+        submission: inout SceneRenderSubmission
+    ) {
+        guard !instanceSet.transforms.isEmpty else { return }
+        let block = instanceSet.block(worldMatrix: node.worldMatrix, transformVersion: node.worldTransformVersion)
+        for cluster in block.clusterRanges.indices {
+            collectMeshItem(
+                node: node,
+                mesh: instanceSet.mesh,
+                material: instanceSet.material,
+                worldMatrix: node.worldMatrix,
+                normalMatrix: node.worldNormalMatrix,
+                worldBounds: block.clusterWorldBounds[cluster],
+                castsShadows: instanceSet.castsShadows,
+                contributesToPathTracing: instanceSet.contributesToPathTracing,
+                renderLayer: instanceSet.renderLayer,
+                ignoresClipPlane: instanceSet.ignoresClipPlane,
+                instances: block,
+                instanceCluster: cluster,
+                frustum: frustum,
+                submission: &submission
+            )
+        }
+    }
+
+    /// Ray tracing and the path tracer key their geometry on per-item transforms, so an
+    /// instance-set cluster reaches them as one item per instance.
+    private func appendSceneItems(_ item: RenderItem, to items: inout [RenderItem]) {
+        if item.instances == nil {
+            items.append(item)
+        } else {
+            items.append(contentsOf: item.expandedInstances())
+        }
     }
 
     /// Shared per-mesh collection: appends to `sceneItems` (and `shadowItems` for casters), then to
@@ -1091,14 +1180,17 @@ public final class SceneRenderCollector {
         contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
         ignoresClipPlane: Bool,
+        instances: RenderInstanceBlock? = nil,
+        instanceCluster: Int = 0,
         frustum: Frustum,
         submission: inout SceneRenderSubmission
     ) {
         submission.activeMeshIDs.insert(mesh.id)
         submission.activeMeshResourceKeys?.insert(RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
         noteMaterial(material)
-        submission.sceneVertexCount += mesh.vertices.count
-        submission.sceneTriangleCount += triangleCount(for: mesh)
+        let instanceRange = instances?.clusterRanges[instanceCluster] ?? 0..<1
+        submission.sceneVertexCount += mesh.vertices.count * instanceRange.count
+        submission.sceneTriangleCount += triangleCount(for: mesh) * instanceRange.count
 
         let traversalIndex = meshCollectionIndex
         meshCollectionIndex += 1
@@ -1115,6 +1207,10 @@ public final class SceneRenderCollector {
             renderLayer: renderLayer,
             ignoresClipPlane: ignoresClipPlane
         )
+        renderItem.instances = instances
+        renderItem.instanceRange = instanceRange
+        renderItem.instanceCluster = instanceCluster
+        renderItem.visibilitySalt = instances == nil ? 0 : UInt64(instanceCluster + 1)
         renderItem.materialIdentitySlot = materialIdentitySlot
         renderItem.meshIdentitySlot = meshSortSlot(for: RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion))
         renderItem.isInstanceBatchEligible = true
@@ -1129,7 +1225,7 @@ public final class SceneRenderCollector {
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
         if collectsSceneItems && contributesToPathTracing {
-            submission.sceneItems.append(renderItem)
+            appendSceneItems(renderItem, to: &submission.sceneItems)
         }
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
         // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
