@@ -41,6 +41,71 @@ final class MaterialTextureFilteringTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(linear, 12, "linear: magnified texels blend into a ramp")
     }
 
+    /// A sparse alpha-tested mask seen from far away: a 2 × 2 opaque block in every 8 × 8 cell. Its
+    /// mips average to 1/16 coverage, below the threshold, so the trilinear quad vanishes, while the
+    /// bilinear one samples the full-resolution level and keeps opaque texels, in the colour pass and
+    /// in the depth prepass alike. Magnified, bilinear blends texels like linear.
+    func testBilinearSamplesTheFullResolutionLevel() async throws {
+        let renderer = try MetalRenderer()
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear),
+            ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 120), lookAt: .zero, fov: 20)
+        for (x, filtering) in [(Float(-2.5), MaterialTextureFiltering.bilinear), (2.5, .linear)] {
+            let material = TextureMaterial(diffuse: Self.sparseMask(), lightingEnabled: false,
+                                           opacityThreshold: 0.5, cullMode: .none)
+            material.textureFiltering = filtering
+            scene.addMesh(name: "\(filtering)", mesh: Primitives.quad(size: 4), material: material,
+                          position: Vector3(x, 0, 0))
+        }
+        let rendered = await renderer.renderImage(scene: scene, camera: camera,
+                                                  size: CGSize(width: Self.size, height: Self.size),
+                                                  supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        func lit(_ columns: Range<Int>) -> Int {
+            var count = 0
+            for row in 0..<image.height {
+                for column in columns where image.rgba8Pixels[(row * image.width + column) * 4 + 1] > 64 { count += 1 }
+            }
+            return count
+        }
+        XCTAssertGreaterThan(lit(0..<(Self.size / 2)), 0, "bilinear keeps the opaque texels at a distance")
+        XCTAssertEqual(lit((Self.size / 2)..<Self.size), 0, "trilinear mips thin the mask below its threshold")
+
+        // Up close it filters like linear.
+        let near = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(0, 0, 0), colorEncoding: .linear), ambientLight: .none))
+        let nearCamera = near.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 50)
+        let material = TextureMaterial(diffuse: Self.checkerTexture(), lightingEnabled: false, cullMode: .none)
+        material.textureFiltering = .bilinear
+        near.addMesh(name: "bilinear", mesh: Primitives.quad(size: 1.2), material: material,
+                     position: Vector3(0.7, 0, 0))
+        let closeRender = await renderer.renderImage(scene: near, camera: nearCamera,
+                                                     size: CGSize(width: Self.size, height: Self.size),
+                                                     supersampleFactor: 1)
+        let close = try XCTUnwrap(closeRender)
+        XCTAssertGreaterThanOrEqual(Self.midToneCount(close, row: Self.size / 2 - 12, columns: 56..<88), 12)
+    }
+
+    func testCutoutPrepassesSampleAsTheColourPassDoes() {
+        XCTAssertEqual(MetalAlphaCutout.samplingMode(.linear), 0)
+        XCTAssertEqual(MetalAlphaCutout.samplingMode(.bilinear), 1)
+        XCTAssertEqual(MetalAlphaCutout.samplingMode(.nearest), 2)
+    }
+
+    /// White, opaque only in a 2 × 2 block of every 8 × 8 cell of a 64² texture.
+    private static func sparseMask() -> TextureReference {
+        var bytes: [UInt8] = []
+        for y in 0..<64 {
+            for x in 0..<64 {
+                let opaque = x % 8 < 2 && y % 8 < 2
+                bytes.append(contentsOf: [255, 255, 255, opaque ? 255 : 0])
+            }
+        }
+        let asset = DynamicTextureAsset(width: 64, height: 64, mipmapped: true, initialBytes: bytes)
+        return TextureReference.dynamic(asset, colorEncoding: .sRGB).pinDynamicTextureForRenderFrame()
+    }
+
     /// Black and white texels in a 2×2 checker.
     private static func checkerTexture() -> TextureReference {
         var bytes: [UInt8] = []

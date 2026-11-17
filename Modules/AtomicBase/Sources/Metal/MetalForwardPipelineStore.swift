@@ -84,6 +84,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private(set) var defaultSamplerState: MTLSamplerState?
     /// Sampler slot 0 for materials that ask for `MaterialTextureFiltering.nearest`.
     private(set) var nearestSamplerState: MTLSamplerState?
+    /// Sampler slot 0 for materials that ask for `MaterialTextureFiltering.bilinear`.
+    private(set) var bilinearSamplerState: MTLSamplerState?
     private(set) var shadowSamplerState: MTLSamplerState?
 
     private let shaderMaterialRegistry = MetalShaderMaterialRegistry()
@@ -337,6 +339,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
         defaultSamplerState = MetalPipelineFactory.makeDefaultSamplerState(device: device)
         nearestSamplerState = MetalPipelineFactory.makeNearestSamplerState(device: device)
+        bilinearSamplerState = MetalPipelineFactory.makeBilinearSamplerState(device: device)
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
     }
 

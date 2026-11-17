@@ -2367,11 +2367,12 @@ public class TextureMaterial: Material {
     }
     /// How the raster path filters every map of this material. ``MaterialTextureFiltering/linear``
     /// (default) is trilinear with mipmaps; ``MaterialTextureFiltering/nearest`` point-samples the
-    /// full-resolution texels for a pixel-art look.
+    /// full-resolution texels for a pixel-art look; ``MaterialTextureFiltering/bilinear`` samples the
+    /// full-resolution texels bilinearly, for textures authored without mipmaps (packed atlases).
     ///
-    /// - Note: Raster-only and runtime-only: the path tracer filters its texture atlas linearly, the
-    ///   depth and shadow prepasses test alpha cutouts with linear filtering, and the value is not
-    ///   serialized to `.ascene` or `.amaterial`.
+    /// - Note: Raster-only and runtime-only: the path tracer filters its texture atlas linearly, and
+    ///   the value is not serialized to `.ascene` or `.amaterial`. The depth, shadow and velocity
+    ///   passes test alpha cutouts with the same filtering as the colour pass.
     public var textureFiltering: MaterialTextureFiltering = .linear {
         didSet { captureRevision &+= 1 }
     }

@@ -19,7 +19,8 @@ using namespace metal;
 
 /// Per-draw cutout state for the prepass pipelines. Mirrors the Swift `GPUAlphaCutoutUniforms`.
 struct AlphaCutoutUniforms {
-    /// x = threshold in (0, 1]; y = source channel (0 = sample `.a`, 1 = sample `.r`); zw reserved.
+    /// x = threshold in (0, 1]; y = source channel (0 = sample `.a`, 1 = sample `.r`); z = sampling
+    /// (0 = trilinear, 1 = bilinear level 0, 2 = nearest level 0, as the material's filtering); w reserved.
     float4 params;
     /// xy = UV offset, zw = UV scale — the owning material's UV transform, applied here because the
     /// cutout vertex shaders pass the mesh UV through untransformed.
@@ -31,6 +32,10 @@ struct AlphaCutoutUniforms {
 /// shadow and velocity passes; a mismatch would show as shadows detaching from their silhouette.
 /// Declared here rather than bound so the prepass pipelines need no sampler argument table.
 constexpr sampler alphaCutoutSampler(filter::linear, mip_filter::linear, address::repeat);
+/// Level-0 samplers for materials whose filtering has no mipmaps (`.bilinear`, `.nearest`), so the
+/// prepasses mask exactly what the colour pass's sampler does.
+constexpr sampler alphaCutoutBilinearSampler(filter::linear, mip_filter::none, address::repeat);
+constexpr sampler alphaCutoutNearestSampler(filter::nearest, mip_filter::none, address::repeat);
 
 /// True when the cutout rejects this texel. `uv` is the raw mesh UV; the material's UV transform is
 /// applied here.
@@ -42,7 +47,9 @@ static inline bool alpha_cutout_rejects(constant AlphaCutoutUniforms& cutout,
         return false;
     }
     float2 transformedUV = uv * cutout.uvTransform.zw + cutout.uvTransform.xy;
-    float4 texel = opacitySource.sample(alphaCutoutSampler, transformedUV);
+    float4 texel = cutout.params.z > 1.5 ? opacitySource.sample(alphaCutoutNearestSampler, transformedUV, level(0))
+        : cutout.params.z > 0.5 ? opacitySource.sample(alphaCutoutBilinearSampler, transformedUV, level(0))
+        : opacitySource.sample(alphaCutoutSampler, transformedUV);
     float opacity = cutout.params.y > 0.5 ? texel.r : texel.a;
     return opacity < threshold;
 }

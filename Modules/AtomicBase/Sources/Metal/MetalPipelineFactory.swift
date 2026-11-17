@@ -1002,6 +1002,17 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
+    /// Bilinear sampling of mip level 0, for materials with `MaterialTextureFiltering.bilinear`.
+    static func makeBilinearSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .linear
+        descriptor.magFilter = .linear
+        descriptor.mipFilter = .notMipmapped
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
     static func makeShadowSamplerState(device: MTLDevice) -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear

@@ -34,15 +34,26 @@ enum MetalAlphaCutout {
     /// - Performance: pure value inspection, no allocation. Called once per draw or instanced run.
     static func inputs(
         for material: RasterMaterialSnapshot
-    ) -> (reference: TextureReference, usesRedChannel: Bool, threshold: Float, uvTransform: MaterialUVTransform)? {
+    ) -> (reference: TextureReference, usesRedChannel: Bool, threshold: Float, uvTransform: MaterialUVTransform,
+          filtering: MaterialTextureFiltering)? {
         guard case .texture(let texture) = material else { return nil }
         let threshold = texture.surface.opacityThreshold
         guard threshold > 0 else { return nil }
         if let opacityTexture = texture.opacityTexture {
-            return (opacityTexture, true, threshold, texture.uvTransform)
+            return (opacityTexture, true, threshold, texture.uvTransform, texture.textureFiltering)
         }
         guard let diffuseTexture = texture.diffuseTexture else { return nil }
-        return (diffuseTexture, false, threshold, texture.uvTransform)
+        return (diffuseTexture, false, threshold, texture.uvTransform, texture.textureFiltering)
+    }
+
+    /// The cutout shader's sampling mode for a material's filtering, matching the forward sampler:
+    /// 0 = trilinear, 1 = bilinear level 0, 2 = nearest level 0.
+    static func samplingMode(_ filtering: MaterialTextureFiltering) -> Float {
+        switch filtering {
+        case .linear: 0
+        case .bilinear: 1
+        case .nearest: 2
+        }
     }
 
     /// Resolves the GPU binding for a material, or `nil` when it does not alpha-test or its opacity
@@ -57,7 +68,8 @@ enum MetalAlphaCutout {
         guard let texture = resourceCache.resolveTexture(inputs.reference, stats: &stats) else { return nil }
         return MetalAlphaCutoutBinding(
             uniforms: GPUAlphaCutoutUniforms(
-                params: SIMD4<Float>(inputs.threshold, inputs.usesRedChannel ? 1 : 0, 0, 0),
+                params: SIMD4<Float>(inputs.threshold, inputs.usesRedChannel ? 1 : 0,
+                                     samplingMode(inputs.filtering), 0),
                 uvTransform: SIMD4<Float>(
                     inputs.uvTransform.offset.x,
                     inputs.uvTransform.offset.y,

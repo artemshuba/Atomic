@@ -793,8 +793,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         encoderState.setFragmentTexture(cutout.texture, index: 0, on: encoder)
     }
 
-    /// Points sampler slot 0 at the draw's texture filtering: nearest for a `.nearest` texture
-    /// material, the default sampler for everything else that reads the slot (a host shader after a
+    /// Points sampler slot 0 at the draw's texture filtering: nearest or bilinear (level 0) for a
+    /// `.nearest` or `.bilinear` texture material, the default sampler for everything else that reads the slot (a host shader after a
     /// nearest draw must not inherit it). Deduplicated by the state cache, so a frame without
     /// nearest materials binds nothing beyond the frame resources.
     private func bindMaterialTextureSampler(
@@ -804,8 +804,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     ) {
         guard usage.readsFragmentSampler(0) else { return }
         let sampler: MTLSamplerState?
-        if case .texture(let texture) = material, texture.textureFiltering == .nearest {
-            sampler = pipelines.nearestSamplerState
+        if case .texture(let texture) = material, texture.textureFiltering != .linear {
+            sampler = texture.textureFiltering == .nearest ? pipelines.nearestSamplerState
+                : pipelines.bilinearSamplerState
         } else {
             sampler = pipelines.defaultSamplerState
         }
