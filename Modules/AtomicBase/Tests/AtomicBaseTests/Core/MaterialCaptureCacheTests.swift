@@ -102,7 +102,7 @@ final class MaterialCaptureCacheTests: XCTestCase {
         XCTAssertEqual(frame5.activeTextureReferences, fresh.activeTextureReferences)
     }
 
-    func testSubclassesAndFrameVaryingTexturesAreCapturedEveryFrame() throws {
+    func testSubclassesAreCapturedEveryFrameAndDynamicTexturesWhenTheyChange() throws {
         final class Tinted: BasicMaterial {
             var tint: Float = 0
             override var surface: SurfaceProperties {
@@ -122,7 +122,7 @@ final class MaterialCaptureCacheTests: XCTestCase {
         let fixture = try makeFixture(materials: [tinted, dynamic, BasicMaterial()])
         let frame1 = first(fixture)
         let frame2 = next(fixture, after: frame1)
-        XCTAssertEqual(frame2.capturedMaterialCount, 2, "the subclass and the dynamic texture are recaptured")
+        XCTAssertEqual(frame2.capturedMaterialCount, 1, "only the subclass is recaptured")
         XCTAssertTrue(frame2.reusedItemStores, "recaptured but equal: the stores are still reused")
 
         tinted.tint = 0.5
@@ -130,7 +130,9 @@ final class MaterialCaptureCacheTests: XCTestCase {
         XCTAssertFalse(frame3.reusedItemStores, "a change the revision cannot see is still caught")
         XCTAssertTrue(asset.replaceSlice([0, 255, 0, 255]))
         let frame4 = next(fixture, after: frame3)
-        XCTAssertFalse(frame4.reusedItemStores, "a new dynamic revision is still caught")
+        XCTAssertEqual(frame4.capturedMaterialCount, 2, "the new dynamic revision is captured")
+        XCTAssertFalse(frame4.reusedItemStores, "and reaches the frame")
+        XCTAssertEqual(frame4.activeTextureReferences.compactMap(\.frameStamp), [1])
         XCTAssertTrue(next(fixture, after: frame4).reusedItemStores)
     }
 }

@@ -22,6 +22,17 @@ struct DynamicTextureFramePinRegistry {
         reference.map { pin($0) }
     }
 
+    /// Makes an already pinned reference (from a cached capture) this frame's choice for its texture.
+    /// Returns `false` when the frame already chose a different revision or frame for it, in which case
+    /// the caller must not use its capture.
+    mutating func adopt(_ pinned: TextureReference) -> Bool {
+        if let existing = pinnedReferences[pinned] {
+            return existing.frameStamp == pinned.frameStamp
+        }
+        pinnedReferences[pinned] = pinned
+        return true
+    }
+
     var references: Set<TextureReference> {
         Set(pinnedReferences.values)
     }
@@ -38,20 +49,30 @@ struct DynamicTextureFramePinRegistry {
 /// Capturing a material walks every field and texture reference; a town of a thousand materials paid
 /// that, plus comparing every capture with the previous frame's, on every frame although nothing
 /// changed. An entry is reused when the slot holds the same material object at the same
-/// ``BasicMaterial/captureRevision`` (bumped by every stored-property change). Only exact built-in
-/// ``BasicMaterial``, ``GridMaterial`` and ``TextureMaterial`` instances whose textures are all
-/// frame-invariant are kept: a subclass may override a stored property with a computed one the
-/// revision cannot see, and dynamic or animated textures must be pinned every frame. Everything else
-/// is captured every frame as before.
+/// ``BasicMaterial/captureRevision`` (bumped by every stored-property change) and each of its
+/// frame-varying textures (dynamic, animated) still shows the revision or frame it was pinned at.
+/// Only exact built-in ``BasicMaterial``, ``GridMaterial`` and ``TextureMaterial`` instances are
+/// kept: a subclass may override a stored property with a computed one the revision cannot see.
+/// Shader and portal materials are captured every frame as before.
 ///
-/// ``generation`` changes whenever an entry is stored or dropped, so a frame whose bindings all hit
-/// at an unchanged generation and slot order has exactly the previous frame's captures.
+/// Every stored entry takes a new ``generation`` as its epoch. An entry older than a capture was
+/// served or stored by that capture at the same slot, which lets the next frame skip comparing it.
 @MainActor
 final class RasterMaterialCaptureCache {
     private struct Entry {
         let material: AnyObject
         let revision: UInt64
         let projection: RasterMaterialProjection
+        /// Pinned frame-varying textures of the capture.
+        let variants: [TextureReference]
+        let epoch: UInt64
+    }
+
+    /// A reusable capture.
+    struct Hit {
+        let projection: RasterMaterialProjection
+        let variants: [TextureReference]
+        let epoch: UInt64
     }
 
     private var entries: [Entry?] = []
@@ -59,38 +80,38 @@ final class RasterMaterialCaptureCache {
 
     init() {}
 
-    /// The cached projection for `material` in `slot`, or `nil` when it must be captured.
-    func projection(slot: UInt32, material: any Material) -> RasterMaterialProjection? {
+    /// The reusable capture of `material` in `slot`, or `nil` when it must be captured.
+    func lookup(slot: UInt32, material: any Material) -> Hit? {
         let index = Int(slot)
         guard index > 0, index < entries.count, let entry = entries[index],
               entry.material === material as AnyObject,
-              Self.captureRevision(of: material) == entry.revision
+              Self.captureRevision(of: material) == entry.revision,
+              entry.variants.allSatisfy(\.isCurrentFramePin)
         else { return nil }
-        return entry.projection
+        return Hit(projection: entry.projection, variants: entry.variants, epoch: entry.epoch)
     }
 
     /// Records a fresh capture of `material` in `slot`, keeping it only when it can be reused.
     func store(slot: UInt32, material: any Material, projection: RasterMaterialProjection) {
         let index = Int(slot)
         guard index > 0 else { return }
-        guard let revision = Self.captureRevision(of: material), projection.snapshot.isFrameInvariant else {
-            if index < entries.count, entries[index] != nil {
-                entries[index] = nil
-                generation &+= 1
-            }
+        guard let revision = Self.captureRevision(of: material),
+              let variants = projection.snapshot.cacheableFrameVaryingReferences
+        else {
+            if index < entries.count { entries[index] = nil }
             return
         }
         if index >= entries.count {
             entries.append(contentsOf: repeatElement(nil, count: index - entries.count + 1))
         }
-        entries[index] = Entry(material: material as AnyObject, revision: revision, projection: projection)
         generation &+= 1
+        entries[index] = Entry(material: material as AnyObject, revision: revision, projection: projection,
+                               variants: variants, epoch: generation)
     }
 
     /// Drops entries at slots `count` and above, so materials that left the scene are not retained.
     func trim(toSlotCount count: Int) {
         guard entries.count > count else { return }
-        if entries[max(count, 0)...].contains(where: { $0 != nil }) { generation &+= 1 }
         entries.removeSubrange(max(count, 0)...)
     }
 
@@ -129,6 +150,13 @@ struct RasterMaterialSnapshotMemo {
         self.cache = cache
     }
 
+    /// The previous frame's captures for this frame's binding order, and the cache generation they
+    /// were taken at.
+    struct Alignment {
+        let captures: [RasterMaterialSnapshot]
+        let generation: UInt64
+    }
+
     /// Seed the memo once per unique authoring material, retaining values for reuse validation.
     @MainActor
     mutating func capture(
@@ -140,34 +168,35 @@ struct RasterMaterialSnapshotMemo {
 
     /// Captures `bindings`, consulting the cross-frame cache.
     ///
-    /// `previous`, when given, is the previous frame's captures for the same slot order at an
-    /// unchanged cache generation: a cache hit then equals its element, so only captured materials
-    /// are compared, and the previous array is returned unchanged (not copied) when they all match.
+    /// With `previous` (same slot order), a cache entry no newer than the previous capture equals the
+    /// previous capture at that position, so only newer entries and fresh captures are compared, and
+    /// the previous array is returned unchanged (not copied) when they all match.
     @MainActor
     mutating func capture(
         bindings: [(slot: UInt32, material: any Material)],
-        alignedWith previous: [RasterMaterialSnapshot]?,
+        alignedWith previous: Alignment?,
         pinningWith texturePins: inout DynamicTextureFramePinRegistry
     ) -> (snapshots: [RasterMaterialSnapshot], matchesPrevious: Bool, capturedCount: Int) {
-        let aligned = previous.flatMap { $0.count == bindings.count ? $0 : nil }
-        var snapshots = aligned ?? []
+        let aligned = previous.flatMap { $0.captures.count == bindings.count ? $0 : nil }
+        var snapshots = aligned?.captures ?? []
         if aligned == nil { snapshots.reserveCapacity(bindings.count) }
         var matchesPrevious = aligned != nil
         var capturedCount = 0
         for (index, binding) in bindings.enumerated() {
-            let projection: RasterMaterialProjection
-            if let cached = cache?.projection(slot: binding.slot, material: binding.material) {
-                projection = cached
-                if aligned == nil { snapshots.append(projection.snapshot) }
+            var projection: RasterMaterialProjection
+            var provenEqual = false
+            if let hit = reuse(binding.material, slot: binding.slot, pinningWith: &texturePins) {
+                projection = hit.projection
+                provenEqual = aligned.map { hit.epoch <= $0.generation } ?? false
             } else {
-                projection = capture(binding.material, slot: binding.slot, pinningWith: &texturePins)
+                projection = fresh(binding.material, slot: binding.slot, pinningWith: &texturePins)
                 capturedCount += 1
-                if aligned == nil {
-                    snapshots.append(projection.snapshot)
-                } else if snapshots[index] != projection.snapshot {
-                    snapshots[index] = projection.snapshot
-                    matchesPrevious = false
-                }
+            }
+            if aligned == nil {
+                snapshots.append(projection.snapshot)
+            } else if !provenEqual, snapshots[index] != projection.snapshot {
+                snapshots[index] = projection.snapshot
+                matchesPrevious = false
             }
             let slot = Int(binding.slot)
             guard slot > 0 else { continue }
@@ -194,7 +223,8 @@ struct RasterMaterialSnapshotMemo {
         }
         let projection: RasterMaterialProjection
         if let material = item.material {
-            projection = capture(material, slot: item.materialIdentitySlot, pinningWith: &texturePins)
+            projection = reuse(material, slot: item.materialIdentitySlot, pinningWith: &texturePins)?.projection
+                ?? fresh(material, slot: item.materialIdentitySlot, pinningWith: &texturePins)
         } else {
             projection = RasterMaterialProjection(RasterMaterialSnapshot(material: nil, pinningWith: &texturePins))
         }
@@ -205,15 +235,26 @@ struct RasterMaterialSnapshotMemo {
         return projection
     }
 
-    /// One material's projection: the cache's when it still holds, otherwise a fresh capture (which
-    /// the cache then records).
+    /// The cache's capture when it still holds and its frame-varying textures become this frame's
+    /// choice; `nil` otherwise.
     @MainActor
-    private func capture(
+    private func reuse(
+        _ material: any Material,
+        slot: UInt32,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> RasterMaterialCaptureCache.Hit? {
+        guard let hit = cache?.lookup(slot: slot, material: material) else { return nil }
+        for variant in hit.variants where !texturePins.adopt(variant) { return nil }
+        return hit
+    }
+
+    /// A fresh capture, which the cache then records.
+    @MainActor
+    private func fresh(
         _ material: any Material,
         slot: UInt32,
         pinningWith texturePins: inout DynamicTextureFramePinRegistry
     ) -> RasterMaterialProjection {
-        if let cached = cache?.projection(slot: slot, material: material) { return cached }
         let projection = RasterMaterialProjection(RasterMaterialSnapshot(material: material, pinningWith: &texturePins))
         cache?.store(slot: slot, material: material, projection: projection)
         return projection
@@ -696,14 +737,16 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         }
     }
 
-    /// Whether the capture stays valid until the material changes: a basic or grid surface, or a
-    /// texture material whose textures are all frame-invariant. Portal backdrops, shader materials
-    /// and fallbacks are recaptured every frame.
-    var isFrameInvariant: Bool {
+    /// For a capture that stays valid until its material changes or one of these textures moves on,
+    /// its pinned frame-varying textures (none for basic and grid surfaces); `nil` for portal
+    /// backdrops, shader materials and fallbacks, which are recaptured every frame.
+    var cacheableFrameVaryingReferences: [TextureReference]? {
         switch self {
-        case .basic, .grid: return true
-        case .texture(let material): return material.isFrameInvariant
-        case .portalBackdrop, .shader, .fallback: return false
+        case .basic, .grid: return []
+        case .texture(let material):
+            let references = material.frameVaryingReferences
+            return references.allSatisfy { $0.frameStamp != nil } ? references : nil
+        case .portalBackdrop, .shader, .fallback: return nil
         }
     }
 
@@ -1198,15 +1241,14 @@ public struct RenderFrameSnapshot: Sendable {
         self.geometryIdentity = submission.geometryIdentity
         let bindings = submission.materialBindings ?? []
         self.materialSlots = bindings.map(\.slot)
-        // Same slot order and no cache entry stored or dropped since the previous capture: every cache
-        // hit is exactly the previous frame's capture at that position, so only the materials the
-        // cache cannot serve are captured and compared.
-        var aligned: [RasterMaterialSnapshot]?
+        // Same slot order as the previous capture: a cache hit no newer than that capture is exactly
+        // its capture at that position, so only newer entries and fresh captures are compared.
+        var aligned: RasterMaterialSnapshotMemo.Alignment?
         if let materialCache, let previous, submission.materialBindings != nil,
-           let state = previous.materialCacheState,
-           state.cache == ObjectIdentifier(materialCache), state.generation == materialCache.generation,
+           let state = previous.materialCacheState, state.cache == ObjectIdentifier(materialCache),
            previous.materialSlots == materialSlots {
-            aligned = previous.materialCaptures
+            aligned = RasterMaterialSnapshotMemo.Alignment(captures: previous.materialCaptures,
+                                                           generation: state.generation)
         }
         let capture = materialMemo.capture(bindings: bindings, alignedWith: aligned, pinningWith: &texturePins)
         materialCache?.trim(toSlotCount: Int(materialSlots.max() ?? 0) + 1)

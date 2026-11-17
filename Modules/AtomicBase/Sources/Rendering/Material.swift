@@ -1488,6 +1488,23 @@ public struct TextureReference: Hashable, Sendable {
     /// ``TextureReference`` equality deliberately ignores ``dynamicFrameSnapshot``. Long-lived maps
     /// must therefore store this normalized form; otherwise a dictionary key can retain a whole old
     /// cloud generation even though every lookup compares equal without it.
+    /// The revision (dynamic) or frame (animated) this reference was pinned at; `nil` when unpinned or
+    /// frame-invariant.
+    var frameStamp: UInt64? {
+        if let snapshot = dynamicFrameSnapshot { return snapshot.revision }
+        return animatedFrameIndexPin.map { UInt64($0) }
+    }
+
+    /// Whether a pinned reference still shows its texture's current revision or frame (always true
+    /// for frame-invariant sources).
+    var isCurrentFramePin: Bool {
+        switch source {
+        case .dynamic(let asset): return dynamicFrameSnapshot?.revision == asset.revision
+        case .animated(let asset): return animatedFrameIndexPin == asset.frameIndex
+        case .file, .generated, .external: return true
+        }
+    }
+
     /// Whether a frame capture of this reference is the reference itself: file, generated and external
     /// sources have no frame-varying revision or frame selection to pin (see
     /// ``pinDynamicTextureForRenderFrame()``).
