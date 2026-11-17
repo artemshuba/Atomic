@@ -36,7 +36,13 @@ public struct TerrainStats: Sendable, Equatable {
 ///
 /// Vertices are relative to each tile's centre; the tile node sits at that centre minus
 /// ``originOffset``, so a host with a floating origin moves the terrain by updating transforms only.
-/// Vertex `uv` is the position across the whole extent (0…1), `uv1` across the tile.
+/// Vertex `uv` runs across the tile (onto the page texel centres when pages are on), `uv1` across the
+/// whole extent (0…1).
+///
+/// With `Settings.pageResolution` above 0 every tile also gets baked pages (``TerrainShadingPage``): a
+/// normal page, so shading no longer depends on the geometry level, and with a ``TerrainSurface`` an
+/// albedo page composited from its layers. Each slot then draws with its own `TextureMaterial` (the
+/// host material's surface values, the pages as its maps) and vertex normals point straight up.
 @MainActor
 public final class TerrainComponent: ComponentAttachable {
     public struct Settings: Sendable {
@@ -58,6 +64,8 @@ public final class TerrainComponent: ComponentAttachable {
         public var sampleSpacing: Double = 1
         public var pageBudgetBytes = 64 << 20
         public var castsShadows = true
+        /// Texels per side of each tile's shading pages; 0 keeps vertex normals and the host material.
+        public var pageResolution = 0
 
         public init() {}
     }
@@ -82,8 +90,13 @@ public final class TerrainComponent: ComponentAttachable {
         let component: MeshComponent
         var mesh: Mesh
         var address: TerrainTileAddress?
+        /// The slot's page textures, when pages are on.
+        var albedo: DynamicTextureAsset?
+        var normal: DynamicTextureAsset?
     }
 
+    /// The layers the albedo pages are baked from, if any.
+    public let surface: TerrainSurface?
     private let material: any Material
     private let selector: TerrainSelector
     private let cache: TerrainPageCache
@@ -93,10 +106,17 @@ public final class TerrainComponent: ComponentAttachable {
     private var lastSelection: Set<TerrainTileAddress> = []
     private let skirtStart: Int
 
-    /// - Parameter executor: Where pages are built; a concurrent executor by default.
+    /// - Parameters:
+    ///   - material: The tiles' material; with pages on, its surface values are copied into each slot's
+    ///     `TextureMaterial`.
+    ///   - surface: Layers for the albedo pages (needs `Settings.pageResolution` above 0).
+    ///   - executor: Where pages are built; a concurrent executor by default.
     public init(source: any TerrainHeightSource, extent: TerrainExtent, material: any Material,
-                settings: Settings = Settings(), executor: (any TerrainPageExecutor)? = nil) {
+                surface: TerrainSurface? = nil, settings: Settings = Settings(),
+                executor: (any TerrainPageExecutor)? = nil) {
         precondition(settings.resolution >= 3 && settings.poolCapacity > 0, "invalid terrain settings")
+        precondition(surface == nil || settings.pageResolution > 1, "a surface needs pages")
+        self.surface = surface
         self.source = source
         self.extent = extent
         self.material = material
@@ -113,13 +133,30 @@ public final class TerrainComponent: ComponentAttachable {
     public func onAttach() {
         guard slots.isEmpty, let node else { return }
         let template = Self.templateMesh(resolution: settings.resolution)
+        let pages = settings.pageResolution
         for index in 0..<settings.poolCapacity {
             let child = Node(name: "Terrain tile \(index)")
-            let component = MeshComponent(mesh: template, material: material, isSelectable: false,
+            var albedo: DynamicTextureAsset?, normal: DynamicTextureAsset?
+            var look = material
+            if pages > 1 {
+                // Flat up normals until the tile's first page lands.
+                var flat = [UInt8](repeating: 255, count: pages * pages * 4)
+                for texel in 0..<(pages * pages) { flat[texel * 4] = 128; flat[texel * 4 + 1] = 128 }
+                let normalPage = DynamicTextureAsset(width: pages, height: pages, initialBytes: flat)
+                let albedoPage = surface.map { _ in
+                    DynamicTextureAsset(width: pages, height: pages,
+                                        initialBytes: [UInt8](repeating: 128, count: pages * pages * 4))
+                }
+                look = Self.pageMaterial(template: material, albedo: albedoPage, normal: normalPage)
+                albedo = albedoPage
+                normal = normalPage
+            }
+            let component = MeshComponent(mesh: template, material: look, isSelectable: false,
                                           castsShadows: settings.castsShadows)
             child.addComponent(component)
             node.addChild(child)
-            slots.append(Slot(node: child, component: component, mesh: template, address: nil))
+            slots.append(Slot(node: child, component: component, mesh: template, address: nil,
+                              albedo: albedo, normal: normal))
         }
     }
 
@@ -147,7 +184,10 @@ public final class TerrainComponent: ComponentAttachable {
         lastSelection = selection.tiles
         for address in selection.missingPages.prefix(settings.requestsPerUpdate) {
             let extent = self.extent, resolution = settings.resolution, source = self.source
-            executor.request(address) { TerrainPage.build(address, extent: extent, resolution: resolution, source: source) }
+            let shading = settings.pageResolution > 1 ? (resolution: settings.pageResolution, surface: surface) : nil
+            executor.request(address) {
+                TerrainPage.build(address, extent: extent, resolution: resolution, source: source, shading: shading)
+            }
         }
 
         var commits = 0, parks = 0
@@ -211,6 +251,11 @@ public final class TerrainComponent: ComponentAttachable {
         let spacing = Float(page.spacing)
         let skirt = max(spacing, 2 * page.geometricError)
         let extent = self.extent
+        let pageTexels = Float(page.shading?.resolution ?? 0)
+        /// Tile position 0…1 onto the page's texel centres (or unchanged without pages).
+        func pageCoordinate(_ t: Float) -> Float {
+            pageTexels > 1 ? (t * (pageTexels - 1) + 0.5) / pageTexels : t
+        }
         slots[index].address = page.address
         let bounds = AxisAlignedBoundingBox(min: Vector3(Float(-half), page.minHeight - skirt, Float(-half)),
                                             max: Vector3(Float(half), page.maxHeight, Float(half)))
@@ -220,15 +265,15 @@ public final class TerrainComponent: ComponentAttachable {
                     let h = page.height(i: i, j: j)
                     let dx = (page.height(i: i + 1, j: j) - page.height(i: i - 1, j: j)) / (2 * spacing)
                     let dz = (page.height(i: i, j: j + 1) - page.height(i: i, j: j - 1)) / (2 * spacing)
-                    let normal = simd_normalize(SIMD3<Float>(-dx, 1, -dz))
+                    let normal = pageTexels > 1 ? SIMD3<Float>(0, 1, 0) : simd_normalize(SIMD3<Float>(-dx, 1, -dz))
                     let local = SIMD2(Double(i) * page.spacing, Double(j) * page.spacing)
                     let world = region.origin + local
                     vertices[j * resolution + i].position = Vector3(Float(local.x - half), h, Float(local.y - half))
                     vertices[j * resolution + i].normal = Vector3(normal.x, normal.y, normal.z)
-                    vertices[j * resolution + i].uv = Vector2(Float((world.x - extent.origin.x) / extent.size),
-                                                              Float((world.y - extent.origin.y) / extent.size))
-                    vertices[j * resolution + i].uv1 = Vector2(Float(i) / Float(resolution - 1),
-                                                               Float(j) / Float(resolution - 1))
+                    vertices[j * resolution + i].uv = Vector2(pageCoordinate(Float(i) / Float(resolution - 1)),
+                                                              pageCoordinate(Float(j) / Float(resolution - 1)))
+                    vertices[j * resolution + i].uv1 = Vector2(Float((world.x - extent.origin.x) / extent.size),
+                                                               Float((world.y - extent.origin.y) / extent.size))
                 }
             }
             // Skirt: a copy of the border ring hanging below it.
@@ -239,7 +284,25 @@ public final class TerrainComponent: ComponentAttachable {
             }
         }
         slots[index].component.mesh = slots[index].mesh
+        if let pages = page.shading {
+            slots[index].normal?.replaceSlice(pages.normal)
+            if let albedo = pages.albedo { slots[index].albedo?.replaceSlice(albedo) }
+        }
         place(index)
+    }
+
+    /// A slot's material with pages: the template's surface values, the pages as its maps.
+    private static func pageMaterial(template: any Material, albedo: DynamicTextureAsset?,
+                                     normal: DynamicTextureAsset) -> TextureMaterial {
+        let surface: SurfaceProperties
+        switch template {
+        case let textured as TextureMaterial: surface = textured.surface
+        case let basic as BasicMaterial: surface = basic.surface
+        default: surface = SurfaceProperties()
+        }
+        return TextureMaterial(diffuse: albedo.map { .dynamic($0, colorEncoding: .sRGB) },
+                               normal: .dynamic(normal, colorEncoding: .linear),
+                               cullMode: template.cullMode, surface: surface)
     }
 
     /// Empties a slot: every vertex at its centre, so it draws nothing and bounds nothing.

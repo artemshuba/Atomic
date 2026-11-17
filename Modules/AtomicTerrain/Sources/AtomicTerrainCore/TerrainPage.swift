@@ -56,6 +56,8 @@ public struct TerrainPage: Sendable {
     /// The largest vertical difference between this grid (read bilinearly) and the source, sampled
     /// between grid samples: how wrong the tile looks if it is not split.
     public let geometricError: Float
+    /// Baked albedo and normal pages, when the page was built with a shading resolution.
+    public let shading: TerrainShadingPage?
 
     /// Height at grid sample (i, j); -1 and `resolution` reach into the apron.
     @inline(__always)
@@ -64,13 +66,16 @@ public struct TerrainPage: Sendable {
     }
 
     /// Bytes this page holds (for cache budgets).
-    public var byteSize: Int { heights.count * MemoryLayout<Float>.stride + 64 }
+    public var byteSize: Int { heights.count * MemoryLayout<Float>.stride + (shading?.byteSize ?? 0) + 64 }
 
     /// Samples `source` for one tile.
     ///
     /// - Performance: About `(resolution + 2)² + 4·(resolution − 1)²` source samples.
+    /// - Parameter shading: When set, also bakes the tile's shading pages at that resolution, with the
+    ///   surface's layers if there is one (see ``TerrainShadingPage``).
     public static func build(_ address: TerrainTileAddress, extent: TerrainExtent, resolution: Int,
-                             source: any TerrainHeightSource) -> TerrainPage {
+                             source: any TerrainHeightSource,
+                             shading: (resolution: Int, surface: TerrainSurface?)? = nil) -> TerrainPage {
         precondition(resolution >= 2, "a tile needs at least two samples per side")
         let region = address.region(in: extent)
         let spacing = region.size / Double(resolution - 1)
@@ -103,8 +108,11 @@ public struct TerrainPage: Sendable {
                 }
             }
         }
+        let pages = shading.map {
+            TerrainShadingPage.build(address, extent: extent, resolution: $0.resolution, heights: source, surface: $0.surface)
+        }
         return TerrainPage(address: address, resolution: resolution, spacing: spacing, heights: heights,
-                           minHeight: low, maxHeight: high, geometricError: error)
+                           minHeight: low, maxHeight: high, geometricError: error, shading: pages)
     }
 }
 

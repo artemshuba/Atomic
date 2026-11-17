@@ -171,3 +171,46 @@ struct TerrainSelectorTests {
         #expect(TerrainSelector.finestLevel(extentSize: 64, resolution: 65, sampleSpacing: 1) == 0)
     }
 }
+
+struct TerrainShadingTests {
+    private func solid(_ r: UInt8, _ g: UInt8, _ b: UInt8, size: Int = 4) -> TerrainLayerImage {
+        TerrainLayerImage(width: size, height: size, pixels: Array(repeating: [r, g, b, 255], count: size * size).flatMap { $0 })
+    }
+
+    private struct Flat: TerrainHeightSource { func height(atX x: Double, z: Double) -> Float { 0 } }
+
+    @Test func layersCoverTheBaseByTheirWeightInLinearLight() {
+        let weights = GriddedTerrainWeights(width: 2, depth: 2, spacing: 100, layers: [[255, 255, 255, 255], [128, 128, 128, 128]])
+        let surface = TerrainSurface(layers: [TerrainLayer(name: "red", image: solid(255, 0, 0), tileSize: 1),
+                                              TerrainLayer(name: "blue", image: solid(0, 0, 255), tileSize: 1)],
+                                     weights: weights)
+        let page = TerrainShadingPage.build(.root, extent: TerrainExtent(origin: .zero, size: 100), resolution: 4,
+                                            heights: Flat(), surface: surface)
+        let albedo = page.albedo!
+        // Half and half in linear light is about 188 in sRGB for each primary.
+        #expect(abs(Int(albedo[0]) - 188) <= 2 && albedo[1] == 0 && abs(Int(albedo[2]) - 188) <= 2)
+        // A flat tile's normal points up: (0.5, 0.5, 1) encoded.
+        #expect(abs(Int(page.normal[0]) - 128) <= 1 && abs(Int(page.normal[1]) - 128) <= 1 && page.normal[2] == 255)
+    }
+
+    @Test func farPagesReadTheAveragedMip() {
+        // A 2 × 2 black-and-white checker repeating every metre, seen through 1 km tiles.
+        let checker = TerrainLayerImage(width: 2, height: 2, pixels: [0, 0, 0, 255, 255, 255, 255, 255,
+                                                                      255, 255, 255, 255, 0, 0, 0, 255])
+        let surface = TerrainSurface(layers: [TerrainLayer(name: "checker", image: checker, tileSize: 1)],
+                                     weights: GriddedTerrainWeights(width: 2, depth: 2, spacing: 1000,
+                                                                    layers: [[255, 255, 255, 255]]))
+        let page = TerrainShadingPage.build(.root, extent: TerrainExtent(origin: .zero, size: 1000), resolution: 8,
+                                            heights: Flat(), surface: surface)
+        let values = stride(from: 0, to: page.albedo!.count, by: 4).map { page.albedo![$0] }
+        #expect(values.allSatisfy { abs(Int($0) - 188) <= 2 }, "the mean of black and white in linear light")
+    }
+
+    @Test func pagesTravelWithTheirTilesPage() {
+        let page = TerrainPage.build(.root, extent: TerrainExtent(origin: .zero, size: 64), resolution: 5,
+                                     source: Flat(), shading: (resolution: 8, surface: nil))
+        #expect(page.shading?.resolution == 8 && page.shading?.albedo == nil && page.shading?.normal.count == 8 * 8 * 4)
+        #expect(page.byteSize > TerrainPage.build(.root, extent: TerrainExtent(origin: .zero, size: 64), resolution: 5,
+                                                  source: Flat()).byteSize)
+    }
+}
