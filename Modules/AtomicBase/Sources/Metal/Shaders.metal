@@ -713,6 +713,14 @@ static OITFragmentOut encode_weighted_oit(float4 color, float depth) {
     return out;
 }
 
+// `f_main` built with `kForwardOpaqueNoDiscard` true cannot discard. Apple GPUs remove hidden surfaces
+// before shading only for fragment functions that never discard; one that may (a cutout or a section
+// cut) keeps every fragment of its triangle in submission order, so a surface drawn first is shaded and
+// then covered. Opaque draws without a cutout, in frames without a section cut, bind this twin; cutout
+// materials and section cuts keep the discarding function (`MetalPipelineFactory.makeForwardPipelineState`).
+constant bool kForwardOpaqueNoDiscard [[function_constant(2)]];
+constant bool forwardMayDiscard = !kForwardOpaqueNoDiscard;
+
 fragment float4 f_main(VSOut in [[stage_in]],
                        bool frontFacing [[front_facing]],
                        texture2d<float> diffuseTexture [[texture(0)]],
@@ -805,7 +813,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         clip_plane_signed_distance(in.worldPos, frame) < 0.0,
         rejected
     );
-    if (rejected) {
+    if (forwardMayDiscard && rejected) {
         discard_fragment();
     }
     return shaded;

@@ -104,8 +104,42 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var ltcTablesLoaded = false
     private var cachedLTCTables: LTCLightTables?
 
+    /// What an opaque `f_main` pipeline was built for, so its twin that cannot discard can be built
+    /// (see ``nonDiscardingTwin(of:)``).
+    private struct OpaqueTarget: Hashable {
+        var colorFormat: MTLPixelFormat
+        var depthFormat: MTLPixelFormat
+        var sampleCount: Int
+    }
+    /// The opaque forward pipelines this store built, by identity, with their targets.
+    private var opaqueTargets: [ObjectIdentifier: OpaqueTarget] = [:]
+    private var nonDiscardingTwins: [OpaqueTarget: MTLRenderPipelineState] = [:]
+
     init(device: MTLDevice) {
         self.device = device
+    }
+
+    /// Remembers what an opaque forward pipeline was built for.
+    private func registerOpaque(_ pipeline: MTLRenderPipelineState?, colorFormat: MTLPixelFormat,
+                                depthFormat: MTLPixelFormat, sampleCount: Int) {
+        guard let pipeline else { return }
+        opaqueTargets[ObjectIdentifier(pipeline)] = OpaqueTarget(
+            colorFormat: colorFormat, depthFormat: depthFormat, sampleCount: max(1, sampleCount))
+    }
+
+    /// The twin of an opaque forward pipeline this store built whose fragment function cannot discard
+    /// (`kForwardOpaqueNoDiscard`): same targets, same shading, but the GPU's hidden-surface removal
+    /// stays on for it. Built on first use and cached; `nil` for any other pipeline.
+    func nonDiscardingTwin(of pipeline: MTLRenderPipelineState) -> MTLRenderPipelineState? {
+        guard let target = opaqueTargets[ObjectIdentifier(pipeline)] else { return nil }
+        if let cached = nonDiscardingTwins[target] { return cached }
+        guard let library = defaultLibrary,
+              let twin = try? MetalPipelineFactory.makeForwardPipelineState(
+                  device: device, library: library, colorPixelFormat: target.colorFormat,
+                  depthPixelFormat: target.depthFormat, sampleCount: target.sampleCount, mayDiscard: false)
+        else { return nil }
+        nonDiscardingTwins[target] = twin
+        return twin
     }
 
     var isReady: Bool { pipeline != nil }
@@ -174,6 +208,9 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             return nil
         }
         formatMatchedOpaquePipelines[key] = variant
+        registerOpaque(variant, colorFormat: key.colorFormat,
+                       depthFormat: depthPixelFormat == .invalid ? .depth32Float : depthPixelFormat,
+                       sampleCount: key.sampleCount)
         return variant
     }
 
@@ -307,6 +344,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: configuration.metalColorPixelFormat,
             depthPixelFormat: .depth32Float
         )
+        registerOpaque(pipeline, colorFormat: configuration.metalColorPixelFormat, depthFormat: .depth32Float,
+                       sampleCount: 1)
         transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
@@ -351,6 +390,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         multisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
             : nil
+        registerOpaque(multisamplePipeline, colorFormat: view.colorPixelFormat,
+                       depthFormat: view.depthStencilPixelFormat, sampleCount: view.sampleCount)
         transparentMultisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(
                 device: device,

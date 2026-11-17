@@ -70,12 +70,18 @@ enum MetalPipelineFactory {
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
-        isBlendingEnabled: Bool = false
+        isBlendingEnabled: Bool = false,
+        mayDiscard: Bool = true
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_main")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_main")
+        // `kForwardOpaqueNoDiscard` (Shaders.metal) compiles the discard out for opaque draws without a
+        // cutout, so they keep the GPU's hidden-surface removal. Every `f_main` pipeline specializes it.
+        let constants = MTLFunctionConstantValues()
+        var noDiscard = !mayDiscard
+        constants.setConstantValue(&noDiscard, type: .bool, index: 2)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_main", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
         if isBlendingEnabled {

@@ -772,6 +772,23 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// Only the passes that pass a cutout pipeline (today the depth prepass) pay anything here: with
     /// `alphaCutoutPipeline == nil` this is one `nil` check per draw and the cold material is never
     /// touched, which is what keeps the fragment-less depth path free of dead fragment binds.
+    /// The forward pass's opaque pipeline pair while it encodes: draws given `nonDiscarding` as their
+    /// base pipeline bind `discarding` instead when their material has an alpha cutout, which needs the
+    /// fragment discard. `nil` outside the forward pass and whenever it draws with a single pipeline.
+    struct OpaquePipelines {
+        let nonDiscarding: MTLRenderPipelineState
+        let discarding: MTLRenderPipelineState
+    }
+    var opaquePipelines: OpaquePipelines?
+
+    /// `basePipeline`, or its discarding counterpart for a cutout draw (see ``opaquePipelines``).
+    private func stockPipeline(for item: RasterRenderItemHot,
+                               basePipeline: MTLRenderPipelineState?) -> MTLRenderPipelineState? {
+        guard item.isAlphaCutout, let pair = opaquePipelines, let basePipeline,
+              basePipeline === pair.nonDiscarding else { return basePipeline }
+        return pair.discarding
+    }
+
     private func resolveAlphaCutout(
         item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
@@ -859,7 +876,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Exactly one pipeline bind per draw: a registered shader material binds its own pipeline
         // directly, never the base pipeline it would replace before any draw consumed it ("previous
         // setRenderPipelineState was unused" — once per shader-material draw).
-        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
+        if let pipeline = shaderPipeline?.state
+            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {
@@ -943,7 +961,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             alphaCutoutPipeline: alphaCutoutPipeline,
             stats: &stats
         )
-        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
+        if let pipeline = shaderPipeline?.state
+            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {

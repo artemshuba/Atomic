@@ -642,6 +642,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         } else {
             effectiveTransparentPipeline = transparentPipeline
         }
+        // Opaque draws bind the twin of `pipeline` that cannot discard, unless a section cut needs the
+        // discard everywhere; draws with an alpha cutout switch back to `pipeline` (see
+        // `MetalForwardDrawEncoder.opaquePipelines`).
+        let opaquePipeline = snapshot.clipPlane == nil ? (pipelines.nonDiscardingTwin(of: pipeline) ?? pipeline) : pipeline
+        drawEncoder.opaquePipelines = opaquePipeline === pipeline ? nil
+            : MetalForwardDrawEncoder.OpaquePipelines(nonDiscarding: opaquePipeline, discarding: pipeline)
+        defer { drawEncoder.opaquePipelines = nil }
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
@@ -806,7 +813,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 foregroundItems,
                 cold: cold,
                 frameUniforms: foregroundFrameUniforms,
-                pipeline: pipeline,
+                pipeline: opaquePipeline,
                 transparentPipeline: transparentPipeline,
                 encoder: encoder,
                 stats: &stats,
@@ -847,7 +854,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats: &stats,
                 frameSlot: frameSlot,
                 instanceFrame: instanceFrame,
-                basePipeline: pipeline,
+                basePipeline: opaquePipeline,
                 sampleCount: sampleCount,
                 shaderColorFormat: targetColorFormat
             )
@@ -923,7 +930,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                         stats: &stats,
                         frameSlot: frameSlot,
                         instanceFrame: instanceFrame,
-                        basePipeline: pipeline,
+                        basePipeline: opaquePipeline,
                         sampleCount: sampleCount,
                         shaderColorFormat: targetColorFormat
                     )
