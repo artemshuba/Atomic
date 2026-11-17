@@ -242,7 +242,21 @@ final class MetalShadowPass: @unchecked Sendable {
             descriptor.depthAttachment.storeAction = .store
             descriptor.depthAttachment.clearDepth = 1.0
 
+            let frustum = Frustum(viewProjectionMatrix: cascadeViewProjection)
+            var casters: [RenderItem] = []
+            for item in submission.shadowItems where castsShadow(item) {
+                guard !cullsCastersPerCascade || (item.worldBounds.map(frustum.intersects) ?? true) else {
+                    stats.shadowCascadeCulledCasterCount += 1
+                    continue
+                }
+                casters.append(item)
+            }
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            // A cascade no caster reaches only clears its slice (no state bound for no draw).
+            guard !casters.isEmpty else {
+                encoder.endEncoding()
+                continue
+            }
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
@@ -264,12 +278,7 @@ final class MetalShadowPass: @unchecked Sendable {
             var clipEquation = clipPlaneEquation(submission.clipPlane)
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
-            let frustum = Frustum(viewProjectionMatrix: cascadeViewProjection)
-            for item in submission.shadowItems where castsShadow(item) {
-                guard !cullsCastersPerCascade || (item.worldBounds.map(frustum.intersects) ?? true) else {
-                    stats.shadowCascadeCulledCasterCount += 1
-                    continue
-                }
+            for item in casters {
                 drawShadowMesh(
                     item: item,
                     participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: submission.clipPlane != nil),
@@ -318,7 +327,16 @@ final class MetalShadowPass: @unchecked Sendable {
             descriptor.depthAttachment.storeAction = .store
             descriptor.depthAttachment.clearDepth = 1.0
 
+            Self.fillCascadeCasters(items: snapshot.shadowItems.hot,
+                                    viewProjection: cullsCastersPerCascade ? cascadeViewProjection : nil,
+                                    into: &cascadeCasters, stats: &stats)
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            // A cascade no caster reaches only clears its slice: binding its state for no draw would be
+            // an unused binding under strict Metal validation.
+            guard cascadeCasters.contains(true) else {
+                encoder.endEncoding()
+                continue
+            }
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
@@ -345,9 +363,6 @@ final class MetalShadowPass: @unchecked Sendable {
             var boundPipeline = ObjectIdentifier(pipeline)
             // One memo per encoder: a fresh cascade encoder starts with nothing bound.
             var cutoutState = MetalAlphaCutoutEncoderState()
-            Self.fillCascadeCasters(items: snapshot.shadowItems.hot,
-                                    viewProjection: cullsCastersPerCascade ? cascadeViewProjection : nil,
-                                    into: &cascadeCasters, stats: &stats)
             if let instanceBinding {
                 encodeInstancedCascade(
                     items: snapshot.shadowItems.hot,
