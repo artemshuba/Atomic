@@ -2797,6 +2797,9 @@ public struct RendererStats: Equatable, Sendable {
     public var shadowDrawCallCount: Int = 0
     /// Subset of ``shadowDrawCallCount`` submitted with `instanceCount > 1`.
     public var shadowInstancedDrawCallCount: Int = 0
+    /// Shadow-casting items skipped by a directional cascade because their bounds lie outside its
+    /// light volume, summed over cascades.
+    public var shadowCascadeCulledCasterCount: Int = 0
     /// Peak bytes of the per-frame shadow caster draw-uniform upload. Footprint, not copy traffic:
     /// the records are uploaded once and reused by every cascade.
     public var shadowInstanceBufferByteCount: Int = 0

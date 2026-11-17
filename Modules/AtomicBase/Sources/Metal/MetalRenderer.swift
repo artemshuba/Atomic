@@ -546,6 +546,12 @@ public final class MetalRenderer: @MainActor Renderer {
         get { shadowPass.usesInstancedSubmission }
         set { shadowPass.usesInstancedSubmission = newValue }
     }
+    /// Test/diagnostic switch (see ``MetalShadowPass/cullsCastersPerCascade``): when `false`, every
+    /// directional cascade draws every caster. Production leaves it `true`.
+    var cullsShadowCastersPerCascade: Bool {
+        get { shadowPass.cullsCastersPerCascade }
+        set { shadowPass.cullsCastersPerCascade = newValue }
+    }
     /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
     /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true

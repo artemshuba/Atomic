@@ -22,11 +22,16 @@ final class MetalShadowPass: @unchecked Sendable {
     private let drawUniformRing: MetalDrawUniformRing
     /// Reused across cascades and frames so run planning allocates nothing per cascade.
     private var instanceRuns: [RasterInstanceBatchRun] = []
+    /// Per-cascade caster mask over the snapshot's shadow items, reused across cascades and frames.
+    private var cascadeCasters: [Bool] = []
     /// When `false`, cascades encode one draw per caster instead of instanced runs — the
     /// pre-optimization behavior. Kept as a switch so a same-session interleaved A/B can measure the
     /// two encodings under identical load, and as a
     /// safety valve if a batching defect is ever suspected. Default `true`.
     var usesInstancedSubmission = true
+    /// When `false`, every cascade draws every caster (the behavior before per-cascade culling). A
+    /// test/diagnostic switch for parity and A/B checks; default `true`.
+    var cullsCastersPerCascade = true
 
     /// Logarithmic/uniform split blend for cascade distances (1 = fully logarithmic). A moderate
     /// blend packs some resolution near the camera while keeping the cascades close enough in size
@@ -259,7 +264,12 @@ final class MetalShadowPass: @unchecked Sendable {
             var clipEquation = clipPlaneEquation(submission.clipPlane)
             encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
+            let frustum = Frustum(viewProjectionMatrix: cascadeViewProjection)
             for item in submission.shadowItems where castsShadow(item) {
+                guard !cullsCastersPerCascade || (item.worldBounds.map(frustum.intersects) ?? true) else {
+                    stats.shadowCascadeCulledCasterCount += 1
+                    continue
+                }
                 drawShadowMesh(
                     item: item,
                     participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: submission.clipPlane != nil),
@@ -335,10 +345,14 @@ final class MetalShadowPass: @unchecked Sendable {
             var boundPipeline = ObjectIdentifier(pipeline)
             // One memo per encoder: a fresh cascade encoder starts with nothing bound.
             var cutoutState = MetalAlphaCutoutEncoderState()
+            Self.fillCascadeCasters(items: snapshot.shadowItems.hot,
+                                    viewProjection: cullsCastersPerCascade ? cascadeViewProjection : nil,
+                                    into: &cascadeCasters, stats: &stats)
             if let instanceBinding {
                 encodeInstancedCascade(
                     items: snapshot.shadowItems.hot,
                     cold: snapshot.shadowItems.cold,
+                    casters: cascadeCasters,
                     binding: instanceBinding,
                     opaquePipeline: pipeline,
                     boundPipeline: &boundPipeline,
@@ -348,7 +362,7 @@ final class MetalShadowPass: @unchecked Sendable {
                     stats: &stats
                 )
             } else {
-                for item in snapshot.shadowItems.hot where item.castsShadow {
+                for (index, item) in snapshot.shadowItems.hot.enumerated() where cascadeCasters[index] {
                     selectShadowPipeline(
                         for: item,
                         cold: snapshot.shadowItems.cold,
@@ -469,6 +483,7 @@ final class MetalShadowPass: @unchecked Sendable {
     private func encodeInstancedCascade(
         items: [RasterRenderItemHot],
         cold: [RasterRenderItemCold],
+        casters: [Bool],
         binding: MetalDrawUniformRing.Binding,
         opaquePipeline: MTLRenderPipelineState,
         boundPipeline: inout ObjectIdentifier,
@@ -477,13 +492,9 @@ final class MetalShadowPass: @unchecked Sendable {
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        // A non-caster emits nothing and must split the run around it, which is exactly the planner's
-        // exclusion contract. The set is built only when the snapshot actually holds one.
-        var excluded: Set<UInt64>?
-        if items.contains(where: { !$0.castsShadow }) {
-            excluded = Set(items.lazy.filter { !$0.castsShadow }.map(\.visibilityObjectID))
-        }
-        RasterInstanceBatchPlanner.fillRuns(items: items, excludedObjectIDs: excluded, into: &instanceRuns)
+        // A non-caster, or a caster outside this cascade, emits nothing and must split the run around
+        // it, which is exactly the planner's exclusion contract.
+        RasterInstanceBatchPlanner.fillRuns(items: items, includedItems: casters, into: &instanceRuns)
 
         encoder.setVertexBuffer(binding.buffer, offset: binding.offset, index: 2)
         var boundMesh: RenderMeshResourceKey?
@@ -531,6 +542,36 @@ final class MetalShadowPass: @unchecked Sendable {
             if run.mode == .instanced {
                 stats.shadowInstancedDrawCallCount += 1
             }
+        }
+    }
+
+    /// Marks the items that cast into the cascade with `viewProjection`: shadow casters whose world
+    /// bounds reach the cascade's clip volume. The cascade projection is orthographic with its near
+    /// plane pulled back to every caster and the shadow vertex stage does not displace vertices, so a
+    /// caster whose bounds lie entirely outside the volume rasterizes nothing there; skipping it
+    /// leaves the map unchanged. Items without bounds, and every caster when `viewProjection` is
+    /// `nil`, are drawn.
+    static func fillCascadeCasters(
+        items: [RasterRenderItemHot],
+        viewProjection: Matrix4x4?,
+        into casters: inout [Bool],
+        stats: inout RendererStats
+    ) {
+        let frustum = viewProjection.map { Frustum(viewProjectionMatrix: $0) }
+        casters.removeAll(keepingCapacity: true)
+        casters.reserveCapacity(items.count)
+        for item in items {
+            guard item.castsShadow else {
+                casters.append(false)
+                continue
+            }
+            guard let frustum, let bounds = item.worldBounds else {
+                casters.append(true)
+                continue
+            }
+            let inside = frustum.intersects(bounds)
+            if !inside { stats.shadowCascadeCulledCasterCount += 1 }
+            casters.append(inside)
         }
     }
 

@@ -103,10 +103,15 @@ enum RasterInstanceBatchPlanner {
     /// The caller owns `runs` across passes and frames. Existing elements are discarded while its
     /// capacity is retained; after warmup, an unchanged maximum run count requires no new array
     /// storage. The returned counts describe the newly filled runs exactly.
+    ///
+    /// `includedItems`, when given, is indexed like `items`: a `false` entry excludes that item exactly
+    /// as an excluded object ID does (a pass-local filter such as per-cascade caster culling, without
+    /// building a set).
     @discardableResult
     static func fillRuns<Items: RandomAccessCollection>(
         items: Items,
         excludedObjectIDs: Set<UInt64>? = nil,
+        includedItems: [Bool]? = nil,
         into runs: inout [RasterInstanceBatchRun]
     ) -> (instanceCount: Int, fallbackCount: Int)
     where Items.Element == RasterRenderItemHot, Items.Index == Int {
@@ -140,6 +145,10 @@ enum RasterInstanceBatchPlanner {
 
         for index in items.indices {
             let item = items[index]
+            if let includedItems, !includedItems[index] {
+                flushPending(at: index)
+                continue
+            }
             if excludedObjectIDs?.contains(item.visibilityObjectID) == true {
                 flushPending(at: index)
                 continue
