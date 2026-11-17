@@ -580,12 +580,15 @@ public final class SceneRenderCollector {
         let drawDistance: Float
         /// Never beyond `drawDistance`.
         let shadowDistance: Float
+        /// Nearer than this a cluster is neither drawn nor casts.
+        let minimumDistance: Float
 
         @MainActor
         init(set: InstanceSetComponent, levels: [Level]) {
             self.levels = levels.sorted { $0.minDistance < $1.minDistance }
             drawDistance = set.drawDistance ?? .infinity
             shadowDistance = min(set.shadowDistance ?? .infinity, drawDistance)
+            minimumDistance = set.minimumDrawDistance ?? 0
         }
 
         /// `base` drawn at `distance`: the coarsest level whose minimum distance it reaches.
@@ -1099,7 +1102,7 @@ public final class SceneRenderCollector {
             if usesDistance, let lod = cache.distance[entryIndex] {
                 let distance = Self.nearestDistance(to: cache.items[entryIndex].worldBounds, from: cameraPosition)
                 entryCameraDistances[entryIndex] = distance
-                if distance > lod.drawDistance {
+                if distance > lod.drawDistance || distance < lod.minimumDistance {
                     visibleEntrySequence[entryIndex] = -1
                     submission.culledMeshCount += 1
                     continue
@@ -1129,7 +1132,7 @@ public final class SceneRenderCollector {
         for entryIndex in cache.order where cache.castsShadowItem[entryIndex] {
             if usesDistance, let lod = cache.distance[entryIndex] {
                 let distance = entryCameraDistances[entryIndex]
-                guard distance <= lod.shadowDistance else { continue }
+                guard distance <= lod.shadowDistance, distance >= lod.minimumDistance else { continue }
                 submission.shadowItems.append(lod.item(cache.items[entryIndex], at: distance))
             } else {
                 submission.shadowItems.append(cache.items[entryIndex])
@@ -1201,9 +1204,10 @@ public final class SceneRenderCollector {
         init(set: InstanceSetComponent, bounds: AxisAlignedBoundingBox?, cameraPosition: Vector3) {
             let distance = SceneRenderCollector.nearestDistance(to: bounds, from: cameraPosition)
             let drawDistance = set.drawDistance ?? .infinity
+            let nearEnough = distance >= (set.minimumDrawDistance ?? 0)
             mesh = set.resolvedMesh(forCameraDistance: distance)
-            isDrawn = distance <= drawDistance
-            castsShadows = distance <= min(set.shadowDistance ?? .infinity, drawDistance)
+            isDrawn = nearEnough && distance <= drawDistance
+            castsShadows = nearEnough && distance <= min(set.shadowDistance ?? .infinity, drawDistance)
         }
     }
 

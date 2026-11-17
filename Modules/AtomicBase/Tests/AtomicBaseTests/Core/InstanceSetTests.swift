@@ -246,4 +246,36 @@ final class InstanceSetTests: XCTestCase {
         component.levelsOfDetail = [MeshLODLevel(minDistance: 1, mesh: Primitives.cube(size: 0.2))]
         XCTAssertGreaterThan(set.scene.revisions.contentRevision, revision)
     }
+
+    /// A set with a minimum draw distance draws, and casts, only its clusters at least that far: the
+    /// far half of a model and its impostor. The three collection paths agree.
+    func testMinimumDrawDistanceLeavesOutTheNearClusters() throws {
+        enum Path: CaseIterable { case cachedIndex, uncachedIndex, graphWalk }
+        for path in Path.allCases {
+            let set = makeFixture(asSet: true)
+            let component = try XCTUnwrap(set.parent.getComponent(InstanceSetComponent.self))
+            let camera = try XCTUnwrap(set.camera.getComponent(CameraComponent.self))
+            let eye = set.camera.worldPosition
+            let plain = SceneRenderCollector().collect(scene: set.scene, camera: camera)
+            let distances = Dictionary(uniqueKeysWithValues: plain.shadowItems.filter { $0.instances != nil }.map {
+                ($0.instanceCluster, SceneRenderCollector.nearestDistance(to: $0.worldBounds, from: eye))
+            })
+            let sorted = distances.values.sorted()
+            let from = (sorted[0] + sorted[1]) / 2
+            component.minimumDrawDistance = from
+            let collector = SceneRenderCollector()
+            switch path {
+            case .cachedIndex: break
+            case .uncachedIndex: collector.usesIndexEmissionCache = false
+            case .graphWalk: collector.useSpatialIndex = false
+            }
+            let submission = collector.collect(scene: set.scene, camera: camera)
+            for (cluster, distance) in distances {
+                let drawn = submission.renderItems.contains { $0.instances != nil && $0.instanceCluster == cluster }
+                let casts = submission.shadowItems.contains { $0.instances != nil && $0.instanceCluster == cluster }
+                XCTAssertEqual(drawn, distance >= from, "\(path): cluster \(cluster) at \(distance) m drawn")
+                XCTAssertEqual(casts, distance >= from, "\(path): cluster \(cluster) at \(distance) m casting")
+            }
+        }
+    }
 }

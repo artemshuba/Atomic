@@ -102,8 +102,18 @@ public final class InstanceSetComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Camera distance nearer than which a cluster is not drawn and casts no shadow, measured as for
+    /// ``drawDistance``, or `nil` (default) to draw from any distance. With ``drawDistance`` it gives a
+    /// set a band of distances: a far stand-in (an ``Impostor``) drawn from where the model's own sets
+    /// stop. Clusters switch as a whole, so overlap the two by a little rather than leave a gap.
+    public var minimumDrawDistance: Float? {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Whether clusters choose their mesh or visibility by camera distance.
-    var usesDistance: Bool { !levelsOfDetail.isEmpty || drawDistance != nil || shadowDistance != nil }
+    var usesDistance: Bool {
+        !levelsOfDetail.isEmpty || drawDistance != nil || shadowDistance != nil || minimumDrawDistance != nil
+    }
 
     /// The mesh a cluster at `distance` draws (see ``levelsOfDetail``).
     func resolvedMesh(forCameraDistance distance: Float) -> Mesh {
