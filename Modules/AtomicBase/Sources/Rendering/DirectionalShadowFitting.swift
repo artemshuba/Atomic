@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import simd
 
 /// Backend-neutral math for fitting a directional light's orthographic shadow frustum to a
 /// region of the world. Extracted from `MetalShadowPass` so it can be unit-tested directly and
@@ -85,6 +86,77 @@ enum DirectionalShadowFitting {
         return reach
     }
 
+    /// The nearest and farthest camera depth (distance along `cameraForward` from `cameraPosition`) of
+    /// the part of `bounds` inside the camera's frustum, or `nil` when they do not meet.
+    ///
+    /// Every pixel that samples the shadows shows a receiver, so the cascades need to reach no
+    /// farther than the farthest visible receiver point. The receivers' box alone over-reaches by far
+    /// whenever the camera looks down at a large scene: a town a few kilometres across seen from 60 m
+    /// up has receivers out to its far edge, while the view ends where its lowest rays meet the ground
+    /// a couple of hundred metres away. The box clipped to the frustum ends there too. The depth is
+    /// linear, so its extremes over that convex intersection lie at its vertices: the corners of either
+    /// shape inside the other and the crossings of either shape's edges with the other's faces.
+    static func visibleDepthRange(frustumCorners: [Vector3], cameraPosition: Vector3, cameraForward: Vector3,
+                                  bounds: AxisAlignedBoundingBox) -> ClosedRange<Float>? {
+        guard frustumCorners.count == 8 else { return nil }
+        let frustum = frustumCorners.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+        let low = SIMD3<Float>(bounds.min.x, bounds.min.y, bounds.min.z)
+        let high = SIMD3<Float>(bounds.max.x, bounds.max.y, bounds.max.z)
+        let box = bounds.corners.map { SIMD3<Float>($0.x, $0.y, $0.z) }
+        // Faces of the frustum (corner order: see `frustumCornersWorld`), each as an outward plane.
+        let centroid = frustum.reduce(SIMD3<Float>.zero, +) / 8
+        let faces = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 3, 7, 4], [1, 2, 6, 5], [0, 1, 5, 4], [3, 2, 6, 7]]
+        var planes = [(normal: SIMD3<Float>, offset: Float)]()
+        for face in faces {
+            let a = frustum[face[0]], b = frustum[face[1]], c = frustum[face[2]], d = frustum[face[3]]
+            // The larger of two diagonals' cross products: a face can be degenerate on one side.
+            var normal = simd_cross(c - a, d - b)
+            guard simd_length(normal) > 1e-12 else { continue }
+            normal = simd_normalize(normal)
+            var offset = simd_dot(normal, a)
+            if simd_dot(normal, centroid) > offset { normal = -normal; offset = -offset }
+            planes.append((normal, offset))
+        }
+        let scale = max(simd_reduce_max(simd_abs(frustum.reduce(SIMD3<Float>.zero) { simd_max($0, simd_abs($1)) })), 1)
+        let tolerance = scale * 1e-5
+        func inFrustum(_ p: SIMD3<Float>) -> Bool { planes.allSatisfy { simd_dot($0.normal, p) - $0.offset <= tolerance } }
+        func inBox(_ p: SIMD3<Float>) -> Bool {
+            all(p .>= low - SIMD3(repeating: tolerance)) && all(p .<= high + SIMD3(repeating: tolerance))
+        }
+        var points = frustum.filter(inBox) + box.filter(inFrustum)
+        // Frustum edges against the box's six planes.
+        let frustumEdges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        for (i, j) in frustumEdges {
+            let a = frustum[i], b = frustum[j]
+            for axis in 0..<3 {
+                for value in [low[axis], high[axis]] {
+                    let span = b[axis] - a[axis]
+                    guard abs(span) > 1e-12 else { continue }
+                    let t = (value - a[axis]) / span
+                    guard t >= 0, t <= 1 else { continue }
+                    let p = a + (b - a) * t
+                    if inBox(p) { points.append(p) }
+                }
+            }
+        }
+        // Box edges against the frustum's planes.
+        let boxEdges = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+        for (i, j) in boxEdges {
+            let a = box[i], b = box[j]
+            for plane in planes {
+                let da = simd_dot(plane.normal, a) - plane.offset, db = simd_dot(plane.normal, b) - plane.offset
+                guard (da < 0) != (db < 0) else { continue }
+                let p = a + (b - a) * (da / (da - db))
+                if inFrustum(p) { points.append(p) }
+            }
+        }
+        guard !points.isEmpty else { return nil }
+        let eye = SIMD3<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z)
+        let forward = SIMD3<Float>(cameraForward.x, cameraForward.y, cameraForward.z)
+        let depths = points.map { simd_dot($0 - eye, forward) }
+        return depths.min()!...depths.max()!
+    }
+
     /// Distance along `direction` from `origin` to the first far face of `box` the ray crosses: past
     /// it the ray cannot be inside the box, whether or not it ever entered. `nil` when that face lies
     /// behind the origin, or the ray runs parallel to a slab it is outside of.
@@ -137,10 +209,15 @@ enum DirectionalShadowFitting {
         var worldUnitsPerTexel: Float
     }
 
+    ///
+    /// `radius`, when given and at least the slice's own bounding radius, sets the window's size
+    /// instead: a caller keeps a cascade's texel size from frame to frame with it (see
+    /// ``fitCascades(inverseViewProjection:cameraNear:cameraFar:reach:casterBounds:lightDirection:mapSize:count:lambda:history:)``).
     static func fitStableCascade(sliceCorners: [Vector3],
                                  casterBounds: AxisAlignedBoundingBox,
                                  lightDirection: Vector3,
-                                 mapSize: Int) -> CascadeFit? {
+                                 mapSize: Int,
+                                 radius fixedRadius: Float? = nil) -> CascadeFit? {
         guard !sliceCorners.isEmpty, mapSize > 0 else { return nil }
         let direction = sanitizedDirection(lightDirection)
 
@@ -150,7 +227,7 @@ enum DirectionalShadowFitting {
         var radius: Float = 0.01
         for corner in sliceCorners { radius = max(radius, (corner - center).length()) }
         // Quantize the radius so tiny per-frame changes don't resize the map (also reduces shimmer).
-        radius = ceilf(radius * 16) / 16
+        radius = max(ceilf(radius * 16) / 16, fixedRadius ?? 0)
 
         let up = abs(Vector3.dot(direction, Vector3(0, 1, 0))) > 0.92
             ? Vector3(0, 0, 1)
@@ -194,6 +271,102 @@ enum DirectionalShadowFitting {
                                       bottom: bottom, top: bottom + 2 * halfWidth,
                                       near: near, far: far)
         return CascadeFit(viewProjection: projection * view, worldUnitsPerTexel: unitsPerTexel)
+    }
+
+    // MARK: - Cascades that keep their size
+
+    /// What one view's cascades keep from frame to frame, so that they keep their size while the
+    /// camera moves (see ``stableExtent(_:previous:)``). Empty for the first frame.
+    struct CascadeHistory: Equatable, Sendable {
+        /// The distance the cascades last covered along the view.
+        var shadowFar: Float?
+        /// Each cascade's last radius.
+        var radii: [Float] = []
+    }
+
+    /// The directional cascades of one frame.
+    struct CascadeLayout {
+        var viewProjections: [Matrix4x4] = []
+        /// Far view depth of each cascade, for the shader's cascade choice.
+        var splitDepths: [Float] = []
+        var texelWorldSizes: [Float] = []
+    }
+
+    /// Fits `count` cascades over the camera's frustum, from its near plane out to `reach` (the
+    /// farthest shadow along the view, see ``shadowReach(casterBounds:receiverBounds:lightDirection:cameraPosition:cameraForward:)``)
+    /// or the far plane, split by `lambda` (see ``cascadeSplitDistances(near:far:count:lambda:)``).
+    ///
+    /// The reach changes a little whenever the camera moves or turns, and with it every split and
+    /// every cascade's size. A cascade's texel grid stays fixed in the world only while its texels keep
+    /// their world size: when the size changes, the grid slides under the scene by up to a texel or
+    /// more, every shadow edge moves, and the shadows of thin casters come and go — the flicker of a
+    /// moving camera. So the covered distance and each cascade's radius keep their last value while it
+    /// still fits (``stableExtent(_:previous:)``), in `history`, and change only in rare discrete steps.
+    static func fitCascades(inverseViewProjection: Matrix4x4,
+                            cameraNear: Float,
+                            cameraFar: Float,
+                            reach: Float,
+                            casterBounds: AxisAlignedBoundingBox,
+                            lightDirection: Vector3,
+                            mapSize: Int,
+                            count: Int,
+                            lambda: Float,
+                            history: inout CascadeHistory) -> CascadeLayout {
+        let near = max(cameraNear, 0.001)
+        let far = max(cameraFar, near + 1)
+        let neededFar = max(reach + 0.5, near + 1)
+        let coveredFar = stableExtent(neededFar, previous: history.shadowFar)
+        history.shadowFar = coveredFar
+        let shadowFar = min(far, coveredFar)
+        let splits = cascadeSplitDistances(near: near, far: shadowFar, count: count, lambda: lambda)
+        let frustumCorners = frustumCornersWorld(inverseViewProjection: inverseViewProjection)
+        if history.radii.count != count { history.radii = Array(repeating: 0, count: count) }
+
+        var layout = CascadeLayout()
+        var sliceNear = near
+        for index in 0..<count {
+            let sliceFar = splits[index]
+            let sliceCorners = frustumSliceCorners(frustumCorners: frustumCorners, near: near, far: far,
+                                                   sliceNear: sliceNear, sliceFar: sliceFar)
+            let previous = history.radii[index] > 0 ? history.radii[index] : nil
+            let radius = stableExtent(boundingRadius(of: sliceCorners), previous: previous)
+            history.radii[index] = radius
+            let fit = fitStableCascade(sliceCorners: sliceCorners, casterBounds: casterBounds,
+                                       lightDirection: lightDirection, mapSize: mapSize, radius: radius)
+            layout.viewProjections.append(fit?.viewProjection ?? .identity())
+            layout.texelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
+            layout.splitDepths.append(sliceFar)
+            sliceNear = sliceFar
+        }
+        return layout
+    }
+
+    /// Steps per doubling on the ladder a kept extent is rounded up to.
+    static let extentLadderSteps: Float = 8
+    /// Room a re-fitted extent leaves to grow before it must re-fit again.
+    static let extentHeadroom: Float = 1.08
+    /// How far a needed extent may shrink below the kept one before the kept one re-fits smaller.
+    static let extentShrinkLimit: Float = 0.7
+
+    /// The extent to use for a needed extent `value`, given the one used on the previous frame: the
+    /// previous one while `value` still fits in it and has not shrunk below ``extentShrinkLimit`` of
+    /// it; otherwise the next step of a fixed geometric ladder (``extentLadderSteps`` per doubling) at
+    /// least ``extentHeadroom`` above `value`. Never less than `value`.
+    static func stableExtent(_ value: Float, previous: Float?) -> Float {
+        if let previous, value <= previous, value >= previous * extentShrinkLimit {
+            return previous
+        }
+        let rung = ceilf(log2f(max(value, 0.001) * extentHeadroom) * extentLadderSteps)
+        return max(powf(2, rung / extentLadderSteps), value)
+    }
+
+    /// The radius of the sphere around a slice's corners that ``fitStableCascade(sliceCorners:casterBounds:lightDirection:mapSize:radius:)`` fits.
+    static func boundingRadius(of corners: [Vector3]) -> Float {
+        guard !corners.isEmpty else { return 0.01 }
+        var center = Vector3(0, 0, 0)
+        for corner in corners { center = center + corner }
+        center = center * (1 / Float(corners.count))
+        return corners.reduce(Float(0.01)) { max($0, ($1 - center).length()) }
     }
 
     /// Normalizes a light direction, falling back to straight down for a degenerate vector.

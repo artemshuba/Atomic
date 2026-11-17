@@ -38,6 +38,12 @@ final class MetalShadowPass: @unchecked Sendable {
     /// that the density step at a seam stays small (the shader also cross-fades across seams).
     private static let splitLambda: Float = 0.5
 
+    /// What the cascades keep between frames so that their texels keep their world size while the
+    /// camera moves (`DirectionalShadowFitting.fitCascades`). Both frame builders run serially on the
+    /// renderer's main actor, the live frame and an offscreen still alike; a still that follows a
+    /// live view starts from that view's cascades, which only ever makes them larger than needed.
+    private var cascadeHistory = DirectionalShadowFitting.CascadeHistory()
+
     init(device: MTLDevice, frameSlotCount: Int = MetalDrawUniformRing.defaultFrameSlotCount) {
         self.device = device
         self.drawUniformRing = MetalDrawUniformRing(device: device, frameSlotCount: frameSlotCount)
@@ -53,6 +59,7 @@ final class MetalShadowPass: @unchecked Sendable {
     func updateMapSize(_ mapSize: Int, cascadeCount: Int) {
         self.mapSize = mapSize
         self.cascadeCount = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
+        cascadeHistory = DirectionalShadowFitting.CascadeHistory()
 
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type2DArray
@@ -115,42 +122,21 @@ final class MetalShadowPass: @unchecked Sendable {
         // Clamp the shadow far distance to the scene so cascades stay tight to real geometry
         // (the camera far plane can sit far beyond anything that casts), but far enough for the
         // shadows the casters throw onto the visible receivers behind them.
-        let sceneFar = max(cameraNear, DirectionalShadowFitting.shadowReach(
-            casterBounds: sceneBounds,
-            receiverBounds: shadowReceiverBounds(from: submission.renderItems),
-            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward))
-        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+        let sceneFar = Self.coveredDepth(
+            casterBounds: sceneBounds, receiverBounds: shadowReceiverBounds(from: submission.renderItems),
+            lightDirection: lightDirection, inverseViewProjection: inverseViewProjection,
+            cameraPosition: cameraPosition, cameraForward: cameraForward, cameraNear: cameraNear)
 
-        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
-        let splits = DirectionalShadowFitting.cascadeSplitDistances(
-            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
-        )
-        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
-
-        var cascadeViewProjections: [Matrix4x4] = []
-        var cascadeSplitDepths: [Float] = []
-        var cascadeTexelWorldSizes: [Float] = []
-        var sliceNear = cameraNear
-        for index in 0..<count {
-            let sliceFar = splits[index]
-            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
-                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
-                sliceNear: sliceNear, sliceFar: sliceFar
-            )
-            let fit = DirectionalShadowFitting.fitStableCascade(
-                sliceCorners: sliceCorners, casterBounds: sceneBounds,
-                lightDirection: lightDirection, mapSize: mapSize
-            )
-            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
-            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
-            cascadeSplitDepths.append(sliceFar)
-            sliceNear = sliceFar
-        }
+        let layout = DirectionalShadowFitting.fitCascades(
+            inverseViewProjection: inverseViewProjection, cameraNear: cameraNear, cameraFar: cameraFar,
+            reach: sceneFar, casterBounds: sceneBounds, lightDirection: lightDirection, mapSize: mapSize,
+            count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
+            history: &cascadeHistory)
 
         return MetalShadowFrame(
-            cascadeViewProjections: cascadeViewProjections,
-            cascadeSplitDepths: cascadeSplitDepths,
-            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
+            cascadeViewProjections: layout.viewProjections,
+            cascadeSplitDepths: layout.splitDepths,
+            cascadeTexelWorldSizes: layout.texelWorldSizes,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
@@ -175,46 +161,45 @@ final class MetalShadowPass: @unchecked Sendable {
 
         // Tight to the casters, but far enough for the shadows they throw onto visible receivers
         // (see `DirectionalShadowFitting.shadowReach`).
-        let sceneFar = max(cameraNear, DirectionalShadowFitting.shadowReach(
-            casterBounds: sceneBounds,
-            receiverBounds: shadowReceiverBounds(from: snapshot.visibleItems.hot),
-            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward))
-        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+        let sceneFar = Self.coveredDepth(
+            casterBounds: sceneBounds, receiverBounds: shadowReceiverBounds(from: snapshot.visibleItems.hot),
+            lightDirection: lightDirection, inverseViewProjection: inverseViewProjection,
+            cameraPosition: cameraPosition, cameraForward: cameraForward, cameraNear: cameraNear)
 
-        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
-        let splits = DirectionalShadowFitting.cascadeSplitDistances(
-            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
-        )
-        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
-
-        var cascadeViewProjections: [Matrix4x4] = []
-        var cascadeSplitDepths: [Float] = []
-        var cascadeTexelWorldSizes: [Float] = []
-        var sliceNear = cameraNear
-        for index in 0..<count {
-            let sliceFar = splits[index]
-            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
-                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
-                sliceNear: sliceNear, sliceFar: sliceFar
-            )
-            let fit = DirectionalShadowFitting.fitStableCascade(
-                sliceCorners: sliceCorners, casterBounds: sceneBounds,
-                lightDirection: lightDirection, mapSize: mapSize
-            )
-            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
-            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
-            cascadeSplitDepths.append(sliceFar)
-            sliceNear = sliceFar
-        }
+        let layout = DirectionalShadowFitting.fitCascades(
+            inverseViewProjection: inverseViewProjection, cameraNear: cameraNear, cameraFar: cameraFar,
+            reach: sceneFar, casterBounds: sceneBounds, lightDirection: lightDirection, mapSize: mapSize,
+            count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
+            history: &cascadeHistory)
 
         return MetalShadowFrame(
-            cascadeViewProjections: cascadeViewProjections,
-            cascadeSplitDepths: cascadeSplitDepths,
-            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
+            cascadeViewProjections: layout.viewProjections,
+            cascadeSplitDepths: layout.splitDepths,
+            cascadeTexelWorldSizes: layout.texelWorldSizes,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
         )
+    }
+
+    /// How far along the view the cascades must reach: the farthest shadow the casters throw onto the
+    /// receivers (`DirectionalShadowFitting.shadowReach`), but no farther than the farthest receiver
+    /// point the camera can see (`DirectionalShadowFitting.visibleDepthRange`). A caster beyond that
+    /// depth whose shadow falls on a visible receiver still reaches the map: each cascade's light
+    /// frustum extends toward the light to every caster.
+    static func coveredDepth(casterBounds: AxisAlignedBoundingBox, receiverBounds: AxisAlignedBoundingBox?,
+                             lightDirection: Vector3, inverseViewProjection: Matrix4x4,
+                             cameraPosition: Vector3, cameraForward: Vector3, cameraNear: Float) -> Float {
+        var depth = DirectionalShadowFitting.shadowReach(
+            casterBounds: casterBounds, receiverBounds: receiverBounds,
+            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward)
+        if let receiverBounds,
+           let visible = DirectionalShadowFitting.visibleDepthRange(
+               frustumCorners: DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection),
+               cameraPosition: cameraPosition, cameraForward: cameraForward, bounds: receiverBounds) {
+            depth = min(depth, visible.upperBound)
+        }
+        return max(cameraNear, depth)
     }
 
     @MainActor

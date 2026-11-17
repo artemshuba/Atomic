@@ -200,12 +200,17 @@ static float sample_shadow_cascade(int cascade,
     float sinA = sin(diskRotation);
     float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
 
+    // Under temporal AA (a non-zero dither frame) each frame takes every other tap of the disk,
+    // alternating halves from frame to frame on top of the per-frame rotation: the history
+    // accumulates the whole disk, at half the cost per frame. Without it (stills, MSAA) all 16.
+    int temporalFrame = int(frame.volumetricRender.y);
+    int step = temporalFrame != 0 ? 2 : 1;
     float visibility = 0.0;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = temporalFrame & (step - 1); i < 16; i += step) {
         float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
         visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
     }
-    return visibility / 16.0;
+    return visibility * float(step) / 16.0;
 }
 
 static float sample_directional_shadow(float3 worldPos,
@@ -240,20 +245,28 @@ static float sample_directional_shadow(float3 worldPos,
     float farSplit = frame.shadowCascadeSplits[cascade];
 
     float diskRotation = shadow_disk_rotation(pixel, frame);
-    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
-                                             frame, slopeFactor, diskRotation);
 
     // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
     // the change in resolution/penumbra is a gradient instead of a hard seam.
+    float t = 0.0;
     if (cascade + 1 < cascadeCount) {
         float band = 0.2 * max(farSplit - nearSplit, 0.0001);
-        float bandStart = farSplit - band;
-        if (viewDepth > bandStart) {
-            float t = saturate((viewDepth - bandStart) / band);
-            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
-                                                         shadowSampler, frame, slopeFactor, diskRotation);
-            visibility = mix(visibility, nextVisibility, t);
-        }
+        t = saturate((viewDepth - (farSplit - band)) / band);
+    }
+    if (t > 0.0 && frame.volumetricRender.y != 0.0) {
+        // Under temporal AA each pixel samples one cascade, the next with probability t; the
+        // history averages them into the same cross-fade at the cost of one cascade.
+        bool next = shadow_rotation_noise(pixel.yx + 3.17 * frame.volumetricRender.y) < t;
+        float visibility = sample_shadow_cascade(next ? cascade + 1 : cascade, worldPos, N, L, shadowTexture,
+                                                 shadowSampler, frame, slopeFactor, diskRotation);
+        return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+    }
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
+                                             frame, slopeFactor, diskRotation);
+    if (t > 0.0) {
+        float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
+                                                     shadowSampler, frame, slopeFactor, diskRotation);
+        visibility = mix(visibility, nextVisibility, t);
     }
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);

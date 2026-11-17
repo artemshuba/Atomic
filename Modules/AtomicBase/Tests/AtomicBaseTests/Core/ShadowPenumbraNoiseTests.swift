@@ -16,8 +16,8 @@ import CoreGraphics
 
 /// Looks down at a magnified penumbra — the shadow of a wall's top edge on the ground — from 10 cm
 /// above it, in a scene whose casters span ~700 m, and measures the band-pass energy of the shadow
-/// visibility there. The wide scene stretches the first cascade to tens of metres, so one shadow-map
-/// texel covers tens of pixels of the ground under the camera.
+/// visibility there. Seen at a shallow enough pitch, the wide scene stretches the first cascade to tens
+/// of metres, so one shadow-map texel covers tens of pixels of the ground under the camera.
 @MainActor
 struct ShadowPenumbraNoiseProbe {
     struct Measurement {
@@ -84,8 +84,9 @@ struct ShadowPenumbraNoiseProbe {
             scene.addLight(name: "Sun", type: .directional, intensity: 3, castsShadows: castsShadows,
                            rotation: sunRotation)
         }
-        // Look down at `cameraPitch` toward the far caster at +spread: that caster sets the depth range
-        // the cascades split, while the penumbra right under the camera fills the frame.
+        // Look down at `cameraPitch` toward the far caster at +spread. The cascades split the depth the
+        // view reaches over the ground (out to that caster at a shallow enough pitch), while the
+        // penumbra right under the camera fills the frame.
         let heading = Vector3(1, 0, 1).normalized()
         let back = heading * (cameraHeight / tan(cameraPitch))
         let camera = scene.addCamera(position: center - back + Vector3(0, cameraHeight, 0), lookAt: center,
@@ -210,8 +211,15 @@ final class ShadowPenumbraNoiseTests: XCTestCase {
     /// The reported close-up: the sun's penumbra under a camera near the ground of a wide scene.
     /// Rotating the disk by `uv / texelSize` drew it as a fan of streaks (energy ~0.009); the
     /// screen-pixel rotation leaves grain only (~0.0006).
+    ///
+    /// The cascades reach only as far as the view does (`DirectionalShadowFitting.visibleDepthRange`),
+    /// so the camera looks out over the ground toward the far caster, not steeply down: the view's
+    /// depth stretches the first cascade over hundreds of metres while the penumbra under the camera
+    /// still fills the frame.
     func testMagnifiedSunPenumbraDithersWithoutStreaks() async throws {
-        let result = try await ShadowPenumbraNoiseProbe().measure(renderer: try makeRenderer())
+        var probe = ShadowPenumbraNoiseProbe()
+        probe.cameraPitch = 0.45
+        let result = try await probe.measure(renderer: try makeRenderer())
 
         XCTAssertGreaterThan(result.penumbraPixels, 20_000, "the penumbra must fill the view")
         XCTAssertLessThan(result.streakEnergy, 0.003,
