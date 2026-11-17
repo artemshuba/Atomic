@@ -31,11 +31,37 @@ extension RasterRenderItemStore {
                 continue
             }
             let record = cold[item.coldIndex]
+            if let block = record.instances, control == .zero {
+                // The common case (no clip plane): the set's records are built once per block.
+                let records = block.drawUniforms
+                records.withUnsafeBufferPointer { source in
+                    guard let start = source.baseAddress?.advanced(by: record.instanceRange.lowerBound) else { return }
+                    (destination + base).update(from: start, count: item.instanceCount)
+                }
+                continue
+            }
             for copy in 0..<item.instanceCount {
                 let transform = record.instanceTransform(copy, hot: item)
                 destination[base + copy] = GPUDrawUniforms(model: transform.world.metalSIMD,
                                                            normalMatrix: transform.normal, clipControl: control)
             }
+        }
+    }
+}
+
+extension RenderInstanceBlock {
+    /// Every instance's forward/shadow draw uniforms without a clip plane, built once per block.
+    var drawUniforms: [GPUDrawUniforms] {
+        derivedRecords(GPUDrawUniforms.self) {
+            zip(worldMatrices, normalMatrices).map { GPUDrawUniforms(model: $0.metalSIMD, normalMatrix: $1) }
+        }
+    }
+
+    /// Every instance's velocity uniforms for a still node and no clip plane (previous = current),
+    /// built once per block.
+    var stillVelocityUniforms: [GPUVelocityDrawUniforms] {
+        derivedRecords(GPUVelocityDrawUniforms.self) {
+            worldMatrices.map { GPUVelocityDrawUniforms(model: $0.metalSIMD, prevModel: $0.metalSIMD, clipPlane: .zero) }
         }
     }
 }

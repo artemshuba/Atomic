@@ -229,4 +229,18 @@ final class RenderInstanceBlock: @unchecked Sendable {
         self.clusterRanges = clusterRanges
         self.clusterWorldBounds = clusterWorldBounds
     }
+
+    private let cacheLock = NSLock()
+    private var derived: [ObjectIdentifier: Any] = [:]
+
+    /// A backend's per-instance records derived from these immutable transforms (draw uniforms, for
+    /// instance), built once by `make` and shared by every pass and frame that draws this block.
+    func derivedRecords<Record>(_ type: Record.Type, make: () -> [Record]) -> [Record] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = derived[ObjectIdentifier(type)] as? [Record] { return cached }
+        let records = make()
+        derived[ObjectIdentifier(type)] = records
+        return records
+    }
 }

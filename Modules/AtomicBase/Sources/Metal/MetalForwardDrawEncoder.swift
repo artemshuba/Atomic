@@ -162,14 +162,20 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         camera: Vector3
     ) {
         guard items.count > 1 else { return }
-        items.sort { lhs, rhs in
-            let lhsDistance = distanceSquared(from: camera, to: lhs)
-            let rhsDistance = distanceSquared(from: camera, to: rhs)
-            if lhsDistance != rhsDistance {
-                return lhsDistance > rhsDistance
+        // Each distance is computed once, not once per comparison. The sort is not stable, so the
+        // final tie-break is the snapshot position: the per-instance items of one instance set share
+        // a traversal index.
+        var keyed = items.map { (distance: distanceSquared(from: camera, to: $0), item: $0) }
+        keyed.sort { lhs, rhs in
+            if lhs.distance != rhs.distance {
+                return lhs.distance > rhs.distance
             }
-            return lhs.traversalIndex < rhs.traversalIndex
+            if lhs.item.traversalIndex != rhs.item.traversalIndex {
+                return lhs.item.traversalIndex < rhs.item.traversalIndex
+            }
+            return lhs.item.coldIndex < rhs.item.coldIndex
         }
+        for index in items.indices { items[index] = keyed[index].item }
     }
 
     private func distanceSquared(from camera: Vector3, to item: RasterRenderItemHot) -> Float {

@@ -403,6 +403,12 @@ final class MetalVelocityPass: @unchecked Sendable {
         recordBaseScratch.reserveCapacity(items.count)
         for (index, item) in items.enumerated() {
             recordBaseScratch.append(uniformScratch.count)
+            if deltas[index] == nil, clipPlane == nil, cold.indices.contains(item.coldIndex),
+               let block = cold[item.coldIndex].instances {
+                // A still set without a clip plane: its records are built once per block.
+                uniformScratch.append(contentsOf: block.stillVelocityUniforms[cold[item.coldIndex].instanceRange])
+                continue
+            }
             for copy in 0..<item.instanceCount {
                 uniformScratch.append(velocityUniforms(item: item, copy: copy, cold: cold, delta: deltas[index],
                                                        clipPlane: clipPlane))
