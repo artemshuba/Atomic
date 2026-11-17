@@ -466,16 +466,29 @@ extension Material {
 /// An untextured material: a solid base color shaded with the ``surface`` PBR parameters. The
 /// color/roughness/metallic/etc. accessors are conveniences that forward to ``surface``.
 public class BasicMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Complete surface parameter set used by this material.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `true`, the surface emits its own color and ignores scene lighting.
-    public var isEmissive: Bool
+    public var isEmissive: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `false`, the surface is drawn unlit (base color only).
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `true`, multiplies in the mesh's per-vertex colors.
-    public var usesVertexColor: Bool
+    public var usesVertexColor: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
@@ -784,14 +797,25 @@ public struct MaterialGridSettings: Sendable, Equatable {
 /// This is intended for editor/planner ground planes and other real scene surfaces that should
 /// own depth. Pure helper grids that should hover independently belong in renderer overlays.
 public class GridMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Base surface parameters beneath the procedural grid.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// Procedural grid settings evaluated by the shader.
-    public var grid: MaterialGridSettings
+    public var grid: MaterialGridSettings {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether scene lights affect the base surface.
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
@@ -1464,6 +1488,16 @@ public struct TextureReference: Hashable, Sendable {
     /// ``TextureReference`` equality deliberately ignores ``dynamicFrameSnapshot``. Long-lived maps
     /// must therefore store this normalized form; otherwise a dictionary key can retain a whole old
     /// cloud generation even though every lookup compares equal without it.
+    /// Whether a frame capture of this reference is the reference itself: file, generated and external
+    /// sources have no frame-varying revision or frame selection to pin (see
+    /// ``pinDynamicTextureForRenderFrame()``).
+    var isFrameInvariant: Bool {
+        switch source {
+        case .file, .generated, .external: return true
+        case .dynamic, .animated: return false
+        }
+    }
+
     var unpinnedIdentity: TextureReference {
         guard dynamicFrameSnapshot != nil || animatedFrameIndexPin != nil else { return self }
         var identity = self
@@ -2185,28 +2219,49 @@ struct MaterialUniforms {
 /// corresponding ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries
 /// its color-space intent (sRGB for diffuse, linear for data/emission maps).
 public class TextureMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Complete scalar surface parameter set used by this material.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// Base-colour texture, normally sRGB encoded.
-    public var diffuseTexture: TextureReference?
+    public var diffuseTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Specular texture, normally linear encoded.
-    public var specularTexture: TextureReference?
+    public var specularTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Tangent-space normal map, linear encoded. Realtime raster derives its tangent frame from
     /// position/UV derivatives and supports mirrored UVs. Constant UVs with no finite tangent
     /// directions retain the geometric normal; they cannot express mapped surface relief.
-    public var normalTexture: TextureReference?
+    public var normalTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Roughness map, linear encoded.
-    public var roughnessTexture: TextureReference?
+    public var roughnessTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Metallic map, linear encoded.
-    public var metallicTexture: TextureReference?
+    public var metallicTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Ambient occlusion map, linear encoded.
-    public var ambientOcclusionTexture: TextureReference?
+    public var ambientOcclusionTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
-    public var occlusionRoughnessMetallicTexture: TextureReference?
+    public var occlusionRoughnessMetallicTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Linear RGB multiplier for explicit emission. Final emission is
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
-    public var emissionTexture: TextureReference?
+    public var emissionTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Base baked-lighting layer (layer 0) sampled by the mesh's secondary UV (`Vertex.uv1`) and
     /// composed onto the albedo. With lighting disabled this gives a baked-lit look (e.g. an imported
     /// baked-lighting atlas) without baking the lighting into the diffuse atlas. `nil` disables all
@@ -2220,7 +2275,9 @@ public class TextureMaterial: Material {
     /// - Note: Raster-only (the path tracer resolves the weighted layers at accumulation start; see
     ///   ``lightLayerWeights``). Round-trips through `.ascene`, `.amaterial`, and `.amesh` (with the
     ///   second UV); ModelIO model import does not yet read a second UV set.
-    public var lightmapTexture: TextureReference?
+    public var lightmapTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Additional baked-lighting layers (layers 1…``maximumLightLayerCount``-1), sampled by the same
     /// secondary UV as ``lightmapTexture`` and each scaled by the matching ``lightLayerWeights`` entry.
     /// Entries past ``maximumLightLayerCount``-1 are ignored. Empty (default) means a single layer.
@@ -2230,7 +2287,9 @@ public class TextureMaterial: Material {
     /// - Note: Runtime-only. Layer 0 (``lightmapTexture``) round-trips through `.amaterial`/`.ascene`;
     ///   these extra layers and ``lightLayerWeights`` are host-assigned at construction and animated at
     ///   runtime, so they are not serialized.
-    public var lightmapLayerTextures: [TextureReference]
+    public var lightmapLayerTextures: [TextureReference] {
+        didSet { captureRevision &+= 1 }
+    }
     /// Per-layer scalar weights for the baked-lighting stack (`[0]`=layer0 … `[3]`=layer3). Each weight
     /// multiplies its layer's sampled colour before the layers are summed and modulate the base colour.
     ///
@@ -2241,9 +2300,13 @@ public class TextureMaterial: Material {
     ///
     /// - Important: In the path tracer the weights are resolved at accumulation start; changing a weight
     ///   is an explicit, bounded accumulation invalidation (a new frame key), not a silent no-op.
-    public var lightLayerWeights: [Float]
+    public var lightLayerWeights: [Float] {
+        didSet { captureRevision &+= 1 }
+    }
     /// Height/displacement map used by shader-only parallax/bump effects.
-    public var displacementTexture: TextureReference?
+    public var displacementTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Optional dedicated alpha-cutout mask, linear (non-colour) encoded and sampled from its **red**
     /// channel — the engine's convention for scalar data maps.
     ///
@@ -2251,7 +2314,9 @@ public class TextureMaterial: Material {
     /// the cutout reads the alpha of ``diffuseTexture`` instead, which is what glTF `MASK` materials
     /// and USD `opacityThreshold` surfaces normally want. Bind this only when the mask lives in a
     /// separate file from the base colour.
-    public var opacityTexture: TextureReference?
+    public var opacityTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Optional subsurface mask, linear (non-colour) encoded and sampled from its **red** channel:
     /// the per-texel weight of ``SurfaceProperties/subsurface``. 0 removes scattering, 1 keeps the
     /// scalar amount.
@@ -2260,17 +2325,29 @@ public class TextureMaterial: Material {
     /// cloth in one outfit texture, say. Only consulted (and only uploaded) when
     /// ``SurfaceProperties/subsurface`` is positive; `nil` (default) scatters uniformly, exactly as
     /// before the map existed.
-    public var subsurfaceTexture: TextureReference?
+    public var subsurfaceTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Tiling/offset applied to all texture lookups.
-    public var uvTransform: MaterialUVTransform
+    public var uvTransform: MaterialUVTransform {
+        didSet { captureRevision &+= 1 }
+    }
     /// Scalar multipliers over the sampled data maps (and displacement height).
-    public var textureFactors: MaterialTextureFactors
+    public var textureFactors: MaterialTextureFactors {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether scene lights affect this material.
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether vertex colours modulate the material.
-    public var usesVertexColor: Bool
+    public var usesVertexColor: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
     /// How the raster path filters every map of this material. ``MaterialTextureFiltering/linear``
     /// (default) is trilinear with mipmaps; ``MaterialTextureFiltering/nearest`` point-samples the
     /// full-resolution texels for a pixel-art look.
@@ -2278,7 +2355,9 @@ public class TextureMaterial: Material {
     /// - Note: Raster-only and runtime-only: the path tracer filters its texture atlas linearly, the
     ///   depth and shadow prepasses test alpha cutouts with linear filtering, and the value is not
     ///   serialized to `.ascene` or `.amaterial`.
-    public var textureFiltering: MaterialTextureFiltering = .linear
+    public var textureFiltering: MaterialTextureFiltering = .linear {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {

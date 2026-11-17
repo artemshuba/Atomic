@@ -477,6 +477,18 @@ public struct RenderGridMaterialSnapshot: Sendable, Equatable {
 
 /// `Sendable` snapshot of a ``TextureMaterial`` (see that type for field meanings).
 public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
+    /// Whether every texture is frame-invariant, so the capture stays valid until the material
+    /// itself changes.
+    var isFrameInvariant: Bool {
+        let single: [TextureReference?] = [
+            diffuseTexture, specularTexture, normalTexture, roughnessTexture, metallicTexture,
+            ambientOcclusionTexture, occlusionRoughnessMetallicTexture, emissionTexture, lightmapTexture,
+            displacementTexture, opacityTexture, subsurfaceTexture,
+        ]
+        return single.allSatisfy { $0?.isFrameInvariant ?? true }
+            && lightmapLayerTextures.allSatisfy(\.isFrameInvariant)
+    }
+
     /// Complete scalar surface parameter set.
     public let surface: SurfaceProperties
     /// Base-colour texture.

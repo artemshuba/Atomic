@@ -775,6 +775,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// static viewport skips the per-item SoA rebuild. Geometry compatibility comes from the
     /// retained collection identity; material values and texture content are checked separately.
     private var lastCapturedRasterFrameSnapshot: RenderFrameSnapshot?
+    /// Live frames' material captures, reused while materials are unchanged (main actor only).
+    private let rasterMaterialCaptureCache = RasterMaterialCaptureCache()
     /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
     /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
     /// total against these to publish a per-frame recompute count on `RendererStats`, then advances
@@ -1678,7 +1680,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 camera: camera,
                 settings: forwardRenderSettingsSnapshot(),
                 target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-                time: Float(time)
+                time: Float(time),
+                materialCache: rasterMaterialCaptureCache
             )
         } else {
             capturedRasterFrameSnapshot = RenderFrameSnapshot(
@@ -1687,7 +1690,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 settings: forwardRenderSettingsSnapshot(),
                 target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
                 time: Float(time),
-                capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot
+                capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot,
+                materialCache: rasterMaterialCaptureCache
             )
         }
         lastCapturedRasterFrameSnapshot = capturedRasterFrameSnapshot
