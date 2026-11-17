@@ -108,12 +108,26 @@ final class MetalFrameResourcePreparer {
         guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.hot.isEmpty else { return [] }
 
         var requests: [MetalMeshBufferUploadRequest] = []
+        meshSlotVerdicts.removeAll(keepingCapacity: true)
         indexMeshes(submission.shadowItems)
         defer { meshesBySlot.removeAll(keepingCapacity: true) }
         for snapshotItem in snapshot.shadowItems.hot {
             guard let mesh = mesh(slot: snapshotItem.meshSlot), !mesh.vertices.isEmpty,
                   snapshotItem.vertexCount > 0 else { continue }
-            appendUploadRequestIfNeeded(
+            // One locked, hashed cache lookup per distinct mesh, as for the visible items.
+            let slot = Int(snapshotItem.meshSlot)
+            if slot >= meshSlotVerdicts.count {
+                meshSlotVerdicts.append(contentsOf: repeatElement(nil, count: slot - meshSlotVerdicts.count + 1))
+            }
+            if let memoizedHit = meshSlotVerdicts[slot] {
+                if memoizedHit {
+                    stats.meshCacheHitCount += 1
+                } else {
+                    stats.meshCacheMissCount += 1
+                }
+                continue
+            }
+            meshSlotVerdicts[slot] = appendUploadRequestIfNeeded(
                 for: mesh,
                 requestedKeys: &requestedKeys,
                 requests: &requests,
