@@ -129,24 +129,46 @@ struct RasterMaterialSnapshotMemo {
         self.cache = cache
     }
 
-    /// Whether every binding can be served from the cache without capturing.
-    @MainActor
-    func cacheServesAll(_ bindings: [(slot: UInt32, material: any Material)]) -> Bool {
-        guard let cache else { return false }
-        return bindings.allSatisfy { cache.projection(slot: $0.slot, material: $0.material) != nil }
-    }
-
     /// Seed the memo once per unique authoring material, retaining values for reuse validation.
     @MainActor
     mutating func capture(
         bindings: [(slot: UInt32, material: any Material)],
         pinningWith texturePins: inout DynamicTextureFramePinRegistry
     ) -> [RasterMaterialSnapshot] {
-        var snapshots: [RasterMaterialSnapshot] = []
-        snapshots.reserveCapacity(bindings.count)
-        for binding in bindings {
-            let projection = capture(binding.material, slot: binding.slot, pinningWith: &texturePins)
-            snapshots.append(projection.snapshot)
+        capture(bindings: bindings, alignedWith: nil, pinningWith: &texturePins).snapshots
+    }
+
+    /// Captures `bindings`, consulting the cross-frame cache.
+    ///
+    /// `previous`, when given, is the previous frame's captures for the same slot order at an
+    /// unchanged cache generation: a cache hit then equals its element, so only captured materials
+    /// are compared, and the previous array is returned unchanged (not copied) when they all match.
+    @MainActor
+    mutating func capture(
+        bindings: [(slot: UInt32, material: any Material)],
+        alignedWith previous: [RasterMaterialSnapshot]?,
+        pinningWith texturePins: inout DynamicTextureFramePinRegistry
+    ) -> (snapshots: [RasterMaterialSnapshot], matchesPrevious: Bool, capturedCount: Int) {
+        let aligned = previous.flatMap { $0.count == bindings.count ? $0 : nil }
+        var snapshots = aligned ?? []
+        if aligned == nil { snapshots.reserveCapacity(bindings.count) }
+        var matchesPrevious = aligned != nil
+        var capturedCount = 0
+        for (index, binding) in bindings.enumerated() {
+            let projection: RasterMaterialProjection
+            if let cached = cache?.projection(slot: binding.slot, material: binding.material) {
+                projection = cached
+                if aligned == nil { snapshots.append(projection.snapshot) }
+            } else {
+                projection = capture(binding.material, slot: binding.slot, pinningWith: &texturePins)
+                capturedCount += 1
+                if aligned == nil {
+                    snapshots.append(projection.snapshot)
+                } else if snapshots[index] != projection.snapshot {
+                    snapshots[index] = projection.snapshot
+                    matchesPrevious = false
+                }
+            }
             let slot = Int(binding.slot)
             guard slot > 0 else { continue }
             if slot >= projections.count {
@@ -154,7 +176,7 @@ struct RasterMaterialSnapshotMemo {
             }
             projections[slot] = projection
         }
-        return snapshots
+        return (snapshots, matchesPrevious, capturedCount)
     }
 
     @MainActor
@@ -1128,8 +1150,8 @@ public struct RenderFrameSnapshot: Sendable {
     /// frame can prove its materials unchanged without capturing or comparing them.
     private let materialSlots: [UInt32]
     private let materialCacheState: (cache: ObjectIdentifier, generation: UInt64)?
-    /// Test seam: the materials were proven unchanged through the capture cache, without capturing.
-    let reusedMaterialCaptures: Bool
+    /// Test seam: materials captured this frame (the rest were served by the capture cache).
+    let capturedMaterialCount: Int
     /// Test seam: static mesh stores were retained while dynamic frame values were recaptured.
     let reusedItemStores: Bool
 
@@ -1176,26 +1198,25 @@ public struct RenderFrameSnapshot: Sendable {
         self.geometryIdentity = submission.geometryIdentity
         let bindings = submission.materialBindings ?? []
         self.materialSlots = bindings.map(\.slot)
-        let materialsUnchanged: Bool
+        // Same slot order and no cache entry stored or dropped since the previous capture: every cache
+        // hit is exactly the previous frame's capture at that position, so only the materials the
+        // cache cannot serve are captured and compared.
+        var aligned: [RasterMaterialSnapshot]?
         if let materialCache, let previous, submission.materialBindings != nil,
            let state = previous.materialCacheState,
            state.cache == ObjectIdentifier(materialCache), state.generation == materialCache.generation,
-           previous.materialSlots == materialSlots, materialMemo.cacheServesAll(bindings) {
-            // Same slots, every material still at the revision the cache holds, and no entry stored or
-            // dropped since the previous capture: the captures are exactly the previous frame's, and
-            // cached materials have only frame-invariant textures, so their content keys are too.
-            self.materialCaptures = previous.materialCaptures
-            self.materialContentKeys = previous.materialContentKeys
-            self.reusedMaterialCaptures = true
-            materialsUnchanged = true
-        } else {
-            self.materialCaptures = materialMemo.capture(bindings: bindings, pinningWith: &texturePins)
-            materialCache?.trim(toSlotCount: Int(materialSlots.max() ?? 0) + 1)
-            self.materialContentKeys = Set(texturePins.pinnedValues.map(\.contentKey))
-            self.reusedMaterialCaptures = false
-            materialsUnchanged = previous?.materialCaptures == materialCaptures
-                && previous?.materialContentKeys == materialContentKeys
+           previous.materialSlots == materialSlots {
+            aligned = previous.materialCaptures
         }
+        let capture = materialMemo.capture(bindings: bindings, alignedWith: aligned, pinningWith: &texturePins)
+        materialCache?.trim(toSlotCount: Int(materialSlots.max() ?? 0) + 1)
+        self.materialCaptures = capture.snapshots
+        self.capturedMaterialCount = capture.capturedCount
+        // Frame-invariant references' content keys are their identities, which the captures already
+        // compare; only frame-varying ones (dynamic revisions, animated frames) add information.
+        self.materialContentKeys = Set(texturePins.pinnedValues.lazy.filter { !$0.isFrameInvariant }.map(\.contentKey))
+        let capturesMatch = aligned != nil ? capture.matchesPrevious : previous?.materialCaptures == materialCaptures
+        let materialsUnchanged = capturesMatch && previous?.materialContentKeys == materialContentKeys
         self.materialCacheState = materialCache.map { (ObjectIdentifier($0), $0.generation) }
         let canReuse = geometryIdentity != nil
             && previous?.geometryIdentity === geometryIdentity

@@ -74,22 +74,22 @@ final class MaterialCaptureCacheTests: XCTestCase {
         let fixture = try makeFixture(materials: [basic, textured, GridMaterial()])
 
         let frame1 = first(fixture)
-        XCTAssertFalse(frame1.reusedMaterialCaptures)
+        XCTAssertEqual(frame1.capturedMaterialCount, 3)
         let frame2 = next(fixture, after: frame1)
-        XCTAssertTrue(frame2.reusedMaterialCaptures, "nothing changed: no material is captured or compared")
+        XCTAssertEqual(frame2.capturedMaterialCount, 0, "nothing changed: no material is captured or compared")
         XCTAssertTrue(frame2.reusedItemStores)
         XCTAssertEqual(frame2.activeTextureReferences, frame1.activeTextureReferences)
 
         basic.color = Vector3(0, 1, 0)
         let frame3 = next(fixture, after: frame2)
-        XCTAssertFalse(frame3.reusedMaterialCaptures)
+        XCTAssertEqual(frame3.capturedMaterialCount, 1, "only the changed material")
         XCTAssertFalse(frame3.reusedItemStores, "the changed material reaches the item stores")
         let captured = frame3.visibleItems.cold.compactMap { cold -> Vector3? in
             if case .basic(let material) = cold.material { return material.surface.baseColor }
             return nil
         }
         XCTAssertEqual(captured, [Vector3(0, 1, 0)])
-        XCTAssertTrue(next(fixture, after: frame3).reusedMaterialCaptures, "settled again")
+        XCTAssertEqual(next(fixture, after: frame3).capturedMaterialCount, 0, "settled again")
 
         textured.diffuseTexture = texture(99)
         let frame5 = next(fixture, after: frame3)
@@ -105,9 +105,13 @@ final class MaterialCaptureCacheTests: XCTestCase {
     func testSubclassesAndFrameVaryingTexturesAreCapturedEveryFrame() throws {
         final class Tinted: BasicMaterial {
             var tint: Float = 0
-            override var color: Vector3 {
-                get { Vector3(tint, 0, 0) }
-                set {}
+            override var surface: SurfaceProperties {
+                get {
+                    var surface = super.surface
+                    surface.baseColor = Vector3(tint, 0, 0)
+                    return surface
+                }
+                set { super.surface = newValue }
             }
         }
         let tinted = Tinted(color: Vector3(1, 1, 1))
@@ -115,11 +119,18 @@ final class MaterialCaptureCacheTests: XCTestCase {
         let dynamic = TextureMaterial(diffuse: .dynamic(asset, colorEncoding: .linear))
         XCTAssertNil(RasterMaterialCaptureCache.captureRevision(of: tinted))
 
-        for material in [tinted, dynamic] as [any Material] {
-            let fixture = try makeFixture(materials: [material])
-            let frame1 = first(fixture)
-            let frame2 = next(fixture, after: frame1)
-            XCTAssertFalse(frame2.reusedMaterialCaptures, "\(type(of: material)) is never served from the cache")
-        }
+        let fixture = try makeFixture(materials: [tinted, dynamic, BasicMaterial()])
+        let frame1 = first(fixture)
+        let frame2 = next(fixture, after: frame1)
+        XCTAssertEqual(frame2.capturedMaterialCount, 2, "the subclass and the dynamic texture are recaptured")
+        XCTAssertTrue(frame2.reusedItemStores, "recaptured but equal: the stores are still reused")
+
+        tinted.tint = 0.5
+        let frame3 = next(fixture, after: frame2)
+        XCTAssertFalse(frame3.reusedItemStores, "a change the revision cannot see is still caught")
+        XCTAssertTrue(asset.replaceSlice([0, 255, 0, 255]))
+        let frame4 = next(fixture, after: frame3)
+        XCTAssertFalse(frame4.reusedItemStores, "a new dynamic revision is still caught")
+        XCTAssertTrue(next(fixture, after: frame4).reusedItemStores)
     }
 }
