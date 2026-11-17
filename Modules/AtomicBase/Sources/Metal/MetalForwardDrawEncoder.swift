@@ -790,6 +790,19 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     }
     var opaquePipelines: OpaquePipelines?
 
+    /// The opaque scene depth the pass gives shader materials (`texture(32)`), or nil for the
+    /// placeholder; set by the pass while it encodes.
+    var sceneDepthTexture: MTLTexture?
+
+    /// Binds the scene depth for a shader material whose pipeline reads it. Per draw rather than with
+    /// the frame resources: stock pipelines never read the slot, so a frame-wide bind would be unused.
+    private func bindSceneDepth(for pipeline: ShaderMaterialPipeline?, encoder: MTLRenderCommandEncoder) {
+        let index = MetalForwardRenderPass.sceneDepthTextureIndex
+        guard let pipeline, pipeline.bindingUsage.readsFragmentTexture(index) else { return }
+        encoderState.setFragmentTexture(sceneDepthTexture ?? pipelines.placeholderSceneDepthTexture(),
+                                        index: index, on: encoder)
+    }
+
     /// `basePipeline`, its discarding counterpart for a cutout draw (see ``opaquePipelines``), or its
     /// additive twin for an additive surface drawn with an alpha-blend pipeline.
     private func stockPipeline(for item: RasterRenderItemHot,
@@ -903,6 +916,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             let usage = shaderPipeline?.bindingUsage ?? .all
             materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
+            bindSceneDepth(for: shaderPipeline, encoder: encoder)
         }
 
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
@@ -988,6 +1002,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             let usage = shaderPipeline?.bindingUsage ?? .all
             materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
+            bindSceneDepth(for: shaderPipeline, encoder: encoder)
         }
 
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)

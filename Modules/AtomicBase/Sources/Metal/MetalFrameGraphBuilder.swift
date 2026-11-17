@@ -692,6 +692,14 @@ struct MetalFrameGraphBuilder {
                     return
                 }
 
+                // Shader materials that read the opaque depth (texture 32) get a copy of it: the pass
+                // keeps the depth attached, so they cannot sample the attachment itself.
+                let sceneDepth = forwardPass.transparentShaderMaterialsReadSceneDepth(
+                    in: rasterFrameSnapshot, usesWeightedOIT: usesWeightedOIT,
+                    colorFormat: hdrOrderingActive && !usesWeightedOIT ? sceneColorFormat : nil)
+                    ? forwardPass.copySceneDepthForShaderMaterials(postForwardDepth, commandBuffer: cmd)
+                    : nil
+
                 let transparentDescriptor: MTLRenderPassDescriptor
                 if usesWeightedOIT, let graphOITTargets = context.oitTargets {
                     transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
@@ -727,6 +735,7 @@ struct MetalFrameGraphBuilder {
                     frameSlot: frameSlot,
                     layerMode: .transparentOnly,
                     refractionTexture: context.refraction,
+                    sceneDepthTexture: sceneDepth,
                     precomputedTileBindings: context.lightTiles,
                     sampleCount: 1,
                     usesWeightedOIT: usesWeightedOIT,

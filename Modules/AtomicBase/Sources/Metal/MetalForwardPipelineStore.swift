@@ -94,6 +94,10 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private var dummyEnvironmentCubeTexture: MTLTexture?
     private var dummyPointShadowCubeArray: MTLTexture?
     private var dummySpotShadowArray: MTLTexture?
+    private var dummySceneDepth: MTLTexture?
+    /// The opaque depth copied for shader materials (`texture(32)`), reused while its size and format
+    /// hold; never allocated by a frame that does not need it.
+    private var sceneDepthCopy: MTLTexture?
     private var dummyRTShadowMaskArray: MTLTexture?
     private var dummySSGITexture: MTLTexture?
     private var dummyVolumeTexture: MTLTexture?
@@ -629,6 +633,33 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         descriptor.storageMode = .private
         dummySpotShadowArray = device.makeTexture(descriptor: descriptor)
         return dummySpotShadowArray
+    }
+
+    /// 1x1 depth stand-in for the scene-depth slot (`texture(32)`) of passes that have no opaque depth to
+    /// give shader materials; `sceneInputs.y == 0` tells them so.
+    func placeholderSceneDepthTexture() -> MTLTexture? {
+        if let dummySceneDepth { return dummySceneDepth }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: 1, height: 1, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        dummySceneDepth = device.makeTexture(descriptor: descriptor)
+        return dummySceneDepth
+    }
+
+    /// A sampleable texture matching `depth` to copy the opaque depth into for shader materials.
+    func sceneDepthCopyTexture(matching depth: MTLTexture) -> MTLTexture? {
+        if let sceneDepthCopy, sceneDepthCopy.width == depth.width, sceneDepthCopy.height == depth.height,
+           sceneDepthCopy.pixelFormat == depth.pixelFormat {
+            return sceneDepthCopy
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: depth.pixelFormat, width: depth.width, height: depth.height, mipmapped: false)
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .private
+        sceneDepthCopy = device.makeTexture(descriptor: descriptor)
+        sceneDepthCopy?.label = "Scene depth for shader materials"
+        return sceneDepthCopy
     }
 
     /// 1x1 fully transparent RGBA16F stand-in for the SSGI injection slot (texture 24), bound when

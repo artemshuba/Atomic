@@ -132,4 +132,13 @@ struct FrameUniforms {
     float4 ssgiOptions;              // x=SSGI injection active (0/1), y=intensity, zw=1/viewport size px (texture(26) = irradiance+confidence)
     float4 spotShadowAreaRadii;      // per spot-shadow slice: area-light PCSS source-radius coefficient; zero = ordinary spot PCF
     float4 atmosphereOzone;          // rgb=ozone-like absorption, w=atmosphere shell thickness (append-only)
+    // --- Scene and sky inputs for shader materials (append-only) ---
+    float4x4 inverseViewProj;        // clip space -> world
+    float4 viewportSize;             // xy = target size in pixels, zw = reciprocal
+    float4 sceneInputs;              // x = texture(16) holds the opaque scene colour behind the draw, y = texture(32) holds its depth (0 = placeholder), zw = reserved
+    float4 skyZenith;                // rgb = linear sky zenith colour, w = sky kind (0 none, 1 gradient, 2 environment cube in texture(9))
+    float4 skyHorizon;               // rgb = linear horizon colour, w = environment intensity
+    float4 skyGround;                // rgb = linear ground colour, w = highest mip of texture(9)
+    float4 skySunDirection;          // xyz = direction toward the sky's sun, w = glow exponent
+    float4 skySunColor;              // rgb = linear sun colour, w = intensity
 };

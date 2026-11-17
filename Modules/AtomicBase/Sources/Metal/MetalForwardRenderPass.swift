@@ -284,6 +284,37 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return false
     }
 
+    /// Whether a transparent shader material in `snapshot`'s main layer reads the opaque scene depth
+    /// (`texture(32)`, by its pipeline's reflection) when drawn under the given transparency path: only
+    /// then does the frame copy the depth for it.
+    func transparentShaderMaterialsReadSceneDepth(in snapshot: RenderFrameSnapshot, usesWeightedOIT: Bool,
+                                                  colorFormat: MTLPixelFormat?) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        let hot = snapshot.visibleItems.hot, cold = snapshot.visibleItems.cold
+        let mode: MetalForwardDrawEncoder.ShaderPipelineMode = usesWeightedOIT ? .weightedOIT : .alphaBlend
+        for index in ranges.main where drawEncoder.isRasterTransparent(hot[index]) {
+            guard case .shader = cold[index].material else { continue }
+            let pipeline = drawEncoder.resolveShaderMaterialPipeline(
+                material: cold[index].material, mode: mode, sampleCount: 1,
+                colorFormat: colorFormat ?? pipelines.colorPixelFormat)
+            if pipeline?.bindingUsage.readsFragmentTexture(Self.sceneDepthTextureIndex) == true { return true }
+        }
+        return false
+    }
+
+    /// The fragment slot of the opaque scene depth for shader materials (`AtomicShaderMaterial.h`).
+    static let sceneDepthTextureIndex = 32
+
+    /// Copies the opaque `depth` into a texture shader materials can sample, or returns nil.
+    func copySceneDepthForShaderMaterials(_ depth: MTLTexture, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        guard let copy = pipelines.sceneDepthCopyTexture(matching: depth),
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
+        blit.label = "Scene depth for shader materials"
+        blit.copy(from: depth, to: copy)
+        blit.endEncoding()
+        return copy
+    }
+
     /// Whether `snapshot` has an additive main item (``SurfaceBlendMode/additive``), which a
     /// weighted-OIT frame draws in its own `.additiveOnly` layer.
     func hasRasterAdditiveMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
@@ -376,7 +407,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let spotShadowCount = shadows.spotShadowSlices.reduce(0) { $0 + ($1 >= 0 ? 1 : 0) }
         let shadowSettings = options.shadowSettings
 
-        return GPUFrameUniforms(
+        var uniforms = GPUFrameUniforms(
             viewProj: viewProjection,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
             ambientColorAndLightCount: SIMD4<Float>(
@@ -445,6 +476,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             spotShadowAreaRadii: shadows.spotShadowAreaRadii,
             atmosphereOzone: options.atmosphere.gpuOzone
         )
+        // Scene and sky inputs for shader materials; the per-pass lanes (viewport, which scene
+        // textures are real) are set where each pass encodes.
+        uniforms.inverseViewProj = viewProjection.inverse
+        uniforms.setSky(ShaderSkyUniforms(
+            background: snapshot.environment.background,
+            hasEnvironmentCube: environment.hasSpecularIBL && environment.prefilteredTexture != nil,
+            environmentIntensity: environment.intensity,
+            maxSpecularMip: environment.maxSpecularMip,
+            lights: snapshot.lights,
+            atmosphere: options.atmosphere))
+        return uniforms
     }
 
     /// Packs the section-cut cap fill for the frame: rgb = linear cap color, w = 1 when a clip plane
@@ -642,6 +684,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         frameSlot: Int,
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
+        sceneDepthTexture: MTLTexture? = nil,
         precomputedTileBindings: ForwardLightTileBindings? = nil,
         hiZCulledObjectIDs: Set<UInt64>? = nil,
         sampleCount: Int = 1,
@@ -711,6 +754,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameSlot: frameSlot
         )
         frameUniforms.forwardTileOptions = tileBindings?.options ?? .zero
+        frameUniforms.setSceneInputs(viewportSize: viewportSize, hasSceneColor: refractionTexture != nil,
+                                     hasSceneDepth: sceneDepthTexture != nil)
+        // Shader materials that read the scene depth bind it per draw (`bindSceneDepth`).
+        drawEncoder.sceneDepthTexture = sceneDepthTexture
+        defer { drawEncoder.sceneDepthTexture = nil }
 
         let lightBuffer = bindsFragmentResources
             ? makeVolumetricLightBuffer(snapshot: snapshot, shadows: shadows, frameSlot: frameSlot, stats: &stats)

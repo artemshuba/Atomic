@@ -519,8 +519,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1040 → 1056 (area-light PCSS): `spotShadowAreaRadii` appended for the
         // shadow-map fallback; `.zero` keeps ordinary spot shadows byte-identical.
         // Ozone absorption/shell thickness is append-only after every established frame field.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1072)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1072)
+        // 1072 → 1248: scene and sky inputs for shader materials appended after atmosphereOzone.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1248)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1248)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -567,6 +568,12 @@ final class ShaderAlignmentTests: XCTestCase {
         // Area-light PCSS appended slot: after ssgiOptions, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii), 1040)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereOzone), 1056)
+        // Scene and sky inputs, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.inverseViewProj), 1072)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewportSize), 1136)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.sceneInputs), 1152)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyZenith), 1168)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skySunColor), 1232)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -592,6 +599,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii), 1040)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereOzone), 1056)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.inverseViewProj),
+                       MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.inverseViewProj))
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.skySunColor),
+                       MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skySunColor))
         XCTAssertEqual(
             MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
             MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
@@ -976,6 +987,14 @@ private struct RasterFrameUniformsLayout {
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
     var atmosphereOzone: SIMD4<Float>
+    var inverseViewProj: simd_float4x4
+    var viewportSize: SIMD4<Float>
+    var sceneInputs: SIMD4<Float>
+    var skyZenith: SIMD4<Float>
+    var skyHorizon: SIMD4<Float>
+    var skyGround: SIMD4<Float>
+    var skySunDirection: SIMD4<Float>
+    var skySunColor: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1006,6 +1025,14 @@ private struct ShaderMaterialFrameLayout {
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
     var atmosphereOzone: SIMD4<Float>
+    var inverseViewProj: simd_float4x4
+    var viewportSize: SIMD4<Float>
+    var sceneInputs: SIMD4<Float>
+    var skyZenith: SIMD4<Float>
+    var skyHorizon: SIMD4<Float>
+    var skyGround: SIMD4<Float>
+    var skySunDirection: SIMD4<Float>
+    var skySunColor: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

@@ -47,6 +47,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case screenSpaceReflections = "environment.screen_space_reflections"
     case selectionOutlines = "editor.selection_outlines"
     case shaderMaterials = "materials.shader_materials"
+    case shaderSceneInputs = "materials.shader_scene_inputs"
     case shadowMaps = "lighting.shadows"
     case skyEnvironment = "environment.sky_environment"
     case streamingGeometry = "geometry.streaming_meshes"

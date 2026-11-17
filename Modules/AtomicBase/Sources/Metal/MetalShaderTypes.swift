@@ -92,6 +92,25 @@ struct GPUFrameUniforms {
     /// Appended (rather than inserted beside the original atmosphere fields) so every established
     /// `ShaderMaterialFrame` offset remains stable. A zero slot is the no-ozone legacy behavior.
     var atmosphereOzone: SIMD4<Float> = .zero
+    /// Scene and sky inputs for shader materials (appended):
+    /// clip space to world, for turning a depth sample into a position.
+    var inverseViewProj: simd_float4x4 = matrix_identity_float4x4
+    /// xy = the pass target's size in pixels, zw = its reciprocal. Set per pass.
+    var viewportSize: SIMD4<Float> = .zero
+    /// x = texture(16) holds the opaque scene colour behind the draw, y = texture(32) holds its depth;
+    /// 0 = the slot holds a placeholder. Set per pass.
+    var sceneInputs: SIMD4<Float> = .zero
+    /// The frame's sky for reflections: rgb = linear zenith colour, w = sky kind (0 none, 1 gradient,
+    /// 2 environment cube in texture(9)).
+    var skyZenith: SIMD4<Float> = .zero
+    /// rgb = linear horizon colour, w = environment intensity.
+    var skyHorizon: SIMD4<Float> = .zero
+    /// rgb = linear ground colour, w = highest mip of texture(9).
+    var skyGround: SIMD4<Float> = .zero
+    /// xyz = direction toward the sky's sun, w = glow exponent.
+    var skySunDirection: SIMD4<Float> = .zero
+    /// rgb = linear sun colour, w = intensity.
+    var skySunColor: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
