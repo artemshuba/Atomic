@@ -112,6 +112,20 @@ final class InstanceSetTests: XCTestCase {
                        "\(differing.count) channels differ, max \(differing.map { abs(Int($0) - Int($1)) }.max() ?? 0)")
     }
 
+    func testTransparentClustersExpandOnlyWhereTheyDraw() throws {
+        let glass = BasicMaterial(color: Vector3(0.3, 0.6, 0.9), roughness: 0.2, transmission: 0.6)
+        let set = makeFixture(asSet: true, material: glass)
+        let camera = try XCTUnwrap(set.camera.getComponent(CameraComponent.self))
+        let snapshot = RenderFrameSnapshot(submission: SceneRenderCollector().collect(scene: set.scene, camera: camera),
+                                           camera: camera)
+        let visible = snapshot.visibleItems.hot.filter { $0.rasterTransmission > 0.001 }
+        XCTAssertEqual(visible.count, 150, "drawn back to front one instance at a time")
+        XCTAssertEqual(Set(visible.map(\.visibilityObjectID)).count, 150)
+        let shadow = snapshot.shadowItems.hot.filter { $0.rasterTransmission > 0.001 }
+        XCTAssertEqual(shadow.map(\.instanceCount), [64, 64, 22], "non-casting clusters stay whole for shadows")
+        XCTAssertTrue(shadow.allSatisfy { !$0.castsShadow })
+    }
+
     func testCollectorEmitsOneItemPerClusterAndExpandsSceneItems() throws {
         let set = makeFixture(asSet: true)
         let camera = try XCTUnwrap(set.camera.getComponent(CameraComponent.self))

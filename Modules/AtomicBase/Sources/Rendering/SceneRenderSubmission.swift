@@ -123,16 +123,28 @@ public struct RenderItem {
     /// One ordinary item per instance of an instance-set cluster, each at the instance's world
     /// transform with its own bounds; `[self]` for an ordinary item.
     func expandedInstances() -> [RenderItem] {
-        guard let block = instances else { return [self] }
-        return instanceRange.map { index in
-            var copy = self
-            copy.instances = nil
-            copy.instanceRange = 0..<1
+        guard instances != nil else { return [self] }
+        var copies: [RenderItem] = []
+        copies.reserveCapacity(instanceRange.count)
+        forEachExpandedInstance { copies.append($0) }
+        return copies
+    }
+
+    /// Calls `body` with each instance of an instance-set cluster as an ordinary item, as
+    /// ``expandedInstances()`` returns them, without building the array. Instance bounds come from
+    /// the block, which computes them once.
+    func forEachExpandedInstance(_ body: (RenderItem) -> Void) {
+        guard let block = instances else { return body(self) }
+        let bounds = block.instanceWorldBounds(local: mesh.bounds)
+        var copy = self
+        copy.instances = nil
+        copy.instanceRange = 0..<1
+        for index in instanceRange {
             copy.worldMatrix = block.worldMatrices[index]
             copy.normalMatrix = block.normalMatrices[index]
-            copy.worldBounds = mesh.bounds?.transformed(by: copy.worldMatrix)
+            copy.worldBounds = bounds[index]
             copy.visibilitySalt = (1 << 23) | UInt64(index)
-            return copy
+            body(copy)
         }
     }
 

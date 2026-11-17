@@ -268,7 +268,9 @@ struct RasterMaterialSnapshotMemo {
 /// materials. Deriving them once per material and carrying them alongside the snapshot makes the
 /// per-item projection a struct copy.
 struct RasterMaterialProjection {
-    let snapshot: RasterMaterialSnapshot
+    /// The capture, shared by every item that draws it.
+    let box: RasterMaterialBox
+    var snapshot: RasterMaterialSnapshot { box.value }
     let cullMode: MaterialCullMode
     let transmission: Float
     let opacityThreshold: Float
@@ -277,13 +279,22 @@ struct RasterMaterialProjection {
     let reducesResolution: Bool
 
     init(_ snapshot: RasterMaterialSnapshot) {
-        self.snapshot = snapshot
+        self.box = RasterMaterialBox(snapshot)
         self.cullMode = snapshot.cullMode
         self.transmission = snapshot.rasterTransmission
         self.opacityThreshold = snapshot.rasterOpacityThreshold
         self.kind = snapshot.kind
         self.depthPolicyHash = snapshot.rasterDepthPolicyHash
         self.reducesResolution = snapshot.reducesRasterResolution
+    }
+}
+
+/// One immutable material capture, shared by reference among the items that draw it.
+final class RasterMaterialBox: Sendable {
+    let value: RasterMaterialSnapshot
+
+    init(_ value: RasterMaterialSnapshot) {
+        self.value = value
     }
 }
 
@@ -460,7 +471,10 @@ public struct RasterRenderItemCold: Sendable {
     /// Node name captured for diagnostics and debug overlays.
     public let nodeName: String
     /// Value-type material snapshot consumed by the raster path when binding a draw.
-    public let material: RasterMaterialSnapshot
+    public var material: RasterMaterialSnapshot { materialBox.value }
+    /// The capture behind ``material``, shared by every item of the frame that draws it, so building
+    /// a store retains one reference per item instead of copying the material.
+    let materialBox: RasterMaterialBox
     /// For an instance-set cluster: the set's world-space instances (shared, immutable).
     let instances: RenderInstanceBlock?
     /// The cluster's range in ``instances``.
@@ -468,13 +482,14 @@ public struct RasterRenderItemCold: Sendable {
 
     /// Creates cold data directly from value payloads.
     public init(nodeName: String, material: RasterMaterialSnapshot) {
-        self.init(nodeName: nodeName, material: material, instances: nil, instanceRange: 0..<1)
+        self.init(nodeName: nodeName, materialBox: RasterMaterialBox(material), instances: nil,
+                  instanceRange: 0..<1)
     }
 
-    init(nodeName: String, material: RasterMaterialSnapshot, instances: RenderInstanceBlock?,
+    init(nodeName: String, materialBox: RasterMaterialBox, instances: RenderInstanceBlock?,
          instanceRange: Range<Int>) {
         self.nodeName = nodeName
-        self.material = material
+        self.materialBox = materialBox
         self.instances = instances
         self.instanceRange = instanceRange
     }
@@ -602,11 +617,16 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
 
     /// Captures live render items while sharing both the frame's dynamic-texture registry and its
     /// per-material snapshot memo, so a material shared by many items is captured once per frame.
+    ///
+    /// `forShadows` marks the shadow-caster store: an instance-set cluster whose material cannot cast
+    /// (transmissive) stays one non-casting item there instead of one item per instance, since no
+    /// shadow pass draws it.
     @MainActor
     init(
         items: [RenderItem],
         pinningWith texturePins: inout DynamicTextureFramePinRegistry,
-        reusingMaterialsWith memo: inout RasterMaterialSnapshotMemo
+        reusingMaterialsWith memo: inout RasterMaterialSnapshotMemo,
+        forShadows: Bool = false
     ) {
         var hot: [RasterRenderItemHot] = []
         var cold: [RasterRenderItemCold] = []
@@ -616,7 +636,7 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
         func append(_ item: RenderItem, _ material: RasterMaterialProjection) {
             hot.append(RasterRenderItemHot(item: item, material: material, coldIndex: hot.count,
                                            instanceBufferIndex: records))
-            cold.append(RasterRenderItemCold(nodeName: item.node.name, material: material.snapshot,
+            cold.append(RasterRenderItemCold(nodeName: item.node.name, materialBox: material.box,
                                              instances: item.instances, instanceRange: item.instanceRange))
             records += item.instanceCount
         }
@@ -625,8 +645,9 @@ public struct RasterRenderItemStore: Sendable, RandomAccessCollection {
             // A cluster whose material the instanced path cannot batch (transmissive, blended, reduced
             // resolution) draws per instance through the scalar path, sorted with the other
             // transparent items.
-            if item.instances != nil, material.transmission > 0.001 || material.reducesResolution {
-                for copy in item.expandedInstances() { append(copy, material) }
+            if item.instances != nil, material.transmission > 0.001 || material.reducesResolution,
+               !forShadows || material.transmission <= 0.001 {
+                item.forEachExpandedInstance { append($0, material) }
             } else {
                 append(item, material)
             }
@@ -1272,7 +1293,8 @@ public struct RenderFrameSnapshot: Sendable {
             self.visibleItems = RasterRenderItemStore(
                 items: submission.renderItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
             self.shadowItems = RasterRenderItemStore(
-                items: submission.shadowItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo)
+                items: submission.shadowItems, pinningWith: &texturePins, reusingMaterialsWith: &materialMemo,
+                forShadows: true)
             self.reusedItemStores = false
         }
         if capturesRayTracedSceneSnapshot {

@@ -232,6 +232,18 @@ final class RenderInstanceBlock: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var derived: [ObjectIdentifier: Any] = [:]
+    private var instanceBounds: [AxisAlignedBoundingBox?]?
+
+    /// Each instance's world bounds for the set's mesh bounds `local` (fixed for a block: a mesh
+    /// change builds a new block), computed once.
+    func instanceWorldBounds(local: AxisAlignedBoundingBox?) -> [AxisAlignedBoundingBox?] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let instanceBounds { return instanceBounds }
+        let bounds = worldMatrices.map { matrix in local.map { $0.transformed(by: matrix) } }
+        instanceBounds = bounds
+        return bounds
+    }
 
     /// A backend's per-instance records derived from these immutable transforms (draw uniforms, for
     /// instance), built once by `make` and shared by every pass and frame that draws this block.
