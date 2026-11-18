@@ -354,6 +354,10 @@ static inline float3 preview_shading_normal(PreviewHit hit,
             hit.uv,
             float3(0.5, 0.5, 1.0)
         ) * 2.0 - 1.0;
+        // A two-channel normal source (region flag z = 2) carries X and Y only: rebuild Z.
+        if (materialTextureRegions[int(round(hit.triangle.textureSlots2.z))].texelSizeAndFlags.z > 1.5) {
+            tangentNormal.z = sqrt(saturate(1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
+        }
         return preview_mapped_tangent_normal(tangentNormal, surfaceNormal, frame);
     }
 

@@ -394,21 +394,34 @@ public class TextureLoader {
     }
 
     /// Creates a Metal texture from an in-memory texture asset.
+    ///
+    /// Block-compressed and two-channel assets upload as they are, with the levels they bring (block
+    /// formats) or a generated chain (one uncompressed level). A device without BC support gets the
+    /// CPU decode as RGBA8 instead. The asset's channel swizzle becomes the texture's swizzle.
     public func createTexture(
         from asset: TextureAsset,
         colorEncoding: ColorEncoding = .sRGB,
         generateMipmaps: Bool = true
     ) -> MTLTexture? {
         guard asset.hasValidStorage else { return nil }
-        let mipmapped = generateMipmaps && commandQueue != nil && max(asset.width, asset.height) > 1
+        if asset.pixelFormat.isBlockCompressed, !device.supportsBCTextureCompression {
+            return createDecodedTexture(from: asset, colorEncoding: colorEncoding, generateMipmaps: generateMipmaps)
+        }
+        let suppliedLevels = asset.mipmapLevelCount
+        let generatesLevels = suppliedLevels == 1 && !asset.pixelFormat.isBlockCompressed
+            && generateMipmaps && commandQueue != nil && max(asset.width, asset.height) > 1
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: metalPixelFormat(for: asset.pixelFormat, colorEncoding: colorEncoding),
             width: asset.width,
             height: asset.height,
-            mipmapped: mipmapped
+            mipmapped: generatesLevels
         )
+        if !generatesLevels { descriptor.mipmapLevelCount = suppliedLevels }
         descriptor.usage = [.shaderRead]
         descriptor.storageMode = .shared
+        if !asset.channelSwizzle.isIdentity {
+            descriptor.swizzle = Self.metalSwizzle(asset.channelSwizzle)
+        }
 
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         let uploadBytes = preparedUploadBytes(
@@ -420,17 +433,65 @@ public class TextureLoader {
             bytesPerRow: asset.bytesPerRow)
         uploadBytes.withUnsafeBytes { raw in
             guard let baseAddress = raw.baseAddress else { return }
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, asset.width, asset.height),
-                mipmapLevel: 0,
-                withBytes: baseAddress,
-                bytesPerRow: asset.bytesPerRow
-            )
+            for level in 0..<suppliedLevels {
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, asset.levelWidth(level), asset.levelHeight(level)),
+                    mipmapLevel: level,
+                    withBytes: baseAddress + asset.levelByteOffset(level),
+                    bytesPerRow: level == 0 ? asset.bytesPerRow : asset.pixelFormat.bytesPerRow(width: asset.levelWidth(level))
+                )
+            }
         }
-        if mipmapped {
+        if generatesLevels {
             encodeMipmaps(for: texture)
         }
         return texture
+    }
+
+    /// The CPU decode of a block-compressed asset as RGBA8 (with every supplied level, or a generated
+    /// chain), for a device that cannot sample BC formats.
+    private func createDecodedTexture(
+        from asset: TextureAsset,
+        colorEncoding: ColorEncoding,
+        generateMipmaps: Bool
+    ) -> MTLTexture? {
+        var levels: [[UInt8]] = []
+        for level in 0..<asset.mipmapLevelCount {
+            guard let pixels = TexturePixelDecoding.rgba8(of: asset, level: level) else { return nil }
+            levels.append(pixels)
+        }
+        let decoded = TextureAsset(
+            id: asset.id, revision: asset.revision, width: asset.width, height: asset.height,
+            pixelFormat: .rgba8Unorm, bytes: levels.flatMap { $0 }, mipmapLevelCount: asset.mipmapLevelCount)
+        // BC4/BC5 hold data: never decode them as sRGB.
+        let encoding = asset.pixelFormat.channelCount < 4 ? .linear : colorEncoding
+        return createTexture(from: decoded, colorEncoding: encoding, generateMipmaps: generateMipmaps)
+    }
+
+    /// Whether `texture`, read as a normal map, carries only X and Y (a two-channel format, or a
+    /// swizzle that reads blue as zero), so the shader must rebuild Z.
+    static func isTwoChannelNormalSource(_ texture: MTLTexture) -> Bool {
+        switch texture.pixelFormat {
+        case .rg8Unorm, .rg16Unorm, .rg16Float, .rg32Float, .bc5_rgUnorm:
+            return true
+        default:
+            return texture.swizzle.blue == .zero
+        }
+    }
+
+    static func metalSwizzle(_ swizzle: TextureChannelSwizzle) -> MTLTextureSwizzleChannels {
+        func channel(_ source: TextureChannelSource) -> MTLTextureSwizzle {
+            switch source {
+            case .zero: return .zero
+            case .one: return .one
+            case .red: return .red
+            case .green: return .green
+            case .blue: return .blue
+            case .alpha: return .alpha
+            }
+        }
+        return MTLTextureSwizzleChannels(red: channel(swizzle.red), green: channel(swizzle.green),
+                                         blue: channel(swizzle.blue), alpha: channel(swizzle.alpha))
     }
 
     struct DynamicTextureResource {
@@ -450,6 +511,8 @@ public class TextureLoader {
         colorEncoding: ColorEncoding,
         commandBuffer: MTLCommandBuffer? = nil
     ) -> DynamicTextureResource? {
+        // Dynamic textures are region-updated in place and mip-generated on the GPU: uncompressed only.
+        guard !asset.pixelFormat.isBlockCompressed else { return nil }
         let snapshot = snapshot ?? asset.fullSnapshot()
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: metalPixelFormat(for: asset.pixelFormat, colorEncoding: colorEncoding),
@@ -844,6 +907,18 @@ public class TextureLoader {
             return colorEncoding == .sRGB ? .rgba8Unorm_srgb : .rgba8Unorm
         case .rgba16Float:
             return .rgba16Float
+        case .rg8Unorm:
+            return .rg8Unorm
+        case .bc1RGBA:
+            return colorEncoding == .sRGB ? .bc1_rgba_srgb : .bc1_rgba
+        case .bc2RGBA:
+            return colorEncoding == .sRGB ? .bc2_rgba_srgb : .bc2_rgba
+        case .bc3RGBA:
+            return colorEncoding == .sRGB ? .bc3_rgba_srgb : .bc3_rgba
+        case .bc4R:
+            return .bc4_rUnorm
+        case .bc5RG:
+            return .bc5_rgUnorm
         }
     }
 

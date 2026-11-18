@@ -10,6 +10,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case blendModes = "materials.blend_modes"
     case cameraFieldOfViewAxis = "runtime.camera_field_of_view_axis"
     case clipPlanes = "editor.clip_planes"
+    case compressedTextures = "materials.compressed_textures"
     case cullingVisibility = "renderer.culling_visibility"
     case debugViews = "editor.debug_views"
     case drawSubmission = "renderer.draw_submission"

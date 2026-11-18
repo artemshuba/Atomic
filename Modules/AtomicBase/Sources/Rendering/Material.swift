@@ -1153,21 +1153,117 @@ public class PortalBackdropMaterial: Material {
     }
 }
 
+// atomic-feature: materials.compressed_textures
 /// CPU-side pixel format for a renderer-neutral ``TextureAsset``.
 public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
     /// Four 8-bit channels in RGBA byte order.
     case rgba8Unorm
     /// Four IEEE-754 binary16 channels in native-endian RGBA order.
     case rgba16Float
+    /// Two 8-bit channels (red, green), always linear data. Sampled blue reads 0 and alpha 1.
+    case rg8Unorm
+    /// BC1 (DXT1): 8-byte 4×4 blocks of colour with 1-bit alpha. sRGB or linear by the reference.
+    case bc1RGBA
+    /// BC2 (DXT3): 16-byte 4×4 blocks of colour with explicit 4-bit alpha. sRGB or linear.
+    case bc2RGBA
+    /// BC3 (DXT5): 16-byte 4×4 blocks of colour with interpolated alpha. sRGB or linear.
+    case bc3RGBA
+    /// BC4: 8-byte 4×4 blocks of one channel (red). Always linear data.
+    case bc4R
+    /// BC5: 16-byte 4×4 blocks of two channels (red, green). Always linear data; sampled blue reads 0.
+    case bc5RG
 
-    /// Number of bytes required by one pixel in this CPU-side format.
+    /// Number of bytes one texel takes in an uncompressed format; 0 for a block-compressed one (see
+    /// ``bytesPerBlock``).
     public var bytesPerPixel: Int {
         switch self {
-        case .rgba8Unorm:
-            return 4
-        case .rgba16Float:
-            return 8
+        case .rgba8Unorm: return 4
+        case .rgba16Float: return 8
+        case .rg8Unorm: return 2
+        case .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG: return 0
         }
+    }
+
+    /// Whether pixels are stored as 4×4 blocks.
+    public var isBlockCompressed: Bool { bytesPerBlock > 0 }
+
+    /// Bytes of one 4×4 block of a block-compressed format; 0 for an uncompressed one.
+    public var bytesPerBlock: Int {
+        switch self {
+        case .bc1RGBA, .bc4R: return 8
+        case .bc2RGBA, .bc3RGBA, .bc5RG: return 16
+        case .rgba8Unorm, .rgba16Float, .rg8Unorm: return 0
+        }
+    }
+
+    /// Number of channels the format stores (before any ``TextureChannelSwizzle``).
+    public var channelCount: Int {
+        switch self {
+        case .bc4R: return 1
+        case .rg8Unorm, .bc5RG: return 2
+        case .rgba8Unorm, .rgba16Float, .bc1RGBA, .bc2RGBA, .bc3RGBA: return 4
+        }
+    }
+
+    /// Bytes of one tightly packed row of `width` texels (a row of blocks for a block format).
+    public func bytesPerRow(width: Int) -> Int {
+        guard width > 0 else { return 0 }
+        return isBlockCompressed ? (width + 3) / 4 * bytesPerBlock : width * bytesPerPixel
+    }
+
+    /// Bytes of one tightly packed `width` × `height` image.
+    public func byteCount(width: Int, height: Int) -> Int {
+        guard width > 0, height > 0 else { return 0 }
+        let rows = isBlockCompressed ? (height + 3) / 4 : height
+        return bytesPerRow(width: width) * rows
+    }
+}
+
+/// Where a sampled channel of a ``TextureAsset`` comes from.
+public enum TextureChannelSource: String, Sendable, Hashable, Codable {
+    case zero, one, red, green, blue, alpha
+}
+
+/// Which stored channel (or constant) each sampled channel reads. The identity swizzle reads every
+/// channel from itself. A swizzle whose blue is ``TextureChannelSource/zero`` marks a two-channel
+/// source: used as a normal map, its Z is rebuilt from X and Y.
+public struct TextureChannelSwizzle: Sendable, Hashable, Codable, CustomStringConvertible {
+    public var red: TextureChannelSource
+    public var green: TextureChannelSource
+    public var blue: TextureChannelSource
+    public var alpha: TextureChannelSource
+
+    public init(red: TextureChannelSource = .red, green: TextureChannelSource = .green,
+                blue: TextureChannelSource = .blue, alpha: TextureChannelSource = .alpha) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    /// Every channel from itself.
+    public static let identity = TextureChannelSwizzle()
+
+    /// A DXT5nm normal map: X in alpha, Y in green, sampled as a two-channel (X, Y) map.
+    public static let normalXInAlphaYInGreen = TextureChannelSwizzle(red: .alpha, green: .green, blue: .zero, alpha: .one)
+
+    public var isIdentity: Bool { self == .identity }
+
+    public var description: String { "\(red.rawValue),\(green.rawValue),\(blue.rawValue),\(alpha.rawValue)" }
+
+    /// Applies the swizzle to one texel's stored channels (unstored channels as Metal reads them).
+    public func apply<T: Numeric>(_ texel: SIMD4<T>, one: T) -> SIMD4<T> {
+        func pick(_ source: TextureChannelSource) -> T {
+            switch source {
+            case .zero: return 0
+            case .one: return one
+            case .red: return texel.x
+            case .green: return texel.y
+            case .blue: return texel.z
+            case .alpha: return texel.w
+            }
+        }
+        return SIMD4(pick(red), pick(green), pick(blue), pick(alpha))
     }
 }
 
@@ -1191,10 +1287,18 @@ public struct TextureAsset: Sendable {
     public var height: Int
     /// CPU-side pixel format.
     public var pixelFormat: TextureAssetPixelFormat
-    /// Number of source bytes per row.
+    /// Number of source bytes per row of level 0: a row of texels, or a row of 4×4 blocks for a
+    /// block-compressed format. Levels after the first are always tightly packed.
     public var bytesPerRow: Int
-    /// Source pixel bytes.
+    /// Source pixel bytes: ``mipmapLevelCount`` levels back to back, level 0 first.
     public var bytes: [UInt8]
+    /// Number of mip levels in ``bytes``. With 1 the renderer generates the chain for uncompressed
+    /// formats; a block-compressed asset is sampled with exactly the levels it brings, because the GPU
+    /// cannot generate compressed mips. More than one level requires a tightly packed level 0.
+    public var mipmapLevelCount: Int
+    /// Which stored channel each sampled channel reads. A swizzle that sends blue to `zero` (or a
+    /// two-channel format) makes a normal map two-channel: its Z is rebuilt from X and Y.
+    public var channelSwizzle: TextureChannelSwizzle
 
     /// Creates an in-memory texture asset.
     public init(
@@ -1204,15 +1308,19 @@ public struct TextureAsset: Sendable {
         height: Int,
         pixelFormat: TextureAssetPixelFormat = .rgba8Unorm,
         bytes: [UInt8],
-        bytesPerRow: Int? = nil
+        bytesPerRow: Int? = nil,
+        mipmapLevelCount: Int = 1,
+        channelSwizzle: TextureChannelSwizzle = .identity
     ) {
         self.id = id
         self.revision = revision
         self.width = width
         self.height = height
         self.pixelFormat = pixelFormat
-        self.bytesPerRow = bytesPerRow ?? max(0, width) * pixelFormat.bytesPerPixel
+        self.bytesPerRow = bytesPerRow ?? pixelFormat.bytesPerRow(width: width)
         self.bytes = bytes
+        self.mipmapLevelCount = max(1, mipmapLevelCount)
+        self.channelSwizzle = channelSwizzle
     }
 
     /// Creates an RGBA8 texture asset.
@@ -1235,36 +1343,77 @@ public struct TextureAsset: Sendable {
         )
     }
 
-    /// Minimum tightly packed row stride for the texture dimensions and format.
-    public var minimumBytesPerRow: Int {
-        max(0, width) * pixelFormat.bytesPerPixel
+    /// Whether a normal map in this asset carries only X and Y (a two-channel format, or a swizzle
+    /// whose blue is zero), so its Z must be rebuilt.
+    public var isTwoChannelNormalSource: Bool {
+        pixelFormat.channelCount == 2 || channelSwizzle.blue == .zero
     }
 
-    /// Minimum byte count required by the current dimensions and row stride.
+    /// Width of mip level `level` (at least 1).
+    public func levelWidth(_ level: Int) -> Int { max(1, width >> level) }
+
+    /// Height of mip level `level` (at least 1).
+    public func levelHeight(_ level: Int) -> Int { max(1, height >> level) }
+
+    /// Tightly packed byte count of mip level `level`.
+    public func levelByteCount(_ level: Int) -> Int {
+        pixelFormat.byteCount(width: levelWidth(level), height: levelHeight(level))
+    }
+
+    /// Offset of mip level `level` in ``bytes`` (level 0 uses ``bytesPerRow``; later levels are tight).
+    public func levelByteOffset(_ level: Int) -> Int {
+        guard level > 0 else { return 0 }
+        var offset = bytesPerRow * levelRowCount(0)
+        for index in 1..<level { offset += levelByteCount(index) }
+        return offset
+    }
+
+    /// Rows of texels (or of blocks) in mip level `level`.
+    func levelRowCount(_ level: Int) -> Int {
+        pixelFormat.isBlockCompressed ? (levelHeight(level) + 3) / 4 : levelHeight(level)
+    }
+
+    /// Minimum tightly packed row stride of level 0 for the texture dimensions and format.
+    public var minimumBytesPerRow: Int {
+        pixelFormat.bytesPerRow(width: width)
+    }
+
+    /// Minimum byte count required by the current dimensions, row stride and level count.
     public var requiredByteCount: Int {
         guard width > 0, height > 0, bytesPerRow >= minimumBytesPerRow else { return 0 }
-        return bytesPerRow * height
+        return levelByteOffset(mipmapLevelCount)
     }
 
-    /// Whether the dimensions, stride, and byte buffer are internally consistent.
+    /// Whether the dimensions, stride, level count and byte buffer are internally consistent.
     public var hasValidStorage: Bool {
         width > 0
             && height > 0
             && bytesPerRow >= minimumBytesPerRow
+            && (mipmapLevelCount == 1 || bytesPerRow == minimumBytesPerRow)
+            && mipmapLevelCount <= Self.fullMipmapLevelCount(width: width, height: height)
             && bytes.count >= requiredByteCount
     }
 
-    /// Returns a tightly packed byte buffer, copying rows only when `bytesPerRow` contains padding.
+    /// Number of levels in a full chain down to 1×1.
+    public static func fullMipmapLevelCount(width: Int, height: Int) -> Int {
+        var size = max(1, max(width, height))
+        var count = 1
+        while size > 1 { size >>= 1; count += 1 }
+        return count
+    }
+
+    /// Returns level 0 tightly packed, copying rows only when `bytesPerRow` contains padding.
     public func makeTightlyPackedBytes() -> [UInt8]? {
         guard hasValidStorage else { return nil }
         let compactBytesPerRow = minimumBytesPerRow
-        let compactByteCount = compactBytesPerRow * height
+        let rows = levelRowCount(0)
+        let compactByteCount = compactBytesPerRow * rows
         if bytesPerRow == compactBytesPerRow {
             return Array(bytes.prefix(compactByteCount))
         }
 
         var compact = [UInt8](repeating: 0, count: compactByteCount)
-        for row in 0..<height {
+        for row in 0..<rows {
             let sourceStart = row * bytesPerRow
             let destinationStart = row * compactBytesPerRow
             compact[destinationStart..<(destinationStart + compactBytesPerRow)] =
@@ -1551,7 +1700,7 @@ public struct TextureReference: Hashable, Sendable {
         case .file(let url):
             comparisonKey = "f:" + url.absoluteString
         case .generated(let asset):
-            comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow)"
+            comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow):\(asset.mipmapLevelCount):\(asset.channelSwizzle)"
         case .dynamic(let asset):
             comparisonKey = "d:\(asset.id.uuidString):\(asset.width)x\(asset.height)x\(asset.arrayLength):\(asset.pixelFormat):\(asset.mipmapped)"
         case .animated(let asset):
@@ -1900,7 +2049,7 @@ public final class ShaderMaterial: Material {
 
 struct MaterialUniforms {
     var color: SIMD4<Float>
-    var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
+    var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal (2 = two-channel: rebuild Z), w=lightingEnabled
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
@@ -1939,6 +2088,7 @@ struct MaterialUniforms {
         hasDiffuseTexture: Bool = false,
         hasSpecularTexture: Bool = false,
         hasNormalTexture: Bool = false,
+        normalTextureIsTwoChannel: Bool = false,
         hasRoughnessTexture: Bool = false,
         hasMetallicTexture: Bool = false,
         hasAmbientOcclusionTexture: Bool = false,
@@ -2000,7 +2150,7 @@ struct MaterialUniforms {
             flags: SIMD4<Float>(
                 hasDiffuseTexture ? 1.0 : 0.0,
                 hasSpecularTexture ? 1.0 : 0.0,
-                hasNormalTexture ? 1.0 : 0.0,
+                hasNormalTexture ? (normalTextureIsTwoChannel ? 2.0 : 1.0) : 0.0,
                 lightingEnabled ? 1.0 : 0.0
             ),
             extra: SIMD4<Float>(

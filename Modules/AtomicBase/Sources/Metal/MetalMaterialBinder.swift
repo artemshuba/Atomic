@@ -324,6 +324,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
+            normalTextureIsTwoChannel: normalTexture.map(TextureLoader.isTwoChannelNormalSource) ?? false,
             hasRoughnessTexture: roughnessTexture != nil,
             hasMetallicTexture: metallicTexture != nil,
             hasAmbientOcclusionTexture: ambientOcclusionTexture != nil,

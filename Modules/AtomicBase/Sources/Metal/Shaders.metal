@@ -585,6 +585,10 @@ static float4 shade_forward_main(VSOut in,
     if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
+        if (material.flags.z > 1.5) {
+            // A two-channel normal map (BC5, RG8, DXT5nm swizzled) carries X and Y only.
+            mapNormal.z = sqrt(saturate(1.0 - dot(mapNormal.xy, mapNormal.xy)));
+        }
 
         // Calculate TBN matrix on the fly
         float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);

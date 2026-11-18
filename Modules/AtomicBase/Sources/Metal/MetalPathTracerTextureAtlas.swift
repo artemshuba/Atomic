@@ -33,7 +33,8 @@ enum MetalPathTracerTextureAtlasPage: Int, CaseIterable, Sendable {
 
     static func page(for pixelFormat: TextureAssetPixelFormat, colorEncoding: ColorEncoding) -> Self {
         switch pixelFormat {
-        case .rgba8Unorm: return colorEncoding == .sRGB ? .srgb8 : .linear8
+        case .rgba8Unorm, .bc1RGBA, .bc2RGBA, .bc3RGBA: return colorEncoding == .sRGB ? .srgb8 : .linear8
+        case .rg8Unorm, .bc4R, .bc5RG: return .linear8
         case .rgba16Float: return .half
         }
     }
@@ -95,6 +96,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var sourceHeight: Int
         var width: Int
         var height: Int
+        /// The source carries only X and Y as a normal map (see `TextureAsset.isTwoChannelNormalSource`).
+        var isTwoChannel = false
 
         var isDownscaled: Bool { width < sourceWidth || height < sourceHeight }
     }
@@ -119,6 +122,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         var height: Int
         var sourceWidth: Int
         var sourceHeight: Int
+        var isTwoChannel = false
     }
 
     /// A shelf-packer result for one page: its extent and the packing cursor left over at the end. The
@@ -927,7 +931,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 width: image.width,
                 height: image.height,
                 sourceWidth: descriptor.sourceWidth,
-                sourceHeight: descriptor.sourceHeight
+                sourceHeight: descriptor.sourceHeight,
+                isTwoChannel: descriptor.isTwoChannel
             )
             tiles.append(makeTile(
                 image: image,
@@ -1251,7 +1256,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 width: descriptor.width,
                 height: descriptor.height,
                 sourceWidth: descriptor.sourceWidth,
-                sourceHeight: descriptor.sourceHeight
+                sourceHeight: descriptor.sourceHeight,
+                isTwoChannel: descriptor.isTwoChannel
             ))
             x += tileWidth
             rowHeight = max(rowHeight, tileHeight)
@@ -1282,11 +1288,12 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 Float(placement.height) / Float(atlasHeight)
             ),
             // xy = the packed tile's texel size (the extent actually resident, budget halving included);
-            // w = the page index `pt_atlas_sample` switches on; z stays reserved at 1.
+            // z = 2 for a two-channel normal source (its Z is rebuilt), else 1;
+            // w = the page index `pt_atlas_sample` switches on.
             texelSizeAndFlags: SIMD4<Float>(
                 1 / Float(max(placement.width, 1)),
                 1 / Float(max(placement.height, 1)),
-                1,
+                placement.isTwoChannel ? 2 : 1,
                 Float(placement.page.rawValue)
             )
         )
@@ -1322,6 +1329,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     /// in-memory asset's metadata — so the pack and the budget can be planned before any decode.
     private nonisolated static func describeSource(reference: TextureReference, sourceIndex: Int) -> SourceDescriptor? {
         let extent: (width: Int, height: Int, format: TextureAssetPixelFormat)?
+        var isTwoChannel = false
         switch reference.source {
         case .file(let url):
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -1334,8 +1342,10 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             extent = (width, height, .rgba8Unorm)
         case .generated(let asset):
             extent = (asset.width, asset.height, asset.pixelFormat)
+            isTwoChannel = asset.isTwoChannelNormalSource
         case .dynamic(let asset):
             extent = (asset.width, asset.height, asset.pixelFormat)
+            isTwoChannel = asset.pixelFormat.channelCount == 2
         case .animated:
             // Animated references are expanded into their frames before they reach the atlas, so every
             // frame is packed once and selecting one is a slot change.
@@ -1353,7 +1363,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             sourceWidth: extent.width,
             sourceHeight: extent.height,
             width: extent.width,
-            height: extent.height
+            height: extent.height,
+            isTwoChannel: isTwoChannel
         )
     }
 
@@ -1436,14 +1447,27 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         guard width > 0, height > 0, asset.width > 0, asset.height > 0,
               let sourceBytes = asset.makeTightlyPackedBytes() else { return nil }
         switch asset.pixelFormat {
-        case .rgba8Unorm:
+        case .rgba8Unorm where asset.channelSwizzle.isIdentity:
             guard sourceBytes.count >= asset.width * asset.height * 4 else { return nil }
             let bytes = downscaleRGBA8(sourceBytes, width: asset.width, height: asset.height, targetWidth: width, targetHeight: height)
             return SourceImage(sourceIndex: descriptor.sourceIndex, page: descriptor.page, width: width, height: height, bytes: bytes)
+        case .rgba8Unorm, .rg8Unorm, .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG:
+            // Expanded (and swizzled) to RGBA8 as the raster samples it; the 8-bit page stores that.
+            guard let decoded = TexturePixelDecoding.rgba8(of: asset) else { return nil }
+            let bytes = downscaleRGBA8(decoded, width: asset.width, height: asset.height, targetWidth: width, targetHeight: height)
+            return SourceImage(sourceIndex: descriptor.sourceIndex, page: descriptor.page, width: width, height: height, bytes: bytes)
         case .rgba16Float:
-            guard let linear = decodeHalfFloatPixels(
+            guard var linear = decodeHalfFloatPixels(
                 sourceBytes: sourceBytes, width: asset.width, height: asset.height, colorEncoding: colorEncoding
             ) else { return nil }
+            if !asset.channelSwizzle.isIdentity {
+                for texel in stride(from: 0, to: linear.count - 3, by: 4) {
+                    let mapped = asset.channelSwizzle.apply(
+                        SIMD4<Float>(linear[texel], linear[texel + 1], linear[texel + 2], linear[texel + 3]), one: 1)
+                    linear[texel] = mapped.x; linear[texel + 1] = mapped.y
+                    linear[texel + 2] = mapped.z; linear[texel + 3] = mapped.w
+                }
+            }
             let scaled = downscaleFloatRGBA(linear, width: asset.width, height: asset.height, targetWidth: width, targetHeight: height)
             var halves = [Half](repeating: 0, count: scaled.count)
             for index in scaled.indices {
