@@ -16,9 +16,11 @@ final class ShaderDataTests: XCTestCase {
         // normal: offset 24, size 12
         // uv: offset 36, size 8
         // uv1: offset 44, size 8   (secondary UV for lightmaps)
-        // stride: 52
+        // tangent: offset 52, size 4   (authored tangent, int1010102Normalized)
+        // stride: 56
 
-        XCTAssertEqual(MemoryLayout<Vertex>.stride, 52)
+        XCTAssertEqual(MemoryLayout<Vertex>.stride, 56)
+        XCTAssertEqual(MemoryLayout<Vertex>.offset(of: \.tangent), 52)
         XCTAssertEqual(MemoryLayout<Vertex>.offset(of: \.uv1), 44)
         XCTAssertEqual(MemoryLayout<Vector3>.stride, 12)
         XCTAssertEqual(MemoryLayout<Vector2>.stride, 8)
@@ -29,7 +31,7 @@ final class ShaderDataTests: XCTestCase {
         // round-trip fixture (EditorSceneSerializerTests.roundTripsAllGeneratedMeshVertexFields).
         // Then update this count. This guards the whole class of "added a field but forgot a path".
         XCTAssertEqual(
-            Mirror(reflecting: Vertex(position: .zero, color: .zero)).children.count, 5,
+            Mirror(reflecting: Vertex(position: .zero, color: .zero)).children.count, 6,
             "Vertex field count changed — see the wiring checklist above")
     }
     

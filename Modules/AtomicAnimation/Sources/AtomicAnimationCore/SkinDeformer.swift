@@ -4,21 +4,25 @@ import simd
 ///
 /// The geometry is resolved against a skeleton once (joint names to joint indices, morph channels to
 /// pose weights). Each ``update(modelTransforms:morphWeights:)`` then rewrites ``positions`` and
-/// ``normals`` in place and the axis-aligned ``bounds`` of the result.
+/// ``normals`` (and ``tangents``) in place and the axis-aligned ``bounds`` of the result.
 ///
-/// Positions are in the skeleton's model space. Normals are transformed by the blended matrix's linear
-/// part and renormalised, which is exact for rotations and uniform scale.
+/// Positions are in the skeleton's model space. Normals and tangents are transformed by the blended
+/// matrix's linear part and renormalised, which is exact for rotations and uniform scale. Morph targets
+/// leave tangents alone; shading makes them orthogonal to the morphed normal.
 public final class SkinDeformer {
     /// Morph channels the skeleton does not have; their targets are ignored.
     public let unmatchedMorphChannels: [String]
     public private(set) var positions: [SIMD3<Float>]
     public private(set) var normals: [SIMD3<Float>]
+    /// Deformed tangents (xyz, with the rest bitangent sign in w), or empty when the geometry has none.
+    public private(set) var tangents: [SIMD4<Float>]
     /// The smallest box around ``positions``, or `nil` for an empty mesh.
     public private(set) var bounds: (min: SIMD3<Float>, max: SIMD3<Float>)?
 
     private let skeleton: Skeleton
     private let restPositions: [SIMD3<Float>]
     private let restNormals: [SIMD3<Float>]
+    private let restTangents: [SIMD4<Float>]
     private let binding: SkinBinding
     /// Skeleton joint index for each skin joint.
     private let skeletonJoints: [Int]
@@ -49,6 +53,7 @@ public final class SkinDeformer {
         self.morphs = morphs
         restPositions = geometry.positions
         restNormals = geometry.normals
+        restTangents = geometry.tangents
         binding = geometry.skin.binding
         inverseBindMatrices = geometry.skin.inverseBindMatrices
         palette = [simd_float4x4](repeating: matrix_identity_float4x4, count: skeletonJoints.count)
@@ -56,6 +61,7 @@ public final class SkinDeformer {
         morphedNormals = geometry.normals
         positions = geometry.positions
         normals = geometry.normals
+        tangents = geometry.tangents
         update(pose: skeleton.bindPose)
     }
 
@@ -87,11 +93,15 @@ public final class SkinDeformer {
         sourceNormals.withUnsafeBufferPointer { restNormals in
         positions.withUnsafeMutableBufferPointer { out in
         normals.withUnsafeMutableBufferPointer { outNormals in
+        restTangents.withUnsafeBufferPointer { restTangents in
+        tangents.withUnsafeMutableBufferPointer { outTangents in
+            let hasTangents = !outTangents.isEmpty
             for vertex in 0..<out.count {
                 let start = Int(offsets[vertex]), end = Int(offsets[vertex + 1])
                 guard start < end else {
                     out[vertex] = rest[vertex]
                     outNormals[vertex] = restNormals[vertex]
+                    if hasTangents { outTangents[vertex] = restTangents[vertex] }
                     low = simd_min(low, rest[vertex])
                     high = simd_max(high, rest[vertex])
                     continue
@@ -113,7 +123,17 @@ public final class SkinDeformer {
                 outNormals[vertex] = length > 0 ? normal / length : n
                 low = simd_min(low, position)
                 high = simd_max(high, position)
+
+                if hasTangents {
+                    let t = restTangents[vertex]
+                    let tangent = SIMD3(c0.x, c0.y, c0.z) * t.x + SIMD3(c1.x, c1.y, c1.z) * t.y
+                        + SIMD3(c2.x, c2.y, c2.z) * t.z
+                    let tangentLength = simd_length(tangent)
+                    outTangents[vertex] = tangentLength > 0 ? SIMD4(tangent / tangentLength, t.w) : t
+                }
             }
+        }
+        }
         }
         }
         }

@@ -12,9 +12,10 @@ import Foundation
 ///
 /// The header records the vertex stride and every attribute's semantic/format/offset explicitly
 /// rather than trusting `MemoryLayout<Vertex>`; loading verifies that descriptor against the current
-/// ``Vertex`` layout and rejects a mismatch (the 52-byte layout is an unguaranteed ABI
+/// ``Vertex`` layout and rejects a mismatch (the vertex layout is an unguaranteed ABI
 /// assumption). Bumping ``Vertex`` therefore fails a wrong-layout file loudly instead of corrupting
-/// draws.
+/// draws. Files of the 52-byte layout written before vertices carried a tangent
+/// (``legacyVertexLayout``) still load, with ``VertexTangent/none`` tangents.
 ///
 /// - Important: All multi-byte fields are little-endian. The format is designed to grow: the header
 ///   ends with a `vertexBlobOffset` field so new fixed-header fields can be appended within the same
@@ -37,19 +38,24 @@ public enum BinaryMeshContainer {
             case normal = 2
             case uv = 3
             case uv1 = 4
+            case tangent = 5
         }
 
-        /// A scalar attribute format. Only packed 32-bit float vectors exist today; the enum leaves
-        /// room for half/compressed formats without a version bump.
+        /// A scalar attribute format: packed 32-bit float vectors, and the tangent's packed
+        /// `int1010102Normalized`. The enum leaves room for half/compressed formats without a version
+        /// bump.
         public enum Format: UInt32, Sendable {
             case float2 = 0
             case float3 = 1
+            /// Three 10-bit and one 2-bit signed normalized values in one 32-bit word (``VertexTangent``).
+            case int1010102 = 2
 
             /// Byte width of one attribute of this format.
             public var byteWidth: Int {
                 switch self {
                 case .float2: return 8
                 case .float3: return 12
+                case .int1010102: return 4
                 }
             }
         }
@@ -69,22 +75,32 @@ public enum BinaryMeshContainer {
         }
     }
 
-    /// The on-disk vertex layout for the current ``Vertex`` struct: stride 52 with position/color/
-    /// normal as `float3` and uv/uv1 as `float2`, matching `VertexLayoutGuardTests`.
+    /// The on-disk vertex layout for the current ``Vertex`` struct: stride 56 with position/color/
+    /// normal as `float3`, uv/uv1 as `float2` and the packed tangent, matching
+    /// `VertexLayoutGuardTests`.
     ///
     /// - Important: This mirrors the layout the guard test pins. If ``Vertex`` changes, the guard
-    ///   test fails first; update this descriptor and bump ``formatVersion`` together so old files
-    ///   are rejected rather than silently misread.
+    ///   test fails first; update this descriptor with it. The header records the layout, so old
+    ///   files are recognised by it: read them as ``legacyVertexLayout`` is, or reject them, but never
+    ///   misread them.
     public static let currentVertexLayout: [AttributeDescriptor] = [
         AttributeDescriptor(semantic: .position, format: .float3, offset: 0),
         AttributeDescriptor(semantic: .color, format: .float3, offset: 12),
         AttributeDescriptor(semantic: .normal, format: .float3, offset: 24),
         AttributeDescriptor(semantic: .uv, format: .float2, offset: 36),
-        AttributeDescriptor(semantic: .uv1, format: .float2, offset: 44)
+        AttributeDescriptor(semantic: .uv1, format: .float2, offset: 44),
+        AttributeDescriptor(semantic: .tangent, format: .int1010102, offset: 52)
     ]
 
     /// Byte stride of one vertex in the current layout.
-    public static let currentVertexStride: UInt32 = 52
+    public static let currentVertexStride: UInt32 = 56
+
+    /// The layout before vertices carried a tangent: the current one without its last attribute, at
+    /// stride 52. Files in it load with ``VertexTangent/none`` tangents.
+    public static let legacyVertexLayout = Array(currentVertexLayout.dropLast())
+
+    /// Byte stride of one vertex in ``legacyVertexLayout``.
+    public static let legacyVertexStride: UInt32 = 52
 
     /// Errors thrown while reading a binary mesh container.
     public enum ReadError: Error, Equatable, Sendable {
@@ -253,10 +269,10 @@ public extension BinaryMeshContainer {
             attributes.append(AttributeDescriptor(semantic: semantic, format: format, offset: offset))
         }
 
-        try validateVertexLayout(stride: vertexStride, attributes: attributes)
+        let isLegacy = try validateVertexLayout(stride: vertexStride, attributes: attributes)
 
         // Vertex blob.
-        let vertexBlobLength = vertexCount * Int(currentVertexStride)
+        let vertexBlobLength = vertexCount * Int(vertexStride)
         let indexBlobStart = vertexBlobOffset + vertexBlobLength
         let indexBlobLength = indexCount * MemoryLayout<UInt32>.stride
         guard raw.count >= indexBlobStart + indexBlobLength else { throw ReadError.truncated }
@@ -264,7 +280,9 @@ public extension BinaryMeshContainer {
         let vertices = raw.withUnsafeBytes { rawBuffer -> [Vertex] in
             let base = rawBuffer.baseAddress!.advanced(by: vertexBlobOffset)
             return [Vertex](unsafeUninitializedCapacity: vertexCount) { buffer, initialized in
-                if vertexCount > 0 {
+                if isLegacy {
+                    widenLegacyVertices(from: base, count: vertexCount, into: buffer.baseAddress!)
+                } else if vertexCount > 0 {
                     memcpy(buffer.baseAddress!, base, vertexBlobLength)
                 }
                 initialized = vertexCount
@@ -288,7 +306,11 @@ public extension BinaryMeshContainer {
         return Decoded(id: id, vertices: vertices, indices: indices)
     }
 
-    private static func validateVertexLayout(stride: UInt32, attributes: [AttributeDescriptor]) throws {
+    /// Checks the header's layout and returns whether it is ``legacyVertexLayout``.
+    private static func validateVertexLayout(stride: UInt32, attributes: [AttributeDescriptor]) throws -> Bool {
+        if stride == legacyVertexStride, attributes == legacyVertexLayout {
+            return true
+        }
         guard stride == currentVertexStride else {
             throw ReadError.incompatibleVertexLayout(
                 reason: "vertex stride \(stride) != current \(currentVertexStride)"
@@ -298,6 +320,19 @@ public extension BinaryMeshContainer {
             throw ReadError.incompatibleVertexLayout(
                 reason: "attribute layout does not match the current Vertex layout"
             )
+        }
+
+        return false
+    }
+
+    /// Copies 52-byte vertices into the current layout, each with no tangent.
+    private static func widenLegacyVertices(from source: UnsafeRawPointer, count: Int,
+                                            into destination: UnsafeMutablePointer<Vertex>) {
+        let legacyStride = Int(legacyVertexStride)
+        for index in 0..<count {
+            let vertex = destination + index
+            vertex.initialize(to: Vertex(position: .zero, color: .zero))
+            memcpy(UnsafeMutableRawPointer(vertex), source + index * legacyStride, legacyStride)
         }
     }
 }

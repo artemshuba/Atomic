@@ -64,6 +64,9 @@ struct VSIn {
     float3 normal   [[attribute(2)]];
     float2 uv       [[attribute(3)]];
     float2 uv1      [[attribute(4)]];
+    // Authored tangent (`VertexTangent`): xyz along +u, w the bitangent's sign; zero when the mesh has
+    // none.
+    float4 tangent  [[attribute(5)]];
 };
 
 struct VSOut {
@@ -73,6 +76,8 @@ struct VSOut {
     float3 normal;
     float2 uv;
     float2 uv1;
+    // World-space authored tangent and bitangent sign, or zero: see `surface_tangent_frame`.
+    float4 tangent;
 };
 
 #include "AtomicLightingABI.h"

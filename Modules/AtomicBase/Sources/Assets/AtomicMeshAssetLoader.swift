@@ -87,6 +87,8 @@ private struct MeshAssetVertex: Decodable {
     var normal: Vector3Value?
     var uv: Vector2Value?
     var uv1: Vector2Value?
+    /// `[x, y, z, bitangentSign]`, see ``VertexTangent``; absent for no authored tangent.
+    var tangent: Vector4Value?
 
     func makeVertex() throws -> Vertex {
         try Vertex(
@@ -94,8 +96,26 @@ private struct MeshAssetVertex: Decodable {
             color: color?.makeVector(field: "color") ?? Vector3(1, 1, 1),
             normal: normal?.makeVector(field: "normal") ?? Vector3(0, 1, 0),
             uv: uv?.makeVector(field: "uv") ?? .zero,
-            uv1: uv1?.makeVector(field: "uv1") ?? .zero
+            uv1: uv1?.makeVector(field: "uv1") ?? .zero,
+            tangent: tangent?.makeTangent(field: "tangent") ?? .none
         )
+    }
+}
+
+private struct Vector4Value: Decodable {
+    var values: [Float]
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        values = try container.decode([Float].self)
+    }
+
+    func makeTangent(field: String) throws -> VertexTangent {
+        guard values.count == 4 else {
+            throw AtomicMeshAssetLoaderError.invalidVectorLength(field: field, expected: 4, actual: values.count)
+        }
+
+        return VertexTangent(Vector3(values[0], values[1], values[2]), bitangentSign: values[3])
     }
 }
 

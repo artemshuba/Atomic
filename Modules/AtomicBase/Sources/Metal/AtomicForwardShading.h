@@ -17,7 +17,7 @@ using namespace metal;
 // It is NOT standalone-compilable: the includer must already have defined the shared ABI structs
 // (`FrameUniforms`, `MaterialUniforms`, `SceneLight`), the forward constants (`pi`, `maxForwardLights`,
 // `maxForwardLightsPerTile`, `debugView*`, `toneMapping*`) and the leaf helpers (`distribution_ggx`,
-// `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `cotangent_frame`,
+// `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `surface_tangent_frame`,
 // `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`,
 // `sample_spot_shadow_pcss`).
 // The engine provides these via `ShaderCommon.h` + `Shaders.metal`; hosts provide them via
@@ -312,12 +312,13 @@ float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
 }
 
 static void rotated_anisotropy_frame(float3 N,
+                                     float4 vertexTangent,
                                      float3 worldPosition,
                                      float2 uv,
                                      float rotation,
                                      thread float3& tangent,
                                      thread float3& bitangent) {
-    float3x3 frame = cotangent_frame(N, -worldPosition, uv);
+    float3x3 frame = surface_tangent_frame(N, vertexTangent, -worldPosition, uv);
     float3 T = frame[0];
     float3 B = frame[1];
     if (!(dot(T, T) > 0.000001) || !(dot(B, B) > 0.000001)) {
@@ -849,6 +850,9 @@ struct ForwardSurface {
     // Metres light travels under the surface. Above zero it switches subsurface scattering to the
     // radius-aware model; zero keeps the legacy added term.
     float subsurfaceRadius;
+    // World-space authored tangent and bitangent sign, or zero to derive the anisotropy frame from
+    // the UVs.
+    float4 vertexTangent;
     float2 materialUV;
     uint debugViewMode;
     bool isEmissive;
@@ -1093,6 +1097,7 @@ static float4 shade_surface(ForwardSurface surface,
     if (anisotropyAmount > 0.0) {
         rotated_anisotropy_frame(
             N,
+            surface.vertexTangent,
             worldPos,
             materialUV,
             anisotropyRotation,

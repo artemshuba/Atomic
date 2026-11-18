@@ -25,6 +25,11 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
     out.uv1 = in.uv1;
+
+    // The tangent moves with the model's linear part; a mirroring transform flips the bitangent.
+    float3x3 linearModel = float3x3(D.model[0].xyz, D.model[1].xyz, D.model[2].xyz);
+    float handedness = determinant(linearModel) < 0.0 ? -1.0 : 1.0;
+    out.tangent = float4(linearModel * in.tangent.xyz, in.tangent.w * handedness);
     return out;
 }
 
@@ -83,6 +88,31 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     }
     float invmax = rsqrt(magnitudeSquared);
     return float3x3(T * invmax, B * invmax, N);
+}
+
+// atomic-feature: geometry.vertex_tangents
+// The tangent frame for normal maps, relief and anisotropy: the
+// authored vertex tangent made orthogonal to N where the mesh has one, else the frame derived from
+// the UVs. `vertexTangent` is world space, w the bitangent's sign; zero means "not authored".
+float3x3 surface_tangent_frame(float3 N, float4 vertexTangent, float3 p, float2 uv) {
+    float authoredSquared = dot(vertexTangent.xyz, vertexTangent.xyz);
+    float3 T = vertexTangent.xyz - N * dot(N, vertexTangent.xyz);
+    float lengthSquared = dot(T, T);
+    // A tangent within about half a degree of N gives no direction; derive the frame instead.
+    if (authoredSquared > 0.0 && lengthSquared > authoredSquared * 1e-4 && isfinite(lengthSquared)) {
+        T *= rsqrt(lengthSquared);
+        float bitangentSign = vertexTangent.w < 0.0 ? -1.0 : 1.0;
+        return float3x3(T, cross(N, T) * bitangentSign, N);
+    }
+
+    return cotangent_frame(N, p, uv);
+}
+
+// The vertex tangent in the material's UV space: a material's negative UV scale mirrors the map,
+// so the tangent turns with x and the bitangent with y.
+float4 material_space_tangent(float4 vertexTangent, float2 uvScale) {
+    float2 flips = sign(uvScale);
+    return float4(vertexTangent.xyz * flips.x, vertexTangent.w * flips.x * flips.y);
 }
 
 // Convert authored sRGB values to linear before lighting math. Texture samples from
@@ -302,12 +332,13 @@ static float sample_height_map(texture2d<float> displacementTexture,
 // casters, picking, and ray-tracing acceleration structures still use the source mesh.
 static float2 apply_parallax_height(float2 uv,
                                     float3 surfaceNormal,
+                                    float4 vertexTangent,
                                     float3 worldPosition,
                                     float3 cameraPosition,
                                     texture2d<float> displacementTexture,
                                     sampler textureSampler,
                                     float displacementScale) {
-    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    float3x3 TBN = surface_tangent_frame(surfaceNormal, vertexTangent, -worldPosition, uv);
     float3 viewDirection = normalize(cameraPosition - worldPosition);
     float3 tangentView = normalize(transpose(TBN) * viewDirection);
     float viewDepth = max(abs(tangentView.z), 0.2);
@@ -319,6 +350,7 @@ static float2 apply_parallax_height(float2 uv,
 // because combining authored normal and derived height normals correctly needs a stronger material
 // pipeline than this realtime preview path currently owns.
 static float3 height_bump_normal(float3 surfaceNormal,
+                                 float4 vertexTangent,
                                  float3 worldPosition,
                                  float2 uv,
                                  texture2d<float> displacementTexture,
@@ -335,7 +367,7 @@ static float3 height_bump_normal(float3 surfaceNormal,
     float3 tangentNormal = normalize(float3((hL - hR) * bumpStrength,
                                             (hD - hU) * bumpStrength,
                                             1.0));
-    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    float3x3 TBN = surface_tangent_frame(surfaceNormal, vertexTangent, -worldPosition, uv);
     return normalize(TBN * tangentNormal);
 }
 
@@ -442,6 +474,7 @@ static float4 shade_forward_main(VSOut in,
     float subsurfaceAmount = saturate(material.subsurface.w) * (1.0 - metallic);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
+    float4 vertexTangent = material_space_tangent(in.tangent, material.uvTransform.zw);
     float3 N = normalize(in.normal);
     if (!frontFacing) {
         N = -N;
@@ -454,6 +487,7 @@ static float4 shade_forward_main(VSOut in,
     if (hasDisplacement && displacementScale > 0.0) {
         materialUV = apply_parallax_height(materialUV,
                                            N,
+                                           vertexTangent,
                                            in.worldPos,
                                            frame.cameraPositionAndTime.xyz,
                                            displacementTexture,
@@ -591,12 +625,13 @@ static float4 shade_forward_main(VSOut in,
         }
 
         // Calculate TBN matrix on the fly
-        float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
+        float3x3 TBN = surface_tangent_frame(N, vertexTangent, -in.worldPos, materialUV);
         if (dot(TBN[0], TBN[0]) + dot(TBN[1], TBN[1]) > 0.0) {
             N = normalize(TBN * mapNormal);
         }
     } else if (hasDisplacement && displacementScale > 0.0) {
-        N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
+        N = height_bump_normal(N, vertexTangent, in.worldPos, materialUV, displacementTexture, textureSampler,
+                               displacementScale);
     }
 
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
@@ -664,6 +699,7 @@ static float4 shade_forward_main(VSOut in,
     surface.subsurfaceColor = subsurfaceColor;
     surface.subsurfaceAmount = subsurfaceAmount;
     surface.subsurfaceRadius = max(material.transmissionOptions.w, 0.0);
+    surface.vertexTangent = vertexTangent;
     surface.materialUV = materialUV;
     surface.debugViewMode = debugViewMode;
     surface.isEmissive = isEmissive;

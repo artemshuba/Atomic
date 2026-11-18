@@ -1078,7 +1078,12 @@ enum MetalPipelineFactory {
         descriptor.attributes[4].offset = 44
         descriptor.attributes[4].bufferIndex = 0
 
-        descriptor.layouts[0].stride = 52
+        // Authored tangent (`VertexTangent`): xyz direction and the bitangent sign in w; zero when absent.
+        descriptor.attributes[5].format = .int1010102Normalized
+        descriptor.attributes[5].offset = 52
+        descriptor.attributes[5].bufferIndex = 0
+
+        descriptor.layouts[0].stride = 56
         descriptor.layouts[0].stepRate = 1
         descriptor.layouts[0].stepFunction = .perVertex
         return descriptor

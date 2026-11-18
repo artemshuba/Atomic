@@ -2410,9 +2410,10 @@ public class TextureMaterial: Material {
     public var specularTexture: TextureReference? {
         didSet { captureRevision &+= 1 }
     }
-    /// Tangent-space normal map, linear encoded. Realtime raster derives its tangent frame from
-    /// position/UV derivatives and supports mirrored UVs. Constant UVs with no finite tangent
-    /// directions retain the geometric normal; they cannot express mapped surface relief.
+    /// Tangent-space normal map, linear encoded. Realtime raster uses the mesh's authored
+    /// ``Vertex/tangent`` where it has one, and elsewhere derives the frame from position/UV
+    /// derivatives (mirrored UVs supported). Constant UVs with no finite tangent directions and no
+    /// authored tangent retain the geometric normal; they cannot express mapped surface relief.
     public var normalTexture: TextureReference? {
         didSet { captureRevision &+= 1 }
     }

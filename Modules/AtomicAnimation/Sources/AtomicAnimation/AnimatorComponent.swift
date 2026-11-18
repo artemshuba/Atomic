@@ -69,7 +69,8 @@ public final class AnimatorComponent: ComponentAttachable {
     /// - Parameters:
     ///   - geometry: Rest positions, normals, skin and morphs, in the skeleton's model space.
     ///   - template: The rendered mesh: its UVs, colours and indices are kept; positions and normals
-    ///     are replaced by the deformed ones. It must have one vertex per geometry position.
+    ///     (and tangents, when the geometry has them) are replaced by the deformed ones. It must have
+    ///     one vertex per geometry position.
     /// - Throws: ``Skin/BindingError`` when the skin names a joint the skeleton lacks.
     @discardableResult
     public func addSkinnedMesh(_ geometry: SkinnedGeometry, template: Mesh, material: any Material,
@@ -198,6 +199,12 @@ public final class AnimatorComponent: ComponentAttachable {
                         vertices[index].position = Vector3(p.x, p.y, p.z)
                         vertices[index].normal = Vector3(n.x, n.y, n.z)
                     }
+                }
+            }
+            deformer.tangents.withUnsafeBufferPointer { tangents in
+                for index in tangents.indices {
+                    let t = tangents[index]
+                    vertices[index].tangent = VertexTangent(Vector3(t.x, t.y, t.z), bitangentSign: t.w)
                 }
             }
         }

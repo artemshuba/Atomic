@@ -201,6 +201,22 @@ struct SkinningTests {
         #expect(close(bounds.min, SIMD3(-0.25, 1.25, 0)) && close(bounds.max, SIMD3(-0.25, 1.25, 0)))
     }
 
+    @Test func tangentsTurnWithTheJointsAndKeepTheirSign() throws {
+        let skeleton = try chain()
+        let plain = try shared(skeleton)
+        let geometry = SkinnedGeometry(positions: plain.positions, normals: plain.normals,
+                                       tangents: [SIMD4(0, 1, 0, -1)], skin: plain.skin)
+        let deformer = try SkinDeformer(geometry: geometry, skeleton: skeleton)
+        var pose = skeleton.bindPose
+        pose.localTransforms[1].rotation = quarterTurnZ
+        deformer.update(pose: pose)
+        // (0, 1, 0) from the root and (-1, 0, 0) from the turned child, averaged and renormalised.
+        let tangent = deformer.tangents[0]
+        #expect(close(SIMD3(tangent.x, tangent.y, tangent.z), simd_normalize(SIMD3(-1, 1, 0))))
+        #expect(tangent.w == -1)
+        #expect(try SkinDeformer(geometry: plain, skeleton: skeleton).tangents.isEmpty)
+    }
+
     @Test func morphsApplyBeforeSkinningAndUnknownChannelsAreReported() throws {
         let skeleton = try chain(morphChannels: ["bulge"])
         let morphs = [MorphTarget(channel: "bulge", vertices: [0], positionDeltas: [SIMD3(0, 0, 1)]),

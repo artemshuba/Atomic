@@ -117,14 +117,20 @@ public struct SkinnedGeometry: Sendable, Equatable {
     /// Rest positions and normals in the skin's mesh space.
     public var positions: [SIMD3<Float>]
     public var normals: [SIMD3<Float>]
+    /// Rest tangents (xyz along +u, w the bitangent's sign), one per position, or empty when the mesh
+    /// has none.
+    public var tangents: [SIMD4<Float>]
     public var skin: Skin
     public var morphs: [MorphTarget]
 
-    public init(positions: [SIMD3<Float>], normals: [SIMD3<Float>], skin: Skin, morphs: [MorphTarget] = []) {
+    public init(positions: [SIMD3<Float>], normals: [SIMD3<Float>], tangents: [SIMD4<Float>] = [], skin: Skin,
+                morphs: [MorphTarget] = []) {
         precondition(positions.count == normals.count, "one normal per position")
+        precondition(tangents.isEmpty || tangents.count == positions.count, "one tangent per position, or none")
         precondition(skin.binding.vertexCount == positions.count, "the skin binds another vertex count")
         self.positions = positions
         self.normals = normals
+        self.tangents = tangents
         self.skin = skin
         self.morphs = morphs
     }

@@ -14,14 +14,16 @@ final class BinaryMeshContainerTests: XCTestCase {
                 color: Vector3(1, 0, 0),
                 normal: Vector3(0, 0, 1),
                 uv: Vector2(0.5, 1),
-                uv1: Vector2(0.25, 0.75)
+                uv1: Vector2(0.25, 0.75),
+                tangent: VertexTangent(Vector3(1, 0, 0))
             ),
             Vertex(
                 position: Vector3(-1, -1, 0),
                 color: Vector3(0, 1, 0),
                 normal: Vector3(0, 1, 0),
                 uv: Vector2(0, 0),
-                uv1: Vector2(0.1, 0.2)
+                uv1: Vector2(0.1, 0.2),
+                tangent: VertexTangent(Vector3(0, 0, 1), bitangentSign: -1)
             ),
             Vertex(
                 position: Vector3(1, -1, 0),
@@ -152,6 +154,24 @@ final class BinaryMeshContainerTests: XCTestCase {
         }
     }
 
+    // MARK: - The 52-byte layout before tangents
+
+    /// A file written before vertices carried a tangent still loads, every other field intact and the
+    /// tangent `.none`.
+    func testLegacyFileWithoutTangentsLoads() throws {
+        let id = UUID()
+        let vertices = goldenVertices()
+        let legacy = legacyContainer(BinaryMeshContainer.encode(vertices: vertices, indices: [0, 1, 2], id: id),
+                                     vertexCount: vertices.count)
+
+        let decoded = try BinaryMeshContainer.decode(legacy)
+        var expected = vertices
+        for index in expected.indices { expected[index].tangent = .none }
+        XCTAssertEqual(decoded.id, id)
+        XCTAssertEqual(decoded.indices, [0, 1, 2])
+        XCTAssertEqual(decoded.vertices, expected)
+    }
+
     // MARK: - Large mesh (no per-vertex hot path)
 
     func testLargeSyntheticMeshRoundTrips() throws {
@@ -179,9 +199,9 @@ final class BinaryMeshContainerTests: XCTestCase {
         let encodeSeconds = Date().timeIntervalSince(encodeStart)
 
         // Expected size: header + attribute table + raw blobs (proves it is not a JSON expansion).
-        let headerAndAttributes = 76 + 5 * 12
+        let headerAndAttributes = 76 + 6 * 12
         let expectedSize = headerAndAttributes
-            + vertexCount * 52
+            + vertexCount * 56
             + indices.count * MemoryLayout<UInt32>.stride
         XCTAssertEqual(data.count, expectedSize)
 
@@ -229,6 +249,29 @@ final class BinaryMeshContainerTests: XCTestCase {
     }
 
     // MARK: - Byte helpers
+
+    /// Rewrites a current container into the 52-byte layout: five attributes, and each vertex without
+    /// its last four bytes (the tangent).
+    private func legacyContainer(_ current: Data, vertexCount: Int) -> Data {
+        let raw = [UInt8](current)
+        let attributesStart = 76
+        let attributeSize = 12
+        let currentStride = 56
+        let legacyStride = 52
+        let blobStart = attributesStart + 6 * attributeSize
+
+        var data = Data(raw[0..<attributesStart])
+        overwriteLittleEndian(&data, at: 40, value: 5) // attribute count
+        overwriteLittleEndian(&data, at: 44, value: UInt32(legacyStride))
+        overwriteLittleEndian(&data, at: 72, value: UInt32(attributesStart + 5 * attributeSize)) // vertex blob offset
+        data.append(contentsOf: raw[attributesStart..<(attributesStart + 5 * attributeSize)])
+        for vertex in 0..<vertexCount {
+            let start = blobStart + vertex * currentStride
+            data.append(contentsOf: raw[start..<(start + legacyStride)])
+        }
+        data.append(contentsOf: raw[(blobStart + vertexCount * currentStride)...])
+        return data
+    }
 
     private func overwriteLittleEndian(_ data: inout Data, at offset: Int, value: UInt32) {
         let start = data.startIndex + offset
