@@ -205,19 +205,24 @@ enum DirectionalShadowFitting {
     /// A fitted cascade: its light view-projection plus the world size one shadow-map texel covers,
     /// which the shader uses to keep the penumbra constant across cascades and to size normal bias.
     struct CascadeFit {
-        var viewProjection: Matrix4x4
-        var worldUnitsPerTexel: Float
+        var window: DirectionalShadowWindow
+
+        var viewProjection: Matrix4x4 { window.viewProjection }
+        var worldUnitsPerTexel: Float { window.unitsPerTexel }
     }
 
     ///
     /// `radius`, when given and at least the slice's own bounding radius, sets the window's size
     /// instead: a caller keeps a cascade's texel size from frame to frame with it (see
     /// ``fitCascades(inverseViewProjection:cameraNear:cameraFar:reach:casterBounds:lightDirection:mapSize:count:lambda:history:)``).
+    /// `depthRange`, the one used on the previous frame, is kept the same way while it still holds
+    /// the slice and the casters (``stableDepthRange(_:previous:)``).
     static func fitStableCascade(sliceCorners: [Vector3],
                                  casterBounds: AxisAlignedBoundingBox,
                                  lightDirection: Vector3,
                                  mapSize: Int,
-                                 radius fixedRadius: Float? = nil) -> CascadeFit? {
+                                 radius fixedRadius: Float? = nil,
+                                 depthRange keptDepthRange: ClosedRange<Float>? = nil) -> CascadeFit? {
         guard !sliceCorners.isEmpty, mapSize > 0 else { return nil }
         let direction = sanitizedDirection(lightDirection)
 
@@ -229,48 +234,55 @@ enum DirectionalShadowFitting {
         // Quantize the radius so tiny per-frame changes don't resize the map (also reduces shimmer).
         radius = max(ceilf(radius * 16) / 16, fixedRadius ?? 0)
 
-        let up = abs(Vector3.dot(direction, Vector3(0, 1, 0))) > 0.92
-            ? Vector3(0, 0, 1)
-            : Vector3(0, 1, 0)
-        let eye = center - direction * (radius * 2 + 1)
-        let view = Matrix4x4.lookAt(eye: eye, target: center, up: up)
-
-        // The map's texel grid must stay fixed in the world while the slice moves. The view is built
-        // around the slice centre, so the centre itself is always at light-space (0, 0) and snapping
-        // it does nothing — the grid must instead be anchored to a fixed world point. The view's
-        // rotation depends only on the light direction, so the world origin's light-space position
-        // moves exactly with the eye; the projection window's edge is placed a whole number of
-        // texels from it.
+        // The light frame is fixed in the world (it looks along the light at the world origin) and the
+        // window's edges sit on whole texels of it, so the map's texel grid stays fixed in the world
+        // while the slice moves: shadow edges do not crawl, and texels drawn on an earlier frame keep
+        // their meaning (`DirectionalShadowWindow`).
         //
         // The window is one texel wider than the slice on each side (`mapSize - 2` texels span the
         // slice diameter), so the at-most-half-texel shift the rounding introduces never pushes the
         // slice out of the map.
-        let centerLS4 = view * Vector4(center.x, center.y, center.z, 1)
-        let centerLS = Vector3(centerLS4.x, centerLS4.y, centerLS4.z)
+        let view = DirectionalShadowWindow.view(lightDirection: direction)
+        let centerLS = view * Vector4(center.x, center.y, center.z, 1)
         let gridTexels = Float(max(mapSize - 2, 1))
         let unitsPerTexel = (2 * radius) / gridTexels
-        let halfWidth = unitsPerTexel * Float(mapSize) / 2
-        let originLS4 = view * Vector4(0, 0, 0, 1)
-        func snappedMinimum(center: Float, origin: Float) -> Float {
-            origin - ((origin - (center - halfWidth)) / unitsPerTexel).rounded() * unitsPerTexel
-        }
-        let left = snappedMinimum(center: centerLS.x, origin: originLS4.x)
-        let bottom = snappedMinimum(center: centerLS.y, origin: originLS4.y)
+        let halfTexels = Float(mapSize) / 2
+        let origin = SIMD2<Int>(Int((centerLS.x / unitsPerTexel - halfTexels).rounded()),
+                                Int((centerLS.y / unitsPerTexel - halfTexels).rounded()))
 
-        // Far tight to the slice; near pulled back to the casters toward the light. The near plane
-        // may go negative: the eye sits only `radius * 2 + 1` from the slice, so a caster higher
-        // above the slice than that (a roof slab over a near cascade) lies behind the eye — for an
-        // orthographic projection that's fine, and clamping here would clip it out of the map and
-        // silently drop its shadow.
+        // Far past the slice; near pulled back to the casters toward the light. Depth is measured
+        // from the light frame's eye, a metre from the world origin, so either end may be negative:
+        // an orthographic projection does not mind, and clamping would clip casters out of the map.
         let casterLS = casterBounds.transformed(by: view)
         let pad = max(radius * 0.05, 0.1)
         let near = -casterLS.max.z - pad
         let far = max(near + 0.5, -centerLS.z + radius + pad)
+        let depthRange = stableDepthRange(near...far, previous: keptDepthRange)
 
-        let projection = orthographic(left: left, right: left + 2 * halfWidth,
-                                      bottom: bottom, top: bottom + 2 * halfWidth,
-                                      near: near, far: far)
-        return CascadeFit(viewProjection: projection * view, worldUnitsPerTexel: unitsPerTexel)
+        return CascadeFit(window: DirectionalShadowWindow(
+            lightDirection: direction, unitsPerTexel: unitsPerTexel, mapSize: mapSize, origin: origin,
+            depthRange: depthRange))
+    }
+
+    /// Room a re-fitted depth range leaves at each end, as a fraction of the needed range.
+    static let depthRangeHeadroom: Float = 0.25
+    /// How many times the needed range a kept one may span before it re-fits smaller.
+    static let depthRangeShrinkLimit: Float = 4
+
+    /// The depth range to use for a needed one, given the one used on the previous frame: the kept
+    /// one while the needed one fits in it and it spans less than ``depthRangeShrinkLimit`` times as
+    /// much; otherwise the needed one widened by ``depthRangeHeadroom`` at each end. A cascade's
+    /// depths stay valid from frame to frame only while its range does
+    /// (``DirectionalShadowWindow/sharesGrid(with:)``), and the slice's far end moves with the camera.
+    static func stableDepthRange(_ needed: ClosedRange<Float>,
+                                 previous: ClosedRange<Float>?) -> ClosedRange<Float> {
+        let length = needed.upperBound - needed.lowerBound
+        if let previous, previous.lowerBound <= needed.lowerBound, previous.upperBound >= needed.upperBound,
+           previous.upperBound - previous.lowerBound <= length * depthRangeShrinkLimit {
+            return previous
+        }
+        let room = length * depthRangeHeadroom
+        return (needed.lowerBound - room)...(needed.upperBound + room)
     }
 
     // MARK: - Cascades that keep their size
@@ -282,10 +294,14 @@ enum DirectionalShadowFitting {
         var shadowFar: Float?
         /// Each cascade's last radius.
         var radii: [Float] = []
+        /// Each cascade's last window, whose depth range and storage anchor the next frame keeps
+        /// while they still fit.
+        var windows: [DirectionalShadowWindow] = []
     }
 
     /// The directional cascades of one frame.
     struct CascadeLayout {
+        var windows: [DirectionalShadowWindow] = []
         var viewProjections: [Matrix4x4] = []
         /// Far view depth of each cascade, for the shader's cascade choice.
         var splitDepths: [Float] = []
@@ -311,6 +327,7 @@ enum DirectionalShadowFitting {
                             mapSize: Int,
                             count: Int,
                             lambda: Float,
+                            wraps: Bool = false,
                             history: inout CascadeHistory) -> CascadeLayout {
         let near = max(cameraNear, 0.001)
         let far = max(cameraFar, near + 1)
@@ -331,13 +348,24 @@ enum DirectionalShadowFitting {
             let previous = history.radii[index] > 0 ? history.radii[index] : nil
             let radius = stableExtent(boundingRadius(of: sliceCorners), previous: previous)
             history.radii[index] = radius
+            let kept = index < history.windows.count ? history.windows[index] : nil
             let fit = fitStableCascade(sliceCorners: sliceCorners, casterBounds: casterBounds,
-                                       lightDirection: lightDirection, mapSize: mapSize, radius: radius)
+                                       lightDirection: lightDirection, mapSize: mapSize, radius: radius,
+                                       depthRange: kept?.depthRange)
+            if var window = fit?.window {
+                // A wrapping map keeps storing its grid around the same texel for as long as the grid
+                // lasts, so a moving window finds the texels it already drew where they were.
+                if wraps, let kept, kept.sharesGrid(with: window) {
+                    window.anchor = kept.anchor
+                }
+                layout.windows.append(window)
+            }
             layout.viewProjections.append(fit?.viewProjection ?? .identity())
             layout.texelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
             layout.splitDepths.append(sliceFar)
             sliceNear = sliceFar
         }
+        history.windows = layout.windows
         return layout
     }
 

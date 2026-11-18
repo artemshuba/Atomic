@@ -703,7 +703,7 @@ final class RendererStatsTests: XCTestCase {
             .appendingPathComponent("Sources/Metal/MetalRenderer.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)"))
+        XCTAssertTrue(source.contains("let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot, wraps: cacheStaticShadows)"))
         XCTAssertTrue(source.contains("let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)"))
         XCTAssertTrue(source.contains("updateShadowDiagnostics(\n            snapshot: rasterFrameSnapshot"))
         XCTAssertTrue(source.contains("if shadowStage.needsShadowMeshes {\n            meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes("))

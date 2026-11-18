@@ -190,6 +190,9 @@ static float sample_shadow_cascade(int cascade,
 
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
+    // The map is stored wrapped around a texel fixed in the world (`DirectionalShadowWindow`), so a
+    // moving cascade keeps the texels it already drew; the shadow sampler repeats across the wrap.
+    uv += float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]);
 
     float texelSize = max(frame.shadowOptions.y, 0.000001);
     float compareDepth = projected.z;

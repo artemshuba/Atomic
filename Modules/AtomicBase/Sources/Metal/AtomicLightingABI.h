@@ -141,4 +141,7 @@ struct FrameUniforms {
     float4 skyGround;                // rgb = linear ground colour, w = highest mip of texture(9)
     float4 skySunDirection;          // xyz = direction toward the sky's sun, w = glow exponent
     float4 skySunColor;              // rgb = linear sun colour, w = intensity
+    // --- Directional cascades stored wrapped (append-only) ---
+    float4 shadowCascadeWrapU;       // per cascade (x..w): added to the cascade's uv.x to reach its window in the wrapped map
+    float4 shadowCascadeWrapV;       // per cascade (x..w): the same for uv.y
 };

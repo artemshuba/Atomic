@@ -2809,6 +2809,10 @@ public struct RendererStats: Equatable, Sendable {
     /// Shadow-casting items skipped by a directional cascade because their bounds lie outside its
     /// light volume, summed over cascades.
     public var shadowCascadeCulledCasterCount: Int = 0
+    /// Directional-cascade texels drawn this frame, summed over cascades. A cascade drawn whole adds
+    /// its map size squared; one kept from the previous frame adds only the strips its window newly
+    /// covers and the footprints of the casters that changed (``Renderer/cacheStaticShadows``).
+    public var shadowCascadeDrawnTexelCount: Int = 0
     /// Peak bytes of the per-frame shadow caster draw-uniform upload. Footprint, not copy traffic:
     /// the records are uploaded once and reused by every cascade.
     public var shadowInstanceBufferByteCount: Int = 0
@@ -3557,8 +3561,9 @@ public protocol Renderer: AnyObject {
     /// Previous-frame GPU Hi-Z culling. Backends that support it must keep it gated by conservative
     /// reset rules and must not cull editor chrome, transparent surfaces, or shadow-caster lists.
     var usesHiZVisibilityCulling: Bool { get set }
-    /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
-    /// (static-shadow caching). A default (off, no-op) is provided.
+    /// Reuse shadow maps across frames (static-shadow caching): a light's map while it and the shadow
+    /// casters are unchanged, and a directional cascade's texels while the camera moves. A default
+    /// (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
 
     /// Updates render targets for a new drawable size (in pixels).

@@ -486,6 +486,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             maxSpecularMip: environment.maxSpecularMip,
             lights: snapshot.lights,
             atmosphere: options.atmosphere))
+
+        // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
+        for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
+            let offset = window.wrapOffset
+            uniforms.shadowCascadeWrapU[index] = offset.x
+            uniforms.shadowCascadeWrapV[index] = offset.y
+        }
         return uniforms
     }
 

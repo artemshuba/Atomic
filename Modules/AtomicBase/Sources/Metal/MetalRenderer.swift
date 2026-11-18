@@ -567,11 +567,17 @@ public final class MetalRenderer: @MainActor Renderer {
     /// main-layer draws only when the conservative safety gate proves the view, scene content,
     /// transforms, mesh revisions, and material depth policy are unchanged.
     public var usesHiZVisibilityCulling = true
-    /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
-    /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
-    /// false to disable. Validated visually identical with a large CPU saving on static many-light
-    /// scenes. A moved light or caster invalidates the affected map and re-renders it.
+    /// Reuse shadow maps across frames (static-shadow caching) — the default — instead of re-rendering
+    /// them every frame; set false to disable. A point light's cube map is kept while the light and
+    /// the shadow casters are unchanged (validated visually identical with a large CPU saving on static
+    /// many-light scenes); a moved light or caster re-renders it. The directional cascades keep their
+    /// texels while the camera moves: a live frame draws only the strips each cascade's window newly
+    /// covers and the footprints of casters that changed (`DirectionalShadowCache`).
     public var cacheStaticShadows = true
+    /// Whether offscreen stills keep the directional cascades' texels from the frame before, as a
+    /// live view does under ``cacheStaticShadows``. Off: a still draws its cascades whole. A switch for
+    /// tests and for benchmarks that render a moving camera offscreen.
+    var stillsReuseCascadeTexels = false
     /// Whether asynchronous render resources are still being prepared.
     public var hasPendingRenderResources: Bool {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
@@ -1809,7 +1815,9 @@ public final class MetalRenderer: @MainActor Renderer {
             usesHiZVisibilityCulling: usesHiZCullingThisFrame
         ))
         let rasterFrameSnapshot = workerFrame.input.snapshot
-        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
+        // A live view keeps its cascades' texels while the camera moves (`DirectionalShadowCache`);
+        // offscreen stills draw theirs whole unless `stillsReuseCascadeTexels` says otherwise.
+        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot, wraps: cacheStaticShadows)
         let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
         updateShadowDiagnostics(
             snapshot: rasterFrameSnapshot,
@@ -2528,7 +2536,8 @@ public final class MetalRenderer: @MainActor Renderer {
         from snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         updatesShadowSlotOwners: Bool = true,
-        cachesPointShadows: Bool? = nil
+        cachesPointShadows: Bool? = nil,
+        reusesCascadeTexels: Bool? = nil
     ) -> RasterShadowStagePlan {
         let settings = snapshot.settings.shadowSettings
         var pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
@@ -2609,7 +2618,8 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowAreaRadii: spotShadowAreaRadii,
             needsShadowMeshes: settings.isEnabled
                 && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty),
-            cacheStaticShadows: cachesPointShadows ?? cacheStaticShadows
+            cacheStaticShadows: cachesPointShadows ?? cacheStaticShadows,
+            reusesCascadeTexels: reusesCascadeTexels ?? cacheStaticShadows
         )
     }
 
@@ -3395,7 +3405,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 && reducedColorTexture != nil
                 && reducedDepthTexture != nil
             if reducedScale != nil && !usesReducedResolution { return false }
-            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
+            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot, wraps: stillsReuseCascadeTexels)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
             prepareAtmosphereLUTIfNeeded(
@@ -3408,7 +3418,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // without advancing the live viewport's sticky slot ownership.
             let shadowStage = makeShadowStagePlan(
                 from: rasterFrameSnapshot, shadowFrame: shadowFrame, updatesShadowSlotOwners: false,
-                cachesPointShadows: false
+                cachesPointShadows: false, reusesCascadeTexels: stillsReuseCascadeTexels
             )
             var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
             var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(

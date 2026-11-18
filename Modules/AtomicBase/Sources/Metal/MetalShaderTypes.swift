@@ -111,6 +111,10 @@ struct GPUFrameUniforms {
     var skySunDirection: SIMD4<Float> = .zero
     /// rgb = linear sun colour, w = intensity.
     var skySunColor: SIMD4<Float> = .zero
+    /// Per cascade (x..w): the offset added to the cascade's uv to reach its window in the wrapped
+    /// map (``DirectionalShadowWindow/wrapOffset``), across and down.
+    var shadowCascadeWrapU: SIMD4<Float> = .zero
+    var shadowCascadeWrapV: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -716,6 +720,10 @@ struct MetalShadowFrame {
     /// World size one shadow-map texel covers in each cascade — for constant-width penumbra across
     /// cascades and resolution-aware normal bias.
     var cascadeTexelWorldSizes: [Float]
+    /// Where each cascade's map lies on its world-fixed texel grid and how it is stored; the shader
+    /// takes each one's ``DirectionalShadowWindow/wrapOffset``. May be shorter than the matrices when a
+    /// cascade could not be fitted; such a cascade is drawn unwrapped.
+    var cascadeWindows: [DirectionalShadowWindow] = []
     /// Camera forward (world space), used to compute a fragment's view depth for cascade selection.
     var cameraForward: Vector3
     var isEnabled: Bool

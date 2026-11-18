@@ -8,11 +8,33 @@ import simd
 /// Snapshot-backed frame construction and rendering are nonisolated so shadow command encoding can
 /// run on the render worker after frame capture. Live submission entry points remain `@MainActor`.
 final class MetalShadowPass: @unchecked Sendable {
+    /// One rectangle of a slice to draw: its viewport, the projection that fills it, and whether it
+    /// must be cleared first (a slice drawn whole is cleared by its load action instead).
+    private struct CascadeRegion {
+        var viewport: MTLScissorRect
+        var viewProjection: Matrix4x4
+        var clears: Bool
+    }
+
+    /// What every region of a frame draws with.
+    private struct CascadeEncoding {
+        var items: [RasterRenderItemHot]
+        var cold: [RasterRenderItemCold]
+        var clipEquation: SIMD4<Float>
+        var hasClipPlane: Bool
+        var instanceBinding: MetalDrawUniformRing.Binding?
+        var pipeline: MTLRenderPipelineState
+        var depthState: MTLDepthStencilState
+    }
+
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     /// Alpha-tested variant used only for masked casters; `nil` keeps them on the opaque pipeline.
     private var cutoutPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    /// Clears a rectangle of a slice to the far depth before it is redrawn (`v_shadow_clear`).
+    private var clearPipeline: MTLRenderPipelineState?
+    private var clearDepthState: MTLDepthStencilState?
     /// A 2D array depth texture — one slice per cascade.
     private(set) var depthTexture: MTLTexture?
     private var mapSize = 0
@@ -24,6 +46,10 @@ final class MetalShadowPass: @unchecked Sendable {
     private var instanceRuns: [RasterInstanceBatchRun] = []
     /// Per-cascade caster mask over the snapshot's shadow items, reused across cascades and frames.
     private var cascadeCasters: [Bool] = []
+    /// What the slices hold from frame to frame, and which of their texels a frame draws.
+    private var cache = DirectionalShadowCache()
+    /// This frame's casters as the cache compares them, reused across frames.
+    private var cacheCasters: [DirectionalShadowCache.Caster] = []
     /// When `false`, cascades encode one draw per caster instead of instanced runs — the
     /// pre-optimization behavior. Kept as a switch so a same-session interleaved A/B can measure the
     /// two encodings under identical load, and as a
@@ -54,12 +80,15 @@ final class MetalShadowPass: @unchecked Sendable {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
         cutoutPipeline = try MetalPipelineFactory.makeShadowCutoutPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
+        clearPipeline = try MetalPipelineFactory.makeShadowClearPipelineState(device: device, library: library)
+        clearDepthState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
     }
 
     func updateMapSize(_ mapSize: Int, cascadeCount: Int) {
         self.mapSize = mapSize
         self.cascadeCount = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
         cascadeHistory = DirectionalShadowFitting.CascadeHistory()
+        cache.invalidate()
 
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type2DArray
@@ -137,13 +166,17 @@ final class MetalShadowPass: @unchecked Sendable {
             cascadeViewProjections: layout.viewProjections,
             cascadeSplitDepths: layout.splitDepths,
             cascadeTexelWorldSizes: layout.texelWorldSizes,
+            cascadeWindows: layout.windows,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
         )
     }
 
-    func makeFrame(from snapshot: RenderFrameSnapshot) -> MetalShadowFrame {
+    /// The cascades for a snapshot. `wraps` stores them wrapped around a texel that stays put while
+    /// their grid does, which lets ``render(snapshot:shadowFrame:settings:frameSlot:reusesTexels:commandBuffer:resourceCache:stats:)``
+    /// keep the texels a moving window already drew; without it each is stored as its window.
+    func makeFrame(from snapshot: RenderFrameSnapshot, wraps: Bool = false) -> MetalShadowFrame {
         guard let lightIndex = Self.directionalShadowCasterIndex(in: snapshot.lights),
               let sceneBounds = shadowSceneBounds(from: snapshot.shadowItems.hot)
         else {
@@ -170,12 +203,13 @@ final class MetalShadowPass: @unchecked Sendable {
             inverseViewProjection: inverseViewProjection, cameraNear: cameraNear, cameraFar: cameraFar,
             reach: sceneFar, casterBounds: sceneBounds, lightDirection: lightDirection, mapSize: mapSize,
             count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
-            history: &cascadeHistory)
+            wraps: wraps, history: &cascadeHistory)
 
         return MetalShadowFrame(
             cascadeViewProjections: layout.viewProjections,
             cascadeSplitDepths: layout.splitDepths,
             cascadeTexelWorldSizes: layout.texelWorldSizes,
+            cascadeWindows: layout.windows,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
@@ -215,6 +249,8 @@ final class MetalShadowPass: @unchecked Sendable {
               let depthState,
               let depthTexture
         else { return }
+        // This path draws every slice whole and does not tell the cache which casters it drew.
+        cache.invalidate()
 
         // One depth-only pass per cascade, each rendering the casters into its array slice.
         for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
@@ -277,11 +313,15 @@ final class MetalShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Draws the frame's cascades. With `reusesTexels` a slice that still holds its window's grid
+    /// from the previous frame keeps it, and only the texels the cache cannot vouch for are drawn
+    /// (``DirectionalShadowCache``); without it every slice is drawn whole.
     func render(
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         settings: RendererShadowSettings,
         frameSlot: Int,
+        reusesTexels: Bool = false,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -300,91 +340,140 @@ final class MetalShadowPass: @unchecked Sendable {
             frameSlot: frameSlot,
             stats: &stats
         )
+        let regions = planRegions(snapshot: snapshot, shadowFrame: shadowFrame, reusesTexels: reusesTexels)
+        let context = CascadeEncoding(
+            items: snapshot.shadowItems.hot, cold: snapshot.shadowItems.cold,
+            clipEquation: clipPlaneEquation(snapshot.clipPlane), hasClipPlane: snapshot.clipPlane != nil,
+            instanceBinding: instanceBinding, pipeline: pipeline, depthState: depthState)
 
-        // One depth-only pass per cascade, each rendering the frozen caster snapshot into its array slice.
-        for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
-            guard cascade < depthTexture.arrayLength else { break }
+        // One depth-only pass per cascade that has anything to draw, into its array slice.
+        for (cascade, cascadeRegions) in regions.enumerated() where !cascadeRegions.isEmpty {
+            guard cascade < depthTexture.arrayLength else {
+                cache.invalidate(cascade: cascade)
+                continue
+            }
+            let drawsWhole = cascadeRegions.count == 1 && cascadeRegions[0].clears == false
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthTexture
             descriptor.depthAttachment.slice = cascade
-            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.loadAction = drawsWhole ? .clear : .load
             descriptor.depthAttachment.storeAction = .store
             descriptor.depthAttachment.clearDepth = 1.0
 
-            Self.fillCascadeCasters(items: snapshot.shadowItems.hot,
-                                    viewProjection: cullsCastersPerCascade ? cascadeViewProjection : nil,
-                                    into: &cascadeCasters, stats: &stats)
-            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-            // A cascade no caster reaches only clears its slice: binding its state for no draw would be
-            // an unused binding under strict Metal validation.
-            guard cascadeCasters.contains(true) else {
-                encoder.endEncoding()
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+                cache.invalidate(cascade: cascade)
                 continue
             }
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
             // Two-sided casting (no culling): thin geometry can detach shadows when only one face
             // casts. Acne is controlled by the depth/normal bias instead, kept small so it doesn't
             // leak light at concave joints.
             encoder.setCullMode(.none)
-            encoder.setViewport(MTLViewport(
-                originX: 0,
-                originY: 0,
-                width: Double(settings.mapSize),
-                height: Double(settings.mapSize),
-                znear: 0,
-                zfar: 1
-            ))
 
-            var cascadeVP = cascadeViewProjection.metalSIMD
-            encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = clipPlaneEquation(snapshot.clipPlane)
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            for region in cascadeRegions {
+                encodeRegion(region, context: context, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+            }
+            encoder.endEncoding()
+        }
+    }
 
-            // Tracks which pipeline is currently set so a cascade with no cutout caster issues
-            // exactly the one `setRenderPipelineState` it always did.
-            var boundPipeline = ObjectIdentifier(pipeline)
-            // One memo per encoder: a fresh cascade encoder starts with nothing bound.
-            var cutoutState = MetalAlphaCutoutEncoderState()
-            if let instanceBinding {
-                encodeInstancedCascade(
-                    items: snapshot.shadowItems.hot,
-                    cold: snapshot.shadowItems.cold,
-                    casters: cascadeCasters,
-                    binding: instanceBinding,
-                    opaquePipeline: pipeline,
+    /// The regions each cascade draws this frame: the cache's rectangles where the frame has windows,
+    /// the whole slice where it has only a matrix.
+    private func planRegions(snapshot: RenderFrameSnapshot, shadowFrame: MetalShadowFrame,
+                             reusesTexels: Bool) -> [[CascadeRegion]] {
+        cacheCasters.removeAll(keepingCapacity: true)
+        if reusesTexels {
+            for item in snapshot.shadowItems.hot where item.castsShadow {
+                cacheCasters.append(DirectionalShadowCache.Caster(item))
+            }
+        }
+        let windows = shadowFrame.cascadeWindows
+        let windowed = windows.count == shadowFrame.cascadeViewProjections.count
+        let rects = cache.plan(windows: windowed ? windows : [], casters: cacheCasters,
+                               clipPlane: clipPlaneEquation(snapshot.clipPlane), reuses: reusesTexels && windowed)
+        guard windowed else {
+            let whole = MTLScissorRect(x: 0, y: 0, width: mapSize, height: mapSize)
+            return shadowFrame.cascadeViewProjections.map { [CascadeRegion(viewport: whole, viewProjection: $0, clears: false)] }
+        }
+
+        return zip(windows, rects).map { window, gridRects in
+            let pieces = gridRects.flatMap(window.textureRects(of:))
+            let isWhole = pieces.count == 1 && pieces[0].grid == window.gridRect
+            return pieces.map { piece in
+                CascadeRegion(
+                    viewport: MTLScissorRect(x: piece.x, y: piece.y, width: piece.width, height: piece.height),
+                    viewProjection: window.viewProjection(of: piece.grid), clears: !isWhole)
+            }
+        }
+    }
+
+    /// Clears a region if it must be, then draws the casters that reach it.
+    private func encodeRegion(_ region: CascadeRegion, context: CascadeEncoding, encoder: MTLRenderCommandEncoder,
+                              resourceCache: MetalResourceCache, stats: inout RendererStats) {
+        let rect = region.viewport
+        encoder.setViewport(MTLViewport(originX: Double(rect.x), originY: Double(rect.y),
+                                        width: Double(rect.width), height: Double(rect.height), znear: 0, zfar: 1))
+        encoder.setScissorRect(rect)
+        stats.shadowCascadeDrawnTexelCount += rect.width * rect.height
+        if region.clears, let clearPipeline, let clearDepthState {
+            encoder.setRenderPipelineState(clearPipeline)
+            encoder.setDepthStencilState(clearDepthState)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        Self.fillCascadeCasters(items: context.items,
+                                viewProjection: cullsCastersPerCascade ? region.viewProjection : nil,
+                                into: &cascadeCasters, stats: &stats)
+        // A region no caster reaches stays cleared: binding its state for no draw would be an unused
+        // binding under strict Metal validation.
+        guard cascadeCasters.contains(true) else { return }
+        encoder.setRenderPipelineState(context.pipeline)
+        encoder.setDepthStencilState(context.depthState)
+        var cascadeVP = region.viewProjection.metalSIMD
+        encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+        var clipEquation = context.clipEquation
+        encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+
+        // Tracks which pipeline is currently set so a region with no cutout caster issues exactly the
+        // one `setRenderPipelineState` it always did.
+        var boundPipeline = ObjectIdentifier(context.pipeline)
+        // One memo per region: the clear and the previous region may have changed what is bound.
+        var cutoutState = MetalAlphaCutoutEncoderState()
+        if let instanceBinding = context.instanceBinding {
+            encodeInstancedCascade(
+                items: context.items,
+                cold: context.cold,
+                casters: cascadeCasters,
+                binding: instanceBinding,
+                opaquePipeline: context.pipeline,
+                boundPipeline: &boundPipeline,
+                cutoutState: &cutoutState,
+                encoder: encoder,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        } else {
+            for (index, item) in context.items.enumerated() where cascadeCasters[index] {
+                selectShadowPipeline(
+                    for: item,
+                    cold: context.cold,
+                    opaquePipeline: context.pipeline,
                     boundPipeline: &boundPipeline,
                     cutoutState: &cutoutState,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
                 )
-            } else {
-                for (index, item) in snapshot.shadowItems.hot.enumerated() where cascadeCasters[index] {
-                    selectShadowPipeline(
-                        for: item,
-                        cold: snapshot.shadowItems.cold,
-                        opaquePipeline: pipeline,
-                        boundPipeline: &boundPipeline,
-                        cutoutState: &cutoutState,
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                    drawShadowMesh(
-                        item: item,
-                        cold: snapshot.shadowItems.cold,
-                        participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                }
+                drawShadowMesh(
+                    item: item,
+                    cold: context.cold,
+                    participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: context.hasClipPlane),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
-
-            encoder.endEncoding()
         }
     }
 

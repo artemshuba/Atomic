@@ -927,6 +927,8 @@ static inline float directional_shadow_thickness(float3 worldPos, depth2d_array<
     }
 
     float2 uv = float2(projected.x * 0.5 + 0.5, 0.5 - projected.y * 0.5);
+    // The cascade's window in the wrapped map (`sample_shadow_cascade`).
+    uv = fract(uv + float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]));
     uint2 size = uint2(shadowTexture.get_width(), shadowTexture.get_height());
     uint2 texel = min(uint2(uv * float2(size)), size - 1);
     float occluderDepth = shadowTexture.read(texel, uint(cascade));

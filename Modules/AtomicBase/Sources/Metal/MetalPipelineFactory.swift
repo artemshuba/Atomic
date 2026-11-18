@@ -458,6 +458,19 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    /// Clears a rectangle of a cascade to the far depth before it is redrawn (`v_shadow_clear`): a
+    /// triangle over the viewport at depth 1, drawn with ``makeDepthAlwaysWriteState(device:)``.
+    static func makeShadowClearPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_shadow_clear") else {
+            throw MetalRendererError.functionNotFound("v_shadow_clear")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = nil
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     /// Alpha-cutout cascade/spot shadow pipeline (`v_shadow_cutout` + `f_shadow_cutout`).
     ///
     /// A separate pipeline rather than a fragment on ``makeShadowPipelineState`` so ordinary casters
@@ -1027,13 +1040,17 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
+    /// The comparison sampler every shadow map is read with. It repeats: a directional cascade is
+    /// stored wrapped (`DirectionalShadowWindow`), so its PCF taps continue across the texture's edge.
+    /// The spot maps it also reads end outside their cone, where a tap that wraps lands on texels no
+    /// lit fragment's shadow depends on.
     static func makeShadowSamplerState(device: MTLDevice) -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
         descriptor.magFilter = .linear
         descriptor.mipFilter = .notMipmapped
-        descriptor.sAddressMode = .clampToEdge
-        descriptor.tAddressMode = .clampToEdge
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
         descriptor.compareFunction = .lessEqual
         return device.makeSamplerState(descriptor: descriptor)
     }

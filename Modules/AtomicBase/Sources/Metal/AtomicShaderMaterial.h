@@ -79,6 +79,8 @@ struct ShaderMaterialFrame {
     float4 skyGround;                 // rgb = linear ground colour, w = highest mip of texture(9)
     float4 skySunDirection;           // xyz = toward the sky's sun, w = glow exponent
     float4 skySunColor;               // rgb = linear sun colour, w = intensity
+    float4 shadowCascadeWrapU;        // engine directional-cascade storage offsets (appended, inert for hosts)
+    float4 shadowCascadeWrapV;        // engine directional-cascade storage offsets (appended, inert for hosts)
 };
 
 struct SceneLight {

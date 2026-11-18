@@ -31,6 +31,14 @@ vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
     return out;
 }
 
+// Clears the viewport's rectangle of a cascade to the far depth before it is redrawn: one triangle
+// covering the viewport at depth 1, drawn with depth writes and no test. A cascade kept from the
+// previous frame redraws only the strips its window newly covers (`MetalShadowPass`).
+vertex float4 v_shadow_clear(uint vertexID [[vertex_id]]) {
+    float2 corner = float2((vertexID << 1) & 2, vertexID & 2);
+    return float4(corner * 2.0 - 1.0, 1.0, 1.0);
+}
+
 // Alpha-cutout cascade caster.
 //
 // `v_shadow` above is fragment-less so ordinary casters keep the depth-only fast path. A masked
@@ -129,6 +137,9 @@ float sample_shadow_cascade(int cascade,
 
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
+    // The map is stored wrapped around a texel fixed in the world (`DirectionalShadowWindow`), so a
+    // moving cascade keeps the texels it already drew; the shadow sampler repeats across the wrap.
+    uv += float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]);
 
     float texelSize = max(frame.shadowOptions.y, 0.000001);
     float compareDepth = projected.z;
