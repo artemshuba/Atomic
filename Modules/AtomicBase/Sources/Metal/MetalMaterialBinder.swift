@@ -188,6 +188,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
+            subsurfaceRadius: material.surface.subsurfaceRadius,
             opacityThreshold: material.surface.opacityThreshold,
             blendMode: material.surface.blendMode
         )
@@ -224,6 +225,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
+            subsurfaceRadius: material.surface.subsurfaceRadius,
             grid: material.grid
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
@@ -356,6 +358,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
+            subsurfaceRadius: material.surface.subsurfaceRadius,
             opacityThreshold: material.surface.opacityThreshold,
             blendMode: material.surface.blendMode,
             hasOpacityTexture: opacityTexture != nil,

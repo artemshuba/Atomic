@@ -641,6 +641,7 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.thickness = 0.0;
     s.subsurfaceColor = float3(0.0);
     s.subsurfaceAmount = 0.0;
+    s.subsurfaceRadius = 0.0;
     s.materialUV = in.uv;
     s.debugViewMode = (uint)round(frame.rendererOptions.x);
     s.isEmissive = false;

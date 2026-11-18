@@ -53,7 +53,7 @@ struct MaterialUniforms {
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 subsurface; // rgb=linear scattering color, w=amount
-    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
+    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     float4 attenuation; // rgb=linear attenuation color, w=reserved
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale

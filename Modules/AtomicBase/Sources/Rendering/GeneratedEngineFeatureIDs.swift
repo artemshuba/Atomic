@@ -34,6 +34,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case portalBackdrop = "materials.portal_backdrop"
     case postProcessing = "environment.post_processing"
     case progressiveStills = "path_tracing.progressive_stills"
+    case radiusSubsurface = "materials.radius_subsurface"
     case rasterGI = "lighting.raster_gi"
     case rasterInstancing = "geometry.raster_instancing"
     case rasterResolutionScale = "environment.raster_resolution_scale"

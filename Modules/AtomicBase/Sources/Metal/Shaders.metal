@@ -663,6 +663,7 @@ static float4 shade_forward_main(VSOut in,
     surface.thickness = thickness;
     surface.subsurfaceColor = subsurfaceColor;
     surface.subsurfaceAmount = subsurfaceAmount;
+    surface.subsurfaceRadius = max(material.transmissionOptions.w, 0.0);
     surface.materialUV = materialUV;
     surface.debugViewMode = debugViewMode;
     surface.isEmissive = isEmissive;

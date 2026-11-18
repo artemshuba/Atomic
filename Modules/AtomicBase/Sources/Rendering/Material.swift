@@ -2057,7 +2057,7 @@ struct MaterialUniforms {
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
-    var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=reserved
+    var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=reserved
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
@@ -2122,6 +2122,7 @@ struct MaterialUniforms {
         attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
+        subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
         blendMode: SurfaceBlendMode = .opaque,
         hasOpacityTexture: Bool = false,
@@ -2201,7 +2202,7 @@ struct MaterialUniforms {
                 safeIOR,
                 safeThickness,
                 safeAttenuationDistance,
-                0
+                subsurfaceRadius.isFinite ? max(subsurfaceRadius, 0) : 0
             ),
             attenuation: SIMD4<Float>(
                 max(0, linearAttenuationColor.x),
