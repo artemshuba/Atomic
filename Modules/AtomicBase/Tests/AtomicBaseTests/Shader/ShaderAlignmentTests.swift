@@ -844,8 +844,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352;
         // +4 float4 baked-lighting layers (secondary UV set, layer slots, weights — appended) = 416;
         // +3 float4 world-space vertex normals (smooth shading normal — appended) = 464.
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 464)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 480)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 480)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -880,6 +880,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal0), 416)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal1), 432)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal2), 448)
+        // Packed authored tangents (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexTangents), 464)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)

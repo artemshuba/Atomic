@@ -57,6 +57,9 @@ struct PathTracerTriangle {
     float4 vertexNormal0;
     float4 vertexNormal1;
     float4 vertexNormal2;
+    // World-space authored tangents at v0/v1/v2 in x/y/z, each packed as `int1010102Normalized`
+    // (`VertexTangent`: xyz along +u, the bitangent's sign in the 2-bit w); zero for none. w reserved.
+    uint4 vertexTangents;
 };
 
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
@@ -294,6 +297,9 @@ struct PreviewHit {
     float2 uv;
     // Interpolated secondary (baked-lighting) UV. Zero for meshes with no second UV set.
     float2 lightmapUV;
+    // Interpolated world-space authored tangent (xyz) and bitangent sign (w), or zero where the mesh
+    // has none: `preview_tangent_frame` then derives the frame from the triangle's UVs.
+    float4 tangent;
     PathTracerTriangle triangle;
     bool didHit;
 };

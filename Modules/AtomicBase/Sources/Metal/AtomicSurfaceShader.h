@@ -53,8 +53,8 @@ static float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     return float3x3(T * invmax, B * invmax, N);
 }
 
-// Mirror of the engine's `surface_tangent_frame`. Host vertex stages carry no authored tangent, so
-// host surfaces pass zero and get the derived frame.
+// Mirror of the engine's `surface_tangent_frame`: pass `in.tangent` from `ShaderMaterialVertex` for
+// the mesh's authored frame, which falls back to the UV-derived one where the mesh has no tangent.
 static float3x3 surface_tangent_frame(float3 N, float4 vertexTangent, float3 p, float2 uv) {
     float authoredSquared = dot(vertexTangent.xyz, vertexTangent.xyz);
     float3 T = vertexTangent.xyz - N * dot(N, vertexTangent.xyz);
@@ -660,7 +660,7 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.subsurfaceColor = float3(0.0);
     s.subsurfaceAmount = 0.0;
     s.subsurfaceRadius = 0.0;
-    s.vertexTangent = float4(0.0);
+    s.vertexTangent = in.tangent;
     s.materialUV = in.uv;
     s.debugViewMode = (uint)round(frame.rendererOptions.x);
     s.isEmissive = false;

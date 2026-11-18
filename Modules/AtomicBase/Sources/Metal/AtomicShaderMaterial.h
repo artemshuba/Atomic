@@ -37,6 +37,10 @@ struct ShaderMaterialVertex {
     float3 normal;
     float2 uv;
     float2 uv1;
+    // World-space authored tangent (xyz along +u) and bitangent sign (w), or zero where the mesh has
+    // none. Pass it to `surface_tangent_frame` for normal maps. A host vertex function that builds
+    // this struct itself must set it, to zero when it has no tangent.
+    float4 tangent;
 };
 
 struct ShaderMaterialFrame {

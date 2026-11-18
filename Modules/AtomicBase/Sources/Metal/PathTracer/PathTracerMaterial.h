@@ -227,6 +227,19 @@ static inline PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 s
     frame.tangent = float3(1.0, 0.0, 0.0);
     frame.bitangent = float3(0.0, 1.0, 0.0);
     frame.valid = false;
+    float3 geometricNormal = normalize(hit.triangle.normalAndLighting.xyz);
+
+    // The mesh's authored tangent, made orthogonal to the shading
+    // normal. On a back-face hit `surfaceNormal` is flipped, so the cross product flips the bitangent
+    // as the derived frame below does.
+    float3 authored = hit.tangent.xyz - surfaceNormal * dot(surfaceNormal, hit.tangent.xyz);
+    if (dot(hit.tangent.xyz, hit.tangent.xyz) > 0.0
+        && dot(authored, authored) > dot(hit.tangent.xyz, hit.tangent.xyz) * 1e-4) {
+        frame.tangent = normalize(authored);
+        frame.bitangent = cross(surfaceNormal, frame.tangent) * (hit.tangent.w < 0.0 ? -1.0 : 1.0);
+        frame.valid = true;
+        return frame;
+    }
 
     float3 edge1 = hit.triangle.v1.xyz - hit.triangle.v0.xyz;
     float3 edge2 = hit.triangle.v2.xyz - hit.triangle.v0.xyz;
@@ -251,7 +264,6 @@ static inline PreviewTangentFrame preview_tangent_frame(PreviewHit hit, float3 s
     tangent = normalize(tangent);
     float handedness = dot(cross(surfaceNormal, tangent), bitangentCandidate) < 0.0 ? -1.0 : 1.0;
     float3 bitangent = normalize(cross(surfaceNormal, tangent)) * handedness;
-    float3 geometricNormal = normalize(hit.triangle.normalAndLighting.xyz);
     if (dot(geometricNormal, surfaceNormal) < 0.0) {
         bitangent = -bitangent;
     }

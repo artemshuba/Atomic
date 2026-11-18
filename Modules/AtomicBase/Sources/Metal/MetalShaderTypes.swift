@@ -498,6 +498,10 @@ struct GPUPathTracerTriangle {
     var vertexNormal0: SIMD4<Float>
     var vertexNormal1: SIMD4<Float>
     var vertexNormal2: SIMD4<Float>
+    /// World-space authored tangents at `v0`/`v1`/`v2` (xyz, packed as ``VertexTangent``'s
+    /// `int1010102Normalized`; w reserved). Zero lanes derive the normal-map frame from the UVs.
+    /// Appended — GPU-struct layout is append-only.
+    var vertexTangents: SIMD4<UInt32>
 }
 
 struct GPUPathTracerBVHNode {
