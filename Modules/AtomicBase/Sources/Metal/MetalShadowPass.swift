@@ -27,6 +27,28 @@ final class MetalShadowPass: @unchecked Sendable {
         var depthState: MTLDepthStencilState
     }
 
+    /// What a cascade's encoder has bound. Its regions share it, so the pipeline, the depth state and
+    /// the cutout inputs are set only when they change, not once per region.
+    private struct CascadeEncoderState {
+        var pipeline: ObjectIdentifier?
+        var depthState: ObjectIdentifier?
+        var cutout = MetalAlphaCutoutEncoderState()
+
+        mutating func bind(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {
+            let identifier = ObjectIdentifier(pipeline)
+            guard self.pipeline != identifier else { return }
+            encoder.setRenderPipelineState(pipeline)
+            self.pipeline = identifier
+        }
+
+        mutating func bind(_ depthState: MTLDepthStencilState, on encoder: MTLRenderCommandEncoder) {
+            let identifier = ObjectIdentifier(depthState)
+            guard self.depthState != identifier else { return }
+            encoder.setDepthStencilState(depthState)
+            self.depthState = identifier
+        }
+    }
+
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     /// Alpha-tested variant used only for masked casters; `nil` keeps them on the opaque pipeline.
@@ -371,8 +393,11 @@ final class MetalShadowPass: @unchecked Sendable {
             // leak light at concave joints.
             encoder.setCullMode(.none)
 
+            // A fresh encoder starts with nothing bound; its regions then share what they bind.
+            var encoderState = CascadeEncoderState()
             for region in cascadeRegions {
-                encodeRegion(region, context: context, encoder: encoder, resourceCache: resourceCache, stats: &stats)
+                encodeRegion(region, context: context, encoder: encoder, state: &encoderState,
+                             resourceCache: resourceCache, stats: &stats)
             }
             encoder.endEncoding()
         }
@@ -410,15 +435,16 @@ final class MetalShadowPass: @unchecked Sendable {
 
     /// Clears a region if it must be, then draws the casters that reach it.
     private func encodeRegion(_ region: CascadeRegion, context: CascadeEncoding, encoder: MTLRenderCommandEncoder,
-                              resourceCache: MetalResourceCache, stats: inout RendererStats) {
+                              state: inout CascadeEncoderState, resourceCache: MetalResourceCache,
+                              stats: inout RendererStats) {
         let rect = region.viewport
         encoder.setViewport(MTLViewport(originX: Double(rect.x), originY: Double(rect.y),
                                         width: Double(rect.width), height: Double(rect.height), znear: 0, zfar: 1))
         encoder.setScissorRect(rect)
         stats.shadowCascadeDrawnTexelCount += rect.width * rect.height
         if region.clears, let clearPipeline, let clearDepthState {
-            encoder.setRenderPipelineState(clearPipeline)
-            encoder.setDepthStencilState(clearDepthState)
+            state.bind(clearPipeline, on: encoder)
+            state.bind(clearDepthState, on: encoder)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
@@ -428,18 +454,13 @@ final class MetalShadowPass: @unchecked Sendable {
         // A region no caster reaches stays cleared: binding its state for no draw would be an unused
         // binding under strict Metal validation.
         guard cascadeCasters.contains(true) else { return }
-        encoder.setRenderPipelineState(context.pipeline)
-        encoder.setDepthStencilState(context.depthState)
+        state.bind(context.pipeline, on: encoder)
+        state.bind(context.depthState, on: encoder)
         var cascadeVP = region.viewProjection.metalSIMD
         encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
         var clipEquation = context.clipEquation
         encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
 
-        // Tracks which pipeline is currently set so a region with no cutout caster issues exactly the
-        // one `setRenderPipelineState` it always did.
-        var boundPipeline = ObjectIdentifier(context.pipeline)
-        // One memo per region: the clear and the previous region may have changed what is bound.
-        var cutoutState = MetalAlphaCutoutEncoderState()
         if let instanceBinding = context.instanceBinding {
             encodeInstancedCascade(
                 items: context.items,
@@ -447,8 +468,7 @@ final class MetalShadowPass: @unchecked Sendable {
                 casters: cascadeCasters,
                 binding: instanceBinding,
                 opaquePipeline: context.pipeline,
-                boundPipeline: &boundPipeline,
-                cutoutState: &cutoutState,
+                state: &state,
                 encoder: encoder,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -459,8 +479,7 @@ final class MetalShadowPass: @unchecked Sendable {
                     for: item,
                     cold: context.cold,
                     opaquePipeline: context.pipeline,
-                    boundPipeline: &boundPipeline,
-                    cutoutState: &cutoutState,
+                    state: &state,
                     encoder: encoder,
                     resourceCache: resourceCache,
                     stats: &stats
@@ -575,8 +594,7 @@ final class MetalShadowPass: @unchecked Sendable {
         casters: [Bool],
         binding: MetalDrawUniformRing.Binding,
         opaquePipeline: MTLRenderPipelineState,
-        boundPipeline: inout ObjectIdentifier,
-        cutoutState: inout MetalAlphaCutoutEncoderState,
+        state: inout CascadeEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -597,8 +615,7 @@ final class MetalShadowPass: @unchecked Sendable {
                 for: item,
                 cold: cold,
                 opaquePipeline: opaquePipeline,
-                boundPipeline: &boundPipeline,
-                cutoutState: &cutoutState,
+                state: &state,
                 encoder: encoder,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -671,8 +688,7 @@ final class MetalShadowPass: @unchecked Sendable {
         for item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
-        boundPipeline: inout ObjectIdentifier,
-        cutoutState: inout MetalAlphaCutoutEncoderState,
+        state: inout CascadeEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -686,12 +702,9 @@ final class MetalShadowPass: @unchecked Sendable {
             )
         }
         let pipelineForItem = cutout != nil ? (cutoutPipeline ?? opaquePipeline) : opaquePipeline
-        if boundPipeline != ObjectIdentifier(pipelineForItem) {
-            encoder.setRenderPipelineState(pipelineForItem)
-            boundPipeline = ObjectIdentifier(pipelineForItem)
-        }
+        state.bind(pipelineForItem, on: encoder)
         if let cutout {
-            cutoutState.bind(cutout, on: encoder)
+            state.cutout.bind(cutout, on: encoder)
         }
     }
 
