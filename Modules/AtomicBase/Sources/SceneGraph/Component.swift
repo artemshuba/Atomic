@@ -154,6 +154,15 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Whether this mesh only casts shadows: it draws into the shadow maps (when ``castsShadows``) but
+    /// not into the camera's view — the forward pass, the depth prepass, motion vectors and occlusion —
+    /// and is left out of the ray-traced and path-traced scene. For geometry a host hides from view
+    /// whose shadow should stay, such as an occluder cut away to show what is behind it. Default
+    /// `false`. Picking is separate: set ``isSelectable`` as well.
+    public var isShadowOnly: Bool = false {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Rasterizer depth offset for this mesh (see ``MeshDepthBias``). Set it on a flat mesh that lies
     /// on or just above another — a decal, a rug — so it wins the depth test instead of fighting the
     /// surface under it. Applies to the camera's depth (forward, depth prepass, motion vectors), never

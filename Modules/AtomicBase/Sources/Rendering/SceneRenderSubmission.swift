@@ -556,6 +556,9 @@ public final class SceneRenderCollector {
         var castsShadowItem: [Bool]
         /// Whether each entry contributes to `sceneItems` when the caller asks for the pre-cull set.
         var contributesToPathTracing: [Bool]
+        /// Whether each entry only casts shadows (``MeshComponent/isShadowOnly``): never in
+        /// `renderItems` or `sceneItems`.
+        var isShadowOnly: [Bool]
         /// Content-stable collect outputs, reproduced by assignment instead of per-entry work.
         var activeMeshIDs: Set<UUID>
         var activeMeshResourceKeys: Set<RenderMeshResourceKey>
@@ -905,6 +908,7 @@ public final class SceneRenderCollector {
             order: [],
             castsShadowItem: [],
             contributesToPathTracing: [],
+            isShadowOnly: [],
             activeMeshIDs: [],
             activeMeshResourceKeys: [],
             materials: [],
@@ -916,6 +920,7 @@ public final class SceneRenderCollector {
         cache.items.reserveCapacity(entries.count)
         cache.castsShadowItem.reserveCapacity(entries.count)
         cache.contributesToPathTracing.reserveCapacity(entries.count)
+        cache.isShadowOnly.reserveCapacity(entries.count)
         var sortKeys: [RenderItemSortKey] = []
         sortKeys.reserveCapacity(entries.count)
 
@@ -967,7 +972,8 @@ public final class SceneRenderCollector {
             sortKeys.append(key)
             cache.items.append(item)
             cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
-            cache.contributesToPathTracing.append(entry.contributesToPathTracing)
+            cache.contributesToPathTracing.append(entry.contributesToPathTracing && !entry.isShadowOnly)
+            cache.isShadowOnly.append(entry.isShadowOnly)
 
             // An instance-set cluster that chooses by distance: its coarser meshes get their slots and
             // keys now. The entry keeps its place in the emission order (the base mesh's key); a cluster
@@ -1104,6 +1110,16 @@ public final class SceneRenderCollector {
         }
         var visibleCount = 0
         for entryIndex in 0..<count {
+            // A shadow-only entry never draws in the view; it is not culled either, so it does not
+            // count as culled.
+            if cache.isShadowOnly[entryIndex] {
+                visibleEntrySequence[entryIndex] = -1
+                if usesDistance, cache.distance[entryIndex] != nil {
+                    entryCameraDistances[entryIndex] = Self.nearestDistance(
+                        to: cache.items[entryIndex].worldBounds, from: cameraPosition)
+                }
+                continue
+            }
             if usesDistance, let lod = cache.distance[entryIndex] {
                 let distance = Self.nearestDistance(to: cache.items[entryIndex].worldBounds, from: cameraPosition)
                 entryCameraDistances[entryIndex] = distance
@@ -1192,6 +1208,7 @@ public final class SceneRenderCollector {
             renderLayer: meshComponent.renderLayer,
             ignoresClipPlane: meshComponent.ignoresClipPlane,
             depthBias: meshComponent.depthBias,
+            isShadowOnly: meshComponent.isShadowOnly,
             frustum: frustum,
             submission: &submission
         )
@@ -1263,6 +1280,7 @@ public final class SceneRenderCollector {
             // reflects the current flag because the entry holds the live component).
             ignoresClipPlane: entry.ignoresClipPlane,
             depthBias: entry.depthBias,
+            isShadowOnly: entry.isShadowOnly,
             instances: entry.instances,
             instanceCluster: entry.instanceCluster,
             frustum: frustum,
@@ -1298,6 +1316,7 @@ public final class SceneRenderCollector {
                 renderLayer: instanceSet.renderLayer,
                 ignoresClipPlane: instanceSet.ignoresClipPlane,
                 depthBias: instanceSet.depthBias,
+                isShadowOnly: instanceSet.isShadowOnly,
                 instances: block,
                 instanceCluster: cluster,
                 frustum: frustum,
@@ -1333,6 +1352,7 @@ public final class SceneRenderCollector {
         renderLayer: MeshRenderLayer,
         ignoresClipPlane: Bool,
         depthBias: MeshDepthBias,
+        isShadowOnly: Bool = false,
         instances: RenderInstanceBlock? = nil,
         instanceCluster: Int = 0,
         frustum: Frustum,
@@ -1378,7 +1398,7 @@ public final class SceneRenderCollector {
         )
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
-        if collectsSceneItems && contributesToPathTracing {
+        if collectsSceneItems && contributesToPathTracing && !isShadowOnly {
             // Ray tracing and the path tracer see the full-detail mesh of a set drawing a coarser level.
             if let sceneMesh, sceneMesh.id != mesh.id || sceneMesh.contentVersion != mesh.contentVersion {
                 var full = renderItem
@@ -1396,6 +1416,9 @@ public final class SceneRenderCollector {
         if castsShadows && materialCanCastShadows(material) {
             submission.shadowItems.append(renderItem)
         }
+        // A shadow-only mesh never draws in the view.
+        // atomic-feature: renderer.shadow_only_meshes
+        if isShadowOnly { return }
 
         if !isWithinDrawDistance {
             submission.culledMeshCount += 1

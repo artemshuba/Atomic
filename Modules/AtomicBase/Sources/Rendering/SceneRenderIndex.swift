@@ -37,6 +37,8 @@ final class SceneRenderIndex {
         let castsShadows: Bool
         let contributesToPathTracing: Bool
         let renderLayer: MeshRenderLayer
+        /// Whether the renderable only casts shadows (``MeshComponent/isShadowOnly``).
+        let isShadowOnly: Bool
         /// `node.worldTransformVersion` at snapshot time; a mismatch means the mesh moved and the
         /// transform-derived fields above are stale.
         var transformVersion: UInt64
@@ -204,6 +206,7 @@ final class SceneRenderIndex {
                         castsShadows: set.castsShadows,
                         contributesToPathTracing: set.contributesToPathTracing,
                         renderLayer: set.renderLayer,
+                        isShadowOnly: set.isShadowOnly,
                         transformVersion: node.worldTransformVersion
                     ))
                 }
@@ -225,6 +228,7 @@ final class SceneRenderIndex {
                     castsShadows: component.castsShadows,
                     contributesToPathTracing: component.contributesToPathTracing,
                     renderLayer: component.renderLayer,
+                    isShadowOnly: component.isShadowOnly,
                     transformVersion: node.worldTransformVersion
                 ))
             }

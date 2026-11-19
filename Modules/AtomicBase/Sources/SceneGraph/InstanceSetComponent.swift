@@ -78,6 +78,11 @@ public final class InstanceSetComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Whether the instances only cast shadows, as for ``MeshComponent/isShadowOnly``.
+    public var isShadowOnly: Bool = false {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Rasterizer depth offset for every instance, as for ``MeshComponent/depthBias``.
     public var depthBias: MeshDepthBias = .none {
         didSet { Node.bumpContentRevision(for: node) }
