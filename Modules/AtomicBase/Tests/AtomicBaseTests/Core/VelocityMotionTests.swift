@@ -229,7 +229,7 @@ final class VelocityMotionTests: XCTestCase {
     func testVelocityUniformLayouts() {
         XCTAssertEqual(MemoryLayout<GPUVelocityFrameUniforms>.stride, 144, "float4x4 ×2 + float4 (MSL layout)")
         XCTAssertEqual(MemoryLayout<GPUVelocityFrameUniforms>.alignment, 16)
-        XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.stride, 144, "float4x4 ×2 + section float4 (MSL layout)")
+        XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.stride, 160, "float4x4 ×2 + section and bound float4s (MSL layout)")
         XCTAssertEqual(MemoryLayout<GPUVelocityDrawUniforms>.alignment, 16)
     }
 

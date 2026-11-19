@@ -115,6 +115,10 @@ struct GPUFrameUniforms {
     /// map (``DirectionalShadowWindow/wrapOffset``), across and down.
     var shadowCascadeWrapU: SIMD4<Float> = .zero
     var shadowCascadeWrapV: SIMD4<Float> = .zero
+    /// Section-cut bound (``ClipPlane/bound``) equation: with a bound, a fragment is cut only where
+    /// it is also on the culled side of this plane (`max(dot(clipPlane, p), dot(clipBound, p)) < 0`).
+    /// `.zero` (default) means no bound, so single-plane cuts are unchanged. Appended slot.
+    var clipBound: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -202,6 +206,20 @@ struct GPUVelocityFrameUniforms {
     var viewport: SIMD4<Float>
 }
 
+/// The section cut's two equations as the shadow passes bind them at vertex buffer(3): the plane and
+/// its bound (``ClipPlane/boundEquation``), zero for no cut and no bound. Mirrors the MSL
+/// `SectionCutEquations`.
+struct GPUSectionCutEquations: Equatable {
+    var plane: SIMD4<Float> = .zero
+    var bound: SIMD4<Float> = .zero
+
+    /// The equations of `clipPlane`, or zeros without one.
+    init(_ clipPlane: ClipPlane?) {
+        plane = clipPlane?.equation ?? .zero
+        bound = clipPlane?.boundEquation ?? .zero
+    }
+}
+
 /// Per-draw uniforms for the raster velocity pass. Mirrors the MSL `VelocityDrawUniforms`.
 /// `setVertexBytes` per draw, so layout changes are append-only like every shared GPU struct.
 struct GPUVelocityDrawUniforms {
@@ -213,6 +231,8 @@ struct GPUVelocityDrawUniforms {
     /// World-space section equation; zero for no cut or an exempt object. Appended to the
     /// velocity-only ABI; both scalar and instanced shaders evaluate it before writing depth.
     var clipPlane: SIMD4<Float> = .zero
+    /// The section's bound equation (``ClipPlane/boundEquation``); zero for none. Appended.
+    var clipBound: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL

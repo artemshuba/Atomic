@@ -38,6 +38,7 @@ struct VelocityDrawUniforms {
     float4x4 model;     // current object-to-world
     float4x4 prevModel; // previous-frame object-to-world (== model unless a tracked rigid mover)
     float4 clipPlane;   // world-space kept half-space; zero on exempt objects/no section cut
+    float4 clipBound;   // the cut's bound: cut only where both cut; zero for none (appended)
 };
 
 struct VelocityVSIn {
@@ -51,6 +52,7 @@ struct VelocityInOut {
     float4 curClip;
     float4 prevClip;
     float clipDistance; // perspective-correct signed distance, matching forward fragment clipping
+    float boundDistance; // the same for the cut's bound; very negative when there is none
 };
 
 // Shared projection so the scalar and instanced entry points are byte-identical per vertex.
@@ -64,6 +66,7 @@ static inline VelocityInOut velocity_project(VelocityVSIn in,
     out.curClip = out.position;
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
+    out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
     return out;
 }
 
@@ -97,6 +100,7 @@ struct VelocityCutoutInOut {
     float4 curClip;
     float4 prevClip;
     float clipDistance; // perspective-correct signed distance, matching forward fragment clipping
+    float boundDistance; // the same for the cut's bound; very negative when there is none
     float2 uv;
 };
 
@@ -110,6 +114,7 @@ static inline VelocityCutoutInOut velocity_project_cutout(VelocityCutoutVSIn in,
     out.curClip = out.position;
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
+    out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
     out.uv = in.uv;
     return out;
 }
@@ -136,7 +141,7 @@ fragment float4 f_velocity_cutout(VelocityCutoutInOut in [[stage_in]],
     if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
         discard_fragment();
     }
-    if (kVelocitySectionClipping && in.clipDistance < 0.0) { discard_fragment(); }
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
     if (fabs(in.curClip.w) < 1e-6 || fabs(in.prevClip.w) < 1e-6) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
@@ -151,7 +156,7 @@ fragment float4 f_velocity_cutout(VelocityCutoutInOut in [[stage_in]],
 
 fragment float4 f_velocity(VelocityInOut in [[stage_in]],
                            constant VelocityFrameUniforms& frame [[buffer(1)]]) {
-    if (kVelocitySectionClipping && in.clipDistance < 0.0) { discard_fragment(); }
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
     if (fabs(in.curClip.w) < 1e-6 || fabs(in.prevClip.w) < 1e-6) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }

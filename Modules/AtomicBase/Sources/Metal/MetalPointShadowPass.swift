@@ -153,8 +153,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                var clipEquation = submission.clipPlane?.equation ?? .zero
-                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                var clipEquation = GPUSectionCutEquations(submission.clipPlane)
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
                 let hasClipPlane = submission.clipPlane != nil
 
                 for item in submission.shadowItems where castsShadow(item) {
@@ -231,8 +231,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 )
                 encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                var clipEquation = snapshot.clipPlane?.equation ?? .zero
-                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                var clipEquation = GPUSectionCutEquations(snapshot.clipPlane)
+                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
                 let hasClipPlane = snapshot.clipPlane != nil
 
                 var boundPipeline: ObjectIdentifier?

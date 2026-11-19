@@ -321,8 +321,10 @@ final class MetalVelocityPass: @unchecked Sendable {
                                   delta: Matrix4x4?, clipPlane: ClipPlane?) -> GPUVelocityDrawUniforms {
         let model = item.copyTransform(copy, cold: cold).world
         let prevModel = delta.map { $0 * model } ?? model
+        let participates = participatesInClip(item)
         return GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD,
-                                       clipPlane: participatesInClip(item) ? (clipPlane?.equation ?? .zero) : .zero)
+                                       clipPlane: participates ? (clipPlane?.equation ?? .zero) : .zero,
+                                       clipBound: participates ? (clipPlane?.boundEquation ?? .zero) : .zero)
     }
 
     /// Background geometry is never section-clipped; main-layer opt-outs match forward drawing.

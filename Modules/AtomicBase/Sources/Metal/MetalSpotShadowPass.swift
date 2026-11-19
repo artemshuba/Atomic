@@ -127,8 +127,8 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = submission.clipPlane?.equation ?? .zero
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(submission.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
             let hasClipPlane = submission.clipPlane != nil
 
             for item in submission.shadowItems where castsShadow(item) {
@@ -188,8 +188,8 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = snapshot.clipPlane?.equation ?? .zero
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(snapshot.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
             let hasClipPlane = snapshot.clipPlane != nil
 
             // Same caster rule as the directional and point passes (`RasterRenderItemHot.castsShadow`):

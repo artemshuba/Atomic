@@ -51,6 +51,32 @@ final class ClipPlaneTests: XCTestCase {
         requiresSendable(ClipCapMaterial.default)
     }
 
+    // MARK: - Bound
+
+    /// A horizontal cut at y = 1 bounded by the vertical plane x = 0 (keeping x < 0 whole): only what is
+    /// above the cut *and* at x > 0 is removed.
+    func testBoundLimitsTheCutToWhereBothPlanesCut() {
+        var plane = ClipPlane(point: Vector3(0, 1, 0), normal: Vector3(0, -1, 0))
+        plane.bound = ClipPlane.Bound(point: Vector3(0, 0, 0), normal: Vector3(-1, 0, 0))
+
+        XCTAssertFalse(plane.keeps(Vector3(1, 2, 0)))      // above the cut, beyond the bound → removed
+        XCTAssertTrue(plane.keeps(Vector3(-1, 2, 0)))      // above the cut, on the bound's kept side
+        XCTAssertTrue(plane.keeps(Vector3(1, 0.5, 0)))     // below the cut
+        XCTAssertEqual(plane.cutDistance(to: Vector3(2, 3, 0)), -2, accuracy: 1e-5)  // max(-2, -2)
+        XCTAssertEqual(plane.cutDistance(to: Vector3(0.5, 4, 0)), -0.5, accuracy: 1e-5)  // max(-3, -0.5)
+        XCTAssertEqual(plane.signedDistance(to: Vector3(-1, 2, 0)), -1, accuracy: 1e-5)  // the plane alone
+    }
+
+    func testBoundEquationIsZeroWithoutABound() {
+        var plane = ClipPlane(point: Vector3(0, 1, 0), normal: Vector3(0, -1, 0))
+        XCTAssertEqual(plane.boundEquation, .zero)
+        XCTAssertEqual(plane.cutDistance(to: Vector3(0, 3, 0)), plane.signedDistance(to: Vector3(0, 3, 0)))
+
+        plane.bound = ClipPlane.Bound(normal: Vector3(-2, 0, 0), distance: -4)  // normalized: x = 2
+        XCTAssertEqual(plane.boundEquation, SIMD4<Float>(-1, 0, 0, 2))
+        XCTAssertNotEqual(plane, ClipPlane(point: Vector3(0, 1, 0), normal: Vector3(0, -1, 0)))
+    }
+
     // MARK: - Cap material
 
     func testCapMaterialDecodesSRGBToLinear() {

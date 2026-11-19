@@ -144,4 +144,6 @@ struct FrameUniforms {
     // --- Directional cascades stored wrapped (append-only) ---
     float4 shadowCascadeWrapU;       // per cascade (x..w): added to the cascade's uv.x to reach its window in the wrapped map
     float4 shadowCascadeWrapV;       // per cascade (x..w): the same for uv.y
+    // --- Section-cut bound (append-only) ---
+    float4 clipBound;                // second cut plane (nx,ny,nz,-distance): cut only where both planes cut. .zero = no bound.
 };

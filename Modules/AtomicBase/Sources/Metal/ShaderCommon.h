@@ -88,12 +88,29 @@ struct DrawUniforms {
     float4 clipControl;              // x=participates in clip (1) / opts out (0); y=cap pass (1/0); zw=reserved
 };
 
-// Section-cut helper: signed distance of a world point to the frame's clip plane. `>= 0` keeps the
-// fragment (the plane normal points toward the kept half-space); `< 0` is cut away. With no plane set
-// (frame.clipPlane == 0) this is exactly 0 for every point, so the `>= 0` keep test always passes and
-// nothing is discarded — the default (no-cut) path is unaffected.
+// The section cut's two equations as the shadow passes bind them (buffer(3)): the plane and its bound,
+// each `(nx, ny, nz, -distance)`; a zero bound is none. Mirrors `GPUSectionCutEquations`.
+struct SectionCutEquations {
+    float4 plane;
+    float4 bound;
+};
+
+// Section-cut distance for a plane and its bound: `>= 0` keeps a point, `< 0` cuts it away. A point is
+// cut only on the culled side of the plane and, when a bound is set, of the bound too, so the result is
+// the larger of the two distances. A zero bound means none (the plane alone decides); a zero plane is no
+// cut at all (its distance is 0, which keeps every point).
+static inline float section_cut_distance(float4 plane, float4 bound, float3 worldPos) {
+    float4 point = float4(worldPos, 1.0);
+    float distance = dot(plane, point);
+    return all(bound == 0.0) ? distance : max(distance, dot(bound, point));
+}
+
+// Section-cut helper: the cut distance of a world point under the frame's clip plane and its bound.
+// `>= 0` keeps the fragment; `< 0` is cut away. With no plane set (frame.clipPlane == 0) this is 0 for
+// every point, so the `>= 0` keep test always passes and nothing is discarded — the default (no-cut)
+// path is unaffected.
 static inline float clip_plane_signed_distance(float3 worldPos, constant FrameUniforms& frame) {
-    return dot(frame.clipPlane, float4(worldPos, 1.0));
+    return section_cut_distance(frame.clipPlane, frame.clipBound, worldPos);
 }
 
 // --- Portal-backdrop view-ray projections (shared by the raster forward pass and the path

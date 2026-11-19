@@ -20,7 +20,7 @@ final class MetalShadowPass: @unchecked Sendable {
     private struct CascadeEncoding {
         var items: [RasterRenderItemHot]
         var cold: [RasterRenderItemCold]
-        var clipEquation: SIMD4<Float>
+        var clipEquation: GPUSectionCutEquations
         var hasClipPlane: Bool
         var instanceBinding: MetalDrawUniformRing.Binding?
         var pipeline: MTLRenderPipelineState
@@ -318,8 +318,8 @@ final class MetalShadowPass: @unchecked Sendable {
 
             var cascadeVP = cascadeViewProjection.metalSIMD
             encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = clipPlaneEquation(submission.clipPlane)
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(submission.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
 
             for item in casters {
                 drawShadowMesh(
@@ -365,7 +365,7 @@ final class MetalShadowPass: @unchecked Sendable {
         let regions = planRegions(snapshot: snapshot, shadowFrame: shadowFrame, reusesTexels: reusesTexels)
         let context = CascadeEncoding(
             items: snapshot.shadowItems.hot, cold: snapshot.shadowItems.cold,
-            clipEquation: clipPlaneEquation(snapshot.clipPlane), hasClipPlane: snapshot.clipPlane != nil,
+            clipEquation: GPUSectionCutEquations(snapshot.clipPlane), hasClipPlane: snapshot.clipPlane != nil,
             instanceBinding: instanceBinding, pipeline: pipeline, depthState: depthState)
 
         // One depth-only pass per cascade that has anything to draw, into its array slice.
@@ -416,7 +416,8 @@ final class MetalShadowPass: @unchecked Sendable {
         let windows = shadowFrame.cascadeWindows
         let windowed = windows.count == shadowFrame.cascadeViewProjections.count
         let rects = cache.plan(windows: windowed ? windows : [], casters: cacheCasters,
-                               clipPlane: clipPlaneEquation(snapshot.clipPlane), reuses: reusesTexels && windowed)
+                               clipPlane: snapshot.clipPlane?.equation ?? .zero,
+                               clipBound: snapshot.clipPlane?.boundEquation ?? .zero, reuses: reusesTexels && windowed)
         guard windowed else {
             let whole = MTLScissorRect(x: 0, y: 0, width: mapSize, height: mapSize)
             return shadowFrame.cascadeViewProjections.map { [CascadeRegion(viewport: whole, viewProjection: $0, clears: false)] }
@@ -459,7 +460,7 @@ final class MetalShadowPass: @unchecked Sendable {
         var cascadeVP = region.viewProjection.metalSIMD
         encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
         var clipEquation = context.clipEquation
-        encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+        encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
 
         if let instanceBinding = context.instanceBinding {
             encodeInstancedCascade(
@@ -494,12 +495,6 @@ final class MetalShadowPass: @unchecked Sendable {
                 )
             }
         }
-    }
-
-    /// Plane equation `(nx, ny, nz, -distance)` to bind for the shadow vertex's `clip_distance`, or
-    /// `.zero` when no cut is active (the rasterizer then keeps every triangle).
-    private func clipPlaneEquation(_ clipPlane: ClipPlane?) -> SIMD4<Float> {
-        clipPlane?.equation ?? .zero
     }
 
     /// Whether a shadow caster is cut by the plane: only when a plane exists, the item is not opted

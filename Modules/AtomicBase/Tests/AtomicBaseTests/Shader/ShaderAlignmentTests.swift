@@ -521,8 +521,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // Ozone absorption/shell thickness is append-only after every established frame field.
         // 1072 → 1248: scene and sky inputs for shader materials appended after atmosphereOzone.
         // 1248 → 1280: the directional cascades' wrap offsets appended after the sky inputs.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1280)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1280)
+        // 1280 → 1296: the section cut's bound appended after them.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1296)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1296)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -578,6 +579,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // Wrapped directional cascades, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeWrapU), 1248)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeWrapV), 1264)
+        // The section cut's bound, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipBound), 1280)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1003,6 +1006,7 @@ private struct RasterFrameUniformsLayout {
     var skySunColor: SIMD4<Float>
     var shadowCascadeWrapU: SIMD4<Float>
     var shadowCascadeWrapV: SIMD4<Float>
+    var clipBound: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1043,6 +1047,7 @@ private struct ShaderMaterialFrameLayout {
     var skySunColor: SIMD4<Float>
     var shadowCascadeWrapU: SIMD4<Float>
     var shadowCascadeWrapV: SIMD4<Float>
+    var clipBound: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

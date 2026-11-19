@@ -23,6 +23,43 @@ import Foundation
 ///   compare it freely. Set it live on ``Scene/clipPlane`` — editing it needs no scene rebuild, and
 ///   under `.onDemand` rendering a ``requestRender()``-equivalent repaint applies the new cut.
 public struct ClipPlane: Sendable, Equatable {
+    /// A second plane that limits how far a ``ClipPlane`` cuts. With a bound, geometry is removed only
+    /// where it lies on the culled side of both planes, so the cut takes away a wedge — for example
+    /// only what is above a height *and* in front of a vertical plane — instead of everything beyond
+    /// one plane. Its ``normal`` points toward the side it keeps whole.
+    public struct Bound: Sendable, Equatable {
+        /// Unit-length world-space normal, pointing toward the side the bound keeps whole.
+        public var normal: Vector3
+        /// Signed offset of the bound's plane along ``normal``, in world units.
+        public var distance: Float
+
+        /// Creates a bound from its equation coefficients; `normal` is normalized as for
+        /// ``ClipPlane/init(normal:distance:)``.
+        public init(normal: Vector3, distance: Float) {
+            let length = normal.length()
+            self.normal = length > 0 ? normal / length : normal
+            self.distance = length > 0 ? distance / length : distance
+        }
+
+        /// Creates a bound from a point on its plane and a normal pointing toward the side it keeps
+        /// whole.
+        public init(point: Vector3, normal: Vector3) {
+            let unit = normal.normalized()
+            self.init(normal: unit, distance: Vector3.dot(unit, point))
+        }
+
+        /// Signed world-space distance from `point` to the bound's plane: `>= 0` on the side it keeps
+        /// whole.
+        public func signedDistance(to point: Vector3) -> Float {
+            Vector3.dot(normal, point) - distance
+        }
+
+        /// The bound's equation packed as `(normal.x, normal.y, normal.z, -distance)`.
+        public var equation: SIMD4<Float> {
+            SIMD4<Float>(normal.x, normal.y, normal.z, -distance)
+        }
+    }
+
     /// Unit-length world-space plane normal. Points toward the *kept* half-space: geometry on the
     /// normal's side (``signedDistance(to:)`` `>= 0`) survives; the opposite side is cut away.
     public var normal: Vector3
@@ -30,6 +67,9 @@ public struct ClipPlane: Sendable, Equatable {
     /// `dot(normal, p) == distance`. Equivalently the plane passes through `normal * distance` when
     /// `normal` is unit length.
     public var distance: Float
+    /// Limits the cut to where geometry is also on the culled side of this second plane; `nil`
+    /// (default) cuts everything on the culled side of this plane. Editing it is live, like the plane.
+    public var bound: Bound?
 
     /// Creates a clip plane directly from its equation coefficients.
     ///
@@ -69,16 +109,29 @@ public struct ClipPlane: Sendable, Equatable {
         Vector3.dot(normal, point) - distance
     }
 
-    /// Whether `point` is on the kept side of the plane (its ``signedDistance(to:)`` is `>= 0`), i.e.
-    /// it survives the cut.
+    /// The signed distance of `point` from the cut: `>= 0` where it survives, `< 0` where it is cut
+    /// away. Without a ``bound`` this is ``signedDistance(to:)``; with one, the larger of the two
+    /// planes' distances, so a point survives on the kept side of either.
+    public func cutDistance(to point: Vector3) -> Float {
+        let main = signedDistance(to: point)
+        return bound.map { max(main, $0.signedDistance(to: point)) } ?? main
+    }
+
+    /// Whether `point` survives the cut: it is on the kept side of the plane, or of its ``bound``.
     public func keeps(_ point: Vector3) -> Bool {
-        signedDistance(to: point) >= 0
+        cutDistance(to: point) >= 0
     }
 
     /// The plane equation packed as `(normal.x, normal.y, normal.z, -distance)`, so a fragment's
     /// keep test is `dot(equation, float4(worldPos, 1)) >= 0`. Used to upload the plane to the GPU.
     public var equation: SIMD4<Float> {
         SIMD4<Float>(normal.x, normal.y, normal.z, -distance)
+    }
+
+    /// The ``bound``'s equation for the GPU, `.zero` without a bound. Shaders keep a fragment when
+    /// `max(dot(equation, p), dot(boundEquation, p)) >= 0`, reading a zero bound as none.
+    public var boundEquation: SIMD4<Float> {
+        bound?.equation ?? .zero
     }
 }
 

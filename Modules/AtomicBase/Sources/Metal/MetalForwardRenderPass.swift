@@ -487,6 +487,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             lights: snapshot.lights,
             atmosphere: options.atmosphere))
 
+        // The section cut's bound: zero without one, so single-plane cuts are unchanged.
+        uniforms.clipBound = snapshot.clipPlane?.boundEquation ?? .zero
+
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
         for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
             let offset = window.wrapOffset

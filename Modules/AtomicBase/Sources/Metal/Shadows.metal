@@ -21,13 +21,13 @@ struct ShadowVSOut {
 vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
                             constant float4x4& cascadeViewProjection [[buffer(1)]],
                             device const DrawUniforms* draws [[buffer(2)]],
-                            constant float4& clipPlane [[buffer(3)]],
+                            constant SectionCutEquations& cut [[buffer(3)]],
                             uint instanceID [[instance_id]]) {
     device const DrawUniforms& D = draws[instanceID];
     float4 worldPos = D.model * float4(in.position, 1.0);
     ShadowVSOut out;
     out.position = cascadeViewProjection * worldPos;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     return out;
 }
 
@@ -56,13 +56,13 @@ struct ShadowCutoutVSOut {
 vertex ShadowCutoutVSOut v_shadow_cutout(VSIn in [[stage_in]],
                                          constant float4x4& cascadeViewProjection [[buffer(1)]],
                                          device const DrawUniforms* draws [[buffer(2)]],
-                                         constant float4& clipPlane [[buffer(3)]],
+                                         constant SectionCutEquations& cut [[buffer(3)]],
                                          uint instanceID [[instance_id]]) {
     device const DrawUniforms& D = draws[instanceID];
     float4 worldPos = D.model * float4(in.position, 1.0);
     ShadowCutoutVSOut out;
     out.position = cascadeViewProjection * worldPos;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     out.uv = in.uv;
     return out;
 }
@@ -440,12 +440,12 @@ struct PointShadowVSOut {
 vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
                                        constant PointShadowFaceUniforms& F [[buffer(1)]],
                                        constant DrawUniforms& D [[buffer(2)]],
-                                       constant float4& clipPlane [[buffer(3)]]) {
+                                       constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowVSOut out;
     out.position = F.viewProjection * worldPos;
     out.worldPos = worldPos.xyz;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     return out;
 }
 
@@ -468,12 +468,12 @@ struct PointShadowCutoutVSOut {
 vertex PointShadowCutoutVSOut v_point_shadow_cutout(VSIn in [[stage_in]],
                                                     constant PointShadowFaceUniforms& F [[buffer(1)]],
                                                     constant DrawUniforms& D [[buffer(2)]],
-                                                    constant float4& clipPlane [[buffer(3)]]) {
+                                                    constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowCutoutVSOut out;
     out.position = F.viewProjection * worldPos;
     out.worldPos = worldPos.xyz;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     out.uv = in.uv;
     return out;
 }

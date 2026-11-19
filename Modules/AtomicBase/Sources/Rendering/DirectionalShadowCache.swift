@@ -60,15 +60,16 @@ struct DirectionalShadowCache {
     private var held: [DirectionalShadowWindow?] = []
     /// The shadow casters the held texels were drawn from, in snapshot order.
     private var casters: [Caster] = []
-    /// The section cut the held texels were drawn with.
+    /// The section cut the held texels were drawn with: its plane and its bound.
     private var clipPlane: SIMD4<Float>?
+    private var clipBound: SIMD4<Float>?
 
     /// The grid rectangles each cascade has to draw this frame (an empty list keeps the slice as it
     /// is), assuming they are then drawn: the cache records `windows` as what the slices hold. Pass
     /// `reuses: false` to draw every window whole.
     mutating func plan(windows: [DirectionalShadowWindow], casters current: [Caster], clipPlane: SIMD4<Float>,
-                       reuses: Bool) -> [[DirectionalShadowWindow.GridRect]] {
-        let sameCut = clipPlane == self.clipPlane
+                       clipBound: SIMD4<Float> = .zero, reuses: Bool) -> [[DirectionalShadowWindow.GridRect]] {
+        let sameCut = clipPlane == self.clipPlane && clipBound == self.clipBound
         let changes = reuses && sameCut ? Self.changes(from: casters, to: current) : CasterChanges()
         var rects: [[DirectionalShadowWindow.GridRect]] = []
 
@@ -84,6 +85,7 @@ struct DirectionalShadowCache {
         held = windows
         casters = reuses ? current : []
         self.clipPlane = reuses ? clipPlane : nil
+        self.clipBound = reuses ? clipBound : nil
         return rects
     }
 
@@ -98,6 +100,7 @@ struct DirectionalShadowCache {
         held = []
         casters = []
         clipPlane = nil
+        clipBound = nil
     }
 
     /// The texels a slice holding `previous` must draw to hold `window`: the strips the window newly

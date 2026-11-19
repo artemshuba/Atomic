@@ -7,6 +7,7 @@ enum RasterDepthContentSignature {
     static func hash(items: [RasterRenderItemHot], clipPlane: ClipPlane?) -> Int {
         var hasher = Hasher()
         hasher.combine(clipPlane?.equation)
+        hasher.combine(clipPlane?.boundEquation)
         hasher.combine(items.count)
         for item in items {
             hasher.combine(item.visibilityObjectID)
