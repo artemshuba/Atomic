@@ -84,6 +84,8 @@ public struct RenderItem {
     public var renderLayer: MeshRenderLayer
     /// Whether this mesh opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public var ignoresClipPlane: Bool
+    /// Rasterizer depth offset for the camera's depth passes (see ``MeshComponent/depthBias``).
+    public var depthBias: MeshDepthBias
     /// Dense identity of the resolved material within this collector invocation (0 means no
     /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
     /// compatibility keys without retaining the live material object.
@@ -158,7 +160,8 @@ public struct RenderItem {
         worldBounds: AxisAlignedBoundingBox?,
         traversalIndex: Int = 0,
         renderLayer: MeshRenderLayer = .main,
-        ignoresClipPlane: Bool = false
+        ignoresClipPlane: Bool = false,
+        depthBias: MeshDepthBias = .none
     ) {
         self.node = node
         self.mesh = mesh
@@ -169,6 +172,7 @@ public struct RenderItem {
         self.traversalIndex = traversalIndex
         self.renderLayer = renderLayer
         self.ignoresClipPlane = ignoresClipPlane
+        self.depthBias = depthBias
         self.materialIdentitySlot = 0
         self.meshIdentitySlot = 0
         self.isInstanceBatchEligible = false
@@ -936,7 +940,8 @@ public final class SceneRenderCollector {
                 worldBounds: entry.worldBounds,
                 traversalIndex: entryIndex,
                 renderLayer: entry.renderLayer,
-                ignoresClipPlane: entry.ignoresClipPlane
+                ignoresClipPlane: entry.ignoresClipPlane,
+                depthBias: entry.depthBias
             )
             item.instances = entry.instances
             item.instanceRange = entry.instanceRange
@@ -1186,6 +1191,7 @@ public final class SceneRenderCollector {
             contributesToPathTracing: meshComponent.contributesToPathTracing,
             renderLayer: meshComponent.renderLayer,
             ignoresClipPlane: meshComponent.ignoresClipPlane,
+            depthBias: meshComponent.depthBias,
             frustum: frustum,
             submission: &submission
         )
@@ -1256,6 +1262,7 @@ public final class SceneRenderCollector {
             // without a `SceneRenderIndex` rebuild (it bumps content revision, but even a stale index
             // reflects the current flag because the entry holds the live component).
             ignoresClipPlane: entry.ignoresClipPlane,
+            depthBias: entry.depthBias,
             instances: entry.instances,
             instanceCluster: entry.instanceCluster,
             frustum: frustum,
@@ -1290,6 +1297,7 @@ public final class SceneRenderCollector {
                 contributesToPathTracing: instanceSet.contributesToPathTracing,
                 renderLayer: instanceSet.renderLayer,
                 ignoresClipPlane: instanceSet.ignoresClipPlane,
+                depthBias: instanceSet.depthBias,
                 instances: block,
                 instanceCluster: cluster,
                 frustum: frustum,
@@ -1324,6 +1332,7 @@ public final class SceneRenderCollector {
         contributesToPathTracing: Bool,
         renderLayer: MeshRenderLayer,
         ignoresClipPlane: Bool,
+        depthBias: MeshDepthBias,
         instances: RenderInstanceBlock? = nil,
         instanceCluster: Int = 0,
         frustum: Frustum,
@@ -1349,7 +1358,8 @@ public final class SceneRenderCollector {
             worldBounds: worldBounds,
             traversalIndex: traversalIndex,
             renderLayer: renderLayer,
-            ignoresClipPlane: ignoresClipPlane
+            ignoresClipPlane: ignoresClipPlane,
+            depthBias: depthBias
         )
         renderItem.instances = instances
         renderItem.instanceRange = instanceRange

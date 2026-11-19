@@ -30,6 +30,8 @@ struct RasterInstanceBatchKey: Sendable, Equatable {
     let cullMode: MaterialCullMode
     let clipPolicy: RasterInstanceClipPolicy
     let geometryKind: RasterGeometryKind
+    /// One draw carries one rasterizer depth offset, so only equally biased items share it.
+    let depthBias: MeshDepthBias
 
     init(item: RasterRenderItemHot) {
         self.mesh = item.mesh
@@ -39,6 +41,7 @@ struct RasterInstanceBatchKey: Sendable, Equatable {
         self.cullMode = item.cullMode
         self.clipPolicy = item.ignoresClipPlane ? .exempt : .participates
         self.geometryKind = item.geometryKind
+        self.depthBias = item.depthBias
     }
 }
 

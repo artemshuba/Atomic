@@ -335,6 +335,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         scalarClipControl: SIMD4<Float>
     ) where Items.Element == RasterRenderItemHot, Items.Index == Int {
         guard !items.isEmpty else { return }
+        // Draws after this bucket (overlays, particles, other passes' state) assume an unbiased
+        // encoder; a no-op unless a biased mesh drew.
+        defer { encoderState.setDepthBias(.none, on: encoder) }
         resolveMeshBufferSlots(for: items)
         // This is an encoding memo, not scene residency. Encoded commands retain their readers;
         // release CPU references on every exit, including an entirely excluded scalar pass.
@@ -912,6 +915,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
+        encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
             let usage = shaderPipeline?.bindingUsage ?? .all
             materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
@@ -998,6 +1002,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
+        encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
             let usage = shaderPipeline?.bindingUsage ?? .all
             materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)

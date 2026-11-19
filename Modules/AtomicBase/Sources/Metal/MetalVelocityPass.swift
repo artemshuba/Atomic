@@ -263,6 +263,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         var boundPipelineID: ObjectIdentifier?
         var boundVertexBufferID: ObjectIdentifier?
         var encodedCullMode: MTLCullMode?
+        var encodedDepthBias = MeshDepthBias.none
         // The forward cap is the kept back-face surface, not an analytic plane intersection.
         // Reuse its clipping and front-cull policy, without applying the material's alpha mask.
         for phase in 0 ..< (clipPlane == nil ? 1 : 2) {
@@ -289,6 +290,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                     encoder.setCullMode(cullMode)
                     encodedCullMode = cullMode
                 }
+                setDepthBias(item.depthBias, encoded: &encodedDepthBias, encoder: encoder)
                 if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
                     encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
                     boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)
@@ -325,6 +327,15 @@ final class MetalVelocityPass: @unchecked Sendable {
         return GPUVelocityDrawUniforms(model: model.metalSIMD, prevModel: prevModel.metalSIMD,
                                        clipPlane: participates ? (clipPlane?.equation ?? .zero) : .zero,
                                        clipBound: participates ? (clipPlane?.boundEquation ?? .zero) : .zero)
+    }
+
+    /// Encodes `bias` when it differs from what the encoder holds, so the velocity depth test resolves
+    /// overlapping surfaces exactly as the forward pass does. A fresh encoder starts unbiased.
+    private func setDepthBias(_ bias: MeshDepthBias, encoded: inout MeshDepthBias, encoder: MTLRenderCommandEncoder) {
+        let bias = bias.isNone ? MeshDepthBias.none : bias
+        guard bias != encoded else { return }
+        encoded = bias
+        bias.encode(on: encoder)
     }
 
     /// Background geometry is never section-clipped; main-layer opt-outs match forward drawing.
@@ -421,6 +432,7 @@ final class MetalVelocityPass: @unchecked Sendable {
         RasterInstanceBatchPlanner.fillRuns(items: items, excludedObjectIDs: hiZCulledObjectIDs, into: &runsScratch)
 
         var encodedCullMode: MTLCullMode?
+        var encodedDepthBias = MeshDepthBias.none
         var boundPipelineID: ObjectIdentifier?
         var boundVertexBufferID: ObjectIdentifier?
         var instanceUniformsBound = false
@@ -434,6 +446,8 @@ final class MetalVelocityPass: @unchecked Sendable {
                     encoder.setCullMode(cullMode)
                     encodedCullMode = cullMode
                 }
+                // The batch key makes a run bias-homogeneous, and a scalar run is one item.
+                setDepthBias(firstItem.depthBias, encoded: &encodedDepthBias, encoder: encoder)
                 switch run.mode {
                 case .instanced:
                     guard firstItem.vertexCount > 0,

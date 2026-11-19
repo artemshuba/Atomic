@@ -49,6 +49,8 @@ final class SceneRenderIndex {
         @MainActor var usesInstanceDistance: Bool { instanceSet?.usesDistance ?? false }
         /// Read live (see the collector's index path).
         @MainActor var ignoresClipPlane: Bool { meshComponent?.ignoresClipPlane ?? instanceSet?.ignoresClipPlane ?? false }
+        /// Read live, like ``ignoresClipPlane``.
+        @MainActor var depthBias: MeshDepthBias { meshComponent?.depthBias ?? instanceSet?.depthBias ?? .none }
         /// The cluster's instance range in ``instances``.
         var instanceRange: Range<Int> { instances?.clusterRanges[instanceCluster] ?? 0..<1 }
     }

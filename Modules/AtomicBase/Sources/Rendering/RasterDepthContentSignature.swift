@@ -22,6 +22,8 @@ enum RasterDepthContentSignature {
             hasher.combine(item.instanceGeneration)
             hasher.combine(item.renderLayer.rawValue)
             hasher.combine(item.ignoresClipPlane)
+            // Moves the camera depth the mesh writes (Hi-Z), though not its shadow-map depth.
+            hasher.combine(item.depthBias)
             hasher.combine(item.cullMode.rawValue)
             hasher.combine(item.rasterTransmission > 0.001)
             hasher.combine(item.depthPolicyHash)

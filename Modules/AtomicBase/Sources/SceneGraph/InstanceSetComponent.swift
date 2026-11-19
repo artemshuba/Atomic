@@ -78,6 +78,11 @@ public final class InstanceSetComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Rasterizer depth offset for every instance, as for ``MeshComponent/depthBias``.
+    public var depthBias: MeshDepthBias = .none {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Coarser meshes for distant clusters, as ``MeshComponent/levelsOfDetail``: each cluster draws
     /// the level whose ``MeshLODLevel/minDistance`` is the largest not above the camera's distance to
     /// the nearest point of the cluster's bounds (so its nearest instance decides), or ``mesh`` when

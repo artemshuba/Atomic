@@ -154,6 +154,17 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Rasterizer depth offset for this mesh (see ``MeshDepthBias``). Set it on a flat mesh that lies
+    /// on or just above another — a decal, a rug — so it wins the depth test instead of fighting the
+    /// surface under it. Applies to the camera's depth (forward, depth prepass, motion vectors), never
+    /// to shadow maps. Default ``MeshDepthBias/none``.
+    ///
+    /// - Performance: meshes batch into one instanced draw only with meshes of the same bias, so give
+    ///   a family of overlays one shared value rather than per-mesh variations.
+    public var depthBias: MeshDepthBias = .none {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
     /// draws the level whose ``MeshLODLevel/minDistance`` is the largest not exceeding the camera
     /// distance, falling back to ``mesh`` (LOD0) when nearer than every level. Empty (default) means
@@ -241,7 +252,8 @@ public class MeshComponent: Component {
         castsShadows: Bool? = nil,
         renderLayer: MeshRenderLayer = .main,
         contributesToPathTracing: Bool? = nil,
-        ignoresClipPlane: Bool = false
+        ignoresClipPlane: Bool = false,
+        depthBias: MeshDepthBias = .none
     ) {
         self.mesh = mesh
         self.material = material
@@ -250,6 +262,7 @@ public class MeshComponent: Component {
         self.castsShadows = castsShadows ?? (renderLayer != .foreground)
         self.contributesToPathTracing = contributesToPathTracing ?? (renderLayer != .foreground)
         self.ignoresClipPlane = ignoresClipPlane
+        self.depthBias = depthBias
     }
 }
 

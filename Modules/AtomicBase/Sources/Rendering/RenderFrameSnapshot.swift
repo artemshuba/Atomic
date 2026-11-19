@@ -376,6 +376,8 @@ public struct RasterRenderItemHot: Sendable {
     public let renderLayer: MeshRenderLayer
     /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public let ignoresClipPlane: Bool
+    /// Rasterizer depth offset for the camera's depth passes (see ``MeshComponent/depthBias``).
+    public let depthBias: MeshDepthBias
     /// Cull mode the raster pipeline should use for this item's material.
     public let cullMode: MaterialCullMode
     /// Transmission value used by realtime transparent sorting and raster shading.
@@ -442,6 +444,7 @@ public struct RasterRenderItemHot: Sendable {
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
+        self.depthBias = item.depthBias
         let transmission = material.transmission
         let kind = material.kind
         self.cullMode = material.cullMode
@@ -555,6 +558,8 @@ public struct RasterRenderItemSnapshot: Sendable {
     public var renderLayer: MeshRenderLayer { hot.renderLayer }
     /// Whether this item opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     public var ignoresClipPlane: Bool { hot.ignoresClipPlane }
+    /// Rasterizer depth offset for the camera's depth passes (see ``MeshComponent/depthBias``).
+    public var depthBias: MeshDepthBias { hot.depthBias }
     /// Value-type material snapshot consumed by the raster path.
     public var material: RasterMaterialSnapshot { cold.material }
     /// World and normal matrices of every copy the item draws (an instance-set cluster draws several).
