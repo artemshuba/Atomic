@@ -127,8 +127,8 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = submission.clipPlane?.equation ?? .zero
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(submission.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
             let hasClipPlane = submission.clipPlane != nil
 
             for item in submission.shadowItems where castsShadow(item) {
@@ -188,8 +188,8 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
             var lightViewProjection = viewProjection.metalSIMD
             encoder.setVertexBytes(&lightViewProjection, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = snapshot.clipPlane?.equation ?? .zero
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(snapshot.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
             let hasClipPlane = snapshot.clipPlane != nil
 
             // Same caster rule as the directional and point passes (`RasterRenderItemHot.castsShadow`):
@@ -215,6 +215,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
                 )
                 drawMesh(
                     item: item,
+                    cold: shadowItems.cold,
                     participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
                     encoder: encoder,
                     resourceCache: resourceCache,
@@ -302,22 +303,26 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         let mesh = item.mesh
         guard !mesh.vertices.isEmpty else { return }
 
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+        let transforms = item.copyTransforms
 
         guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                indexBuffer: indexBuffer, indexBufferOffset: 0
+        // An instance-set cluster draws each of its instances in turn.
+        for transform in transforms {
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                    indexBuffer: indexBuffer, indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
         }
     }
 
@@ -352,6 +357,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
 
     private func drawMesh(
         item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
@@ -359,22 +365,27 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     ) {
         guard item.vertexCount > 0 else { return }
 
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+        let transforms = cold.indices.contains(item.coldIndex)
+            ? cold[item.coldIndex].copyTransforms(hot: item) : [(item.worldMatrix, item.normalMatrix)]
 
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                indexBuffer: indexBuffer, indexBufferOffset: 0
+        // An instance-set cluster draws each of its instances in turn.
+        for transform in transforms {
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
+                    indexBuffer: indexBuffer, indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
         }
     }
 }

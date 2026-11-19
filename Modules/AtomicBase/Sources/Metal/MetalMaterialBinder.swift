@@ -17,12 +17,19 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     /// Forward `texture2d` material slots. Excludes the IBL cubes (8/9), the BRDF LUT (10), and the
     /// refraction slot (16) — the forward pass always binds slot 16 to a 2D texture itself.
-    private static let standardMaterialTextureSlots = [0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21, opacityTextureSlot]
+    private static let standardMaterialTextureSlots = [
+        0, 1, 2, 4, 5, 6, 7, 13, 17, 18, 19, 20, 21, opacityTextureSlot, subsurfaceTextureSlot
+    ]
 
     /// Fragment texture slot of the dedicated alpha-cutout mask. Sits above the baked-lighting /
     /// shader-material range (18…21) and below the 32-slot window ``MetalEncoderStateCache`` dedups,
     /// so repeat binds still collapse.
     static let opacityTextureSlot = 30
+
+    /// Fragment texture slot of the subsurface mask: the last slot of the 32-slot window
+    /// ``MetalEncoderStateCache`` dedups. Apple-silicon GPUs (the only ones macOS 27 runs on) expose
+    /// at least 96 fragment texture slots, so it sits above the 31 the forward pass used before.
+    static let subsurfaceTextureSlot = 31
 
     /// Fragment texture slot of baked-lighting layer 0. Extra layers (1…) occupy the following slots.
     /// These share the numeric range used by ``ShaderMaterial`` custom textures, which is safe because
@@ -181,7 +188,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
-            opacityThreshold: material.surface.opacityThreshold
+            subsurfaceRadius: material.surface.subsurfaceRadius,
+            opacityThreshold: material.surface.opacityThreshold,
+            blendMode: material.surface.blendMode
         )
     }
 
@@ -216,6 +225,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
+            subsurfaceRadius: material.surface.subsurfaceRadius,
             grid: material.grid
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
@@ -240,10 +250,15 @@ final class MetalMaterialBinder: @unchecked Sendable {
         let emissionTexture = resourceCache.resolveTexture(material.emissionTexture, stats: &stats)
         let lightmapTexture = resourceCache.resolveTexture(material.lightmapTexture, stats: &stats)
         let displacementTexture = resourceCache.resolveTexture(material.displacementTexture, stats: &stats)
-        // The dedicated cutout mask is only resolved (and only uploaded) for a material that actually
-        // alpha-tests; otherwise the slot keeps the sanitize placeholder and the shader never reads it.
-        let opacityTexture = material.surface.opacityThreshold > 0
+        // The dedicated opacity map is only resolved (and only uploaded) for a material that actually
+        // alpha-tests or blends; otherwise the slot keeps the sanitize placeholder and the shader never
+        // reads it.
+        let opacityTexture = material.surface.opacityThreshold > 0 || material.surface.blendMode != .opaque
             ? resourceCache.resolveTexture(material.opacityTexture, stats: &stats)
+            : nil
+        // Likewise the subsurface mask: only a material that scatters reads (or uploads) it.
+        let subsurfaceTexture = material.surface.subsurface > 0
+            ? resourceCache.resolveTexture(material.subsurfaceTexture, stats: &stats)
             : nil
 
         // Bind real maps first, then sanitize only the remaining slots. A placeholder immediately
@@ -283,6 +298,9 @@ final class MetalMaterialBinder: @unchecked Sendable {
         if let opacityTexture {
             bindTexture(opacityTexture, index: Self.opacityTextureSlot)
         }
+        if let subsurfaceTexture {
+            bindTexture(subsurfaceTexture, index: Self.subsurfaceTextureSlot)
+        }
         // Baked-lighting layers: layer 0 is `lightmapTexture` at the base slot; extra layers follow.
         // Absent layers keep the sanitize placeholder, which the shader never samples (the layer loop
         // is bounded by `lightmapLayerCount`).
@@ -308,6 +326,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasDiffuseTexture: diffuseTexture != nil,
             hasSpecularTexture: specularTexture != nil,
             hasNormalTexture: normalTexture != nil,
+            normalTextureIsTwoChannel: normalTexture.map(TextureLoader.isTwoChannelNormalSource) ?? false,
             hasRoughnessTexture: roughnessTexture != nil,
             hasMetallicTexture: metallicTexture != nil,
             hasAmbientOcclusionTexture: ambientOcclusionTexture != nil,
@@ -339,8 +358,11 @@ final class MetalMaterialBinder: @unchecked Sendable {
             attenuationDistance: material.surface.attenuationDistance,
             subsurface: material.surface.subsurface,
             subsurfaceColor: material.surface.subsurfaceColor,
+            subsurfaceRadius: material.surface.subsurfaceRadius,
             opacityThreshold: material.surface.opacityThreshold,
-            hasOpacityTexture: opacityTexture != nil
+            blendMode: material.surface.blendMode,
+            hasOpacityTexture: opacityTexture != nil,
+            hasSubsurfaceTexture: subsurfaceTexture != nil
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }

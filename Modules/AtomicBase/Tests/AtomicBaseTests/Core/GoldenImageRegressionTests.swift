@@ -789,6 +789,35 @@ final class GoldenImageRegressionTests: XCTestCase {
             "Cutting the fixture produced an identical image — the clip plane had no effect.")
     }
 
+    /// A bound limits the cut: a bound that keeps the whole fixture renders it whole, one that keeps
+    /// none of it renders the plane's cut alone, and one through its middle renders neither.
+    func testClipBoundLimitsTheCut() async throws {
+        let renderer = try makeRenderer()
+        let cut = ClipPlane(point: Vector3(0, 0.1, 0), normal: Vector3(0, -1, 0))
+        func render(_ clipPlane: ClipPlane?) async throws -> RenderedImage {
+            let (scene, camera) = makeClipPlaneFixtureScene()
+            scene.clipPlane = clipPlane
+            let image = await renderer.renderImage(
+                scene: scene, camera: camera, size: CGSize(width: 200, height: 160), supersampleFactor: 1)
+            return try XCTUnwrap(image)
+        }
+        func bounded(atX x: Float) -> ClipPlane {
+            var plane = cut
+            plane.bound = ClipPlane.Bound(point: Vector3(x, 0, 0), normal: Vector3(-1, 0, 0))
+            return plane
+        }
+
+        let whole = try await render(nil)
+        let plain = try await render(cut)
+        // Keeping x < 10 keeps the whole fixture; keeping x < -10 keeps none of it.
+        assertPixelIdentical(try await render(bounded(atX: 10)), whole, context: "bound keeping everything")
+        assertPixelIdentical(try await render(bounded(atX: -10)), plain, context: "bound keeping nothing")
+
+        let half = try await render(bounded(atX: 0))
+        XCTAssertFalse(pixelsEqual(half, whole), "A bound through the fixture left it whole.")
+        XCTAssertFalse(pixelsEqual(half, plain), "A bound through the fixture changed nothing.")
+    }
+
     /// Shadows respect the cut: a tall shadow-casting box over an opted-out ground, sliced low. The
     /// removed upper portion must cast no shadow, so the ground shadow shrinks to the kept base.
     func testGoldenClipPlaneShadowRespectsCut() async throws {

@@ -629,6 +629,45 @@ struct MetalFrameGraphBuilder {
                 + [oitAccumulationResource, oitRevealageResource].compactMap { $0 }
             graph.addPass("transparent", reads: [sceneColorResource], writes: transparentWrites) {
                 guard context.pipelineFailure == nil else { return }
+                // Additive surfaces cannot go into the OIT targets: draw them into the scene colour
+                // first, so the refraction source sees them and the OIT composite dims them behind
+                // transparent surfaces in front.
+                if usesWeightedOIT, forwardPass.hasRasterAdditiveMainItems(in: rasterFrameSnapshot) {
+                    guard let graphSceneColor = context.sceneColor,
+                          let postForwardDepth,
+                          let additivePipeline = hdrOrderingActive
+                              ? forwardPass.reducedTargetTransparentPipeline(colorFormat: sceneColorFormat)
+                              : forwardPass.transparentPipelineForRenderPass(useMSAA: false),
+                          let additiveEncoder = cmd.makeRenderCommandEncoder(
+                              descriptor: RasterPassBundle.makeDrawableLoadRenderPassDescriptor(
+                                  drawableTexture: graphSceneColor,
+                                  depthTexture: postForwardDepth)) else {
+                        context.pipelineFailure = .failedRenderEncoding
+                        return
+                    }
+                    var additiveFrameU = context.frameUniforms!
+                    forwardPass.encodeForwardPass(
+                        snapshot: rasterFrameSnapshot,
+                        frameUniforms: &additiveFrameU,
+                        pipeline: additivePipeline,
+                        transparentPipeline: additivePipeline,
+                        viewportSize: renderViewportSize,
+                        drawsViewportGrid: false,
+                        separateReducedResolution: usesReducedResolution,
+                        environment: context.forwardEnvironment,
+                        shadows: context.forwardShadows,
+                        options: context.forwardOptions,
+                        encoder: additiveEncoder,
+                        stats: &statsBox.stats,
+                        frameSlot: frameSlot,
+                        layerMode: .additiveOnly,
+                        refractionTexture: nil,
+                        precomputedTileBindings: context.lightTiles,
+                        sampleCount: 1,
+                        targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
+                    )
+                    additiveEncoder.endEncoding()
+                }
                 guard let graphSceneColor = context.sceneColor,
                 let graphRefraction = context.refraction,
                 rasterPostProcessPass.copySceneColorToRefractionSource(
@@ -653,6 +692,14 @@ struct MetalFrameGraphBuilder {
                     return
                 }
 
+                // Shader materials that read the opaque depth (texture 32) get a copy of it: the pass
+                // keeps the depth attached, so they cannot sample the attachment itself.
+                let sceneDepth = forwardPass.transparentShaderMaterialsReadSceneDepth(
+                    in: rasterFrameSnapshot, usesWeightedOIT: usesWeightedOIT,
+                    colorFormat: hdrOrderingActive && !usesWeightedOIT ? sceneColorFormat : nil)
+                    ? forwardPass.copySceneDepthForShaderMaterials(postForwardDepth, commandBuffer: cmd)
+                    : nil
+
                 let transparentDescriptor: MTLRenderPassDescriptor
                 if usesWeightedOIT, let graphOITTargets = context.oitTargets {
                     transparentDescriptor = rasterPostProcessPass.makeWeightedOITRenderPassDescriptor(
@@ -671,6 +718,7 @@ struct MetalFrameGraphBuilder {
                 }
 
                 var transparentFrameU = context.frameUniforms!
+                statsBox.stats.usedWeightedOIT = usesWeightedOIT
                 forwardPass.encodeForwardPass(
                     snapshot: rasterFrameSnapshot,
                     frameUniforms: &transparentFrameU,
@@ -687,6 +735,7 @@ struct MetalFrameGraphBuilder {
                     frameSlot: frameSlot,
                     layerMode: .transparentOnly,
                     refractionTexture: context.refraction,
+                    sceneDepthTexture: sceneDepth,
                     precomputedTileBindings: context.lightTiles,
                     sampleCount: 1,
                     usesWeightedOIT: usesWeightedOIT,

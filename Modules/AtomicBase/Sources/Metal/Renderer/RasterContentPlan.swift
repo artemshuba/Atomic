@@ -35,4 +35,7 @@ struct RasterShadowStagePlan {
     let spotShadowAreaRadii: SIMD4<Float>
     let needsShadowMeshes: Bool
     let cacheStaticShadows: Bool
+    /// Whether the directional cascades keep the texels they drew on the previous frame
+    /// (`DirectionalShadowCache`); the frame's shadow frame must then have been made with `wraps`.
+    var reusesCascadeTexels = false
 }

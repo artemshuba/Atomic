@@ -21,14 +21,22 @@ struct ShadowVSOut {
 vertex ShadowVSOut v_shadow(VSIn in [[stage_in]],
                             constant float4x4& cascadeViewProjection [[buffer(1)]],
                             device const DrawUniforms* draws [[buffer(2)]],
-                            constant float4& clipPlane [[buffer(3)]],
+                            constant SectionCutEquations& cut [[buffer(3)]],
                             uint instanceID [[instance_id]]) {
     device const DrawUniforms& D = draws[instanceID];
     float4 worldPos = D.model * float4(in.position, 1.0);
     ShadowVSOut out;
     out.position = cascadeViewProjection * worldPos;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     return out;
+}
+
+// Clears the viewport's rectangle of a cascade to the far depth before it is redrawn: one triangle
+// covering the viewport at depth 1, drawn with depth writes and no test. A cascade kept from the
+// previous frame redraws only the strips its window newly covers (`MetalShadowPass`).
+vertex float4 v_shadow_clear(uint vertexID [[vertex_id]]) {
+    float2 corner = float2((vertexID << 1) & 2, vertexID & 2);
+    return float4(corner * 2.0 - 1.0, 1.0, 1.0);
 }
 
 // Alpha-cutout cascade caster.
@@ -48,13 +56,13 @@ struct ShadowCutoutVSOut {
 vertex ShadowCutoutVSOut v_shadow_cutout(VSIn in [[stage_in]],
                                          constant float4x4& cascadeViewProjection [[buffer(1)]],
                                          device const DrawUniforms* draws [[buffer(2)]],
-                                         constant float4& clipPlane [[buffer(3)]],
+                                         constant SectionCutEquations& cut [[buffer(3)]],
                                          uint instanceID [[instance_id]]) {
     device const DrawUniforms& D = draws[instanceID];
     float4 worldPos = D.model * float4(in.position, 1.0);
     ShadowCutoutVSOut out;
     out.position = cascadeViewProjection * worldPos;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     out.uv = in.uv;
     return out;
 }
@@ -129,6 +137,9 @@ float sample_shadow_cascade(int cascade,
 
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
+    // The map is stored wrapped around a texel fixed in the world (`DirectionalShadowWindow`), so a
+    // moving cascade keeps the texels it already drew; the shadow sampler repeats across the wrap.
+    uv += float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]);
 
     float texelSize = max(frame.shadowOptions.y, 0.000001);
     float compareDepth = projected.z;
@@ -139,12 +150,17 @@ float sample_shadow_cascade(int cascade,
     float sinA = sin(diskRotation);
     float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
 
+    // Under temporal AA (a non-zero dither frame) each frame takes every other tap of the disk,
+    // alternating halves from frame to frame on top of the per-frame rotation: the history
+    // accumulates the whole disk, at half the cost per frame. Without it (stills, MSAA) all 16.
+    int temporalFrame = int(frame.volumetricRender.y);
+    int step = temporalFrame != 0 ? 2 : 1;
     float visibility = 0.0;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = temporalFrame & (step - 1); i < 16; i += step) {
         float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
         visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
     }
-    return visibility / 16.0;
+    return visibility * float(step) / 16.0;
 }
 
 float sample_directional_shadow(float3 worldPos,
@@ -179,20 +195,28 @@ float sample_directional_shadow(float3 worldPos,
     float farSplit = frame.shadowCascadeSplits[cascade];
 
     float diskRotation = shadow_disk_rotation(pixel, frame);
-    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
-                                             frame, slopeFactor, diskRotation);
 
     // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
     // the change in resolution/penumbra is a gradient instead of a hard seam.
+    float t = 0.0;
     if (cascade + 1 < cascadeCount) {
         float band = 0.2 * max(farSplit - nearSplit, 0.0001);
-        float bandStart = farSplit - band;
-        if (viewDepth > bandStart) {
-            float t = saturate((viewDepth - bandStart) / band);
-            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
-                                                         shadowSampler, frame, slopeFactor, diskRotation);
-            visibility = mix(visibility, nextVisibility, t);
-        }
+        t = saturate((viewDepth - (farSplit - band)) / band);
+    }
+    if (t > 0.0 && frame.volumetricRender.y != 0.0) {
+        // Under temporal AA each pixel samples one cascade, the next with probability t; the
+        // history averages them into the same cross-fade at the cost of one cascade.
+        bool next = shadow_rotation_noise(pixel.yx + 3.17 * frame.volumetricRender.y) < t;
+        float visibility = sample_shadow_cascade(next ? cascade + 1 : cascade, worldPos, N, L, shadowTexture,
+                                                 shadowSampler, frame, slopeFactor, diskRotation);
+        return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+    }
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
+                                             frame, slopeFactor, diskRotation);
+    if (t > 0.0) {
+        float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
+                                                     shadowSampler, frame, slopeFactor, diskRotation);
+        visibility = mix(visibility, nextVisibility, t);
     }
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
@@ -416,12 +440,12 @@ struct PointShadowVSOut {
 vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
                                        constant PointShadowFaceUniforms& F [[buffer(1)]],
                                        constant DrawUniforms& D [[buffer(2)]],
-                                       constant float4& clipPlane [[buffer(3)]]) {
+                                       constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowVSOut out;
     out.position = F.viewProjection * worldPos;
     out.worldPos = worldPos.xyz;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     return out;
 }
 
@@ -444,12 +468,12 @@ struct PointShadowCutoutVSOut {
 vertex PointShadowCutoutVSOut v_point_shadow_cutout(VSIn in [[stage_in]],
                                                     constant PointShadowFaceUniforms& F [[buffer(1)]],
                                                     constant DrawUniforms& D [[buffer(2)]],
-                                                    constant float4& clipPlane [[buffer(3)]]) {
+                                                    constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowCutoutVSOut out;
     out.position = F.viewProjection * worldPos;
     out.worldPos = worldPos.xyz;
-    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : dot(clipPlane, float4(worldPos.xyz, 1.0));
+    out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     out.uv = in.uv;
     return out;
 }

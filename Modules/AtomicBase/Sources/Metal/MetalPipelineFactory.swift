@@ -70,12 +70,19 @@ enum MetalPipelineFactory {
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
-        isBlendingEnabled: Bool = false
+        isBlendingEnabled: Bool = false,
+        isAdditive: Bool = false,
+        mayDiscard: Bool = true
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_main")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_main")
+        // `kForwardOpaqueNoDiscard` (Shaders.metal) compiles the discard out for opaque draws without a
+        // cutout, so they keep the GPU's hidden-surface removal. Every `f_main` pipeline specializes it.
+        let constants = MTLFunctionConstantValues()
+        var noDiscard = !mayDiscard
+        constants.setConstantValue(&noDiscard, type: .bool, index: 2)
+        descriptor.fragmentFunction = try library.makeFunction(name: "f_main", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
         if isBlendingEnabled {
@@ -87,6 +94,13 @@ enum MetalPipelineFactory {
             descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
             descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            if isAdditive {
+                // `SurfaceBlendMode.additive`: the colour times its coverage (output alpha) adds to the
+                // target, whose alpha stays as it was.
+                descriptor.colorAttachments[0].sourceAlphaBlendFactor = .zero
+                descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+                descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+            }
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
@@ -439,6 +453,19 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_shadow")
+        descriptor.fragmentFunction = nil
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Clears a rectangle of a cascade to the far depth before it is redrawn (`v_shadow_clear`): a
+    /// triangle over the viewport at depth 1, drawn with ``makeDepthAlwaysWriteState(device:)``.
+    static func makeShadowClearPipelineState(device: MTLDevice, library: MTLLibrary) throws -> MTLRenderPipelineState {
+        guard let vertexFunction = library.makeFunction(name: "v_shadow_clear") else {
+            throw MetalRendererError.functionNotFound("v_shadow_clear")
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFunction
         descriptor.fragmentFunction = nil
         descriptor.depthAttachmentPixelFormat = .depth32Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
@@ -991,13 +1018,39 @@ enum MetalPipelineFactory {
         return device.makeSamplerState(descriptor: descriptor)
     }
 
+    /// Point sampling of mip level 0, for materials with `MaterialTextureFiltering.nearest`.
+    static func makeNearestSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .nearest
+        descriptor.magFilter = .nearest
+        descriptor.mipFilter = .notMipmapped
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
+    /// Bilinear sampling of mip level 0, for materials with `MaterialTextureFiltering.bilinear`.
+    static func makeBilinearSamplerState(device: MTLDevice) -> MTLSamplerState? {
+        let descriptor = MTLSamplerDescriptor()
+        descriptor.minFilter = .linear
+        descriptor.magFilter = .linear
+        descriptor.mipFilter = .notMipmapped
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
+        return device.makeSamplerState(descriptor: descriptor)
+    }
+
+    /// The comparison sampler every shadow map is read with. It repeats: a directional cascade is
+    /// stored wrapped (`DirectionalShadowWindow`), so its PCF taps continue across the texture's edge.
+    /// The spot maps it also reads end outside their cone, where a tap that wraps lands on texels no
+    /// lit fragment's shadow depends on.
     static func makeShadowSamplerState(device: MTLDevice) -> MTLSamplerState? {
         let descriptor = MTLSamplerDescriptor()
         descriptor.minFilter = .linear
         descriptor.magFilter = .linear
         descriptor.mipFilter = .notMipmapped
-        descriptor.sAddressMode = .clampToEdge
-        descriptor.tAddressMode = .clampToEdge
+        descriptor.sAddressMode = .repeat
+        descriptor.tAddressMode = .repeat
         descriptor.compareFunction = .lessEqual
         return device.makeSamplerState(descriptor: descriptor)
     }
@@ -1025,7 +1078,12 @@ enum MetalPipelineFactory {
         descriptor.attributes[4].offset = 44
         descriptor.attributes[4].bufferIndex = 0
 
-        descriptor.layouts[0].stride = 52
+        // Authored tangent (`VertexTangent`): xyz direction and the bitangent sign in w; zero when absent.
+        descriptor.attributes[5].format = .int1010102Normalized
+        descriptor.attributes[5].offset = 52
+        descriptor.attributes[5].bufferIndex = 0
+
+        descriptor.layouts[0].stride = 56
         descriptor.layouts[0].stepRate = 1
         descriptor.layouts[0].stepFunction = .perVertex
         return descriptor

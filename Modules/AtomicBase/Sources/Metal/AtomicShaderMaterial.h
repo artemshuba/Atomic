@@ -17,6 +17,11 @@ using namespace metal;
 //   texture(22)      — atmosphere transmittance LUT
 //   texture(27)/(28) — atmosphere aerial radiance/transmittance froxel LUTs
 //   texture(29)      — atmosphere multiple-scattering LUT
+//   texture(9)       — texturecube: the prefiltered environment (when frame.skyZenith.w == 2)
+//   texture(16)      — the opaque scene colour behind the draw (transparent pass; frame.sceneInputs.x)
+//   texture(32)      — depth2d: the opaque scene depth behind the draw (transparent pass;
+//                      frame.sceneInputs.y). Copied only in frames whose transparent shader materials
+//                      read it, so declare it only where you use it.
 //   sampler(0)       — a linear sampler
 // Your fragment receives `ShaderMaterialVertex` via [[stage_in]].
 //
@@ -32,6 +37,10 @@ struct ShaderMaterialVertex {
     float3 normal;
     float2 uv;
     float2 uv1;
+    // World-space authored tangent (xyz along +u) and bitangent sign (w), or zero where the mesh has
+    // none. Pass it to `surface_tangent_frame` for normal maps. A host vertex function that builds
+    // this struct itself must set it, to zero when it has no tangent.
+    float4 tangent;
 };
 
 struct ShaderMaterialFrame {
@@ -65,6 +74,18 @@ struct ShaderMaterialFrame {
     float4 ssgiOptions;               // engine screen-space GI injection state (appended, inert for hosts)
     float4 spotShadowAreaRadii;       // engine area-light shadow-map PCSS state (appended, inert for hosts)
     float4 atmosphereOzone;           // rgb=ozone-like absorption, w=shell thickness (appended)
+    // --- Scene and sky inputs (appended; see the slot map above and the helpers below) ---
+    float4x4 inverseViewProj;         // clip space -> world
+    float4 viewportSize;              // xy = target size in pixels, zw = reciprocal
+    float4 sceneInputs;               // x = texture(16) is the opaque scene colour behind, y = texture(32) its depth (0 = placeholder)
+    float4 skyZenith;                 // rgb = linear zenith colour, w = sky kind (0 none, 1 gradient, 2 cube in texture(9))
+    float4 skyHorizon;                // rgb = linear horizon colour, w = environment intensity
+    float4 skyGround;                 // rgb = linear ground colour, w = highest mip of texture(9)
+    float4 skySunDirection;           // xyz = toward the sky's sun, w = glow exponent
+    float4 skySunColor;               // rgb = linear sun colour, w = intensity
+    float4 shadowCascadeWrapU;        // engine directional-cascade storage offsets (appended, inert for hosts)
+    float4 shadowCascadeWrapV;        // engine directional-cascade storage offsets (appended, inert for hosts)
+    float4 clipBound;                 // section-cut bound plane; .zero = no bound (appended, inert for hosts)
 };
 
 struct SceneLight {
@@ -399,6 +420,63 @@ static inline AtomicOITFragmentOut atomic_encode_weighted_oit(float4 color, floa
     out.accumulation = float4(max(color.rgb, float3(0.0)) * alpha, alpha) * weight;
     out.revealage = alpha;
     return out;
+}
+
+// --- Scene and sky inputs (water, soft particles, glass): what lies behind, and the sky above ---
+
+/// The fragment's position on the target in [0,1] (top-left origin), the uv of `texture(16)`.
+static inline float2 atomic_screen_uv(float4 fragPosition, constant ShaderMaterialFrame& frame) {
+    return fragPosition.xy * frame.viewportSize.zw;
+}
+
+/// The world position at screen `uv` and depth-buffer value `depth`.
+static inline float3 atomic_world_position_from_depth(float2 uv, float depth,
+                                                      constant ShaderMaterialFrame& frame) {
+    float4 world = frame.inverseViewProj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return world.xyz / world.w;
+}
+
+/// Distance from the camera to the opaque surface behind this fragment (`texture(32)`), or `fallback`
+/// where there is none: the sky, or a pass without scene depth (`frame.sceneInputs.y == 0`). The
+/// water a ray crosses is this minus the fragment's own distance to the camera.
+static inline float atomic_scene_distance_behind(float4 fragPosition, depth2d<float> sceneDepth,
+                                                 constant ShaderMaterialFrame& frame, float fallback) {
+    if (frame.sceneInputs.y < 0.5) {
+        return fallback;
+    }
+    uint2 size = uint2(sceneDepth.get_width(), sceneDepth.get_height());
+    uint2 pixel = min(uint2(fragPosition.xy), size - 1);
+    float depth = sceneDepth.read(pixel);
+    if (depth >= 1.0) {
+        return fallback;
+    }
+    float3 behind = atomic_world_position_from_depth(atomic_screen_uv(fragPosition, frame), depth, frame);
+    return distance(behind, frame.cameraPositionAndTime.xyz);
+}
+
+/// The frame's sky seen along `direction` (linear radiance): the procedural sky's gradient and sun, a
+/// solid background's colour, or the environment cubemap (`texture(9)`) at a mip for `roughness`.
+/// Black when the frame has no sky. A rougher surface widens the sun's glow.
+static inline float3 atomic_sky_radiance(float3 direction, float roughness,
+                                         constant ShaderMaterialFrame& frame,
+                                         texturecube<float> environment, sampler environmentSampler) {
+    float kind = frame.skyZenith.w;
+    float3 dir = normalize(direction);
+    if (kind > 1.5) {
+        float mip = saturate(roughness) * frame.skyGround.w;
+        return environment.sample(environmentSampler, dir, level(mip)).rgb * frame.skyHorizon.w;
+    }
+    if (kind < 0.5) {
+        return float3(0.0);
+    }
+    float up = dir.y;
+    float3 color = up >= 0.0
+        ? mix(frame.skyHorizon.rgb, frame.skyZenith.rgb, sqrt(saturate(up)))
+        : mix(frame.skyHorizon.rgb, frame.skyGround.rgb, saturate(-up * 2.0));
+    float smoothness = 1.0 - saturate(roughness);
+    float exponent = max(frame.skySunDirection.w * smoothness * smoothness * smoothness * smoothness, 1.0);
+    float glow = pow(saturate(dot(dir, normalize(frame.skySunDirection.xyz + float3(0.0, 1e-6, 0.0)))), exponent);
+    return color + frame.skySunColor.rgb * frame.skySunColor.w * glow;
 }
 
 #endif // ATOMIC_SHADER_MATERIAL_H

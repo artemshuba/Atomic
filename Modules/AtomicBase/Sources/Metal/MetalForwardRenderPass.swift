@@ -92,6 +92,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         /// target. Requires `separateReducedResolution: true` so those items were split out of the normal
         /// transparent bucket.
         case reducedResolutionOnly
+        /// Draws only the additive main items (``SurfaceBlendMode/additive``) into the scene colour:
+        /// with weighted OIT they cannot go into the OIT targets, so the frame draws them on their
+        /// own before the OIT composite. Pass the alpha-blend pipeline as `transparentPipeline`; each
+        /// draw binds its additive twin.
+        case additiveOnly
     }
 
     private let device: MTLDevice
@@ -279,6 +284,53 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         return false
     }
 
+    /// Whether a transparent shader material in `snapshot`'s main layer reads the opaque scene depth
+    /// (`texture(32)`, by its pipeline's reflection) when drawn under the given transparency path: only
+    /// then does the frame copy the depth for it.
+    func transparentShaderMaterialsReadSceneDepth(in snapshot: RenderFrameSnapshot, usesWeightedOIT: Bool,
+                                                  colorFormat: MTLPixelFormat?) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        let hot = snapshot.visibleItems.hot, cold = snapshot.visibleItems.cold
+        let mode: MetalForwardDrawEncoder.ShaderPipelineMode = usesWeightedOIT ? .weightedOIT : .alphaBlend
+        for index in ranges.main where drawEncoder.isRasterTransparent(hot[index]) {
+            guard case .shader = cold[index].material else { continue }
+            let pipeline = drawEncoder.resolveShaderMaterialPipeline(
+                material: cold[index].material, mode: mode, sampleCount: 1,
+                colorFormat: colorFormat ?? pipelines.colorPixelFormat)
+            if pipeline?.bindingUsage.readsFragmentTexture(Self.sceneDepthTextureIndex) == true { return true }
+        }
+        return false
+    }
+
+    /// The fragment slot of the opaque scene depth for shader materials (`AtomicShaderMaterial.h`).
+    static let sceneDepthTextureIndex = 32
+
+    /// Copies the opaque `depth` into a texture shader materials can sample, or returns nil.
+    func copySceneDepthForShaderMaterials(_ depth: MTLTexture, commandBuffer: MTLCommandBuffer) -> MTLTexture? {
+        guard let copy = pipelines.sceneDepthCopyTexture(matching: depth),
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
+        blit.label = "Scene depth for shader materials"
+        blit.copy(from: depth, to: copy)
+        blit.endEncoding()
+        return copy
+    }
+
+    /// Whether `snapshot` has an additive main item (``SurfaceBlendMode/additive``), which a
+    /// weighted-OIT frame draws in its own `.additiveOnly` layer.
+    func hasRasterAdditiveMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        return snapshot.visibleItems.hot[ranges.main].contains { $0.isAdditive }
+    }
+
+    /// Whether `snapshot` has a transparent main item that is not additive: without one, weighted OIT
+    /// would open its targets for nothing, so the frame keeps sorted transparency.
+    func hasRasterNonAdditiveTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
+        let ranges = drawEncoder.layerRanges(for: snapshot.visibleItems.hot)
+        return snapshot.visibleItems.hot[ranges.main].contains {
+            drawEncoder.isRasterTransparent($0) && !$0.isAdditive
+        }
+    }
+
     /// Whether `snapshot` has any transparent main item flagged for reduced-resolution rendering — the
     /// renderer uses this to decide whether to allocate the reduced target + composite.
     func hasReducedResolutionTransparentMainItems(in snapshot: RenderFrameSnapshot) -> Bool {
@@ -355,7 +407,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let spotShadowCount = shadows.spotShadowSlices.reduce(0) { $0 + ($1 >= 0 ? 1 : 0) }
         let shadowSettings = options.shadowSettings
 
-        return GPUFrameUniforms(
+        var uniforms = GPUFrameUniforms(
             viewProj: viewProjection,
             cameraPositionAndTime: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, time),
             ambientColorAndLightCount: SIMD4<Float>(
@@ -424,6 +476,27 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             spotShadowAreaRadii: shadows.spotShadowAreaRadii,
             atmosphereOzone: options.atmosphere.gpuOzone
         )
+        // Scene and sky inputs for shader materials; the per-pass lanes (viewport, which scene
+        // textures are real) are set where each pass encodes.
+        uniforms.inverseViewProj = viewProjection.inverse
+        uniforms.setSky(ShaderSkyUniforms(
+            background: snapshot.environment.background,
+            hasEnvironmentCube: environment.hasSpecularIBL && environment.prefilteredTexture != nil,
+            environmentIntensity: environment.intensity,
+            maxSpecularMip: environment.maxSpecularMip,
+            lights: snapshot.lights,
+            atmosphere: options.atmosphere))
+
+        // The section cut's bound: zero without one, so single-plane cuts are unchanged.
+        uniforms.clipBound = snapshot.clipPlane?.boundEquation ?? .zero
+
+        // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
+        for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
+            let offset = window.wrapOffset
+            uniforms.shadowCascadeWrapU[index] = offset.x
+            uniforms.shadowCascadeWrapV[index] = offset.y
+        }
+        return uniforms
     }
 
     /// Packs the section-cut cap fill for the frame: rgb = linear cap color, w = 1 when a clip plane
@@ -575,7 +648,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         drawEncoder.encoderState.setDepthStencilState(pipelines.depthState, on: encoder)
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         let instanceFrame = drawEncoder.prepareInstanceFrame(
-            items: snapshot.visibleItems.hot,
+            items: snapshot.visibleItems,
             frameSlot: frameSlot,
             includesClipCapRegion: false,
             usesInstancing: snapshot.settings.usesInstancedMeshDrawing,
@@ -621,6 +694,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         frameSlot: Int,
         layerMode: LayerMode = .all,
         refractionTexture: MTLTexture? = nil,
+        sceneDepthTexture: MTLTexture? = nil,
         precomputedTileBindings: ForwardLightTileBindings? = nil,
         hiZCulledObjectIDs: Set<UInt64>? = nil,
         sampleCount: Int = 1,
@@ -642,16 +716,24 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         } else {
             effectiveTransparentPipeline = transparentPipeline
         }
+        // Opaque draws bind the twin of `pipeline` that cannot discard, unless a section cut needs the
+        // discard everywhere; draws with an alpha cutout switch back to `pipeline` (see
+        // `MetalForwardDrawEncoder.opaquePipelines`).
+        let opaquePipeline = snapshot.clipPlane == nil ? (pipelines.nonDiscardingTwin(of: pipeline) ?? pipeline) : pipeline
+        drawEncoder.opaquePipelines = opaquePipeline === pipeline ? nil
+            : MetalForwardDrawEncoder.OpaquePipelines(nonDiscarding: opaquePipeline, discarding: pipeline)
+        defer { drawEncoder.opaquePipelines = nil }
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
         let instanceFrame = drawEncoder.prepareInstanceFrame(
-            items: snapshot.visibleItems.hot,
+            items: snapshot.visibleItems,
             frameSlot: frameSlot,
             includesClipCapRegion: snapshot.clipPlane != nil,
             usesInstancing: options.usesInstancedMeshDrawing
                 && layerMode != .transparentOnly
-                && layerMode != .reducedResolutionOnly,
+                && layerMode != .reducedResolutionOnly
+                && layerMode != .additiveOnly,
             stats: &stats
         )
         encoder.setFrontFacing(.counterClockwise)
@@ -682,6 +764,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             frameSlot: frameSlot
         )
         frameUniforms.forwardTileOptions = tileBindings?.options ?? .zero
+        frameUniforms.setSceneInputs(viewportSize: viewportSize, hasSceneColor: refractionTexture != nil,
+                                     hasSceneDepth: sceneDepthTexture != nil)
+        // Shader materials that read the scene depth bind it per draw (`bindSceneDepth`).
+        drawEncoder.sceneDepthTexture = sceneDepthTexture
+        defer { drawEncoder.sceneDepthTexture = nil }
 
         let lightBuffer = bindsFragmentResources
             ? makeVolumetricLightBuffer(snapshot: snapshot, shadows: shadows, frameSlot: frameSlot, stats: &stats)
@@ -716,7 +803,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             }
 
             if pending.readsFragmentSampler(0), let sampler = pipelines.defaultSamplerState {
-                encoder.setFragmentSamplerState(sampler, index: 0)
+                // Through the state cache: draws of `.nearest` texture materials switch this slot.
+                drawEncoder.encoderState.setMaterialTextureSampler(sampler, on: encoder)
             }
             if pending.readsFragmentSampler(1), let shadowSamplerState = pipelines.shadowSamplerState {
                 encoder.setFragmentSamplerState(shadowSamplerState, index: 1)
@@ -777,6 +865,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let drawsTransparentLayer = layerMode == .all || layerMode == .transparentOnly
         let drawsForegroundLayer = layerMode == .foregroundOnly && options.foregroundLayer.isEnabled
         let drawsReducedLayer = layerMode == .reducedResolutionOnly
+        let drawsAdditiveLayer = layerMode == .additiveOnly
 
         if drawsForegroundLayer {
             // Foreground meshes are camera-attached chrome/props already excluded from world picking
@@ -805,7 +894,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 foregroundItems,
                 cold: cold,
                 frameUniforms: foregroundFrameUniforms,
-                pipeline: pipeline,
+                pipeline: opaquePipeline,
                 transparentPipeline: transparentPipeline,
                 encoder: encoder,
                 stats: &stats,
@@ -846,7 +935,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 stats: &stats,
                 frameSlot: frameSlot,
                 instanceFrame: instanceFrame,
-                basePipeline: pipeline,
+                basePipeline: opaquePipeline,
                 sampleCount: sampleCount,
                 shaderColorFormat: targetColorFormat
             )
@@ -884,7 +973,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         if !mainItems.isEmpty {
             drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
             drawEncoder.splitMainItemSnapshots(mainItems, cameraPosition: frameUniforms.cameraPositionAndTime,
-                                               separateReducedResolution: separateReducedResolution)
+                                               separateReducedResolution: separateReducedResolution,
+                                               separateAdditive: usesWeightedOIT || drawsAdditiveLayer)
             // Each segment binds frame resources/bytes only when its bucket actually draws, and only
             // the slots its draws' pipelines read — state that the next segment would replace
             // unconsumed is a validation warning. Pipelines bind per draw (`drawMesh`), so no segment
@@ -922,7 +1012,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                         stats: &stats,
                         frameSlot: frameSlot,
                         instanceFrame: instanceFrame,
-                        basePipeline: pipeline,
+                        basePipeline: opaquePipeline,
                         sampleCount: sampleCount,
                         shaderColorFormat: targetColorFormat
                     )
@@ -953,6 +1043,33 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     basePipeline: transparentPipeline,
                     shaderPipelineMode: transparentMode,
                     sampleCount: transparentSampleCount,
+                    shaderColorFormat: targetColorFormat
+                )
+            }
+
+            // Additive surfaces under weighted OIT: drawn on their own into the scene colour, each with
+            // its alpha-blend pipeline's additive twin, before the OIT composite dims them.
+            if drawsAdditiveLayer,
+               !drawEncoder.additiveMainItemSnapshots.isEmpty,
+               let transparentPipeline,
+               let depthReadOnlyState {
+                let additiveUsage = drawEncoder.bindingUsage(
+                    of: drawEncoder.additiveMainItemSnapshots, cold: cold, mode: .alphaBlend,
+                    sampleCount: sampleCount, colorFormat: reducedColorFormat)
+                bindFragmentFrameResources(additiveUsage)
+                drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
+                bindFrameUniformBytes(additiveUsage)
+                drawEncoder.encoderState.setDepthStencilState(depthReadOnlyState, on: encoder)
+                drawEncoder.drawRenderItemSnapshots(
+                    drawEncoder.additiveMainItemSnapshots,
+                    cold: cold,
+                    encoder: encoder,
+                    stats: &stats,
+                    frameSlot: frameSlot,
+                    instanceFrame: instanceFrame,
+                    basePipeline: transparentPipeline,
+                    shaderPipelineMode: .alphaBlend,
+                    sampleCount: sampleCount,
                     shaderColorFormat: targetColorFormat
                 )
             }

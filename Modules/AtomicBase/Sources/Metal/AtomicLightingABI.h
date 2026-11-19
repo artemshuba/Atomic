@@ -53,7 +53,7 @@ struct MaterialUniforms {
     float4 sheen; // rgb=linear tint, w=amount
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 subsurface; // rgb=linear scattering color, w=amount
-    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=reserved
+    float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     float4 attenuation; // rgb=linear attenuation color, w=reserved
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
@@ -72,7 +72,7 @@ struct MaterialUniforms {
     float4 backdropLayer1ScrollOpacity; // xy=scroll velocity, z=opacity, w=has texture
     float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
     float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
-    float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), zw=reserved
+    float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), z=has subsurface mask (texture 31, read .r), w=blended, alpha or additive (1: output alpha is the resolved opacity)
 };
 
 /// Alpha-cutout (opacity threshold) test shared by the forward pass and the depth/shadow/velocity
@@ -132,4 +132,18 @@ struct FrameUniforms {
     float4 ssgiOptions;              // x=SSGI injection active (0/1), y=intensity, zw=1/viewport size px (texture(26) = irradiance+confidence)
     float4 spotShadowAreaRadii;      // per spot-shadow slice: area-light PCSS source-radius coefficient; zero = ordinary spot PCF
     float4 atmosphereOzone;          // rgb=ozone-like absorption, w=atmosphere shell thickness (append-only)
+    // --- Scene and sky inputs for shader materials (append-only) ---
+    float4x4 inverseViewProj;        // clip space -> world
+    float4 viewportSize;             // xy = target size in pixels, zw = reciprocal
+    float4 sceneInputs;              // x = texture(16) holds the opaque scene colour behind the draw, y = texture(32) holds its depth (0 = placeholder), zw = reserved
+    float4 skyZenith;                // rgb = linear sky zenith colour, w = sky kind (0 none, 1 gradient, 2 environment cube in texture(9))
+    float4 skyHorizon;               // rgb = linear horizon colour, w = environment intensity
+    float4 skyGround;                // rgb = linear ground colour, w = highest mip of texture(9)
+    float4 skySunDirection;          // xyz = direction toward the sky's sun, w = glow exponent
+    float4 skySunColor;              // rgb = linear sun colour, w = intensity
+    // --- Directional cascades stored wrapped (append-only) ---
+    float4 shadowCascadeWrapU;       // per cascade (x..w): added to the cascade's uv.x to reach its window in the wrapped map
+    float4 shadowCascadeWrapV;       // per cascade (x..w): the same for uv.y
+    // --- Section-cut bound (append-only) ---
+    float4 clipBound;                // second cut plane (nx,ny,nz,-distance): cut only where both planes cut. .zero = no bound.
 };

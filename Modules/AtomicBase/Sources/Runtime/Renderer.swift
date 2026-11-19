@@ -2677,6 +2677,9 @@ public struct RendererStats: Equatable, Sendable {
     /// fell back to the inline in-fragment march (no post pass / no readable depth / debug view).
     /// Diagnostics only.
     public var usedDeferredVolumetrics = false
+    /// True when this frame composited its transparent surfaces through weighted OIT; false when it
+    /// drew them sorted back to front, or had none. Diagnostics only.
+    public var usedWeightedOIT = false
     /// True when this frame evaluated SSAO in the reduced-resolution pass
     /// (``RendererAmbientOcclusionSettings/resolutionScale`` below `1`); false when AO was disabled,
     /// ran at full resolution, or fell back to the inline estimate (no post pass / no readable depth
@@ -2747,6 +2750,12 @@ public struct RendererStats: Equatable, Sendable {
     /// main preparation, worker encoding, and main completion; legacy/early-exit paths fall back to
     /// frame wall time minus known main drawable/throttle waits.
     public var cpuEncodeTimeSeconds: Double
+    /// Main-thread time a pipelined frame waited, after capturing its snapshot, for the previous
+    /// frame's encoding to finish (see ``MetalRenderer/overlapsFrameCaptureWithEncoding``). `0` when
+    /// the frame was not captured ahead.
+    public var cpuPipelineWaitTimeSeconds: Double = 0
+    /// Whether this frame was collected and captured while the previous frame still encoded.
+    public var pipelinedFrameCapture = false
     /// Active main-actor raster preparation before worker submission, excluding drawable and
     /// frame-throttle waits. Includes scene collection, immutable snapshot/resource planning, and
     /// render-graph compilation. `0` for paths that do not publish this split.
@@ -2797,6 +2806,13 @@ public struct RendererStats: Equatable, Sendable {
     public var shadowDrawCallCount: Int = 0
     /// Subset of ``shadowDrawCallCount`` submitted with `instanceCount > 1`.
     public var shadowInstancedDrawCallCount: Int = 0
+    /// Shadow-casting items skipped by a directional cascade because their bounds lie outside its
+    /// light volume, summed over cascades.
+    public var shadowCascadeCulledCasterCount: Int = 0
+    /// Directional-cascade texels drawn this frame, summed over cascades. A cascade drawn whole adds
+    /// its map size squared; one kept from the previous frame adds only the strips its window newly
+    /// covers and the footprints of the casters that changed (``Renderer/cacheStaticShadows``).
+    public var shadowCascadeDrawnTexelCount: Int = 0
     /// Peak bytes of the per-frame shadow caster draw-uniform upload. Footprint, not copy traffic:
     /// the records are uploaded once and reused by every cascade.
     public var shadowInstanceBufferByteCount: Int = 0
@@ -3573,8 +3589,9 @@ public protocol Renderer: AnyObject {
     /// Previous-frame GPU Hi-Z culling. Backends that support it must keep it gated by conservative
     /// reset rules and must not cull editor chrome, transparent surfaces, or shadow-caster lists.
     var usesHiZVisibilityCulling: Bool { get set }
-    /// Reuse a light's shadow map across frames while it and the shadow casters are unchanged
-    /// (static-shadow caching). A default (off, no-op) is provided.
+    /// Reuse shadow maps across frames (static-shadow caching): a light's map while it and the shadow
+    /// casters are unchanged, and a directional cascade's texels while the camera moves. A default
+    /// (off, no-op) is provided.
     var cacheStaticShadows: Bool { get set }
 
     /// Updates render targets for a new drawable size (in pixels).

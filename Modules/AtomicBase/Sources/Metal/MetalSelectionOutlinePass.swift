@@ -238,26 +238,23 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
     ) {
         guard item.vertexCount > 0 else { return }
 
-        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
         guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+        encoder.setCullMode(MetalMaterialBinder.metalCullMode(for: item.material.cullMode))
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
-            )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+        for transform in item.copyTransforms {
+            var drawUniforms = GPUDrawUniforms(model: transform.world.metalSIMD, normalMatrix: transform.normal)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
         }
     }
 

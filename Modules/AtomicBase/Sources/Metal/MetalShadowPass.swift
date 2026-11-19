@@ -8,11 +8,55 @@ import simd
 /// Snapshot-backed frame construction and rendering are nonisolated so shadow command encoding can
 /// run on the render worker after frame capture. Live submission entry points remain `@MainActor`.
 final class MetalShadowPass: @unchecked Sendable {
+    /// One rectangle of a slice to draw: its viewport, the projection that fills it, and whether it
+    /// must be cleared first (a slice drawn whole is cleared by its load action instead).
+    private struct CascadeRegion {
+        var viewport: MTLScissorRect
+        var viewProjection: Matrix4x4
+        var clears: Bool
+    }
+
+    /// What every region of a frame draws with.
+    private struct CascadeEncoding {
+        var items: [RasterRenderItemHot]
+        var cold: [RasterRenderItemCold]
+        var clipEquation: GPUSectionCutEquations
+        var hasClipPlane: Bool
+        var instanceBinding: MetalDrawUniformRing.Binding?
+        var pipeline: MTLRenderPipelineState
+        var depthState: MTLDepthStencilState
+    }
+
+    /// What a cascade's encoder has bound. Its regions share it, so the pipeline, the depth state and
+    /// the cutout inputs are set only when they change, not once per region.
+    private struct CascadeEncoderState {
+        var pipeline: ObjectIdentifier?
+        var depthState: ObjectIdentifier?
+        var cutout = MetalAlphaCutoutEncoderState()
+
+        mutating func bind(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {
+            let identifier = ObjectIdentifier(pipeline)
+            guard self.pipeline != identifier else { return }
+            encoder.setRenderPipelineState(pipeline)
+            self.pipeline = identifier
+        }
+
+        mutating func bind(_ depthState: MTLDepthStencilState, on encoder: MTLRenderCommandEncoder) {
+            let identifier = ObjectIdentifier(depthState)
+            guard self.depthState != identifier else { return }
+            encoder.setDepthStencilState(depthState)
+            self.depthState = identifier
+        }
+    }
+
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
     /// Alpha-tested variant used only for masked casters; `nil` keeps them on the opaque pipeline.
     private var cutoutPipeline: MTLRenderPipelineState?
     private var depthState: MTLDepthStencilState?
+    /// Clears a rectangle of a slice to the far depth before it is redrawn (`v_shadow_clear`).
+    private var clearPipeline: MTLRenderPipelineState?
+    private var clearDepthState: MTLDepthStencilState?
     /// A 2D array depth texture — one slice per cascade.
     private(set) var depthTexture: MTLTexture?
     private var mapSize = 0
@@ -22,16 +66,31 @@ final class MetalShadowPass: @unchecked Sendable {
     private let drawUniformRing: MetalDrawUniformRing
     /// Reused across cascades and frames so run planning allocates nothing per cascade.
     private var instanceRuns: [RasterInstanceBatchRun] = []
+    /// Per-cascade caster mask over the snapshot's shadow items, reused across cascades and frames.
+    private var cascadeCasters: [Bool] = []
+    /// What the slices hold from frame to frame, and which of their texels a frame draws.
+    private var cache = DirectionalShadowCache()
+    /// This frame's casters as the cache compares them, reused across frames.
+    private var cacheCasters: [DirectionalShadowCache.Caster] = []
     /// When `false`, cascades encode one draw per caster instead of instanced runs — the
     /// pre-optimization behavior. Kept as a switch so a same-session interleaved A/B can measure the
     /// two encodings under identical load, and as a
     /// safety valve if a batching defect is ever suspected. Default `true`.
     var usesInstancedSubmission = true
+    /// When `false`, every cascade draws every caster (the behavior before per-cascade culling). A
+    /// test/diagnostic switch for parity and A/B checks; default `true`.
+    var cullsCastersPerCascade = true
 
     /// Logarithmic/uniform split blend for cascade distances (1 = fully logarithmic). A moderate
     /// blend packs some resolution near the camera while keeping the cascades close enough in size
     /// that the density step at a seam stays small (the shader also cross-fades across seams).
     private static let splitLambda: Float = 0.5
+
+    /// What the cascades keep between frames so that their texels keep their world size while the
+    /// camera moves (`DirectionalShadowFitting.fitCascades`). Both frame builders run serially on the
+    /// renderer's main actor, the live frame and an offscreen still alike; a still that follows a
+    /// live view starts from that view's cascades, which only ever makes them larger than needed.
+    private var cascadeHistory = DirectionalShadowFitting.CascadeHistory()
 
     init(device: MTLDevice, frameSlotCount: Int = MetalDrawUniformRing.defaultFrameSlotCount) {
         self.device = device
@@ -43,11 +102,15 @@ final class MetalShadowPass: @unchecked Sendable {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
         cutoutPipeline = try MetalPipelineFactory.makeShadowCutoutPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)
+        clearPipeline = try MetalPipelineFactory.makeShadowClearPipelineState(device: device, library: library)
+        clearDepthState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
     }
 
     func updateMapSize(_ mapSize: Int, cascadeCount: Int) {
         self.mapSize = mapSize
         self.cascadeCount = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
+        cascadeHistory = DirectionalShadowFitting.CascadeHistory()
+        cache.invalidate()
 
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type2DArray
@@ -108,50 +171,34 @@ final class MetalShadowPass: @unchecked Sendable {
         let cameraFar = max(camera.far, cameraNear + 1)
 
         // Clamp the shadow far distance to the scene so cascades stay tight to real geometry
-        // (the camera far plane can sit far beyond anything that casts).
-        var sceneFar = cameraNear
-        for corner in sceneBounds.corners {
-            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
-        }
-        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+        // (the camera far plane can sit far beyond anything that casts), but far enough for the
+        // shadows the casters throw onto the visible receivers behind them.
+        let sceneFar = Self.coveredDepth(
+            casterBounds: sceneBounds, receiverBounds: shadowReceiverBounds(from: submission.renderItems),
+            lightDirection: lightDirection, inverseViewProjection: inverseViewProjection,
+            cameraPosition: cameraPosition, cameraForward: cameraForward, cameraNear: cameraNear)
 
-        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
-        let splits = DirectionalShadowFitting.cascadeSplitDistances(
-            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
-        )
-        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
-
-        var cascadeViewProjections: [Matrix4x4] = []
-        var cascadeSplitDepths: [Float] = []
-        var cascadeTexelWorldSizes: [Float] = []
-        var sliceNear = cameraNear
-        for index in 0..<count {
-            let sliceFar = splits[index]
-            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
-                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
-                sliceNear: sliceNear, sliceFar: sliceFar
-            )
-            let fit = DirectionalShadowFitting.fitStableCascade(
-                sliceCorners: sliceCorners, casterBounds: sceneBounds,
-                lightDirection: lightDirection, mapSize: mapSize
-            )
-            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
-            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
-            cascadeSplitDepths.append(sliceFar)
-            sliceNear = sliceFar
-        }
+        let layout = DirectionalShadowFitting.fitCascades(
+            inverseViewProjection: inverseViewProjection, cameraNear: cameraNear, cameraFar: cameraFar,
+            reach: sceneFar, casterBounds: sceneBounds, lightDirection: lightDirection, mapSize: mapSize,
+            count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
+            history: &cascadeHistory)
 
         return MetalShadowFrame(
-            cascadeViewProjections: cascadeViewProjections,
-            cascadeSplitDepths: cascadeSplitDepths,
-            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
+            cascadeViewProjections: layout.viewProjections,
+            cascadeSplitDepths: layout.splitDepths,
+            cascadeTexelWorldSizes: layout.texelWorldSizes,
+            cascadeWindows: layout.windows,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
         )
     }
 
-    func makeFrame(from snapshot: RenderFrameSnapshot) -> MetalShadowFrame {
+    /// The cascades for a snapshot. `wraps` stores them wrapped around a texel that stays put while
+    /// their grid does, which lets ``render(snapshot:shadowFrame:settings:frameSlot:reusesTexels:commandBuffer:resourceCache:stats:)``
+    /// keep the texels a moving window already drew; without it each is stored as its window.
+    func makeFrame(from snapshot: RenderFrameSnapshot, wraps: Bool = false) -> MetalShadowFrame {
         guard let lightIndex = Self.directionalShadowCasterIndex(in: snapshot.lights),
               let sceneBounds = shadowSceneBounds(from: snapshot.shadowItems.hot)
         else {
@@ -167,46 +214,48 @@ final class MetalShadowPass: @unchecked Sendable {
         let cameraNear = max(camera.nearClip, 0.001)
         let cameraFar = max(camera.farClip, cameraNear + 1)
 
-        var sceneFar = cameraNear
-        for corner in sceneBounds.corners {
-            sceneFar = max(sceneFar, Vector3.dot(corner - cameraPosition, cameraForward))
-        }
-        let shadowFar = min(cameraFar, max(sceneFar + 0.5, cameraNear + 1))
+        // Tight to the casters, but far enough for the shadows they throw onto visible receivers
+        // (see `DirectionalShadowFitting.shadowReach`).
+        let sceneFar = Self.coveredDepth(
+            casterBounds: sceneBounds, receiverBounds: shadowReceiverBounds(from: snapshot.visibleItems.hot),
+            lightDirection: lightDirection, inverseViewProjection: inverseViewProjection,
+            cameraPosition: cameraPosition, cameraForward: cameraForward, cameraNear: cameraNear)
 
-        let count = max(1, min(RendererShadowSettings.maxCascades, cascadeCount))
-        let splits = DirectionalShadowFitting.cascadeSplitDistances(
-            near: cameraNear, far: shadowFar, count: count, lambda: Self.splitLambda
-        )
-        let frustumCorners = DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection)
-
-        var cascadeViewProjections: [Matrix4x4] = []
-        var cascadeSplitDepths: [Float] = []
-        var cascadeTexelWorldSizes: [Float] = []
-        var sliceNear = cameraNear
-        for index in 0..<count {
-            let sliceFar = splits[index]
-            let sliceCorners = DirectionalShadowFitting.frustumSliceCorners(
-                frustumCorners: frustumCorners, near: cameraNear, far: cameraFar,
-                sliceNear: sliceNear, sliceFar: sliceFar
-            )
-            let fit = DirectionalShadowFitting.fitStableCascade(
-                sliceCorners: sliceCorners, casterBounds: sceneBounds,
-                lightDirection: lightDirection, mapSize: mapSize
-            )
-            cascadeViewProjections.append(fit?.viewProjection ?? .identity())
-            cascadeTexelWorldSizes.append(fit?.worldUnitsPerTexel ?? 1)
-            cascadeSplitDepths.append(sliceFar)
-            sliceNear = sliceFar
-        }
+        let layout = DirectionalShadowFitting.fitCascades(
+            inverseViewProjection: inverseViewProjection, cameraNear: cameraNear, cameraFar: cameraFar,
+            reach: sceneFar, casterBounds: sceneBounds, lightDirection: lightDirection, mapSize: mapSize,
+            count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
+            wraps: wraps, history: &cascadeHistory)
 
         return MetalShadowFrame(
-            cascadeViewProjections: cascadeViewProjections,
-            cascadeSplitDepths: cascadeSplitDepths,
-            cascadeTexelWorldSizes: cascadeTexelWorldSizes,
+            cascadeViewProjections: layout.viewProjections,
+            cascadeSplitDepths: layout.splitDepths,
+            cascadeTexelWorldSizes: layout.texelWorldSizes,
+            cascadeWindows: layout.windows,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
         )
+    }
+
+    /// How far along the view the cascades must reach: the farthest shadow the casters throw onto the
+    /// receivers (`DirectionalShadowFitting.shadowReach`), but no farther than the farthest receiver
+    /// point the camera can see (`DirectionalShadowFitting.visibleDepthRange`). A caster beyond that
+    /// depth whose shadow falls on a visible receiver still reaches the map: each cascade's light
+    /// frustum extends toward the light to every caster.
+    static func coveredDepth(casterBounds: AxisAlignedBoundingBox, receiverBounds: AxisAlignedBoundingBox?,
+                             lightDirection: Vector3, inverseViewProjection: Matrix4x4,
+                             cameraPosition: Vector3, cameraForward: Vector3, cameraNear: Float) -> Float {
+        var depth = DirectionalShadowFitting.shadowReach(
+            casterBounds: casterBounds, receiverBounds: receiverBounds,
+            lightDirection: lightDirection, cameraPosition: cameraPosition, cameraForward: cameraForward)
+        if let receiverBounds,
+           let visible = DirectionalShadowFitting.visibleDepthRange(
+               frustumCorners: DirectionalShadowFitting.frustumCornersWorld(inverseViewProjection: inverseViewProjection),
+               cameraPosition: cameraPosition, cameraForward: cameraForward, bounds: receiverBounds) {
+            depth = min(depth, visible.upperBound)
+        }
+        return max(cameraNear, depth)
     }
 
     @MainActor
@@ -222,6 +271,8 @@ final class MetalShadowPass: @unchecked Sendable {
               let depthState,
               let depthTexture
         else { return }
+        // This path draws every slice whole and does not tell the cache which casters it drew.
+        cache.invalidate()
 
         // One depth-only pass per cascade, each rendering the casters into its array slice.
         for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
@@ -234,7 +285,21 @@ final class MetalShadowPass: @unchecked Sendable {
             descriptor.depthAttachment.storeAction = .store
             descriptor.depthAttachment.clearDepth = 1.0
 
+            let frustum = Frustum(viewProjectionMatrix: cascadeViewProjection)
+            var casters: [RenderItem] = []
+            for item in submission.shadowItems where castsShadow(item) {
+                guard !cullsCastersPerCascade || (item.worldBounds.map(frustum.intersects) ?? true) else {
+                    stats.shadowCascadeCulledCasterCount += 1
+                    continue
+                }
+                casters.append(item)
+            }
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            // A cascade no caster reaches only clears its slice (no state bound for no draw).
+            guard !casters.isEmpty else {
+                encoder.endEncoding()
+                continue
+            }
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depthState)
             encoder.setFrontFacing(.counterClockwise)
@@ -253,10 +318,10 @@ final class MetalShadowPass: @unchecked Sendable {
 
             var cascadeVP = cascadeViewProjection.metalSIMD
             encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = clipPlaneEquation(submission.clipPlane)
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
+            var clipEquation = GPUSectionCutEquations(submission.clipPlane)
+            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
 
-            for item in submission.shadowItems where castsShadow(item) {
+            for item in casters {
                 drawShadowMesh(
                     item: item,
                     participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: submission.clipPlane != nil),
@@ -270,11 +335,15 @@ final class MetalShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Draws the frame's cascades. With `reusesTexels` a slice that still holds its window's grid
+    /// from the previous frame keeps it, and only the texels the cache cannot vouch for are drawn
+    /// (``DirectionalShadowCache``); without it every slice is drawn whole.
     func render(
         snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         settings: RendererShadowSettings,
         frameSlot: Int,
+        reusesTexels: Bool = false,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -288,92 +357,144 @@ final class MetalShadowPass: @unchecked Sendable {
         // draws from the same immutable records. `nil` (no eligible caster, or a ring allocation that
         // could not grow) falls back to the scalar path below rather than dropping shadows.
         let instanceBinding = prepareShadowInstanceFrame(
-            items: snapshot.shadowItems.hot,
+            items: snapshot.shadowItems,
             hasClipPlane: snapshot.clipPlane != nil,
             frameSlot: frameSlot,
             stats: &stats
         )
+        let regions = planRegions(snapshot: snapshot, shadowFrame: shadowFrame, reusesTexels: reusesTexels)
+        let context = CascadeEncoding(
+            items: snapshot.shadowItems.hot, cold: snapshot.shadowItems.cold,
+            clipEquation: GPUSectionCutEquations(snapshot.clipPlane), hasClipPlane: snapshot.clipPlane != nil,
+            instanceBinding: instanceBinding, pipeline: pipeline, depthState: depthState)
 
-        // One depth-only pass per cascade, each rendering the frozen caster snapshot into its array slice.
-        for (cascade, cascadeViewProjection) in shadowFrame.cascadeViewProjections.enumerated() {
-            guard cascade < depthTexture.arrayLength else { break }
+        // One depth-only pass per cascade that has anything to draw, into its array slice.
+        for (cascade, cascadeRegions) in regions.enumerated() where !cascadeRegions.isEmpty {
+            guard cascade < depthTexture.arrayLength else {
+                cache.invalidate(cascade: cascade)
+                continue
+            }
+            let drawsWhole = cascadeRegions.count == 1 && cascadeRegions[0].clears == false
 
             let descriptor = MTLRenderPassDescriptor()
             descriptor.depthAttachment.texture = depthTexture
             descriptor.depthAttachment.slice = cascade
-            descriptor.depthAttachment.loadAction = .clear
+            descriptor.depthAttachment.loadAction = drawsWhole ? .clear : .load
             descriptor.depthAttachment.storeAction = .store
             descriptor.depthAttachment.clearDepth = 1.0
 
-            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setDepthStencilState(depthState)
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+                cache.invalidate(cascade: cascade)
+                continue
+            }
             encoder.setFrontFacing(.counterClockwise)
             // Two-sided casting (no culling): thin geometry can detach shadows when only one face
             // casts. Acne is controlled by the depth/normal bias instead, kept small so it doesn't
             // leak light at concave joints.
             encoder.setCullMode(.none)
-            encoder.setViewport(MTLViewport(
-                originX: 0,
-                originY: 0,
-                width: Double(settings.mapSize),
-                height: Double(settings.mapSize),
-                znear: 0,
-                zfar: 1
-            ))
 
-            var cascadeVP = cascadeViewProjection.metalSIMD
-            encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
-            var clipEquation = clipPlaneEquation(snapshot.clipPlane)
-            encoder.setVertexBytes(&clipEquation, length: MemoryLayout<SIMD4<Float>>.stride, index: 3)
-
-            // Tracks which pipeline is currently set so a cascade with no cutout caster issues
-            // exactly the one `setRenderPipelineState` it always did.
-            var boundPipeline = ObjectIdentifier(pipeline)
-            // One memo per encoder: a fresh cascade encoder starts with nothing bound.
-            var cutoutState = MetalAlphaCutoutEncoderState()
-            if let instanceBinding {
-                encodeInstancedCascade(
-                    items: snapshot.shadowItems.hot,
-                    cold: snapshot.shadowItems.cold,
-                    binding: instanceBinding,
-                    opaquePipeline: pipeline,
-                    boundPipeline: &boundPipeline,
-                    cutoutState: &cutoutState,
-                    encoder: encoder,
-                    resourceCache: resourceCache,
-                    stats: &stats
-                )
-            } else {
-                for item in snapshot.shadowItems.hot where item.castsShadow {
-                    selectShadowPipeline(
-                        for: item,
-                        cold: snapshot.shadowItems.cold,
-                        opaquePipeline: pipeline,
-                        boundPipeline: &boundPipeline,
-                        cutoutState: &cutoutState,
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                    drawShadowMesh(
-                        item: item,
-                        participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: snapshot.clipPlane != nil),
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                }
+            // A fresh encoder starts with nothing bound; its regions then share what they bind.
+            var encoderState = CascadeEncoderState()
+            for region in cascadeRegions {
+                encodeRegion(region, context: context, encoder: encoder, state: &encoderState,
+                             resourceCache: resourceCache, stats: &stats)
             }
-
             encoder.endEncoding()
         }
     }
 
-    /// Plane equation `(nx, ny, nz, -distance)` to bind for the shadow vertex's `clip_distance`, or
-    /// `.zero` when no cut is active (the rasterizer then keeps every triangle).
-    private func clipPlaneEquation(_ clipPlane: ClipPlane?) -> SIMD4<Float> {
-        clipPlane?.equation ?? .zero
+    /// The regions each cascade draws this frame: the cache's rectangles where the frame has windows,
+    /// the whole slice where it has only a matrix.
+    private func planRegions(snapshot: RenderFrameSnapshot, shadowFrame: MetalShadowFrame,
+                             reusesTexels: Bool) -> [[CascadeRegion]] {
+        cacheCasters.removeAll(keepingCapacity: true)
+        if reusesTexels {
+            for item in snapshot.shadowItems.hot where item.castsShadow {
+                cacheCasters.append(DirectionalShadowCache.Caster(item))
+            }
+        }
+        let windows = shadowFrame.cascadeWindows
+        let windowed = windows.count == shadowFrame.cascadeViewProjections.count
+        let rects = cache.plan(windows: windowed ? windows : [], casters: cacheCasters,
+                               clipPlane: snapshot.clipPlane?.equation ?? .zero,
+                               clipBound: snapshot.clipPlane?.boundEquation ?? .zero, reuses: reusesTexels && windowed)
+        guard windowed else {
+            let whole = MTLScissorRect(x: 0, y: 0, width: mapSize, height: mapSize)
+            return shadowFrame.cascadeViewProjections.map { [CascadeRegion(viewport: whole, viewProjection: $0, clears: false)] }
+        }
+
+        return zip(windows, rects).map { window, gridRects in
+            let pieces = gridRects.flatMap(window.textureRects(of:))
+            let isWhole = pieces.count == 1 && pieces[0].grid == window.gridRect
+            return pieces.map { piece in
+                CascadeRegion(
+                    viewport: MTLScissorRect(x: piece.x, y: piece.y, width: piece.width, height: piece.height),
+                    viewProjection: window.viewProjection(of: piece.grid), clears: !isWhole)
+            }
+        }
+    }
+
+    /// Clears a region if it must be, then draws the casters that reach it.
+    private func encodeRegion(_ region: CascadeRegion, context: CascadeEncoding, encoder: MTLRenderCommandEncoder,
+                              state: inout CascadeEncoderState, resourceCache: MetalResourceCache,
+                              stats: inout RendererStats) {
+        let rect = region.viewport
+        encoder.setViewport(MTLViewport(originX: Double(rect.x), originY: Double(rect.y),
+                                        width: Double(rect.width), height: Double(rect.height), znear: 0, zfar: 1))
+        encoder.setScissorRect(rect)
+        stats.shadowCascadeDrawnTexelCount += rect.width * rect.height
+        if region.clears, let clearPipeline, let clearDepthState {
+            state.bind(clearPipeline, on: encoder)
+            state.bind(clearDepthState, on: encoder)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        Self.fillCascadeCasters(items: context.items,
+                                viewProjection: cullsCastersPerCascade ? region.viewProjection : nil,
+                                into: &cascadeCasters, stats: &stats)
+        // A region no caster reaches stays cleared: binding its state for no draw would be an unused
+        // binding under strict Metal validation.
+        guard cascadeCasters.contains(true) else { return }
+        state.bind(context.pipeline, on: encoder)
+        state.bind(context.depthState, on: encoder)
+        var cascadeVP = region.viewProjection.metalSIMD
+        encoder.setVertexBytes(&cascadeVP, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+        var clipEquation = context.clipEquation
+        encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
+
+        if let instanceBinding = context.instanceBinding {
+            encodeInstancedCascade(
+                items: context.items,
+                cold: context.cold,
+                casters: cascadeCasters,
+                binding: instanceBinding,
+                opaquePipeline: context.pipeline,
+                state: &state,
+                encoder: encoder,
+                resourceCache: resourceCache,
+                stats: &stats
+            )
+        } else {
+            for (index, item) in context.items.enumerated() where cascadeCasters[index] {
+                selectShadowPipeline(
+                    for: item,
+                    cold: context.cold,
+                    opaquePipeline: context.pipeline,
+                    state: &state,
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+                drawShadowMesh(
+                    item: item,
+                    cold: context.cold,
+                    participatesInClip: shadowItemParticipatesInClip(item, hasClipPlane: context.hasClipPlane),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
+            }
+        }
     }
 
     /// Whether a shadow caster is cut by the plane: only when a plane exists, the item is not opted
@@ -405,28 +526,28 @@ final class MetalShadowPass: @unchecked Sendable {
         stats: inout RendererStats
     ) {
         let mesh = item.mesh
-        guard !mesh.vertices.isEmpty else { return }
-
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
-        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
+        guard !mesh.vertices.isEmpty,
+              let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
+        // An instance-set cluster draws each of its instances in turn.
+        for transform in item.copyTransforms {
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
         }
     }
 
@@ -437,29 +558,25 @@ final class MetalShadowPass: @unchecked Sendable {
     /// `casters × cascades` times. Returns `nil` when there is nothing to batch or the ring could not
     /// grow, and the caller keeps the scalar path.
     private func prepareShadowInstanceFrame(
-        items: [RasterRenderItemHot],
+        items store: RasterRenderItemStore,
         hasClipPlane: Bool,
         frameSlot: Int,
         stats: inout RendererStats
     ) -> MetalDrawUniformRing.Binding? {
+        let items = store.hot
         guard usesInstancedSubmission, !items.isEmpty else { return nil }
-        for (index, item) in items.enumerated() where item.instanceBufferIndex != index {
-            // A manually assembled snapshot cannot safely index one immutable upload.
-            return nil
-        }
-        guard items.contains(where: { $0.castsShadow && $0.isInstanceBatchEligible }) else { return nil }
-        guard let binding = drawUniformRing.prepare(instanceCount: items.count, frameSlot: frameSlot) else {
+        // A manually assembled snapshot cannot safely index one immutable upload.
+        guard store.hasContiguousInstanceRecords else { return nil }
+        guard items.contains(where: { $0.castsShadow && ($0.isInstanceBatchEligible || $0.instanceCount > 1) })
+        else { return nil }
+        guard let binding = drawUniformRing.prepare(instanceCount: store.instanceRecordCount,
+                                                    frameSlot: frameSlot) else {
             return nil
         }
 
         let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
-        for item in items {
-            destination[item.instanceBufferIndex] = GPUDrawUniforms(
-                model: item.worldMatrix.metalSIMD,
-                normalMatrix: item.normalMatrix,
-                clipControl: SIMD4<Float>(
-                    shadowItemParticipatesInClip(item, hasClipPlane: hasClipPlane) ? 1 : 0, 0, 0, 0)
-            )
+        store.writeDrawUniforms(to: destination) { item in
+            SIMD4<Float>(shadowItemParticipatesInClip(item, hasClipPlane: hasClipPlane) ? 1 : 0, 0, 0, 0)
         }
         stats.shadowInstanceBufferByteCount = max(stats.shadowInstanceBufferByteCount, binding.usedByteCount)
         return binding
@@ -469,21 +586,17 @@ final class MetalShadowPass: @unchecked Sendable {
     private func encodeInstancedCascade(
         items: [RasterRenderItemHot],
         cold: [RasterRenderItemCold],
+        casters: [Bool],
         binding: MetalDrawUniformRing.Binding,
         opaquePipeline: MTLRenderPipelineState,
-        boundPipeline: inout ObjectIdentifier,
-        cutoutState: inout MetalAlphaCutoutEncoderState,
+        state: inout CascadeEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        // A non-caster emits nothing and must split the run around it, which is exactly the planner's
-        // exclusion contract. The set is built only when the snapshot actually holds one.
-        var excluded: Set<UInt64>?
-        if items.contains(where: { !$0.castsShadow }) {
-            excluded = Set(items.lazy.filter { !$0.castsShadow }.map(\.visibilityObjectID))
-        }
-        RasterInstanceBatchPlanner.fillRuns(items: items, excludedObjectIDs: excluded, into: &instanceRuns)
+        // A non-caster, or a caster outside this cascade, emits nothing and must split the run around
+        // it, which is exactly the planner's exclusion contract.
+        RasterInstanceBatchPlanner.fillRuns(items: items, includedItems: casters, into: &instanceRuns)
 
         encoder.setVertexBuffer(binding.buffer, offset: binding.offset, index: 2)
         var boundMesh: RenderMeshResourceKey?
@@ -497,8 +610,7 @@ final class MetalShadowPass: @unchecked Sendable {
                 for: item,
                 cold: cold,
                 opaquePipeline: opaquePipeline,
-                boundPipeline: &boundPipeline,
-                cutoutState: &cutoutState,
+                state: &state,
                 encoder: encoder,
                 resourceCache: resourceCache,
                 stats: &stats
@@ -534,6 +646,36 @@ final class MetalShadowPass: @unchecked Sendable {
         }
     }
 
+    /// Marks the items that cast into the cascade with `viewProjection`: shadow casters whose world
+    /// bounds reach the cascade's clip volume. The cascade projection is orthographic with its near
+    /// plane pulled back to every caster and the shadow vertex stage does not displace vertices, so a
+    /// caster whose bounds lie entirely outside the volume rasterizes nothing there; skipping it
+    /// leaves the map unchanged. Items without bounds, and every caster when `viewProjection` is
+    /// `nil`, are drawn.
+    static func fillCascadeCasters(
+        items: [RasterRenderItemHot],
+        viewProjection: Matrix4x4?,
+        into casters: inout [Bool],
+        stats: inout RendererStats
+    ) {
+        let frustum = viewProjection.map { Frustum(viewProjectionMatrix: $0) }
+        casters.removeAll(keepingCapacity: true)
+        casters.reserveCapacity(items.count)
+        for item in items {
+            guard item.castsShadow else {
+                casters.append(false)
+                continue
+            }
+            guard let frustum, let bounds = item.worldBounds else {
+                casters.append(true)
+                continue
+            }
+            let inside = frustum.intersects(bounds)
+            if !inside { stats.shadowCascadeCulledCasterCount += 1 }
+            casters.append(inside)
+        }
+    }
+
     /// Points the encoder at the cutout pipeline (binding the mask) for a masked caster, and back at
     /// the opaque depth-only pipeline otherwise. Redundant pipeline switches are skipped, so an
     /// all-opaque cascade encodes exactly as it did before the channel existed.
@@ -541,8 +683,7 @@ final class MetalShadowPass: @unchecked Sendable {
         for item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
         opaquePipeline: MTLRenderPipelineState,
-        boundPipeline: inout ObjectIdentifier,
-        cutoutState: inout MetalAlphaCutoutEncoderState,
+        state: inout CascadeEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -556,48 +697,48 @@ final class MetalShadowPass: @unchecked Sendable {
             )
         }
         let pipelineForItem = cutout != nil ? (cutoutPipeline ?? opaquePipeline) : opaquePipeline
-        if boundPipeline != ObjectIdentifier(pipelineForItem) {
-            encoder.setRenderPipelineState(pipelineForItem)
-            boundPipeline = ObjectIdentifier(pipelineForItem)
-        }
+        state.bind(pipelineForItem, on: encoder)
         if let cutout {
-            cutoutState.bind(cutout, on: encoder)
+            state.cutout.bind(cutout, on: encoder)
         }
     }
 
     private func drawShadowMesh(
         item: RasterRenderItemHot,
+        cold: [RasterRenderItemCold],
         participatesInClip: Bool,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        guard item.vertexCount > 0 else { return }
-
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+        guard item.vertexCount > 0,
+              let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
+        // An instance-set cluster on the scalar path draws each of its instances in turn.
+        for copy in 0..<item.instanceCount {
+            let transform = item.copyTransform(copy, cold: cold)
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.0.metalSIMD,
+                normalMatrix: transform.1,
+                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
+            // Counted on both paths: a draw counter that only the batched encoder incremented would
+            // report zero for the scalar encoding and make an A/B of the two unreadable.
+            stats.shadowDrawCallCount += 1
         }
-        // Counted on both paths: a draw counter that only the batched encoder incremented would report
-        // zero for the scalar encoding and make an A/B of the two unreadable.
-        stats.shadowDrawCallCount += 1
     }
 
     @MainActor
@@ -613,6 +754,27 @@ final class MetalShadowPass: @unchecked Sendable {
     private func shadowSceneBounds(from items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
         var bounds: AxisAlignedBoundingBox?
         for item in items where item.castsShadow {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
+    }
+
+    /// Bounds of the opaque main-layer items the camera sees: where shadows can land. Background and
+    /// foreground layers and transparent surfaces do not receive the cascaded shadow.
+    @MainActor
+    private func shadowReceiverBounds(from items: [RenderItem]) -> AxisAlignedBoundingBox? {
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where item.renderLayer == .main && (item.material?.rasterTransmission ?? 0) <= 0.001 {
+            guard let itemBounds = item.worldBounds else { continue }
+            bounds = bounds?.union(itemBounds) ?? itemBounds
+        }
+        return bounds
+    }
+
+    private func shadowReceiverBounds(from items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
+        var bounds: AxisAlignedBoundingBox?
+        for item in items where item.renderLayer == .main && item.rasterTransmission <= 0.001 {
             guard let itemBounds = item.worldBounds else { continue }
             bounds = bounds?.union(itemBounds) ?? itemBounds
         }

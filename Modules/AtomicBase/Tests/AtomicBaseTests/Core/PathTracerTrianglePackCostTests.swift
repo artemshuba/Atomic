@@ -216,6 +216,7 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
     ) {
         guard range.lowerBound >= 0, range.upperBound <= triangles.count else { return }
         let vertices = item.vertices
+        let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         let indices = item.indices
         for (triangleIndex, outputSlot) in range.enumerated() {
             let base = triangleIndex * 3
@@ -256,6 +257,9 @@ final class PathTracerTrianglePackCostTests: XCTestCase {
                 vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: faceNormal),
                 vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: faceNormal),
                 vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexTangent0: worldTangent(vertices[i0].tangent),
+                vertexTangent1: worldTangent(vertices[i1].tangent),
+                vertexTangent2: worldTangent(vertices[i2].tangent),
                 material: item.material
             )
             // Resolved per triangle, as before.

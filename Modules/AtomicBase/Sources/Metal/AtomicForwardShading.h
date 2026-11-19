@@ -17,7 +17,7 @@ using namespace metal;
 // It is NOT standalone-compilable: the includer must already have defined the shared ABI structs
 // (`FrameUniforms`, `MaterialUniforms`, `SceneLight`), the forward constants (`pi`, `maxForwardLights`,
 // `maxForwardLightsPerTile`, `debugView*`, `toneMapping*`) and the leaf helpers (`distribution_ggx`,
-// `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `cotangent_frame`,
+// `geometry_smith`, `fresnel_schlick`, `apply_view_transform`, `surface_tangent_frame`,
 // `perpendicular_direction`, `sample_directional_shadow`, `sample_point_shadow`, `sample_spot_shadow`,
 // `sample_spot_shadow_pcss`).
 // The engine provides these via `ShaderCommon.h` + `Shaders.metal`; hosts provide them via
@@ -312,12 +312,13 @@ float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
 }
 
 static void rotated_anisotropy_frame(float3 N,
+                                     float4 vertexTangent,
                                      float3 worldPosition,
                                      float2 uv,
                                      float rotation,
                                      thread float3& tangent,
                                      thread float3& bitangent) {
-    float3x3 frame = cotangent_frame(N, -worldPosition, uv);
+    float3x3 frame = surface_tangent_frame(N, vertexTangent, -worldPosition, uv);
     float3 T = frame[0];
     float3 B = frame[1];
     if (!(dot(T, T) > 0.000001) || !(dot(B, B) > 0.000001)) {
@@ -846,6 +847,12 @@ struct ForwardSurface {
     float thickness;
     float3 subsurfaceColor;
     float subsurfaceAmount;
+    // Metres light travels under the surface. Above zero it switches subsurface scattering to the
+    // radius-aware model; zero keeps the legacy added term.
+    float subsurfaceRadius;
+    // World-space authored tangent and bitangent sign, or zero to derive the anisotropy frame from
+    // the UVs.
+    float4 vertexTangent;
     float2 materialUV;
     uint debugViewMode;
     bool isEmissive;
@@ -874,6 +881,68 @@ struct ForwardSurface {
 // `ltcTablesBound` gates analytic rect area lights: the engine forward pass binds the baked LTC fit
 // tables and passes true; a caller passing false (e.g. the pre-area-light host surface-shader ABI,
 // which hands in null textures) skips `.area` lights entirely so the LTC LUTs are never sampled.
+// MARK: - Radius-aware subsurface scattering
+// atomic-feature: materials.radius_subsurface
+
+// The widest wrap, in units of N·L: beyond it the scattered diffuse would reach all the way round.
+constant float subsurfaceMaximumWidth = 1.0;
+
+// Per channel, how far the diffuse wraps past the terminator: the radius over the surface's radius of
+// curvature (screen-space change of the normal over the change of position), scaled per channel by
+// `color` normalised to its largest channel, so the channel that scatters furthest (red, for skin)
+// wraps widest. Call from a fragment function, outside divergent control flow.
+static inline float3 subsurface_scatter_width(float3 N, float3 worldPos, float radius, float3 color) {
+    float curvature = length(fwidth(N)) / max(length(fwidth(worldPos)), 1e-5);
+    float3 profile = color / max(max(color.r, max(color.g, color.b)), 1e-4);
+    return min(float3(radius * curvature) * profile, float3(subsurfaceMaximumWidth));
+}
+
+// Energy-normalised wrap lighting: `max(N·L + w, 0) / (1 + w)²` integrates over the sphere to the same
+// irradiance as Lambert's `max(N·L, 0)`, so softening the terminator adds no light.
+static inline float3 subsurface_wrapped_diffuse(float NdotLSigned, float3 width) {
+    float3 onePlusWidth = 1.0 + width;
+    return max(float3(NdotLSigned) + width, float3(0.0)) / (onePlusWidth * onePlusWidth);
+}
+
+// World distance from `worldPos` back toward the shadowed directional light to the first surface its
+// shadow map holds: the thickness light crosses to reach a face turned away from it. Infinite where
+// the map has nothing to say (shadows off, outside every cascade), so nothing transmits there.
+static inline float directional_shadow_thickness(float3 worldPos, depth2d_array<float> shadowTexture,
+                                                 constant FrameUniforms& frame) {
+    if (frame.shadowOptions.x <= 0.5) {
+        return INFINITY;
+    }
+
+    float viewDepth = dot(worldPos - frame.cameraPositionAndTime.xyz, frame.cameraForward.xyz);
+    int cascadeCount = max(int(frame.shadowParameters.z), 1);
+    int cascade = cascadeCount - 1;
+    for (int c = 0; c < cascadeCount; ++c) {
+        if (viewDepth <= frame.shadowCascadeSplits[c]) {
+            cascade = c;
+            break;
+        }
+    }
+
+    float4x4 viewProjection = frame.shadowCascadeViewProj[cascade];
+    float4 position = viewProjection * float4(worldPos, 1.0);
+    float3 projected = position.xyz / max(position.w, 0.00001);
+    if (any(abs(projected.xy) > 1.0) || projected.z < 0.0 || projected.z > 1.0) {
+        return INFINITY;
+    }
+
+    float2 uv = float2(projected.x * 0.5 + 0.5, 0.5 - projected.y * 0.5);
+    // The cascade's window in the wrapped map (`sample_shadow_cascade`).
+    uv = fract(uv + float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]));
+    uint2 size = uint2(shadowTexture.get_width(), shadowTexture.get_height());
+    uint2 texel = min(uint2(uv * float2(size)), size - 1);
+    float occluderDepth = shadowTexture.read(texel, uint(cascade));
+
+    // The cascades are orthographic: depth is linear in world distance along the light, at the rate
+    // of the projection's z row.
+    float depthPerMetre = length(float3(viewProjection[0][2], viewProjection[1][2], viewProjection[2][2]));
+    return max(projected.z - occluderDepth, 0.0) / max(depthPerMetre, 1e-6);
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -925,6 +994,10 @@ static float4 shade_surface(ForwardSurface surface,
     float thickness = surface.thickness;
     float3 subsurfaceColor = surface.subsurfaceColor;
     float subsurfaceAmount = surface.subsurfaceAmount;
+    // Radius-aware scattering replaces part of the diffuse; radius zero keeps the legacy added term.
+    bool scattersByRadius = subsurfaceAmount > 0.0 && surface.subsurfaceRadius > 0.0;
+    float3 scatterWidth = scattersByRadius
+        ? subsurface_scatter_width(N, worldPos, surface.subsurfaceRadius, subsurfaceColor) : float3(0.0);
     float2 materialUV = surface.materialUV;
     uint debugViewMode = surface.debugViewMode;
     bool isEmissive = surface.isEmissive;
@@ -1024,6 +1097,7 @@ static float4 shade_surface(ForwardSurface surface,
     if (anisotropyAmount > 0.0) {
         rotated_anisotropy_frame(
             N,
+            surface.vertexTangent,
             worldPos,
             materialUV,
             anisotropyRotation,
@@ -1101,7 +1175,7 @@ static float4 shade_surface(ForwardSurface surface,
     float3 litColor = indirectDiffuse + indirectSpecular;
     float3 lightingOnlyColor = diffuseIrradiance * ambientOcclusion + indirectSpecular;
 
-    if (subsurfaceAmount > 0.0) {
+    if (subsurfaceAmount > 0.0 && !scattersByRadius) {
         float3 subsurfaceIBL = subsurfaceColor
             * diffuseIrradiance
             * ambientOcclusion
@@ -1257,6 +1331,15 @@ static float4 shade_surface(ForwardSurface surface,
         }
 
         float NdotL = max(dot(N, lightDir), 0.0);
+        // Skip lights that provably add nothing here, before the shadow lookup (up to 32 PCF taps
+        // or 16 cube samples) and the BRDF. Both tests are exact, not approximations: zero
+        // attenuation (beyond range, outside the cone) zeroes `radiance` and therefore every lobe;
+        // a back-facing light reaches only the subsurface wrap/back-scatter term, so it is skipped
+        // only when that term is off. Matters most where screen tiles list many lights a fragment
+        // is out of range of — inside a lit interior.
+        if (attenuation <= 0.0 || (NdotL <= 0.0 && subsurfaceAmount <= 0.0)) {
+            continue;
+        }
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         float shadowVisibility = 1.0;
         // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples
@@ -1282,9 +1365,25 @@ static float4 shade_surface(ForwardSurface surface,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
                                                    frame, pointShadowTexture, textureSampler, fragCoord.xy);
         }
+        float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility;
 
-        if (subsurfaceAmount > 0.0) {
+        if (scattersByRadius) {
+            // Part of the Lambert diffuse becomes the wrapped one: its terminator softens per channel.
+            float NdotLSigned = dot(N, lightDir);
+            float3 wrapped = subsurface_wrapped_diffuse(NdotLSigned, scatterWidth);
+            float3 scattered = (1.0 - metallic) * baseColor.rgb / pi * radiance * subsurfaceAmount
+                * (wrapped - float3(NdotL));
+            // Light through thin parts: only the shadowed sun knows the thickness it crosses.
+            if (isDirectional && lightIndex == shadowedLightIndex && rtLayer < 0 && NdotLSigned < 0.0) {
+                float crossed = directional_shadow_thickness(worldPos, shadowTexture, frame);
+                float transmittance = exp(-crossed / surface.subsurfaceRadius);
+                scattered += subsurfaceColor * unshadowedRadiance * subsurfaceAmount * transmittance
+                    * (-NdotLSigned) / pi;
+            }
+            litColor += scattered;
+            lightingOnlyColor += scattered;
+        } else if (subsurfaceAmount > 0.0) {
             float wrappedNdotL = saturate((dot(N, lightDir) + 0.45) / 1.45);
             float backScatter = pow(saturate(dot(viewDir, -lightDir)), 2.0) * (1.0 - saturate(NdotL));
             float scatterWeight = wrappedNdotL * 0.35 + backScatter * 0.55;

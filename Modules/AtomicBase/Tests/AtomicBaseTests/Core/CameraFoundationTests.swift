@@ -90,6 +90,25 @@ final class CameraFoundationTests: XCTestCase {
         let camera = cameraNode.getComponent(CameraComponent.self)
         XCTAssertEqual(camera?.aspect ?? 0, 16.0 / 9.0, accuracy: 0.001)
     }
+
+    /// A horizontal lens keeps its authored angle through the render loop's resizes, with no host
+    /// code: the vertical field of view follows the drawable.
+    @MainActor
+    func testRenderLoopResizeKeepsAHorizontalLensAngle() throws {
+        let renderLoop = RenderLoop(renderer: SpyRenderer())
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: .zero, fov: 60, fovAxis: .horizontal)
+        renderLoop.setScene(scene)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+
+        renderLoop.updateDrawableSize(to: CGSize(width: 1920, height: 1080))
+        XCTAssertEqual(camera.fieldOfViewDegrees, 60, accuracy: 0.0001)
+        XCTAssertEqual(camera.fieldOfViewYDegrees, 35.983_398, accuracy: 0.0005)
+
+        renderLoop.updateDrawableSize(to: CGSize(width: 1000, height: 1000))
+        XCTAssertEqual(camera.fieldOfViewDegrees, 60, accuracy: 0.0001)
+        XCTAssertEqual(camera.fieldOfViewYDegrees, 60, accuracy: 0.0005)
+    }
 }
 
 @MainActor

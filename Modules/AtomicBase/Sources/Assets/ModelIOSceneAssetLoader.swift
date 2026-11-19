@@ -328,6 +328,23 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             required: false
         )
 
+        // Authored tangents, with the bitangent's side from the
+        // tangent's fourth component or, failing that, from a bitangent attribute.
+        let tangentReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: [MDLVertexAttributeTangent],
+            required: false
+        )
+        let bitangentReader = try ModelIOVertexAttributeReader(
+            mesh: mesh,
+            meshName: meshName,
+            path: path,
+            acceptedNames: [MDLVertexAttributeBitangent],
+            required: false
+        )
+
         var vertices: [Vertex] = []
         vertices.reserveCapacity(mesh.vertexCount)
 
@@ -340,12 +357,35 @@ public final class ModelIOSceneAssetLoader: AssetLoader {
             // instead of vertically mirrored (an asymmetric atlas would otherwise sample its wrong half).
             let uv = Self.flippedTextureCoordinate(try uvReader?.vector2(at: vertexIndex) ?? .zero)
             let uv1 = Self.flippedTextureCoordinate(try secondaryUVReader?.vector2(at: vertexIndex) ?? .zero)
+            let tangent = try Self.importedTangent(
+                at: vertexIndex, normal: normal, tangents: tangentReader, bitangents: bitangentReader)
             vertices.append(
-                Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv, uv1: uv1)
+                Vertex(position: position, color: Vector3(1, 1, 1), normal: normal, uv: uv, uv1: uv1, tangent: tangent)
             )
         }
 
         return vertices
+    }
+
+    /// One vertex's tangent in Atomic's UV space. The import flips v (``flippedTextureCoordinate(_:)``),
+    /// which turns the bitangent along +v round, so the file's sign is negated.
+    nonisolated private static func importedTangent(
+        at index: Int,
+        normal: Vector3,
+        tangents: ModelIOVertexAttributeReader?,
+        bitangents: ModelIOVertexAttributeReader?
+    ) throws -> VertexTangent {
+        guard let tangents else { return .none }
+
+        let (direction, fourth) = try tangents.vector3AndFourth(at: index)
+        var sign: Float = 1
+        if let fourth, fourth != 0 {
+            sign = fourth < 0 ? -1 : 1
+        } else if let bitangent = try bitangents?.vector3(at: index) {
+            sign = Vector3.dot(Vector3.cross(normal, direction), bitangent) < 0 ? -1 : 1
+        }
+
+        return VertexTangent(direction, bitangentSign: -sign)
     }
 
     nonisolated private func makeIndices(from submesh: MDLSubmesh, path: String, meshName: String) throws -> [UInt32] {
@@ -865,6 +905,13 @@ private struct ModelIOVertexAttributeReader {
     func vector3(at index: Int) throws -> Vector3 {
         let components = try readFloatComponents(at: index, minimumCount: 3)
         return Vector3(components[0], components[1], components[2])
+    }
+
+    /// The first three components, and the fourth when the attribute has one.
+    func vector3AndFourth(at index: Int) throws -> (Vector3, Float?) {
+        let count = Self.componentCount(for: format)
+        let components = try readFloatComponents(at: index, minimumCount: count >= 4 ? 4 : 3)
+        return (Vector3(components[0], components[1], components[2]), count >= 4 ? components[3] : nil)
     }
 
     private func readFloatComponents(at index: Int, minimumCount: Int) throws -> [Float] {

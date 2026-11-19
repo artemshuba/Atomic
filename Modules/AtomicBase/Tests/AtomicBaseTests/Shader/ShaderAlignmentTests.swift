@@ -519,8 +519,11 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1040 → 1056 (area-light PCSS): `spotShadowAreaRadii` appended for the
         // shadow-map fallback; `.zero` keeps ordinary spot shadows byte-identical.
         // Ozone absorption/shell thickness is append-only after every established frame field.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1072)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1072)
+        // 1072 → 1248: scene and sky inputs for shader materials appended after atmosphereOzone.
+        // 1248 → 1280: the directional cascades' wrap offsets appended after the sky inputs.
+        // 1280 → 1296: the section cut's bound appended after them.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1296)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1296)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -567,6 +570,17 @@ final class ShaderAlignmentTests: XCTestCase {
         // Area-light PCSS appended slot: after ssgiOptions, never reordered.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.spotShadowAreaRadii), 1040)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereOzone), 1056)
+        // Scene and sky inputs, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.inverseViewProj), 1072)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewportSize), 1136)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.sceneInputs), 1152)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyZenith), 1168)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skySunColor), 1232)
+        // Wrapped directional cascades, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeWrapU), 1248)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeWrapV), 1264)
+        // The section cut's bound, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipBound), 1280)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -592,6 +606,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmospherePlanetCenter), 928)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.spotShadowAreaRadii), 1040)
         XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereOzone), 1056)
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.inverseViewProj),
+                       MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.inverseViewProj))
+        XCTAssertEqual(MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.skySunColor),
+                       MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skySunColor))
         XCTAssertEqual(
             MemoryLayout<ShaderMaterialFrameLayout>.offset(of: \.atmosphereEnabledRadii),
             MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.atmosphereEnabledRadii)
@@ -829,8 +847,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // 19 float4 = 304; +3 float4 motion-delta rows (appended) = 352;
         // +4 float4 baked-lighting layers (secondary UV set, layer slots, weights — appended) = 416;
         // +3 float4 world-space vertex normals (smooth shading normal — appended) = 464.
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 464)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.size, 480)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.stride, 480)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v0), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.v1), 16)
@@ -865,6 +883,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal0), 416)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal1), 432)
         XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexNormal2), 448)
+        // Packed authored tangents (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerTriangle>.offset(of: \.vertexTangents), 464)
 
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.size, 48)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.stride, 48)
@@ -976,6 +996,17 @@ private struct RasterFrameUniformsLayout {
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
     var atmosphereOzone: SIMD4<Float>
+    var inverseViewProj: simd_float4x4
+    var viewportSize: SIMD4<Float>
+    var sceneInputs: SIMD4<Float>
+    var skyZenith: SIMD4<Float>
+    var skyHorizon: SIMD4<Float>
+    var skyGround: SIMD4<Float>
+    var skySunDirection: SIMD4<Float>
+    var skySunColor: SIMD4<Float>
+    var shadowCascadeWrapU: SIMD4<Float>
+    var shadowCascadeWrapV: SIMD4<Float>
+    var clipBound: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1006,6 +1037,17 @@ private struct ShaderMaterialFrameLayout {
     var ssgiOptions: SIMD4<Float>
     var spotShadowAreaRadii: SIMD4<Float>
     var atmosphereOzone: SIMD4<Float>
+    var inverseViewProj: simd_float4x4
+    var viewportSize: SIMD4<Float>
+    var sceneInputs: SIMD4<Float>
+    var skyZenith: SIMD4<Float>
+    var skyHorizon: SIMD4<Float>
+    var skyGround: SIMD4<Float>
+    var skySunDirection: SIMD4<Float>
+    var skySunColor: SIMD4<Float>
+    var shadowCascadeWrapU: SIMD4<Float>
+    var shadowCascadeWrapV: SIMD4<Float>
+    var clipBound: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

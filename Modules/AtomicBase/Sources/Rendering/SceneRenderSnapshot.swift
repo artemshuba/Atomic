@@ -390,7 +390,13 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                 material: material,
                 pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
+            if let textured = material.nonRasterFallback {
+                self = .texture(RenderTextureMaterialSnapshot(
+                    material: textured,
+                    pinningWith: &texturePins))
+            } else {
+                self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
+            }
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:
@@ -471,6 +477,16 @@ public struct RenderGridMaterialSnapshot: Sendable, Equatable {
 
 /// `Sendable` snapshot of a ``TextureMaterial`` (see that type for field meanings).
 public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
+    /// The captured references whose content varies per frame (dynamic revisions, animated frames).
+    var frameVaryingReferences: [TextureReference] {
+        let single: [TextureReference?] = [
+            diffuseTexture, specularTexture, normalTexture, roughnessTexture, metallicTexture,
+            ambientOcclusionTexture, occlusionRoughnessMetallicTexture, emissionTexture, lightmapTexture,
+            displacementTexture, opacityTexture, subsurfaceTexture,
+        ]
+        return (single.compactMap { $0 } + lightmapLayerTextures).filter { !$0.isFrameInvariant }
+    }
+
     /// Complete scalar surface parameter set.
     public let surface: SurfaceProperties
     /// Base-colour texture.
@@ -506,6 +522,10 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     /// reads the base-colour texture's alpha. Only consulted when the surface has a positive
     /// ``SurfaceProperties/opacityThreshold``.
     public let opacityTexture: TextureReference?
+    /// Optional subsurface mask sampled from its red channel, weighting
+    /// ``SurfaceProperties/subsurface`` per texel; `nil` scatters uniformly. Only consulted when the
+    /// surface has a positive subsurface amount.
+    public let subsurfaceTexture: TextureReference?
     /// UV transform applied to texture lookups.
     public let uvTransform: MaterialUVTransform
     /// Scalar texture factors.
@@ -516,6 +536,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let usesVertexColor: Bool
     /// Face culling mode.
     public let cullMode: MaterialCullMode
+    /// How the raster path filters the maps.
+    public let textureFiltering: MaterialTextureFiltering
 
     /// Captures a live texture material.
     public init(material: TextureMaterial) {
@@ -547,11 +569,13 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightmapLayerCount = resolvedLayers.count
         self.displacementTexture = texturePins.pin(material.displacementTexture)
         self.opacityTexture = texturePins.pin(material.opacityTexture)
+        self.subsurfaceTexture = texturePins.pin(material.subsurfaceTexture)
         self.uvTransform = material.uvTransform
         self.textureFactors = material.textureFactors
         self.lightingEnabled = material.lightingEnabled
         self.usesVertexColor = material.usesVertexColor
         self.cullMode = material.cullMode
+        self.textureFiltering = material.textureFiltering
     }
 
     /// Cache-key projection that preserves material equality while dropping frame-owned historical
@@ -577,11 +601,13 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.lightmapLayerCount = snapshot.lightmapLayerCount
         self.displacementTexture = snapshot.displacementTexture?.unpinnedIdentity
         self.opacityTexture = snapshot.opacityTexture?.unpinnedIdentity
+        self.subsurfaceTexture = snapshot.subsurfaceTexture?.unpinnedIdentity
         self.uvTransform = snapshot.uvTransform
         self.textureFactors = snapshot.textureFactors
         self.lightingEnabled = snapshot.lightingEnabled
         self.usesVertexColor = snapshot.usesVertexColor
         self.cullMode = snapshot.cullMode
+        self.textureFiltering = snapshot.textureFiltering
     }
 }
 

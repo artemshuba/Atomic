@@ -122,6 +122,29 @@ public struct DynamicLightOverlay: Sendable, Equatable {
     }
 }
 
+/// How a stock material's surface composites over what is behind it in the raster passes.
+///
+/// The glTF `alphaMode` counterpart: ``opaque`` is `OPAQUE` (or `MASK` together with
+/// ``SurfaceProperties/opacityThreshold``) and ``alphaBlend`` is `BLEND`. ``additive`` has no glTF
+/// counterpart: it is the glow card of game content (light shafts, lamp halos, screen glows).
+// atomic-feature: materials.blend_modes
+public enum SurfaceBlendMode: String, Sendable, Equatable, Codable, CaseIterable {
+    /// The surface hides what is behind it (default). A positive ``SurfaceProperties/transmission``
+    /// still makes it transmissive glass.
+    case opaque
+    /// The surface's coverage (base-colour alpha, or the red channel of
+    /// ``TextureMaterial/opacityTexture`` when one is bound) blends it over what is behind it. It draws
+    /// in the transparent queue (sorted or weighted-OIT), writes no depth and casts no shadow. No
+    /// refraction or Fresnel term applies unless ``SurfaceProperties/transmission`` is positive.
+    case alphaBlend
+    /// The surface adds its shaded colour times its coverage to what is behind it, so it only ever
+    /// brightens. It draws in the transparent queue, writes no depth and casts no shadow. With sorted
+    /// transparency it draws with the other transparent surfaces back to front; with weighted OIT it
+    /// draws into the scene colour first, so transparent surfaces in front still dim it. The path
+    /// tracer does not see it.
+    case additive
+}
+
 /// Shared PBR-ish surface parameters used by the material types. Values are sanitized on assignment
 /// (roughness clamped to `minimumRoughness...1`, metallic/specular to valid ranges). Exposes a
 /// legacy `shininess` view mapped to/from `roughness`.
@@ -233,6 +256,12 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var opacityThreshold: Float {
         didSet { opacityThreshold = Self.saturate(opacityThreshold) }
     }
+    /// How the surface composites in the raster passes; ``SurfaceBlendMode/opaque`` by default.
+    ///
+    /// With ``SurfaceBlendMode/alphaBlend`` a positive ``opacityThreshold`` still trims coverage
+    /// below it. The path tracer approximates an alpha-blended surface as a cutout at half coverage
+    /// (or at ``opacityThreshold`` when that is higher), and leaves an additive one out.
+    public var blendMode: SurfaceBlendMode = .opaque
 
     /// Legacy shininess view derived from ``roughness``.
     public var shininess: Float {
@@ -263,7 +292,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
-        opacityThreshold: Float = 0
+        opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque
     ) {
         self.baseColor = baseColor
         self.colorEncoding = colorEncoding
@@ -288,6 +318,14 @@ public struct SurfaceProperties: Sendable, Equatable {
         self.subsurfaceColor = subsurfaceColor ?? baseColor
         self.subsurfaceRadius = Self.nonNegative(subsurfaceRadius)
         self.opacityThreshold = Self.saturate(opacityThreshold)
+        self.blendMode = blendMode
+    }
+
+    /// The transmission the raster passes route by: a blended (alpha or additive) surface is
+    /// transparent whatever its physical transmission (the same convention as
+    /// ``ShaderMaterialRasterBlendMode/alphaBlend``).
+    var rasterRoutingTransmission: Float {
+        blendMode == .opaque ? transmission : 1
     }
 
     /// Creates a surface from legacy shininess-first material parameters.
@@ -315,7 +353,8 @@ public struct SurfaceProperties: Sendable, Equatable {
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
-        opacityThreshold: Float = 0
+        opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque
     ) {
         self.init(
             baseColor: color,
@@ -340,7 +379,8 @@ public struct SurfaceProperties: Sendable, Equatable {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
     }
 
@@ -418,11 +458,11 @@ extension Material {
     var rasterTransmission: Float {
         switch self {
         case let material as BasicMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as TextureMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as GridMaterial:
-            return material.surface.transmission
+            return material.surface.rasterRoutingTransmission
         case let material as ShaderMaterial:
             return material.rasterTransmission
         default:
@@ -434,16 +474,29 @@ extension Material {
 /// An untextured material: a solid base color shaded with the ``surface`` PBR parameters. The
 /// color/roughness/metallic/etc. accessors are conveniences that forward to ``surface``.
 public class BasicMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Complete surface parameter set used by this material.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `true`, the surface emits its own color and ignores scene lighting.
-    public var isEmissive: Bool
+    public var isEmissive: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `false`, the surface is drawn unlit (base color only).
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// When `true`, multiplies in the mesh's per-vertex colors.
-    public var usesVertexColor: Bool
+    public var usesVertexColor: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
@@ -583,6 +636,12 @@ public class BasicMaterial: Material {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -618,6 +677,7 @@ public class BasicMaterial: Material {
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -645,7 +705,8 @@ public class BasicMaterial: Material {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
         self.isEmissive = isEmissive
         self.lightingEnabled = lightingEnabled
@@ -744,14 +805,25 @@ public struct MaterialGridSettings: Sendable, Equatable {
 /// This is intended for editor/planner ground planes and other real scene surfaces that should
 /// own depth. Pure helper grids that should hover independently belong in renderer overlays.
 public class GridMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Base surface parameters beneath the procedural grid.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// Procedural grid settings evaluated by the shader.
-    public var grid: MaterialGridSettings
+    public var grid: MaterialGridSettings {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether scene lights affect the base surface.
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
@@ -1081,21 +1153,117 @@ public class PortalBackdropMaterial: Material {
     }
 }
 
+// atomic-feature: materials.compressed_textures
 /// CPU-side pixel format for a renderer-neutral ``TextureAsset``.
 public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
     /// Four 8-bit channels in RGBA byte order.
     case rgba8Unorm
     /// Four IEEE-754 binary16 channels in native-endian RGBA order.
     case rgba16Float
+    /// Two 8-bit channels (red, green), always linear data. Sampled blue reads 0 and alpha 1.
+    case rg8Unorm
+    /// BC1 (DXT1): 8-byte 4×4 blocks of colour with 1-bit alpha. sRGB or linear by the reference.
+    case bc1RGBA
+    /// BC2 (DXT3): 16-byte 4×4 blocks of colour with explicit 4-bit alpha. sRGB or linear.
+    case bc2RGBA
+    /// BC3 (DXT5): 16-byte 4×4 blocks of colour with interpolated alpha. sRGB or linear.
+    case bc3RGBA
+    /// BC4: 8-byte 4×4 blocks of one channel (red). Always linear data.
+    case bc4R
+    /// BC5: 16-byte 4×4 blocks of two channels (red, green). Always linear data; sampled blue reads 0.
+    case bc5RG
 
-    /// Number of bytes required by one pixel in this CPU-side format.
+    /// Number of bytes one texel takes in an uncompressed format; 0 for a block-compressed one (see
+    /// ``bytesPerBlock``).
     public var bytesPerPixel: Int {
         switch self {
-        case .rgba8Unorm:
-            return 4
-        case .rgba16Float:
-            return 8
+        case .rgba8Unorm: return 4
+        case .rgba16Float: return 8
+        case .rg8Unorm: return 2
+        case .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG: return 0
         }
+    }
+
+    /// Whether pixels are stored as 4×4 blocks.
+    public var isBlockCompressed: Bool { bytesPerBlock > 0 }
+
+    /// Bytes of one 4×4 block of a block-compressed format; 0 for an uncompressed one.
+    public var bytesPerBlock: Int {
+        switch self {
+        case .bc1RGBA, .bc4R: return 8
+        case .bc2RGBA, .bc3RGBA, .bc5RG: return 16
+        case .rgba8Unorm, .rgba16Float, .rg8Unorm: return 0
+        }
+    }
+
+    /// Number of channels the format stores (before any ``TextureChannelSwizzle``).
+    public var channelCount: Int {
+        switch self {
+        case .bc4R: return 1
+        case .rg8Unorm, .bc5RG: return 2
+        case .rgba8Unorm, .rgba16Float, .bc1RGBA, .bc2RGBA, .bc3RGBA: return 4
+        }
+    }
+
+    /// Bytes of one tightly packed row of `width` texels (a row of blocks for a block format).
+    public func bytesPerRow(width: Int) -> Int {
+        guard width > 0 else { return 0 }
+        return isBlockCompressed ? (width + 3) / 4 * bytesPerBlock : width * bytesPerPixel
+    }
+
+    /// Bytes of one tightly packed `width` × `height` image.
+    public func byteCount(width: Int, height: Int) -> Int {
+        guard width > 0, height > 0 else { return 0 }
+        let rows = isBlockCompressed ? (height + 3) / 4 : height
+        return bytesPerRow(width: width) * rows
+    }
+}
+
+/// Where a sampled channel of a ``TextureAsset`` comes from.
+public enum TextureChannelSource: String, Sendable, Hashable, Codable {
+    case zero, one, red, green, blue, alpha
+}
+
+/// Which stored channel (or constant) each sampled channel reads. The identity swizzle reads every
+/// channel from itself. A swizzle whose blue is ``TextureChannelSource/zero`` marks a two-channel
+/// source: used as a normal map, its Z is rebuilt from X and Y.
+public struct TextureChannelSwizzle: Sendable, Hashable, Codable, CustomStringConvertible {
+    public var red: TextureChannelSource
+    public var green: TextureChannelSource
+    public var blue: TextureChannelSource
+    public var alpha: TextureChannelSource
+
+    public init(red: TextureChannelSource = .red, green: TextureChannelSource = .green,
+                blue: TextureChannelSource = .blue, alpha: TextureChannelSource = .alpha) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    /// Every channel from itself.
+    public static let identity = TextureChannelSwizzle()
+
+    /// A DXT5nm normal map: X in alpha, Y in green, sampled as a two-channel (X, Y) map.
+    public static let normalXInAlphaYInGreen = TextureChannelSwizzle(red: .alpha, green: .green, blue: .zero, alpha: .one)
+
+    public var isIdentity: Bool { self == .identity }
+
+    public var description: String { "\(red.rawValue),\(green.rawValue),\(blue.rawValue),\(alpha.rawValue)" }
+
+    /// Applies the swizzle to one texel's stored channels (unstored channels as Metal reads them).
+    public func apply<T: Numeric>(_ texel: SIMD4<T>, one: T) -> SIMD4<T> {
+        func pick(_ source: TextureChannelSource) -> T {
+            switch source {
+            case .zero: return 0
+            case .one: return one
+            case .red: return texel.x
+            case .green: return texel.y
+            case .blue: return texel.z
+            case .alpha: return texel.w
+            }
+        }
+        return SIMD4(pick(red), pick(green), pick(blue), pick(alpha))
     }
 }
 
@@ -1119,10 +1287,18 @@ public struct TextureAsset: Sendable {
     public var height: Int
     /// CPU-side pixel format.
     public var pixelFormat: TextureAssetPixelFormat
-    /// Number of source bytes per row.
+    /// Number of source bytes per row of level 0: a row of texels, or a row of 4×4 blocks for a
+    /// block-compressed format. Levels after the first are always tightly packed.
     public var bytesPerRow: Int
-    /// Source pixel bytes.
+    /// Source pixel bytes: ``mipmapLevelCount`` levels back to back, level 0 first.
     public var bytes: [UInt8]
+    /// Number of mip levels in ``bytes``. With 1 the renderer generates the chain for uncompressed
+    /// formats; a block-compressed asset is sampled with exactly the levels it brings, because the GPU
+    /// cannot generate compressed mips. More than one level requires a tightly packed level 0.
+    public var mipmapLevelCount: Int
+    /// Which stored channel each sampled channel reads. A swizzle that sends blue to `zero` (or a
+    /// two-channel format) makes a normal map two-channel: its Z is rebuilt from X and Y.
+    public var channelSwizzle: TextureChannelSwizzle
 
     /// Creates an in-memory texture asset.
     public init(
@@ -1132,15 +1308,19 @@ public struct TextureAsset: Sendable {
         height: Int,
         pixelFormat: TextureAssetPixelFormat = .rgba8Unorm,
         bytes: [UInt8],
-        bytesPerRow: Int? = nil
+        bytesPerRow: Int? = nil,
+        mipmapLevelCount: Int = 1,
+        channelSwizzle: TextureChannelSwizzle = .identity
     ) {
         self.id = id
         self.revision = revision
         self.width = width
         self.height = height
         self.pixelFormat = pixelFormat
-        self.bytesPerRow = bytesPerRow ?? max(0, width) * pixelFormat.bytesPerPixel
+        self.bytesPerRow = bytesPerRow ?? pixelFormat.bytesPerRow(width: width)
         self.bytes = bytes
+        self.mipmapLevelCount = max(1, mipmapLevelCount)
+        self.channelSwizzle = channelSwizzle
     }
 
     /// Creates an RGBA8 texture asset.
@@ -1163,36 +1343,77 @@ public struct TextureAsset: Sendable {
         )
     }
 
-    /// Minimum tightly packed row stride for the texture dimensions and format.
-    public var minimumBytesPerRow: Int {
-        max(0, width) * pixelFormat.bytesPerPixel
+    /// Whether a normal map in this asset carries only X and Y (a two-channel format, or a swizzle
+    /// whose blue is zero), so its Z must be rebuilt.
+    public var isTwoChannelNormalSource: Bool {
+        pixelFormat.channelCount == 2 || channelSwizzle.blue == .zero
     }
 
-    /// Minimum byte count required by the current dimensions and row stride.
+    /// Width of mip level `level` (at least 1).
+    public func levelWidth(_ level: Int) -> Int { max(1, width >> level) }
+
+    /// Height of mip level `level` (at least 1).
+    public func levelHeight(_ level: Int) -> Int { max(1, height >> level) }
+
+    /// Tightly packed byte count of mip level `level`.
+    public func levelByteCount(_ level: Int) -> Int {
+        pixelFormat.byteCount(width: levelWidth(level), height: levelHeight(level))
+    }
+
+    /// Offset of mip level `level` in ``bytes`` (level 0 uses ``bytesPerRow``; later levels are tight).
+    public func levelByteOffset(_ level: Int) -> Int {
+        guard level > 0 else { return 0 }
+        var offset = bytesPerRow * levelRowCount(0)
+        for index in 1..<level { offset += levelByteCount(index) }
+        return offset
+    }
+
+    /// Rows of texels (or of blocks) in mip level `level`.
+    func levelRowCount(_ level: Int) -> Int {
+        pixelFormat.isBlockCompressed ? (levelHeight(level) + 3) / 4 : levelHeight(level)
+    }
+
+    /// Minimum tightly packed row stride of level 0 for the texture dimensions and format.
+    public var minimumBytesPerRow: Int {
+        pixelFormat.bytesPerRow(width: width)
+    }
+
+    /// Minimum byte count required by the current dimensions, row stride and level count.
     public var requiredByteCount: Int {
         guard width > 0, height > 0, bytesPerRow >= minimumBytesPerRow else { return 0 }
-        return bytesPerRow * height
+        return levelByteOffset(mipmapLevelCount)
     }
 
-    /// Whether the dimensions, stride, and byte buffer are internally consistent.
+    /// Whether the dimensions, stride, level count and byte buffer are internally consistent.
     public var hasValidStorage: Bool {
         width > 0
             && height > 0
             && bytesPerRow >= minimumBytesPerRow
+            && (mipmapLevelCount == 1 || bytesPerRow == minimumBytesPerRow)
+            && mipmapLevelCount <= Self.fullMipmapLevelCount(width: width, height: height)
             && bytes.count >= requiredByteCount
     }
 
-    /// Returns a tightly packed byte buffer, copying rows only when `bytesPerRow` contains padding.
+    /// Number of levels in a full chain down to 1×1.
+    public static func fullMipmapLevelCount(width: Int, height: Int) -> Int {
+        var size = max(1, max(width, height))
+        var count = 1
+        while size > 1 { size >>= 1; count += 1 }
+        return count
+    }
+
+    /// Returns level 0 tightly packed, copying rows only when `bytesPerRow` contains padding.
     public func makeTightlyPackedBytes() -> [UInt8]? {
         guard hasValidStorage else { return nil }
         let compactBytesPerRow = minimumBytesPerRow
-        let compactByteCount = compactBytesPerRow * height
+        let rows = levelRowCount(0)
+        let compactByteCount = compactBytesPerRow * rows
         if bytesPerRow == compactBytesPerRow {
             return Array(bytes.prefix(compactByteCount))
         }
 
         var compact = [UInt8](repeating: 0, count: compactByteCount)
-        for row in 0..<height {
+        for row in 0..<rows {
             let sourceStart = row * bytesPerRow
             let destinationStart = row * compactBytesPerRow
             compact[destinationStart..<(destinationStart + compactBytesPerRow)] =
@@ -1424,6 +1645,33 @@ public struct TextureReference: Hashable, Sendable {
     /// ``TextureReference`` equality deliberately ignores ``dynamicFrameSnapshot``. Long-lived maps
     /// must therefore store this normalized form; otherwise a dictionary key can retain a whole old
     /// cloud generation even though every lookup compares equal without it.
+    /// The revision (dynamic) or frame (animated) this reference was pinned at; `nil` when unpinned or
+    /// frame-invariant.
+    var frameStamp: UInt64? {
+        if let snapshot = dynamicFrameSnapshot { return snapshot.revision }
+        return animatedFrameIndexPin.map { UInt64($0) }
+    }
+
+    /// Whether a pinned reference still shows its texture's current revision or frame (always true
+    /// for frame-invariant sources).
+    var isCurrentFramePin: Bool {
+        switch source {
+        case .dynamic(let asset): return dynamicFrameSnapshot?.revision == asset.revision
+        case .animated(let asset): return animatedFrameIndexPin == asset.frameIndex
+        case .file, .generated, .external: return true
+        }
+    }
+
+    /// Whether a frame capture of this reference is the reference itself: file, generated and external
+    /// sources have no frame-varying revision or frame selection to pin (see
+    /// ``pinDynamicTextureForRenderFrame()``).
+    var isFrameInvariant: Bool {
+        switch source {
+        case .file, .generated, .external: return true
+        case .dynamic, .animated: return false
+        }
+    }
+
     var unpinnedIdentity: TextureReference {
         guard dynamicFrameSnapshot != nil || animatedFrameIndexPin != nil else { return self }
         var identity = self
@@ -1452,7 +1700,7 @@ public struct TextureReference: Hashable, Sendable {
         case .file(let url):
             comparisonKey = "f:" + url.absoluteString
         case .generated(let asset):
-            comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow)"
+            comparisonKey = "g:\(asset.id.uuidString):\(asset.revision):\(asset.width)x\(asset.height):\(asset.pixelFormat):\(asset.bytesPerRow):\(asset.mipmapLevelCount):\(asset.channelSwizzle)"
         case .dynamic(let asset):
             comparisonKey = "d:\(asset.id.uuidString):\(asset.width)x\(asset.height)x\(asset.arrayLength):\(asset.pixelFormat):\(asset.mipmapped)"
         case .animated(let asset):
@@ -1715,7 +1963,8 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
 /// optional texture references, culling, and a standard fallback surface. The Metal backend executes
 /// custom code only after a host registers a matching ``MetalShaderMaterialDefinition`` with
 /// ``MetalRenderer/registerShaderMaterial(_:)``. Non-Metal renderers, RT/PT paths, shadow/depth
-/// passes, and unregistered shader IDs use ``fallbackSurface``.
+/// passes, and unregistered shader IDs use ``fallbackSurface``; RT/PT paths use
+/// ``nonRasterFallback`` instead when one is set.
 ///
 /// - Important: Do not store raw Metal objects or shader source strings in the material. Register
 ///   compiled Metal functions on the renderer and keep the material as serializable scene data.
@@ -1740,6 +1989,16 @@ public final class ShaderMaterial: Material {
     public var fallbackLightingEnabled: Bool
     /// Whether vertex colours modulate the fallback surface.
     public var fallbackUsesVertexColor: Bool
+    /// Optional textured stand-in for render paths that cannot run the raster fragment: the path
+    /// tracer, ray-traced passes, and CPU acceleration structures snapshot this material instead of
+    /// the scalar ``fallbackSurface`` — typically PBR maps baked from the same procedural shader, so a
+    /// path-traced frame keeps its pattern instead of a flat colour.
+    ///
+    /// The realtime raster path ignores it: a registered shader draws its fragment, and an
+    /// unregistered shader ID, depth, and shadow passes keep using ``fallbackSurface``. When set, the
+    /// non-raster paths also take their cull mode from this material, so keep the two in agreement.
+    /// Nil (the default) preserves the scalar-fallback behaviour.
+    public var nonRasterFallback: TextureMaterial?
     /// Raster blending policy used when a registered shader fragment is available.
     public var rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode for raster, depth, and shadow passes.
@@ -1758,6 +2017,7 @@ public final class ShaderMaterial: Material {
         fallbackIsEmissive: Bool = false,
         fallbackLightingEnabled: Bool = true,
         fallbackUsesVertexColor: Bool = false,
+        nonRasterFallback: TextureMaterial? = nil,
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back,
         reducedResolution: RendererReducedResolutionSettings? = nil
@@ -1769,6 +2029,7 @@ public final class ShaderMaterial: Material {
         self.fallbackIsEmissive = fallbackIsEmissive
         self.fallbackLightingEnabled = fallbackLightingEnabled
         self.fallbackUsesVertexColor = fallbackUsesVertexColor
+        self.nonRasterFallback = nonRasterFallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
         self.reducedResolution = reducedResolution
@@ -1788,7 +2049,7 @@ public final class ShaderMaterial: Material {
 
 struct MaterialUniforms {
     var color: SIMD4<Float>
-    var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal, w=lightingEnabled
+    var flags: SIMD4<Float> // x=hasDiffuse, y=hasSpecular, z=hasNormal (2 = two-channel: rebuild Z), w=lightingEnabled
     var extra: SIMD4<Float> // x=isEmissive, y=usesVertexColor, z=hasRoughness, w=hasMetallic
     var surface: SIMD4<Float> // x=roughness, y=metallic, z=specularStrength, w=shininess
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
@@ -1796,7 +2057,7 @@ struct MaterialUniforms {
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
-    var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=reserved
+    var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=reserved
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
@@ -1815,7 +2076,8 @@ struct MaterialUniforms {
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
     var lightLayerWeights: SIMD4<Float> // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
-    // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), zw=reserved
+    // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r),
+    // z=has subsurface mask (texture 31, read .r), w=reserved
     var alphaMask: SIMD4<Float>
 
     static func surface(
@@ -1826,6 +2088,7 @@ struct MaterialUniforms {
         hasDiffuseTexture: Bool = false,
         hasSpecularTexture: Bool = false,
         hasNormalTexture: Bool = false,
+        normalTextureIsTwoChannel: Bool = false,
         hasRoughnessTexture: Bool = false,
         hasMetallicTexture: Bool = false,
         hasAmbientOcclusionTexture: Bool = false,
@@ -1859,8 +2122,11 @@ struct MaterialUniforms {
         attenuationDistance: Float = .infinity,
         subsurface: Float = 0,
         subsurfaceColor: Vector3? = nil,
+        subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         hasOpacityTexture: Bool = false,
+        hasSubsurfaceTexture: Bool = false,
         grid: MaterialGridSettings? = nil
     ) -> MaterialUniforms {
         let linearColor = colorEncoding.decodeToLinear(color)
@@ -1885,7 +2151,7 @@ struct MaterialUniforms {
             flags: SIMD4<Float>(
                 hasDiffuseTexture ? 1.0 : 0.0,
                 hasSpecularTexture ? 1.0 : 0.0,
-                hasNormalTexture ? 1.0 : 0.0,
+                hasNormalTexture ? (normalTextureIsTwoChannel ? 2.0 : 1.0) : 0.0,
                 lightingEnabled ? 1.0 : 0.0
             ),
             extra: SIMD4<Float>(
@@ -1936,7 +2202,7 @@ struct MaterialUniforms {
                 safeIOR,
                 safeThickness,
                 safeAttenuationDistance,
-                0
+                subsurfaceRadius.isFinite ? max(subsurfaceRadius, 0) : 0
             ),
             attenuation: SIMD4<Float>(
                 max(0, linearAttenuationColor.x),
@@ -2021,8 +2287,8 @@ struct MaterialUniforms {
             alphaMask: SIMD4<Float>(
                 max(0, min(1, opacityThreshold)),
                 hasOpacityTexture ? 1 : 0,
-                0,
-                0
+                hasSubsurfaceTexture ? 1 : 0,
+                blendMode == .opaque ? 0 : 1
             )
         )
     }
@@ -2129,28 +2395,50 @@ struct MaterialUniforms {
 /// corresponding ``surface``/``textureFactors`` scalar. Each map's ``TextureReference`` carries
 /// its color-space intent (sRGB for diffuse, linear for data/emission maps).
 public class TextureMaterial: Material {
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    private(set) var captureRevision: UInt64 = 0
     /// Complete scalar surface parameter set used by this material.
-    public var surface: SurfaceProperties
+    public var surface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// Base-colour texture, normally sRGB encoded.
-    public var diffuseTexture: TextureReference?
+    public var diffuseTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Specular texture, normally linear encoded.
-    public var specularTexture: TextureReference?
-    /// Tangent-space normal map, linear encoded. Realtime raster derives its tangent frame from
-    /// position/UV derivatives and supports mirrored UVs. Constant UVs with no finite tangent
-    /// directions retain the geometric normal; they cannot express mapped surface relief.
-    public var normalTexture: TextureReference?
+    public var specularTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
+    /// Tangent-space normal map, linear encoded. Realtime raster uses the mesh's authored
+    /// ``Vertex/tangent`` where it has one, and elsewhere derives the frame from position/UV
+    /// derivatives (mirrored UVs supported). Constant UVs with no finite tangent directions and no
+    /// authored tangent retain the geometric normal; they cannot express mapped surface relief.
+    public var normalTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Roughness map, linear encoded.
-    public var roughnessTexture: TextureReference?
+    public var roughnessTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Metallic map, linear encoded.
-    public var metallicTexture: TextureReference?
+    public var metallicTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Ambient occlusion map, linear encoded.
-    public var ambientOcclusionTexture: TextureReference?
+    public var ambientOcclusionTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Packed occlusion/roughness/metallic map (R=AO, G=roughness, B=metallic).
-    public var occlusionRoughnessMetallicTexture: TextureReference?
+    public var occlusionRoughnessMetallicTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Linear RGB multiplier for explicit emission. Final emission is
     /// `emissionTexture.rgb * surface.emissionColor * surface.emissionStrength`; when nil, the
     /// multiplier is white and existing uniform emission behavior is preserved.
-    public var emissionTexture: TextureReference?
+    public var emissionTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Base baked-lighting layer (layer 0) sampled by the mesh's secondary UV (`Vertex.uv1`) and
     /// composed onto the albedo. With lighting disabled this gives a baked-lit look (e.g. an imported
     /// baked-lighting atlas) without baking the lighting into the diffuse atlas. `nil` disables all
@@ -2164,7 +2452,9 @@ public class TextureMaterial: Material {
     /// - Note: Raster-only (the path tracer resolves the weighted layers at accumulation start; see
     ///   ``lightLayerWeights``). Round-trips through `.ascene`, `.amaterial`, and `.amesh` (with the
     ///   second UV); ModelIO model import does not yet read a second UV set.
-    public var lightmapTexture: TextureReference?
+    public var lightmapTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Additional baked-lighting layers (layers 1…``maximumLightLayerCount``-1), sampled by the same
     /// secondary UV as ``lightmapTexture`` and each scaled by the matching ``lightLayerWeights`` entry.
     /// Entries past ``maximumLightLayerCount``-1 are ignored. Empty (default) means a single layer.
@@ -2174,7 +2464,9 @@ public class TextureMaterial: Material {
     /// - Note: Runtime-only. Layer 0 (``lightmapTexture``) round-trips through `.amaterial`/`.ascene`;
     ///   these extra layers and ``lightLayerWeights`` are host-assigned at construction and animated at
     ///   runtime, so they are not serialized.
-    public var lightmapLayerTextures: [TextureReference]
+    public var lightmapLayerTextures: [TextureReference] {
+        didSet { captureRevision &+= 1 }
+    }
     /// Per-layer scalar weights for the baked-lighting stack (`[0]`=layer0 … `[3]`=layer3). Each weight
     /// multiplies its layer's sampled colour before the layers are summed and modulate the base colour.
     ///
@@ -2185,9 +2477,13 @@ public class TextureMaterial: Material {
     ///
     /// - Important: In the path tracer the weights are resolved at accumulation start; changing a weight
     ///   is an explicit, bounded accumulation invalidation (a new frame key), not a silent no-op.
-    public var lightLayerWeights: [Float]
+    public var lightLayerWeights: [Float] {
+        didSet { captureRevision &+= 1 }
+    }
     /// Height/displacement map used by shader-only parallax/bump effects.
-    public var displacementTexture: TextureReference?
+    public var displacementTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Optional dedicated alpha-cutout mask, linear (non-colour) encoded and sampled from its **red**
     /// channel — the engine's convention for scalar data maps.
     ///
@@ -2195,17 +2491,51 @@ public class TextureMaterial: Material {
     /// the cutout reads the alpha of ``diffuseTexture`` instead, which is what glTF `MASK` materials
     /// and USD `opacityThreshold` surfaces normally want. Bind this only when the mask lives in a
     /// separate file from the base colour.
-    public var opacityTexture: TextureReference?
+    public var opacityTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
+    /// Optional subsurface mask, linear (non-colour) encoded and sampled from its **red** channel:
+    /// the per-texel weight of ``SurfaceProperties/subsurface``. 0 removes scattering, 1 keeps the
+    /// scalar amount.
+    ///
+    /// Use it when one texture covers both scattering and non-scattering surface — bare skin and
+    /// cloth in one outfit texture, say. Only consulted (and only uploaded) when
+    /// ``SurfaceProperties/subsurface`` is positive; `nil` (default) scatters uniformly, exactly as
+    /// before the map existed.
+    public var subsurfaceTexture: TextureReference? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Tiling/offset applied to all texture lookups.
-    public var uvTransform: MaterialUVTransform
+    public var uvTransform: MaterialUVTransform {
+        didSet { captureRevision &+= 1 }
+    }
     /// Scalar multipliers over the sampled data maps (and displacement height).
-    public var textureFactors: MaterialTextureFactors
+    public var textureFactors: MaterialTextureFactors {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether scene lights affect this material.
-    public var lightingEnabled: Bool
+    public var lightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether vertex colours modulate the material.
-    public var usesVertexColor: Bool
+    public var usesVertexColor: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for this material.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
+    /// How the raster path filters every map of this material. ``MaterialTextureFiltering/linear``
+    /// (default) is trilinear with mipmaps; ``MaterialTextureFiltering/nearest`` point-samples the
+    /// full-resolution texels for a pixel-art look; ``MaterialTextureFiltering/bilinear`` samples the
+    /// full-resolution texels bilinearly, for textures authored without mipmaps (packed atlases).
+    ///
+    /// - Note: Raster-only and runtime-only: the path tracer filters its texture atlas linearly, and
+    ///   the value is not serialized to `.ascene` or `.amaterial`. The depth, shadow and velocity
+    ///   passes test alpha cutouts with the same filtering as the colour pass.
+    public var textureFiltering: MaterialTextureFiltering = .linear {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Convenience access to ``SurfaceProperties/baseColor``.
     public var color: Vector3 {
@@ -2345,6 +2675,12 @@ public class TextureMaterial: Material {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -2368,6 +2704,7 @@ public class TextureMaterial: Material {
         lightLayerWeights: [Float] = [],
         displacementTexture: TextureReference? = nil,
         opacityTexture: TextureReference? = nil,
+        subsurfaceTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -2394,6 +2731,7 @@ public class TextureMaterial: Material {
         subsurfaceColor: Vector3? = nil,
         subsurfaceRadius: Float = 0,
         opacityThreshold: Float = 0,
+        blendMode: SurfaceBlendMode = .opaque,
         cullMode: MaterialCullMode = .back,
         surface: SurfaceProperties? = nil
     ) {
@@ -2421,7 +2759,8 @@ public class TextureMaterial: Material {
             subsurface: subsurface,
             subsurfaceColor: subsurfaceColor,
             subsurfaceRadius: subsurfaceRadius,
-            opacityThreshold: opacityThreshold
+            opacityThreshold: opacityThreshold,
+            blendMode: blendMode
         )
         self.diffuseTexture = diffuse
         self.specularTexture = specular
@@ -2436,6 +2775,7 @@ public class TextureMaterial: Material {
         self.lightLayerWeights = lightLayerWeights
         self.displacementTexture = displacementTexture
         self.opacityTexture = opacityTexture
+        self.subsurfaceTexture = subsurfaceTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled

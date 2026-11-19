@@ -41,3 +41,13 @@ extension RenderConfiguration {
     var metalClearColor: MTLClearColor { clearColor.metalClearColor }
     var metalColorPixelFormat: MTLPixelFormat { colorFormat.metalPixelFormat }
 }
+
+extension MeshDepthBias {
+    /// Encodes this bias on `encoder`. The engine's depth test is `less`, so pulling toward the camera
+    /// is a negative hardware offset; the clamp takes the sign of the net offset so it bounds the
+    /// magnitude either way.
+    func encode(on encoder: MTLRenderCommandEncoder) {
+        let pullsTowardCamera = constant + slopeScale >= 0
+        encoder.setDepthBias(-constant, slopeScale: -slopeScale, clamp: pullsTowardCamera ? -clamp : clamp)
+    }
+}

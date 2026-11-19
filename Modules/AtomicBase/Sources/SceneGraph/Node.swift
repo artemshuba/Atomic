@@ -309,7 +309,7 @@ public final class Node {
         component.node?.removeComponent(component)
         component.node = self
         components.append(component)
-        if component is MeshComponent || component is LightComponent {
+        if component is MeshComponent || component is LightComponent || component is InstanceSetComponent {
             participatesInRenderIndex = true
         }
         Node.bumpContentRevision(for: self)
@@ -328,7 +328,9 @@ public final class Node {
     public func removeComponent(_ component: Component) {
         if let index = components.firstIndex(where: { $0 === component }) {
             components.remove(at: index)
-            participatesInRenderIndex = components.contains { $0 is MeshComponent || $0 is LightComponent }
+            participatesInRenderIndex = components.contains {
+                $0 is MeshComponent || $0 is LightComponent || $0 is InstanceSetComponent
+            }
             if let detachable = component as? ComponentDetachable {
                 detachable.onDetach()
             }

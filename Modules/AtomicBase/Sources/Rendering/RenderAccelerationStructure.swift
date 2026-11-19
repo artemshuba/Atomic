@@ -37,6 +37,13 @@ public struct RenderTriangle: Sendable, Equatable {
     public let vertexNormal1: Vector3
     /// World-space vertex normal at ``v2``. See ``vertexNormal0``.
     public let vertexNormal2: Vector3
+    /// World-space authored tangent at ``v0``, in the material's UV space, or ``VertexTangent/none``:
+    /// the path tracer then derives the normal-map frame from the triangle's UVs.
+    public let vertexTangent0: VertexTangent
+    /// World-space authored tangent at ``v1``. See ``vertexTangent0``.
+    public let vertexTangent1: VertexTangent
+    /// World-space authored tangent at ``v2``. See ``vertexTangent0``.
+    public let vertexTangent2: VertexTangent
     /// Material snapshot assigned to this triangle.
     public let material: RenderMaterialSnapshot
     /// World-space triangle bounds.
@@ -61,6 +68,9 @@ public struct RenderTriangle: Sendable, Equatable {
         vertexNormal0: Vector3? = nil,
         vertexNormal1: Vector3? = nil,
         vertexNormal2: Vector3? = nil,
+        vertexTangent0: VertexTangent = .none,
+        vertexTangent1: VertexTangent = .none,
+        vertexTangent2: VertexTangent = .none,
         material: RenderMaterialSnapshot
     ) {
         self.geometryIndex = geometryIndex
@@ -71,6 +81,9 @@ public struct RenderTriangle: Sendable, Equatable {
         self.vertexNormal0 = vertexNormal0 ?? normal
         self.vertexNormal1 = vertexNormal1 ?? normal
         self.vertexNormal2 = vertexNormal2 ?? normal
+        self.vertexTangent0 = vertexTangent0
+        self.vertexTangent1 = vertexTangent1
+        self.vertexTangent2 = vertexTangent2
         self.uv0 = uv0
         self.uv1 = uv1
         self.uv2 = uv2
@@ -408,6 +421,7 @@ private struct RenderAccelerationStructureBuilder {
 
     private func makeTriangles(from item: RenderGeometrySnapshot, geometryIndex: Int) -> [RenderTriangle] {
         let vertices = item.vertices
+        let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         guard vertices.count >= 3 else { return [] }
 
         var triangles: [RenderTriangle] = []
@@ -439,6 +453,9 @@ private struct RenderAccelerationStructureBuilder {
                 vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: normal),
                 vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: normal),
                 vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: normal),
+                vertexTangent0: worldTangent(vertices[i0].tangent),
+                vertexTangent1: worldTangent(vertices[i1].tangent),
+                vertexTangent2: worldTangent(vertices[i2].tangent),
                 material: item.material
             )
         }
@@ -562,6 +579,7 @@ private extension RenderTriangle {
     /// triangle, which means the topology changed and the caller must rebuild.
     func refitted(in item: RenderGeometrySnapshot) -> RenderTriangle? {
         let vertices = item.vertices
+        let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         let base = triangleIndex * 3
         let i0: Int
         let i1: Int
@@ -602,6 +620,9 @@ private extension RenderTriangle {
             vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: refittedNormal),
             vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: refittedNormal),
             vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: refittedNormal),
+            vertexTangent0: worldTangent(vertices[i0].tangent),
+            vertexTangent1: worldTangent(vertices[i1].tangent),
+            vertexTangent2: worldTangent(vertices[i2].tangent),
             material: item.material
         )
     }

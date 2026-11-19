@@ -50,6 +50,10 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// Transparent main items flagged for reduced-resolution rendering, split out of
     /// `transparentMainItemSnapshots` only when `separateReducedResolution` is set for the pass.
     private(set) var reducedResolutionMainItemSnapshots: [RasterRenderItemHot] = []
+    /// Additive main items (``SurfaceBlendMode/additive``), split out of
+    /// `transparentMainItemSnapshots` only when `separateAdditive` is set: a weighted-OIT pass draws
+    /// them into the scene colour on their own instead of into the OIT targets.
+    private(set) var additiveMainItemSnapshots: [RasterRenderItemHot] = []
     /// Opaque main items split by clip participation for the section-cut path (opted-out/background
     /// meshes render whole). Reused across frames like the other split buffers.
     private var clipParticipatingOpaqueItems: [RasterRenderItemHot] = []
@@ -131,16 +135,21 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     func splitMainItemSnapshots(
         _ items: ArraySlice<RasterRenderItemHot>,
         cameraPosition: SIMD4<Float>,
-        separateReducedResolution: Bool = false
+        separateReducedResolution: Bool = false,
+        separateAdditive: Bool = false
     ) {
         opaqueMainItemSnapshots.removeAll(keepingCapacity: true)
         transparentMainItemSnapshots.removeAll(keepingCapacity: true)
         reducedResolutionMainItemSnapshots.removeAll(keepingCapacity: true)
+        additiveMainItemSnapshots.removeAll(keepingCapacity: true)
 
         for item in items {
             if isRasterTransparent(item) {
                 if separateReducedResolution && isReducedResolutionTransparent(item) {
                     reducedResolutionMainItemSnapshots.append(item)
+                } else if separateAdditive && item.isAdditive {
+                    // Addition commutes, so this bucket needs no depth order.
+                    additiveMainItemSnapshots.append(item)
                 } else {
                     transparentMainItemSnapshots.append(item)
                 }
@@ -162,14 +171,20 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         camera: Vector3
     ) {
         guard items.count > 1 else { return }
-        items.sort { lhs, rhs in
-            let lhsDistance = distanceSquared(from: camera, to: lhs)
-            let rhsDistance = distanceSquared(from: camera, to: rhs)
-            if lhsDistance != rhsDistance {
-                return lhsDistance > rhsDistance
+        // Each distance is computed once, not once per comparison. The sort is not stable, so the
+        // final tie-break is the snapshot position: the per-instance items of one instance set share
+        // a traversal index.
+        var keyed = items.map { (distance: distanceSquared(from: camera, to: $0), item: $0) }
+        keyed.sort { lhs, rhs in
+            if lhs.distance != rhs.distance {
+                return lhs.distance > rhs.distance
             }
-            return lhs.traversalIndex < rhs.traversalIndex
+            if lhs.item.traversalIndex != rhs.item.traversalIndex {
+                return lhs.item.traversalIndex < rhs.item.traversalIndex
+            }
+            return lhs.item.coldIndex < rhs.item.coldIndex
         }
+        for index in items.indices { items[index] = keyed[index].item }
     }
 
     private func distanceSquared(from camera: Vector3, to item: RasterRenderItemHot) -> Float {
@@ -188,45 +203,33 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// runs rather than compacting this array. A clip frame reserves a second whole-snapshot region
     /// up front so cap draws never overwrite normal uniforms or trigger a mid-command-buffer growth.
     func prepareInstanceFrame(
-        items: [RasterRenderItemHot],
+        items store: RasterRenderItemStore,
         frameSlot: Int,
         includesClipCapRegion: Bool,
         usesInstancing: Bool,
         stats: inout RendererStats
     ) -> InstanceFrameBinding? {
+        let items = store.hot
         guard usesInstancing, !items.isEmpty else { return nil }
-        var hasEligibleItem = false
-        for (index, item) in items.enumerated() {
-            guard item.instanceBufferIndex == index else {
-                // A manually assembled/corrupt snapshot cannot safely index one immutable upload.
-                // The scalar path still draws every item instead of guessing offsets.
-                return nil
-            }
-            hasEligibleItem = hasEligibleItem || item.isInstanceBatchEligible
-        }
-        guard hasEligibleItem else { return nil }
+        // A manually assembled/corrupt snapshot cannot safely index one immutable upload. The scalar
+        // path still draws every item (and every instance of a cluster) instead of guessing offsets.
+        guard store.hasContiguousInstanceRecords else { return nil }
+        // Instance-set clusters always draw instanced, even when no ordinary item is batchable.
+        guard items.contains(where: { $0.isInstanceBatchEligible || $0.instanceCount > 1 }) else { return nil }
 
         let regionCount = includesClipCapRegion ? 2 : 1
-        let (uniformCount, overflow) = items.count.multipliedReportingOverflow(by: regionCount)
+        let records = store.instanceRecordCount
+        let (uniformCount, overflow) = records.multipliedReportingOverflow(by: regionCount)
         guard !overflow,
               let binding = drawUniformRing.prepare(instanceCount: uniformCount, frameSlot: frameSlot) else {
             return nil
         }
 
         let destination = binding.buffer.contents().assumingMemoryBound(to: GPUDrawUniforms.self)
-        let capBaseInstance = includesClipCapRegion ? items.count : nil
-        for item in items {
-            destination[item.instanceBufferIndex] = GPUDrawUniforms(
-                model: item.worldMatrix.metalSIMD,
-                normalMatrix: item.normalMatrix
-            )
-            if let capBaseInstance {
-                destination[capBaseInstance + item.instanceBufferIndex] = GPUDrawUniforms(
-                    model: item.worldMatrix.metalSIMD,
-                    normalMatrix: item.normalMatrix,
-                    clipControl: SIMD4<Float>(1, 1, 0, 0)
-                )
-            }
+        let capBaseInstance = includesClipCapRegion ? records : nil
+        store.writeDrawUniforms(to: destination) { _ in .zero }
+        if let capBaseInstance {
+            store.writeDrawUniforms(to: destination, offset: capBaseInstance) { _ in SIMD4<Float>(1, 1, 0, 0) }
         }
         stats.forwardDrawBufferAllocationCount += binding.didAllocate ? 1 : 0
         stats.instanceBufferByteCount = max(stats.instanceBufferByteCount, binding.usedByteCount)
@@ -332,6 +335,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         scalarClipControl: SIMD4<Float>
     ) where Items.Element == RasterRenderItemHot, Items.Index == Int {
         guard !items.isEmpty else { return }
+        // Draws after this bucket (overlays, particles, other passes' state) assume an unbiased
+        // encoder; a no-op unless a biased mesh drew.
+        defer { encoderState.setDepthBias(.none, on: encoder) }
         resolveMeshBufferSlots(for: items)
         // This is an encoding memo, not scene residency. Encoded commands retain their readers;
         // release CPU references on every exit, including an entirely excluded scalar pass.
@@ -624,6 +630,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // to find there. No pipeline restore follows: every later draw binds its own.
         if encodeClipCapPass(
             items: clipParticipatingOpaqueItems,
+            cold: cold,
             frameUniforms: frameUniforms,
             encoder: encoder,
             stats: &stats,
@@ -639,12 +646,14 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
 
     /// Draws the cap fill for `items` with front-face culling and `f_clip_cap`, filling the interior
     /// back-faces that the forward cut exposed so a sliced closed mesh reads as solid. The cap draw
-    /// reads only hot geometry, so it needs no cold material lookup.
+    /// binds no material; `cold` is read only for an instance-set cluster's transforms on the
+    /// scalar path.
     ///
     /// - Returns: `true` when the pass encoded, having bound its own copy of `frameUniforms` at
     ///   vertex/fragment index 1.
     private func encodeClipCapPass(
         items: [RasterRenderItemHot],
+        cold: [RasterRenderItemCold],
         frameUniforms: GPUFrameUniforms,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats,
@@ -669,7 +678,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         let capInstanceFrame = instanceFrame?.capBaseInstance == nil ? nil : instanceFrame
         drawRenderItemSnapshots(
             items,
-            cold: [],
+            cold: cold,
             encoder: encoder,
             stats: &stats,
             frameSlot: frameSlot,
@@ -775,6 +784,40 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// Only the passes that pass a cutout pipeline (today the depth prepass) pay anything here: with
     /// `alphaCutoutPipeline == nil` this is one `nil` check per draw and the cold material is never
     /// touched, which is what keeps the fragment-less depth path free of dead fragment binds.
+    /// The forward pass's opaque pipeline pair while it encodes: draws given `nonDiscarding` as their
+    /// base pipeline bind `discarding` instead when their material has an alpha cutout, which needs the
+    /// fragment discard. `nil` outside the forward pass and whenever it draws with a single pipeline.
+    struct OpaquePipelines {
+        let nonDiscarding: MTLRenderPipelineState
+        let discarding: MTLRenderPipelineState
+    }
+    var opaquePipelines: OpaquePipelines?
+
+    /// The opaque scene depth the pass gives shader materials (`texture(32)`), or nil for the
+    /// placeholder; set by the pass while it encodes.
+    var sceneDepthTexture: MTLTexture?
+
+    /// Binds the scene depth for a shader material whose pipeline reads it. Per draw rather than with
+    /// the frame resources: stock pipelines never read the slot, so a frame-wide bind would be unused.
+    private func bindSceneDepth(for pipeline: ShaderMaterialPipeline?, encoder: MTLRenderCommandEncoder) {
+        let index = MetalForwardRenderPass.sceneDepthTextureIndex
+        guard let pipeline, pipeline.bindingUsage.readsFragmentTexture(index) else { return }
+        encoderState.setFragmentTexture(sceneDepthTexture ?? pipelines.placeholderSceneDepthTexture(),
+                                        index: index, on: encoder)
+    }
+
+    /// `basePipeline`, its discarding counterpart for a cutout draw (see ``opaquePipelines``), or its
+    /// additive twin for an additive surface drawn with an alpha-blend pipeline.
+    private func stockPipeline(for item: RasterRenderItemHot,
+                               basePipeline: MTLRenderPipelineState?) -> MTLRenderPipelineState? {
+        if item.isAdditive, let basePipeline {
+            return pipelines.additiveTwin(of: basePipeline) ?? basePipeline
+        }
+        guard item.isAlphaCutout, let pair = opaquePipelines, let basePipeline,
+              basePipeline === pair.nonDiscarding else { return basePipeline }
+        return pair.discarding
+    }
+
     private func resolveAlphaCutout(
         item: RasterRenderItemHot,
         cold: [RasterRenderItemCold],
@@ -794,6 +837,28 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         var uniforms = cutout.uniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUAlphaCutoutUniforms>.stride, index: 0)
         encoderState.setFragmentTexture(cutout.texture, index: 0, on: encoder)
+    }
+
+    /// Points sampler slot 0 at the draw's texture filtering: nearest or bilinear (level 0) for a
+    /// `.nearest` or `.bilinear` texture material, the default sampler for everything else that reads the slot (a host shader after a
+    /// nearest draw must not inherit it). Deduplicated by the state cache, so a frame without
+    /// nearest materials binds nothing beyond the frame resources.
+    private func bindMaterialTextureSampler(
+        for material: RasterMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        guard usage.readsFragmentSampler(0) else { return }
+        let sampler: MTLSamplerState?
+        if case .texture(let texture) = material, texture.textureFiltering != .linear {
+            sampler = texture.textureFiltering == .nearest ? pipelines.nearestSamplerState
+                : pipelines.bilinearSamplerState
+        } else {
+            sampler = pipelines.defaultSamplerState
+        }
+        if let sampler {
+            encoderState.setMaterialTextureSampler(sampler, on: encoder)
+        }
     }
 
     private func drawMesh(
@@ -840,7 +905,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Exactly one pipeline bind per draw: a registered shader material binds its own pipeline
         // directly, never the base pipeline it would replace before any draw consumed it ("previous
         // setRenderPipelineState was unused" — once per shader-material draw).
-        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
+        if let pipeline = shaderPipeline?.state
+            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {
@@ -849,46 +915,47 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
+        encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            materialBinder.bind(
-                material,
-                usage: shaderPipeline?.bindingUsage ?? .all,
-                state: encoderState,
-                encoder: encoder,
+            let usage = shaderPipeline?.bindingUsage ?? .all
+            materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
+            bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
+            bindSceneDepth(for: shaderPipeline, encoder: encoder)
+        }
+
+        encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
+        // An instance-set cluster on the scalar path draws each of its instances in turn.
+        for copy in 0..<item.instanceCount {
+            let transform = item.copyTransform(copy, cold: cold)
+            var drawUniforms = GPUDrawUniforms(
+                model: transform.world.metalSIMD,
+                normalMatrix: transform.normal,
+                clipControl: clipControl
+            )
+            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            // `setVertexBytes` replaces the index-2 binding out of band; drop the tracked instance
+            // buffer so a following instanced draw re-binds it.
+            encoderState.invalidateVertexBuffer(index: 2)
+
+            if let indexBuffer = buffers.indexBuffer {
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: buffers.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: indexBuffer,
+                    indexBufferOffset: 0
+                )
+            } else {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+            }
+            recordGeometryDraw(
+                item: item,
+                instanceCount: 1,
+                isInstanced: false,
+                isInstancingFallback: isInstancingFallback,
                 stats: &stats
             )
         }
-
-        var drawUniforms = GPUDrawUniforms(
-            model: item.worldMatrix.metalSIMD,
-            normalMatrix: item.normalMatrix,
-            clipControl: clipControl
-        )
-        encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-        // `setVertexBytes` replaces the index-2 binding out of band; drop the tracked instance
-        // buffer so a following instanced draw re-binds it.
-        encoderState.invalidateVertexBuffer(index: 2)
-
-        encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)
-
-        if let indexBuffer = buffers.indexBuffer {
-            encoder.drawIndexedPrimitives(
-                type: .triangle,
-                indexCount: buffers.indexCount,
-                indexType: .uint32,
-                indexBuffer: indexBuffer,
-                indexBufferOffset: 0
-            )
-        } else {
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
-        }
-        recordGeometryDraw(
-            item: item,
-            instanceCount: 1,
-            isInstanced: false,
-            isInstancingFallback: isInstancingFallback,
-            stats: &stats
-        )
     }
 
     private func drawInstancedMesh(
@@ -925,7 +992,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             alphaCutoutPipeline: alphaCutoutPipeline,
             stats: &stats
         )
-        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : basePipeline) {
+        if let pipeline = shaderPipeline?.state
+            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {
@@ -934,14 +1002,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if bindsCullMode {
             encoderState.setCullMode(MetalMaterialBinder.metalCullMode(for: item.cullMode), on: encoder)
         }
+        encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            materialBinder.bind(
-                material,
-                usage: shaderPipeline?.bindingUsage ?? .all,
-                state: encoderState,
-                encoder: encoder,
-                stats: &stats
-            )
+            let usage = shaderPipeline?.bindingUsage ?? .all
+            materialBinder.bind(material, usage: usage, state: encoderState, encoder: encoder, stats: &stats)
+            bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
+            bindSceneDepth(for: shaderPipeline, encoder: encoder)
         }
 
         encoderState.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0, on: encoder)

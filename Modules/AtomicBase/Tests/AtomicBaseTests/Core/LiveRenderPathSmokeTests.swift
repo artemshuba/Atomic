@@ -289,11 +289,12 @@ final class LiveRenderPathSmokeTests: XCTestCase {
                       position: Vector3(0, -0.55, 0), scale: Vector3(10, 0.1, 10),
                       castsShadows: false)
 
-        // Two frames: the second has a velocity history, so the velocity pass encodes for real.
-        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        // Two frames: the second has a velocity history, so the velocity pass encodes for real. The
+        // cascades are drawn on the first; the second keeps them (`DirectionalShadowCache`).
+        let first = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertGreaterThan(stats.drawCallCount, 0, "the cutout frame must actually draw")
-        XCTAssertGreaterThan(stats.shadowDrawCallCount, 0,
+        XCTAssertGreaterThan(first.shadowDrawCallCount, 0,
                              "cutout casters must reach the shadow passes, not be skipped")
     }
 

@@ -83,6 +83,9 @@ struct PathTracerAccelerationKey: Equatable, Sendable {
         if let displacement = texture.displacementTexture {
             references.append(displacement)
         }
+        if texture.surface.subsurface > 0, let subsurface = texture.subsurfaceTexture {
+            references.append(subsurface)
+        }
         return references.map(\.contentKey)
     }
 }

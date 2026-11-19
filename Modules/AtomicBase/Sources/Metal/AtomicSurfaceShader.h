@@ -53,6 +53,21 @@ static float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     return float3x3(T * invmax, B * invmax, N);
 }
 
+// Mirror of the engine's `surface_tangent_frame`: pass `in.tangent` from `ShaderMaterialVertex` for
+// the mesh's authored frame, which falls back to the UV-derived one where the mesh has no tangent.
+static float3x3 surface_tangent_frame(float3 N, float4 vertexTangent, float3 p, float2 uv) {
+    float authoredSquared = dot(vertexTangent.xyz, vertexTangent.xyz);
+    float3 T = vertexTangent.xyz - N * dot(N, vertexTangent.xyz);
+    float lengthSquared = dot(T, T);
+    if (authoredSquared > 0.0 && lengthSquared > authoredSquared * 1e-4 && isfinite(lengthSquared)) {
+        T *= rsqrt(lengthSquared);
+        float bitangentSign = vertexTangent.w < 0.0 ? -1.0 : 1.0;
+        return float3x3(T, cross(N, T) * bitangentSign, N);
+    }
+
+    return cotangent_frame(N, p, uv);
+}
+
 static float3 perpendicular_direction(float3 direction) {
     float3 reference = abs(direction.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     return normalize(cross(reference, direction));
@@ -190,6 +205,9 @@ static float sample_shadow_cascade(int cascade,
 
     float2 uv = projected.xy * 0.5 + 0.5;
     uv.y = 1.0 - uv.y;
+    // The map is stored wrapped around a texel fixed in the world (`DirectionalShadowWindow`), so a
+    // moving cascade keeps the texels it already drew; the shadow sampler repeats across the wrap.
+    uv += float2(frame.shadowCascadeWrapU[cascade], frame.shadowCascadeWrapV[cascade]);
 
     float texelSize = max(frame.shadowOptions.y, 0.000001);
     float compareDepth = projected.z;
@@ -200,12 +218,17 @@ static float sample_shadow_cascade(int cascade,
     float sinA = sin(diskRotation);
     float2x2 rotation = float2x2(cosA, -sinA, sinA, cosA);
 
+    // Under temporal AA (a non-zero dither frame) each frame takes every other tap of the disk,
+    // alternating halves from frame to frame on top of the per-frame rotation: the history
+    // accumulates the whole disk, at half the cost per frame. Without it (stills, MSAA) all 16.
+    int temporalFrame = int(frame.volumetricRender.y);
+    int step = temporalFrame != 0 ? 2 : 1;
     float visibility = 0.0;
-    for (int i = 0; i < 16; ++i) {
+    for (int i = temporalFrame & (step - 1); i < 16; i += step) {
         float2 offset = (rotation * shadowPoissonDisk[i]) * radius;
         visibility += shadowTexture.sample_compare(shadowSampler, uv + offset, uint(cascade), compareDepth);
     }
-    return visibility / 16.0;
+    return visibility * float(step) / 16.0;
 }
 
 static float sample_directional_shadow(float3 worldPos,
@@ -240,20 +263,28 @@ static float sample_directional_shadow(float3 worldPos,
     float farSplit = frame.shadowCascadeSplits[cascade];
 
     float diskRotation = shadow_disk_rotation(pixel, frame);
-    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
-                                             frame, slopeFactor, diskRotation);
 
     // Cross-fade into the next cascade over the last fraction of this cascade's depth range, so
     // the change in resolution/penumbra is a gradient instead of a hard seam.
+    float t = 0.0;
     if (cascade + 1 < cascadeCount) {
         float band = 0.2 * max(farSplit - nearSplit, 0.0001);
-        float bandStart = farSplit - band;
-        if (viewDepth > bandStart) {
-            float t = saturate((viewDepth - bandStart) / band);
-            float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
-                                                         shadowSampler, frame, slopeFactor, diskRotation);
-            visibility = mix(visibility, nextVisibility, t);
-        }
+        t = saturate((viewDepth - (farSplit - band)) / band);
+    }
+    if (t > 0.0 && frame.volumetricRender.y != 0.0) {
+        // Under temporal AA each pixel samples one cascade, the next with probability t; the
+        // history averages them into the same cross-fade at the cost of one cascade.
+        bool next = shadow_rotation_noise(pixel.yx + 3.17 * frame.volumetricRender.y) < t;
+        float visibility = sample_shadow_cascade(next ? cascade + 1 : cascade, worldPos, N, L, shadowTexture,
+                                                 shadowSampler, frame, slopeFactor, diskRotation);
+        return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+    }
+    float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
+                                             frame, slopeFactor, diskRotation);
+    if (t > 0.0) {
+        float nextVisibility = sample_shadow_cascade(cascade + 1, worldPos, N, L, shadowTexture,
+                                                     shadowSampler, frame, slopeFactor, diskRotation);
+        visibility = mix(visibility, nextVisibility, t);
     }
 
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
@@ -628,6 +659,8 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.thickness = 0.0;
     s.subsurfaceColor = float3(0.0);
     s.subsurfaceAmount = 0.0;
+    s.subsurfaceRadius = 0.0;
+    s.vertexTangent = in.tangent;
     s.materialUV = in.uv;
     s.debugViewMode = (uint)round(frame.rendererOptions.x);
     s.isEmissive = false;

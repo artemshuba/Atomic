@@ -53,6 +53,8 @@ struct AtomicVertexIn {
     float3 normal   [[attribute(2)]];
     float2 uv       [[attribute(3)]];
     float2 uv1      [[attribute(4)]];
+    // Authored tangent (`VertexTangent`): xyz along +u, w the bitangent's sign; zero when absent.
+    float4 tangent  [[attribute(5)]];
 };
 
 /// Everything a displacement is allowed to change, plus the read-only context it needs.
@@ -126,6 +128,9 @@ vertex ShaderMaterialVertex name(                                               
     out.normal = normalize(D.normalMatrix * vertexData.normal);                                    \
     out.uv = in.uv;                                                                                \
     out.uv1 = in.uv1;                                                                              \
+    float3x3 linearModel = float3x3(D.model[0].xyz, D.model[1].xyz, D.model[2].xyz);               \
+    float handedness = determinant(linearModel) < 0.0 ? -1.0 : 1.0;                                \
+    out.tangent = float4(linearModel * in.tangent.xyz, in.tangent.w * handedness);                 \
     return out;                                                                                    \
 }
 

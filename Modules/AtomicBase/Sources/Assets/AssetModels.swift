@@ -150,6 +150,7 @@ public enum MaterialAsset: Sendable, Hashable {
                 lightmapTexture: descriptor.lightmapTexture,
                 displacementTexture: descriptor.displacementTexture,
                 opacityTexture: descriptor.opacityTexture,
+                subsurfaceTexture: descriptor.subsurfaceTexture,
                 uvTransform: descriptor.uvTransform,
                 textureFactors: descriptor.textureFactors,
                 lightingEnabled: descriptor.lightingEnabled,
@@ -312,6 +313,12 @@ public struct BasicMaterialDescriptor: Sendable, Equatable {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -410,6 +417,9 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
     /// Optional dedicated alpha-cutout mask sampled from its red channel; `nil` reads the base-colour
     /// texture's alpha instead. See ``TextureMaterial/opacityTexture``.
     public var opacityTexture: TextureReference?
+    /// Optional subsurface mask sampled from its red channel, weighting the subsurface amount per
+    /// texel; `nil` scatters uniformly. See ``TextureMaterial/subsurfaceTexture``.
+    public var subsurfaceTexture: TextureReference?
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform
     /// Scalar factors applied over sampled data maps.
@@ -559,6 +569,12 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         set { surface.opacityThreshold = newValue }
     }
 
+    /// Convenience access to ``SurfaceProperties/blendMode``.
+    public var blendMode: SurfaceBlendMode {
+        get { surface.blendMode }
+        set { surface.blendMode = newValue }
+    }
+
     /// Legacy shininess view that writes through to ``SurfaceProperties/roughness``.
     public var shininess: Float {
         get { surface.shininess }
@@ -580,6 +596,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         lightmapTexture: TextureReference? = nil,
         displacementTexture: TextureReference? = nil,
         opacityTexture: TextureReference? = nil,
+        subsurfaceTexture: TextureReference? = nil,
         uvTransform: MaterialUVTransform = MaterialUVTransform(),
         textureFactors: MaterialTextureFactors = MaterialTextureFactors(),
         lightingEnabled: Bool = true,
@@ -646,6 +663,7 @@ public struct TextureMaterialDescriptor: Sendable, Equatable {
         self.lightmapTexture = lightmapTexture
         self.displacementTexture = displacementTexture
         self.opacityTexture = opacityTexture
+        self.subsurfaceTexture = subsurfaceTexture
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.lightingEnabled = lightingEnabled
@@ -764,8 +782,10 @@ public struct SceneCameraAsset: Sendable {
     public var rotation: Vector3
     /// Optional look-at target; when set, overrides ``rotation`` to face this point.
     public var lookAt: Vector3?
-    /// Vertical field of view in degrees.
+    /// Field of view in degrees, measured along ``fovAxis``.
     public var fov: Float
+    /// The axis ``fov`` spans (`.vertical` unless the scene says otherwise).
+    public var fovAxis: CameraFieldOfViewAxis
     /// Near clip distance.
     public var near: Float
     /// Far clip distance.
@@ -784,6 +804,7 @@ public struct SceneCameraAsset: Sendable {
         rotation: Vector3 = .zero,
         lookAt: Vector3? = nil,
         fov: Float = 65,
+        fovAxis: CameraFieldOfViewAxis = .vertical,
         near: Float = 0.1,
         far: Float = 1000,
         aperture: Float = CameraComponent.defaultAperture,
@@ -795,6 +816,7 @@ public struct SceneCameraAsset: Sendable {
         self.rotation = rotation
         self.lookAt = lookAt
         self.fov = fov
+        self.fovAxis = fovAxis
         self.near = near
         self.far = far
         self.aperture = max(0, aperture)
@@ -900,8 +922,10 @@ public struct SceneLightAsset: Sendable {
 
 /// Camera data attached to a node in the scene hierarchy (transform comes from the owning node).
 public struct SceneNodeCameraAsset: Sendable {
-    /// Vertical field of view in degrees.
+    /// Field of view in degrees, measured along ``fovAxis``.
     public var fov: Float
+    /// The axis ``fov`` spans (`.vertical` unless the scene says otherwise).
+    public var fovAxis: CameraFieldOfViewAxis
     /// Near clip distance.
     public var near: Float
     /// Far clip distance.
@@ -916,6 +940,7 @@ public struct SceneNodeCameraAsset: Sendable {
     /// Creates camera data for a hierarchy node.
     public init(
         fov: Float = 65,
+        fovAxis: CameraFieldOfViewAxis = .vertical,
         near: Float = 0.1,
         far: Float = 1000,
         aperture: Float = CameraComponent.defaultAperture,
@@ -923,6 +948,7 @@ public struct SceneNodeCameraAsset: Sendable {
         isActive: Bool = false
     ) {
         self.fov = fov
+        self.fovAxis = fovAxis
         self.near = near
         self.far = far
         self.aperture = max(0, aperture)

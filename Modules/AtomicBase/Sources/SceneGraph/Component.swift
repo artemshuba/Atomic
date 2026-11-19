@@ -154,6 +154,17 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// Rasterizer depth offset for this mesh (see ``MeshDepthBias``). Set it on a flat mesh that lies
+    /// on or just above another — a decal, a rug — so it wins the depth test instead of fighting the
+    /// surface under it. Applies to the camera's depth (forward, depth prepass, motion vectors), never
+    /// to shadow maps. Default ``MeshDepthBias/none``.
+    ///
+    /// - Performance: meshes batch into one instanced draw only with meshes of the same bias, so give
+    ///   a family of overlays one shared value rather than per-mesh variations.
+    public var depthBias: MeshDepthBias = .none {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Optional distance-based levels of detail, coarser than ``mesh``. When non-empty, the renderer
     /// draws the level whose ``MeshLODLevel/minDistance`` is the largest not exceeding the camera
     /// distance, falling back to ``mesh`` (LOD0) when nearer than every level. Empty (default) means
@@ -241,7 +252,8 @@ public class MeshComponent: Component {
         castsShadows: Bool? = nil,
         renderLayer: MeshRenderLayer = .main,
         contributesToPathTracing: Bool? = nil,
-        ignoresClipPlane: Bool = false
+        ignoresClipPlane: Bool = false,
+        depthBias: MeshDepthBias = .none
     ) {
         self.mesh = mesh
         self.material = material
@@ -250,6 +262,7 @@ public class MeshComponent: Component {
         self.castsShadows = castsShadows ?? (renderLayer != .foreground)
         self.contributesToPathTracing = contributesToPathTracing ?? (renderLayer != .foreground)
         self.ignoresClipPlane = ignoresClipPlane
+        self.depthBias = depthBias
     }
 }
 
@@ -265,19 +278,39 @@ public class CameraComponent: Component {
     /// The projection (lens) parameters and resulting projection matrix.
     public var projection = CameraProjection()
 
-    /// Vertical field of view in degrees.
+    /// The axis the authored field of view spans (see ``CameraFieldOfViewAxis``).
+    public var fieldOfViewAxis: CameraFieldOfViewAxis {
+        get { projection.fieldOfViewAxis }
+        set { projection.fieldOfViewAxis = newValue }
+    }
+
+    /// The authored field of view in degrees, measured along ``fieldOfViewAxis``.
+    public var fieldOfViewDegrees: Float {
+        get { projection.fieldOfViewDegrees }
+        set { projection.fieldOfViewDegrees = newValue }
+    }
+
+    /// The authored field of view in radians, measured along ``fieldOfViewAxis``.
+    public var fieldOfViewRadians: Float {
+        get { projection.fieldOfViewRadians }
+        set { projection.fieldOfViewRadians = newValue }
+    }
+
+    /// The effective vertical field of view in degrees at the current ``aspect``
+    /// (see ``CameraProjection/fieldOfViewYRadians`` for how setting it treats other axes).
     public var fieldOfViewYDegrees: Float {
         get { projection.fieldOfViewYDegrees }
         set { projection.fieldOfViewYDegrees = newValue }
     }
 
-    /// Vertical field of view in radians.
+    /// The effective vertical field of view in radians at the current ``aspect``.
     public var fieldOfViewYRadians: Float {
         get { projection.fieldOfViewYRadians }
         set { projection.fieldOfViewYRadians = newValue }
     }
 
-    /// Backward-compatible degree-based field-of-view alias.
+    /// Backward-compatible degree-based alias of ``fieldOfViewYDegrees`` (the effective vertical
+    /// field of view).
     public var fov: Float {
         get { fieldOfViewYDegrees }
         set { fieldOfViewYDegrees = newValue }
@@ -369,6 +402,35 @@ public class CameraComponent: Component {
         )
         self.aperture = aperture
         self.focusDistance = focusDistance
+    }
+
+    /// Creates a camera component whose field of view is authored along `axis`.
+    ///
+    /// A `.horizontal` or `.fit` lens keeps `fieldOfViewDegrees` along that axis as the renderer
+    /// updates ``aspect`` from the view.
+    public convenience init(
+        fieldOfViewDegrees: Float,
+        axis: CameraFieldOfViewAxis,
+        near: Float = CameraProjection.defaultNearClip,
+        far: Float = CameraProjection.defaultFarClip,
+        aspect: Float = CameraProjection.defaultAspectRatio,
+        aperture: Float = CameraComponent.defaultAperture,
+        focusDistance: Float = CameraComponent.defaultFocusDistance
+    ) {
+        self.init(
+            near: near,
+            far: far,
+            aspect: aspect,
+            aperture: aperture,
+            focusDistance: focusDistance
+        )
+        self.projection = CameraProjection(
+            fieldOfViewDegrees: fieldOfViewDegrees,
+            axis: axis,
+            aspectRatio: aspect,
+            nearClip: near,
+            farClip: far
+        )
     }
 
     /// Creates a camera component using the legacy `fov` parameter name.

@@ -5,7 +5,7 @@ import Metal
 ///
 /// Metal flags redundant state sets as API-validation performance warnings, and in loops over
 /// hundreds of items the redundant calls also cost real driver time. The forward path routes its
-/// pipeline/cull/fill-mode/fragment-texture sets through this cache; anything not routed here
+/// pipeline/cull/fill-mode/depth-bias/fragment-texture sets through this cache; anything not routed here
 /// (viewports, depth-stencil states, buffers, bytes) is either set once per pass or carries
 /// per-draw payloads, so caching it would buy nothing.
 ///
@@ -27,7 +27,10 @@ final class MetalEncoderStateCache {
     private var pipelineID: ObjectIdentifier?
     private var cullMode: MTLCullMode?
     private var fillMode: MTLTriangleFillMode?
+    private var depthBias = MeshDepthBias.none
     private var depthStencilID: ObjectIdentifier?
+    /// Fragment sampler slot 0, the material-texture sampler; switched per draw by texture filtering.
+    private var fragmentSampler0ID: ObjectIdentifier?
     /// Outer `nil` = slot untouched on this encoder; inner value = identity of the bound texture
     /// (`.some(nil)` after an explicit nil bind).
     private var fragmentTextures = [ObjectIdentifier??](repeating: nil, count: trackedFragmentSlots)
@@ -55,7 +58,9 @@ final class MetalEncoderStateCache {
         // like any other repeat.
         cullMode = MTLCullMode.none
         fillMode = .fill
+        depthBias = .none
         depthStencilID = nil
+        fragmentSampler0ID = nil
         for index in fragmentTextures.indices {
             fragmentTextures[index] = nil
         }
@@ -142,6 +147,17 @@ final class MetalEncoderStateCache {
         encoder.setTriangleFillMode(mode)
     }
 
+    /// Sets the rasterizer depth offset for the next draws, skipping a repeat of the current one. A
+    /// fresh encoder starts unbiased, so unbiased draws never encode the call.
+    func setDepthBias(_ bias: MeshDepthBias, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        // Every zero-offset bias encodes the same state, whatever its clamp.
+        let bias = bias.isNone ? .none : bias
+        guard depthBias != bias else { return }
+        depthBias = bias
+        bias.encode(on: encoder)
+    }
+
     func setDepthStencilState(_ state: MTLDepthStencilState?, on encoder: MTLRenderCommandEncoder) {
         reuseOrBegin(encoder)
         let id = state.map(ObjectIdentifier.init)
@@ -161,6 +177,17 @@ final class MetalEncoderStateCache {
         if case .some(let cached) = fragmentTextures[index], cached == id { return }
         fragmentTextures[index] = .some(id)
         encoder.setFragmentTexture(texture, index: index)
+    }
+
+    /// Binds the material-texture sampler at fragment slot 0, skipping a repeat of the bound one.
+    /// Suppressed with the fragment textures (passes whose fragments read no material maps).
+    func setMaterialTextureSampler(_ sampler: MTLSamplerState, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        if suppressFragmentTextures { return }
+        let id = ObjectIdentifier(sampler)
+        if fragmentSampler0ID == id { return }
+        fragmentSampler0ID = id
+        encoder.setFragmentSamplerState(sampler, index: 0)
     }
 
     private func reuseOrBegin(_ encoder: MTLRenderCommandEncoder) {

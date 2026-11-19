@@ -10,12 +10,15 @@ public enum AtomicSceneAssetLoaderError: Error, Equatable, Sendable {
     case unsupportedLightIntensityUnit(path: String, unit: String, name: String?)
     case unsupportedLightDistanceFalloff(path: String, falloff: String, name: String?)
     case unsupportedLightShadowTechnique(path: String, technique: String, name: String?)
+    /// A camera's `fovAxis` is not `vertical`, `horizontal` or `fit`.
+    case unsupportedCameraFieldOfViewAxis(path: String, axis: String)
     case unsupportedBackgroundType(path: String, type: String)
     case unsupportedColorEncoding(path: String, encoding: String)
     case unsupportedSkyNoiseBlendMode(path: String, mode: String)
     case unsupportedRenderSetting(path: String, value: String)
     case unsupportedMaterialType(path: String, type: String, name: String?)
     case unsupportedMaterialCullMode(path: String, mode: String, name: String?)
+    case unsupportedMaterialBlendMode(path: String, mode: String, name: String?)
     case unsupportedProceduralType(path: String, type: String, name: String?)
     case loadedUnexpectedAssetKind(path: String, url: URL)
     case referenceOutsideContainmentRoot(path: String, reference: String)
@@ -981,6 +984,7 @@ private struct SceneCameraFile: Decodable, Sendable {
     var rotation: Vector3Value?
     var lookAt: Vector3Value?
     var fov: Float?
+    var fovAxis: String?
     var near: Float?
     var far: Float?
     var aperture: Float?
@@ -994,6 +998,7 @@ private struct SceneCameraFile: Decodable, Sendable {
             rotation: rotation?.makeVector(path: "\(path).rotation") ?? .zero,
             lookAt: lookAt?.makeVector(path: "\(path).lookAt"),
             fov: fov ?? 65,
+            fovAxis: makeCameraFieldOfViewAxis(fovAxis, path: "\(path).fovAxis"),
             near: near ?? 0.1,
             far: far ?? 1000,
             aperture: aperture ?? CameraComponent.defaultAperture,
@@ -1823,15 +1828,17 @@ struct SceneNodeFile: Decodable, Sendable {
 
 private struct SceneNodeCameraFile: Decodable, Sendable {
     var fov: Float?
+    var fovAxis: String?
     var near: Float?
     var far: Float?
     var aperture: Float?
     var focusDistance: Float?
     var active: Bool?
 
-    func makeCamera(path: String) -> SceneNodeCameraAsset {
-        SceneNodeCameraAsset(
+    func makeCamera(path: String) throws -> SceneNodeCameraAsset {
+        try SceneNodeCameraAsset(
             fov: fov ?? 65,
+            fovAxis: makeCameraFieldOfViewAxis(fovAxis, path: "\(path).fovAxis"),
             near: near ?? 0.1,
             far: far ?? 1000,
             aperture: aperture ?? CameraComponent.defaultAperture,
@@ -1907,6 +1914,16 @@ private func makeLightDistanceFalloff(
 }
 
 /// Decodes the optional per-light shadow technique. Absent → `.shadowMap`.
+/// Absent = `.vertical`, the only axis scenes written before `fovAxis` existed could mean.
+private func makeCameraFieldOfViewAxis(_ value: String?, path: String) throws -> CameraFieldOfViewAxis {
+    guard let value else { return .vertical }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard let axis = CameraFieldOfViewAxis(rawValue: normalized) else {
+        throw AtomicSceneAssetLoaderError.unsupportedCameraFieldOfViewAxis(path: path, axis: value)
+    }
+    return axis
+}
+
 private func makeLightShadowTechnique(
     _ value: String?, path: String, name: String?
 ) throws -> LightShadowTechnique {
@@ -1988,6 +2005,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var subsurfaceColor: Vector3Value?
     var subsurfaceRadius: Float?
     var opacityThreshold: Float?
+    var blendMode: String?
     var shininess: Float?
     var roughness: Float?
     var metallic: Float?
@@ -2003,6 +2021,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
     var lightmapTexture: String?
     var displacementTexture: String?
     var opacityTexture: String?
+    var subsurfaceTexture: String?
     var ormTexture: String?
     var uvTransform: SceneUVTransformFile?
     var textureFactors: SceneMaterialTextureFactorsFile?
@@ -2094,11 +2113,11 @@ private struct SceneMaterialFile: Decodable, Sendable {
         ownerName: String?
     ) throws -> MaterialAsset {
         let materialCullMode = try makeCullMode(path: "\(path).cullMode", ownerName: ownerName)
+        let materialBlendMode = try makeBlendMode(path: "\(path).blendMode", ownerName: ownerName)
 
         switch type ?? "basic" {
         case "basic":
-            return try .basic(
-                BasicMaterialDescriptor(
+            var basic = try BasicMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     isEmissive: isEmissive ?? false,
@@ -2128,10 +2147,10 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
-            )
+            basic.blendMode = materialBlendMode
+            return .basic(basic)
         case "textured":
-            return try .textured(
-                TextureMaterialDescriptor(
+            var textured = try TextureMaterialDescriptor(
                     color: color?.makeVector(path: "\(path).color") ?? Vector3(1, 1, 1),
                     colorEncoding: makeColorEncoding(path: "\(path).colorEncoding"),
                     diffuseTexture: try makeTextureReference(diffuseTexture, baseURL: baseURL, colorEncoding: .sRGB),
@@ -2149,6 +2168,7 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     lightmapTexture: try makeTextureReference(lightmapTexture, baseURL: baseURL, colorEncoding: .linear),
                     displacementTexture: try makeTextureReference(displacementTexture, baseURL: baseURL, colorEncoding: .linear),
                     opacityTexture: try makeTextureReference(opacityTexture, baseURL: baseURL, colorEncoding: .linear),
+                    subsurfaceTexture: try makeTextureReference(subsurfaceTexture, baseURL: baseURL, colorEncoding: .linear),
                     uvTransform: try uvTransform?.makeUVTransform(path: "\(path).uvTransform") ?? MaterialUVTransform(),
                     textureFactors: textureFactors?.makeTextureFactors() ?? MaterialTextureFactors(),
                     lightingEnabled: lightingEnabled ?? true,
@@ -2177,7 +2197,8 @@ private struct SceneMaterialFile: Decodable, Sendable {
                     opacityThreshold: opacityThreshold ?? 0,
                     cullMode: materialCullMode
                 )
-            )
+            textured.blendMode = materialBlendMode
+            return .textured(textured)
         case let value:
             throw AtomicSceneAssetLoaderError.unsupportedMaterialType(
                 path: "\(path).type",
@@ -2185,6 +2206,14 @@ private struct SceneMaterialFile: Decodable, Sendable {
                 name: ownerName
             )
         }
+    }
+
+    private func makeBlendMode(path: String, ownerName: String?) throws -> SurfaceBlendMode {
+        guard let blendMode else { return .opaque }
+        guard let mode = SurfaceBlendMode(rawValue: blendMode) else {
+            throw AtomicSceneAssetLoaderError.unsupportedMaterialBlendMode(path: path, mode: blendMode, name: ownerName)
+        }
+        return mode
     }
 
     private func makeCullMode(path: String, ownerName: String?) throws -> MaterialCullMode {

@@ -277,6 +277,20 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
     // Share the host's admitted count; a second shader cap silently drops valid lights.
     uint lightCount = (uint)round(uniforms.principalPointAndCounts.w);
 
+    // Subsurface mask (`TextureMaterial.subsurfaceTexture`, red channel): weights the scalar amount per
+    // texel, matching the raster forward pass. Slot -1 (no map) keeps the uniform amount.
+    float subsurfaceMask = 1.0;
+    if (preview_valid_texture_slot(hit.triangle.textureSlots3.z, materialTextureRegionCount)) {
+        subsurfaceMask = saturate(preview_sample_texture(
+            materialTextureAtlas,
+            materialTextureRegions,
+            materialTextureRegionCount,
+            materialSampler,
+            hit.triangle.textureSlots3.z,
+            hit.uv,
+            float3(1.0)
+        ).r);
+    }
     for (uint i = 0; i < lightCount; ++i) {
         PathTracerLight light = lights[i];
         float lightType = light.positionAndType.w;
@@ -355,7 +369,7 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
 
         // Approximate subsurface translucency, evaluated before the front-facing early-out so a
         // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
-        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w);
+        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w) * subsurfaceMask;
         if (includeSpecular && sssAmount > 0.0) {
             float signedNdotL = dot(normal, L);
             float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);

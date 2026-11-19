@@ -439,6 +439,9 @@ final class DynamicSceneAttributionTests: XCTestCase {
             renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         }
 
+        // The crowd keeps walking: a frame where nothing moves keeps the cascades it drew before
+        // (`DirectionalShadowCache`) and submits no shadow draw at all.
+        walkRigRoots()
         let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertTrue(stats.didRenderFrame)

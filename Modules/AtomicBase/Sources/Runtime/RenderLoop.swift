@@ -120,6 +120,25 @@ public final class RenderLoop {
     ///   (e.g. `requestContinuousRendering()`) when it sets this, so the first tick runs.
     public var keepsSteppingContinuously = false
 
+    /// Whether the loop applies the scene's ``Scene/renderSettings`` (exposure, tone mapping, bloom,
+    /// grade, AO, GI, reflections, volumetrics, fog, shadows, authored anti-aliasing) to the renderer
+    /// through ``Renderer/applySceneRenderSettings(_:)``. Off by default, so hosts that set renderer
+    /// state directly keep it.
+    ///
+    /// When on, the next ``tick(_:)`` applies the current scene's settings, and later ticks apply
+    /// them again only after the scene's settings change or another scene is installed; a direct
+    /// renderer edit in between lasts until then. Editors that compose scene settings with their own
+    /// layers leave this off and apply the composition themselves.
+    public var appliesSceneRenderSettings = false {
+        didSet {
+            guard appliesSceneRenderSettings != oldValue else { return }
+            appliedRenderSettings = nil
+            requestRender()
+        }
+    }
+    /// The scene and settings revision last applied while ``appliesSceneRenderSettings`` is on.
+    private var appliedRenderSettings: (scene: ObjectIdentifier, revision: UInt64)?
+
     /// Fires once per render tick, after the renderer has produced a frame (so `renderer.stats` is
     /// current). Internal multicast; hosts subscribe via `SceneRuntime.addRenderObserver(_:)`.
     let frameRendered = EventSource<Void>()
@@ -157,6 +176,7 @@ public final class RenderLoop {
     /// Sets the scene driven by this loop and clears renderer resource caches.
     public func setScene(_ scene: Scene) {
         self.scene = scene
+        appliedRenderSettings = nil
         renderer.clearResourceCache()
         if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
             updateDrawableSize(to: currentDrawableSize)
@@ -221,6 +241,7 @@ public final class RenderLoop {
             deltaAccumulator -= step
         }
         renderCameraOverride?.updateDetachedSubtree(deltaTime: clampedDelta)
+        applySceneRenderSettingsIfNeeded(scene)
 
         if renderCameraOverride == nil && scene.activeCamera == nil && !didLogMissingRenderCamera {
             Self.logger.warning("Rendering scene without viewport override or scene active camera")
@@ -245,6 +266,16 @@ public final class RenderLoop {
                 frameRendered.send()
             }
         }
+    }
+
+    /// Applies `scene`'s render settings when ``appliesSceneRenderSettings`` is on and they changed
+    /// (or the scene did) since the last application. Two integer compares on an unchanged frame.
+    private func applySceneRenderSettingsIfNeeded(_ scene: Scene) {
+        guard appliesSceneRenderSettings else { return }
+        let key = (scene: ObjectIdentifier(scene), revision: scene.revisions.renderSettingsRevision)
+        if let applied = appliedRenderSettings, applied == key { return }
+        renderer.applySceneRenderSettings(scene.renderSettings)
+        appliedRenderSettings = key
     }
 
     /// Advances the scene by exactly one fixed step, without rendering, for headless and scripted

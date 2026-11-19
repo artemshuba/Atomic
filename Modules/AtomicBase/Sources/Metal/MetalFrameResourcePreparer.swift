@@ -13,6 +13,10 @@ final class MetalFrameResourcePreparer {
     /// Per-walk memo of the resource-cache verdict for each distinct mesh, indexed by
     /// ``RasterRenderItemHot/meshSlot`` (`nil` = not looked up yet this walk). Storage is reused.
     private var meshSlotVerdicts: [Bool?] = []
+    private var meshesBySlot: [Mesh?] = []
+    /// The material of the item that claimed each mesh slot in ``indexMeshes(_:)``, so a deferred
+    /// mesh can request that material's textures alongside it.
+    private var materialsBySlot: [(any Material)?] = []
 
     init(resourceCache: MetalResourceCache, selectionWirePass: MetalSelectionWirePass) {
         self.resourceCache = resourceCache
@@ -30,9 +34,13 @@ final class MetalFrameResourcePreparer {
         guard !submission.renderItems.isEmpty, !snapshot.visibleItems.hot.isEmpty else { return [] }
 
         meshSlotVerdicts.removeAll(keepingCapacity: true)
+        indexMeshes(submission.renderItems)
+        defer { clearMeshIndex() }
         var requests: [MetalMeshBufferUploadRequest] = []
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems.hot) {
-            guard !item.mesh.vertices.isEmpty else { continue }
+        // Snapshot items are not 1:1 with submission items (an instance-set cluster drawn per instance
+        // becomes several), so each snapshot item finds its live mesh by the collector's mesh slot.
+        for snapshotItem in snapshot.visibleItems.hot {
+            guard let mesh = mesh(slot: snapshotItem.meshSlot), !mesh.vertices.isEmpty else { continue }
             if let targetIDs, !targetIDs.contains(snapshotItem.objectID) {
                 continue
             }
@@ -61,8 +69,8 @@ final class MetalFrameResourcePreparer {
                 continue
             }
             meshSlotVerdicts[slot] = appendUploadRequestIfNeeded(
-                for: item.mesh,
-                material: item.material,
+                for: mesh,
+                material: material(slot: snapshotItem.meshSlot),
                 requestedKeys: &requestedKeys,
                 requests: &requests,
                 stats: &stats
@@ -86,9 +94,12 @@ final class MetalFrameResourcePreparer {
             return
         }
 
-        for (item, snapshotItem) in zip(submission.renderItems, snapshot.visibleItems.hot) {
-            guard settings.targetIDs.contains(snapshotItem.objectID) else { continue }
-            selectionWirePass.prepareBuffers(for: item.mesh, edgeStyle: edgeStyle)
+        indexMeshes(submission.renderItems)
+        defer { clearMeshIndex() }
+        for snapshotItem in snapshot.visibleItems.hot {
+            guard settings.targetIDs.contains(snapshotItem.objectID),
+                  let mesh = mesh(slot: snapshotItem.meshSlot) else { continue }
+            selectionWirePass.prepareBuffers(for: mesh, edgeStyle: edgeStyle)
         }
     }
 
@@ -101,17 +112,67 @@ final class MetalFrameResourcePreparer {
         guard !submission.shadowItems.isEmpty, !snapshot.shadowItems.hot.isEmpty else { return [] }
 
         var requests: [MetalMeshBufferUploadRequest] = []
-        for (item, snapshotItem) in zip(submission.shadowItems, snapshot.shadowItems.hot) {
-            guard !item.mesh.vertices.isEmpty, snapshotItem.vertexCount > 0 else { continue }
-            appendUploadRequestIfNeeded(
-                for: item.mesh,
-                material: item.material,
+        meshSlotVerdicts.removeAll(keepingCapacity: true)
+        indexMeshes(submission.shadowItems)
+        defer { clearMeshIndex() }
+        for snapshotItem in snapshot.shadowItems.hot {
+            guard let mesh = mesh(slot: snapshotItem.meshSlot), !mesh.vertices.isEmpty,
+                  snapshotItem.vertexCount > 0 else { continue }
+            // One locked, hashed cache lookup per distinct mesh, as for the visible items.
+            let slot = Int(snapshotItem.meshSlot)
+            if slot >= meshSlotVerdicts.count {
+                meshSlotVerdicts.append(contentsOf: repeatElement(nil, count: slot - meshSlotVerdicts.count + 1))
+            }
+            if let memoizedHit = meshSlotVerdicts[slot] {
+                if memoizedHit {
+                    stats.meshCacheHitCount += 1
+                } else {
+                    stats.meshCacheMissCount += 1
+                }
+                continue
+            }
+            meshSlotVerdicts[slot] = appendUploadRequestIfNeeded(
+                for: mesh,
+                material: material(slot: snapshotItem.meshSlot),
                 requestedKeys: &requestedKeys,
                 requests: &requests,
                 stats: &stats
             )
         }
         return requests
+    }
+
+    /// Live meshes by the collector's dense mesh slot (one mesh per slot within a collect).
+    private func indexMeshes(_ items: [RenderItem]) {
+        meshesBySlot.removeAll(keepingCapacity: true)
+        materialsBySlot.removeAll(keepingCapacity: true)
+        for item in items {
+            let slot = Int(item.meshIdentitySlot)
+            if slot >= meshesBySlot.count {
+                let growth = slot - meshesBySlot.count + 1
+                meshesBySlot.append(contentsOf: repeatElement(nil, count: growth))
+                materialsBySlot.append(contentsOf: repeatElement(nil, count: growth))
+            }
+            if meshesBySlot[slot] == nil {
+                meshesBySlot[slot] = item.mesh
+                materialsBySlot[slot] = item.material
+            }
+        }
+    }
+
+    private func clearMeshIndex() {
+        meshesBySlot.removeAll(keepingCapacity: true)
+        materialsBySlot.removeAll(keepingCapacity: true)
+    }
+
+    private func mesh(slot: UInt32) -> Mesh? {
+        let index = Int(slot)
+        return index < meshesBySlot.count ? meshesBySlot[index] : nil
+    }
+
+    private func material(slot: UInt32) -> (any Material)? {
+        let index = Int(slot)
+        return index < materialsBySlot.count ? materialsBySlot[index] : nil
     }
 
     /// Requests a GPU upload for `mesh` when the cache holds no valid buffers for it.

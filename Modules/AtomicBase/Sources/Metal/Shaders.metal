@@ -25,6 +25,11 @@ vertex VSOut v_main(VSIn in                  [[stage_in]],
     out.normal = normalize(D.normalMatrix * in.normal);
     out.uv = in.uv;
     out.uv1 = in.uv1;
+
+    // The tangent moves with the model's linear part; a mirroring transform flips the bitangent.
+    float3x3 linearModel = float3x3(D.model[0].xyz, D.model[1].xyz, D.model[2].xyz);
+    float handedness = determinant(linearModel) < 0.0 ? -1.0 : 1.0;
+    out.tangent = float4(linearModel * in.tangent.xyz, in.tangent.w * handedness);
     return out;
 }
 
@@ -83,6 +88,31 @@ float3x3 cotangent_frame(float3 N, float3 p, float2 uv) {
     }
     float invmax = rsqrt(magnitudeSquared);
     return float3x3(T * invmax, B * invmax, N);
+}
+
+// atomic-feature: geometry.vertex_tangents
+// The tangent frame for normal maps, relief and anisotropy: the
+// authored vertex tangent made orthogonal to N where the mesh has one, else the frame derived from
+// the UVs. `vertexTangent` is world space, w the bitangent's sign; zero means "not authored".
+float3x3 surface_tangent_frame(float3 N, float4 vertexTangent, float3 p, float2 uv) {
+    float authoredSquared = dot(vertexTangent.xyz, vertexTangent.xyz);
+    float3 T = vertexTangent.xyz - N * dot(N, vertexTangent.xyz);
+    float lengthSquared = dot(T, T);
+    // A tangent within about half a degree of N gives no direction; derive the frame instead.
+    if (authoredSquared > 0.0 && lengthSquared > authoredSquared * 1e-4 && isfinite(lengthSquared)) {
+        T *= rsqrt(lengthSquared);
+        float bitangentSign = vertexTangent.w < 0.0 ? -1.0 : 1.0;
+        return float3x3(T, cross(N, T) * bitangentSign, N);
+    }
+
+    return cotangent_frame(N, p, uv);
+}
+
+// The vertex tangent in the material's UV space: a material's negative UV scale mirrors the map,
+// so the tangent turns with x and the bitangent with y.
+float4 material_space_tangent(float4 vertexTangent, float2 uvScale) {
+    float2 flips = sign(uvScale);
+    return float4(vertexTangent.xyz * flips.x, vertexTangent.w * flips.x * flips.y);
 }
 
 // Convert authored sRGB values to linear before lighting math. Texture samples from
@@ -302,12 +332,13 @@ static float sample_height_map(texture2d<float> displacementTexture,
 // casters, picking, and ray-tracing acceleration structures still use the source mesh.
 static float2 apply_parallax_height(float2 uv,
                                     float3 surfaceNormal,
+                                    float4 vertexTangent,
                                     float3 worldPosition,
                                     float3 cameraPosition,
                                     texture2d<float> displacementTexture,
                                     sampler textureSampler,
                                     float displacementScale) {
-    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    float3x3 TBN = surface_tangent_frame(surfaceNormal, vertexTangent, -worldPosition, uv);
     float3 viewDirection = normalize(cameraPosition - worldPosition);
     float3 tangentView = normalize(transpose(TBN) * viewDirection);
     float viewDepth = max(abs(tangentView.z), 0.2);
@@ -319,6 +350,7 @@ static float2 apply_parallax_height(float2 uv,
 // because combining authored normal and derived height normals correctly needs a stronger material
 // pipeline than this realtime preview path currently owns.
 static float3 height_bump_normal(float3 surfaceNormal,
+                                 float4 vertexTangent,
                                  float3 worldPosition,
                                  float2 uv,
                                  texture2d<float> displacementTexture,
@@ -335,7 +367,7 @@ static float3 height_bump_normal(float3 surfaceNormal,
     float3 tangentNormal = normalize(float3((hL - hR) * bumpStrength,
                                             (hD - hU) * bumpStrength,
                                             1.0));
-    float3x3 TBN = cotangent_frame(surfaceNormal, -worldPosition, uv);
+    float3x3 TBN = surface_tangent_frame(surfaceNormal, vertexTangent, -worldPosition, uv);
     return normalize(TBN * tangentNormal);
 }
 
@@ -349,6 +381,15 @@ static float3 height_bump_normal(float3 surfaceNormal,
 // Engine forward PBR lighting composition (shade_surface + its private helpers), shared verbatim with
 // host surface shaders via AtomicShaderMaterial.h so both light identically. Included here after the
 // forward pass leaf helpers (BRDF, tone map, portal/parallax) and ShaderCommon.h shadow decls are in scope.
+//
+// Discard contract: this evaluator never calls `discard_fragment()` itself. It reports a fragment the
+// caller must drop through `rejected` — one on the culled side of the section plane (`clipped`) or an
+// alpha-cutout texel below its threshold — and returns early without shading it. Each fragment entry
+// point then issues exactly one `discard_fragment()`. With the section-plane discard as a separate,
+// earlier call, the GPU wrote the depth of fragments the later texture-dependent cutout discard
+// rejected: a fully transparent card still occluded every surface drawn after it, leaving holes that
+// showed whatever was drawn before (see
+// `AlphaCutoutTests.testRasterMaskedTexelsDoNotOccludeSurfacesDrawnAfterThem`).
 #include "AtomicForwardShading.h"
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
@@ -383,13 +424,20 @@ static float4 shade_forward_main(VSOut in,
                                  texture2d<float> ltcMagnitudeLUT,
                                  texture2d<float> ssgiTexture,
                                  texture2d<float> opacityTexture,
+                                 texture2d<float> subsurfaceTexture,
                                  sampler textureSampler,
                                  sampler shadowSampler,
                                  constant MaterialUniforms& material,
                                  constant FrameUniforms& frame,
                                  constant SceneLight* lights,
                                  constant uint4* lightTileHeaders,
-                                 constant uint* lightTileIndices) {
+                                 constant uint* lightTileIndices,
+                                 bool clipped,
+                                 thread bool& rejected) {
+    rejected = clipped;
+    if (clipped) {
+        return float4(0.0);
+    }
 
     bool hasDiffuse  = material.flags.x > 0.5;
     bool hasSpecular = material.flags.y > 0.5;
@@ -426,6 +474,7 @@ static float4 shade_forward_main(VSOut in,
     float subsurfaceAmount = saturate(material.subsurface.w) * (1.0 - metallic);
     uint debugViewMode = (uint)round(frame.rendererOptions.x);
     float2 materialUV = in.uv * material.uvTransform.zw + material.uvTransform.xy;
+    float4 vertexTangent = material_space_tangent(in.tangent, material.uvTransform.zw);
     float3 N = normalize(in.normal);
     if (!frontFacing) {
         N = -N;
@@ -438,6 +487,7 @@ static float4 shade_forward_main(VSOut in,
     if (hasDisplacement && displacementScale > 0.0) {
         materialUV = apply_parallax_height(materialUV,
                                            N,
+                                           vertexTangent,
                                            in.worldPos,
                                            frame.cameraPositionAndTime.xyz,
                                            displacementTexture,
@@ -507,8 +557,9 @@ static float4 shade_forward_main(VSOut in,
     // Alpha cutout: hard-mask the texel before any lighting work. Runs after the diffuse sample (so
     // base-colour alpha is resolved) and after parallax (so the mask follows the displaced UV). The
     // threshold is 0 on every material without the channel, which short-circuits the branch and keeps
-    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — this discards
-    // rather than blends, so depth, early-Z and shadow casting all still behave like an opaque draw.
+    // the pre-cutout output byte-identical. Cutout materials stay in the opaque queue — the caller
+    // discards rather than blends, so depth and shadow casting still behave like an opaque draw. The
+    // rejection is returned, not discarded here: see the discard contract above.
     {
         float opacity = atomic_alpha_cutout_opacity(baseColor.a,
                                                     material.alphaMask.y > 0.5,
@@ -516,8 +567,22 @@ static float4 shade_forward_main(VSOut in,
                                                     textureSampler,
                                                     materialUV);
         if (atomic_alpha_cutout_rejects(opacity, material.alphaMask.x)) {
-            discard_fragment();
+            rejected = true;
+            return float4(0.0);
         }
+        // Blended surface (`SurfaceBlendMode.alphaBlend` or `.additive`): coverage is the resolved
+        // opacity, so a dedicated opacity map blends too, not only the base colour's alpha. The
+        // pipeline's blend decides what coverage does: source-over, or one × coverage added. Opaque
+        // materials keep w = 0 and their output alpha as before.
+        if (material.alphaMask.w > 0.5) {
+            baseColor.a = opacity;
+        }
+    }
+
+    // Subsurface mask: the red channel weights the scalar amount per texel (bare skin and cloth in
+    // one texture). The flag is 0 on every material without the map, so the scalar path is unchanged.
+    if (material.alphaMask.z > 0.5 && subsurfaceAmount > 0.0) {
+        subsurfaceAmount *= saturate(subsurfaceTexture.sample(textureSampler, materialUV).r);
     }
 
     apply_procedural_grid(baseColor, in.worldPos, frame.cameraPositionAndTime.xyz, material);
@@ -554,14 +619,19 @@ static float4 shade_forward_main(VSOut in,
     if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
+        if (material.flags.z > 1.5) {
+            // A two-channel normal map (BC5, RG8, DXT5nm swizzled) carries X and Y only.
+            mapNormal.z = sqrt(saturate(1.0 - dot(mapNormal.xy, mapNormal.xy)));
+        }
 
         // Calculate TBN matrix on the fly
-        float3x3 TBN = cotangent_frame(N, -in.worldPos, materialUV);
+        float3x3 TBN = surface_tangent_frame(N, vertexTangent, -in.worldPos, materialUV);
         if (dot(TBN[0], TBN[0]) + dot(TBN[1], TBN[1]) > 0.0) {
             N = normalize(TBN * mapNormal);
         }
     } else if (hasDisplacement && displacementScale > 0.0) {
-        N = height_bump_normal(N, in.worldPos, materialUV, displacementTexture, textureSampler, displacementScale);
+        N = height_bump_normal(N, vertexTangent, in.worldPos, materialUV, displacementTexture, textureSampler,
+                               displacementScale);
     }
 
     float3 cameraPosition = frame.cameraPositionAndTime.xyz;
@@ -628,6 +698,8 @@ static float4 shade_forward_main(VSOut in,
     surface.thickness = thickness;
     surface.subsurfaceColor = subsurfaceColor;
     surface.subsurfaceAmount = subsurfaceAmount;
+    surface.subsurfaceRadius = max(material.transmissionOptions.w, 0.0);
+    surface.vertexTangent = vertexTangent;
     surface.materialUV = materialUV;
     surface.debugViewMode = debugViewMode;
     surface.isEmissive = isEmissive;
@@ -683,6 +755,14 @@ static OITFragmentOut encode_weighted_oit(float4 color, float depth) {
     return out;
 }
 
+// `f_main` built with `kForwardOpaqueNoDiscard` true cannot discard. Apple GPUs remove hidden surfaces
+// before shading only for fragment functions that never discard; one that may (a cutout or a section
+// cut) keeps every fragment of its triangle in submission order, so a surface drawn first is shaded and
+// then covered. Opaque draws without a cutout, in frames without a section cut, bind this twin; cutout
+// materials and section cuts keep the discarding function (`MetalPipelineFactory.makeForwardPipelineState`).
+constant bool kForwardOpaqueNoDiscard [[function_constant(2)]];
+constant bool forwardMayDiscard = !kForwardOpaqueNoDiscard;
+
 fragment float4 f_main(VSOut in [[stage_in]],
                        bool frontFacing [[front_facing]],
                        texture2d<float> diffuseTexture [[texture(0)]],
@@ -716,6 +796,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                        texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
                        texture2d<float> opacityTexture [[texture(30)]],
+                       texture2d<float> subsurfaceTexture [[texture(31)]],
                        sampler textureSampler [[sampler(0)]],
                        sampler shadowSampler [[sampler(1)]],
                        constant MaterialUniforms& material [[buffer(0)]],
@@ -723,14 +804,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        constant SceneLight* lights [[buffer(2)]],
                        constant uint4* lightTileHeaders [[buffer(3)]],
                        constant uint* lightTileIndices [[buffer(4)]]) {
-    // Section-cut: discard fragments on the culled side of the clip plane. With no plane set
-    // (frame.clipPlane == 0) this distance is 0 for every fragment, so the branch never discards and
-    // the default (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed
-    // clip plane on the CPU, so they are never cut here.
-    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
-        discard_fragment();
-    }
-    return shade_forward_main(
+    // Section-cut: fragments on the culled side of the clip plane are dropped. With no plane set
+    // (frame.clipPlane == 0) this distance is 0 for every fragment, so nothing is cut and the default
+    // (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed clip plane on
+    // the CPU, so they are never cut here. The cut and the alpha cutout share the single discard below
+    // (see the discard contract on `shade_forward_main`).
+    bool rejected;
+    float4 shaded = shade_forward_main(
         in,
         frontFacing,
         diffuseTexture,
@@ -764,14 +844,21 @@ fragment float4 f_main(VSOut in [[stage_in]],
         ltcMagnitudeLUT,
         ssgiTexture,
         opacityTexture,
+        subsurfaceTexture,
         textureSampler,
         shadowSampler,
         material,
         frame,
         lights,
         lightTileHeaders,
-        lightTileIndices
+        lightTileIndices,
+        clip_plane_signed_distance(in.worldPos, frame) < 0.0,
+        rejected
     );
+    if (forwardMayDiscard && rejected) {
+        discard_fragment();
+    }
+    return shaded;
 }
 
 fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
@@ -807,6 +894,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                                    texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
                                    texture2d<float> opacityTexture [[texture(30)]],
+                       texture2d<float> subsurfaceTexture [[texture(31)]],
                                    sampler textureSampler [[sampler(0)]],
                                    sampler shadowSampler [[sampler(1)]],
                                    constant MaterialUniforms& material [[buffer(0)]],
@@ -814,10 +902,8 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    constant SceneLight* lights [[buffer(2)]],
                                    constant uint4* lightTileHeaders [[buffer(3)]],
                                    constant uint* lightTileIndices [[buffer(4)]]) {
-    // Section-cut: discard transparent fragments on the culled side of the clip plane (see f_main).
-    if (clip_plane_signed_distance(in.worldPos, frame) < 0.0) {
-        discard_fragment();
-    }
+    // Section-cut and alpha cutout share one discard, as in f_main.
+    bool rejected;
     float4 shaded = shade_forward_main(
         in,
         frontFacing,
@@ -852,14 +938,20 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         ltcMagnitudeLUT,
         ssgiTexture,
         opacityTexture,
+        subsurfaceTexture,
         textureSampler,
         shadowSampler,
         material,
         frame,
         lights,
         lightTileHeaders,
-        lightTileIndices
+        lightTileIndices,
+        clip_plane_signed_distance(in.worldPos, frame) < 0.0,
+        rejected
     );
+    if (rejected) {
+        discard_fragment();
+    }
     return encode_weighted_oit(shaded, in.position.z);
 }
 

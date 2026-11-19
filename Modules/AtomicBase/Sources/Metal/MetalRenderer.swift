@@ -546,6 +546,20 @@ public final class MetalRenderer: @MainActor Renderer {
         get { shadowPass.usesInstancedSubmission }
         set { shadowPass.usesInstancedSubmission = newValue }
     }
+    /// Test/diagnostic switch (see ``MetalShadowPass/cullsCastersPerCascade``): when `false`, every
+    /// directional cascade draws every caster. Production leaves it `true`.
+    /// Pipelines live frames on the asynchronous worker path: a frame requested while the previous
+    /// one still encodes collects and captures its snapshot at once, then waits for that encoding to
+    /// finish and runs the previous frame's main completion before preparing pass state and submitting.
+    /// When `false`, such a request is coalesced (dropped) instead, so a frame costs main preparation
+    /// plus worker encoding. Default `true`.
+    public var overlapsFrameCaptureWithEncoding = true
+    /// Test seam: ahead captures discarded because something they read changed before admission.
+    private(set) var retakenAheadCaptureCount = 0
+    var cullsShadowCastersPerCascade: Bool {
+        get { shadowPass.cullsCastersPerCascade }
+        set { shadowPass.cullsCastersPerCascade = newValue }
+    }
     /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
     /// conservative previous-frame visibility culling.
     public var buildsHiZPyramid = true
@@ -553,11 +567,17 @@ public final class MetalRenderer: @MainActor Renderer {
     /// main-layer draws only when the conservative safety gate proves the view, scene content,
     /// transforms, mesh revisions, and material depth policy are unchanged.
     public var usesHiZVisibilityCulling = true
-    /// Reuse a point light's cube shadow map across frames while the light and the shadow casters are
-    /// unchanged (static-shadow caching) — the default — instead of re-rendering it every frame; set
-    /// false to disable. Validated visually identical with a large CPU saving on static many-light
-    /// scenes. A moved light or caster invalidates the affected map and re-renders it.
+    /// Reuse shadow maps across frames (static-shadow caching) — the default — instead of re-rendering
+    /// them every frame; set false to disable. A point light's cube map is kept while the light and
+    /// the shadow casters are unchanged (validated visually identical with a large CPU saving on static
+    /// many-light scenes); a moved light or caster re-renders it. The directional cascades keep their
+    /// texels while the camera moves: a live frame draws only the strips each cascade's window newly
+    /// covers and the footprints of casters that changed (`DirectionalShadowCache`).
     public var cacheStaticShadows = true
+    /// Whether offscreen stills keep the directional cascades' texels from the frame before, as a
+    /// live view does under ``cacheStaticShadows``. Off: a still draws its cascades whole. A switch for
+    /// tests and for benchmarks that render a moving camera offscreen.
+    var stillsReuseCascadeTexels = false
     /// Whether asynchronous render resources are still being prepared.
     public var hasPendingRenderResources: Bool {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
@@ -771,6 +791,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// static viewport skips the per-item SoA rebuild. Geometry compatibility comes from the
     /// retained collection identity; material values and texture content are checked separately.
     private var lastCapturedRasterFrameSnapshot: RenderFrameSnapshot?
+    /// Live frames' material captures, reused while materials are unchanged (main actor only).
+    private let rasterMaterialCaptureCache = RasterMaterialCaptureCache()
     /// Baselines for cache-effectiveness counters that passes expose cumulatively rather than
     /// per-frame (the selection-wire and IBL passes). `finalizeFrameStats` diffs the pass's running
     /// total against these to publish a per-frame recompute count on `RendererStats`, then advances
@@ -1498,6 +1520,140 @@ public final class MetalRenderer: @MainActor Renderer {
         return snapshot
     }
 
+    /// Collection and, for raster frames, the worker-safe snapshot of one live frame: everything a
+    /// frame reads from the scene, taken without touching pass state, so it can be taken while the
+    /// previous frame still encodes.
+    private struct LiveFrameCapture {
+        let scene: ObjectIdentifier
+        let cameraNode: Node
+        let cameraWorldMatrix: Matrix4x4
+        let renderMode: RendererMode
+        let revisions: [UInt64]
+        let settings: RenderFrameSettingsSnapshot
+        let target: RenderFrameTargetSnapshot
+        let submission: SceneRenderSubmission
+        /// `nil` for path-traced frames, which draw from the submission.
+        let snapshot: RenderFrameSnapshot?
+        let captureStart: CFTimeInterval
+        let collectSeconds: CFTimeInterval
+        /// Set when collection rebuilt its items (not a cache hit).
+        let collectItemsSeconds: CFTimeInterval?
+        let collectSortSeconds: CFTimeInterval?
+        let snapshotSeconds: CFTimeInterval
+    }
+
+    private static func revisions(of scene: Scene) -> [UInt64] {
+        [scene.revisions.contentRevision, scene.revisions.geometryRevision,
+         scene.revisions.renderTransformRevision, scene.revisions.renderSettingsRevision]
+    }
+
+    /// Advances shader time to `captureStart`, collects `scene` and, for a raster frame, captures its
+    /// snapshot. Reads the scene, the collector, the material capture cache and value settings only.
+    private func captureLiveFrame(
+        scene: Scene,
+        cameraNode: Node,
+        camera: CameraComponent,
+        captureStart: CFTimeInterval
+    ) -> LiveFrameCapture {
+        // Advance shader time by real elapsed time so it is frame-rate independent.
+        if let lastFrameTimestamp {
+            time += min(max(captureStart - lastFrameTimestamp, 0), 0.1)
+        }
+        lastFrameTimestamp = captureStart
+
+        sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
+        sceneRenderCollector.useSpatialIndex = useSpatialIndex
+        sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
+        // Only the path-tracer path consumes `sceneItems` — plus the hybrid RT-on-raster consumers
+        // (SSR ray-traced miss fallback, ray-traced shadows), whose shared acceleration structures
+        // build from the full pre-cull set. The realtime raster draw path itself reads
+        // `renderItems`, so skip building the full set otherwise (big per-frame ARC saving).
+        let ssrRayTracedFallbackActive = screenSpaceReflection.isEnabled
+            && screenSpaceReflection.isRayTracedFallbackEnabled
+            && pathTracerCoordinator.supportsHardwareRayTracing
+        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
+            || ssrRayTracedFallbackActive
+            || collectsSceneItemsForRayTracedShadows
+        let collectStart = CACurrentMediaTime()
+        var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+        applyShadowTechniqueOverride(to: &submission)
+        let collectSeconds = CACurrentMediaTime() - collectStart
+        let rebuilt = !sceneRenderCollector.lastCollectWasCacheHit
+        let collectItemsSeconds = rebuilt ? submission.collectItemsSeconds : nil
+        let collectSortSeconds = rebuilt ? submission.collectSortSeconds : nil
+        // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
+        // decision depends on the *light set*, which is only known after collection: the frame that
+        // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps
+        // steady-state RT frames single-collect. No `.rayTraced` caster keeps the historical
+        // skip-`sceneItems` path byte-identical.
+        var wantsRayTracedShadows = false
+        if renderMode != .pathTracer {
+            // Cheap pre-gate before the plan (which allocates its layer arrays): a light set with
+            // no `.rayTraced` caster can never produce an active plan, so the default frame stays
+            // allocation-free here.
+            wantsRayTracedShadows = submission.lights.contains(
+                where: { $0.castsShadows && $0.shadowTechnique == .rayTraced }
+            ) && planRayTracedShadows(lights: submission.lights, settings: shadowSettings).isActive
+            if wantsRayTracedShadows && !sceneRenderCollector.collectsSceneItems {
+                sceneRenderCollector.collectsSceneItems = true
+                submission = sceneRenderCollector.collect(scene: scene, camera: camera)
+                applyShadowTechniqueOverride(to: &submission)
+            }
+            collectsSceneItemsForRayTracedShadows = wantsRayTracedShadows
+        }
+
+        let drawableSize = accumulatedStillTarget
+            .map { CGSize(width: $0.width, height: $0.height) }
+            ?? view?.drawableSize ?? .zero
+        let settings = forwardRenderSettingsSnapshot()
+        let target = forwardRenderTargetSnapshot(drawableSize: drawableSize)
+        var snapshot: RenderFrameSnapshot?
+        let snapshotStart = CACurrentMediaTime()
+        if renderMode != .pathTracer {
+            // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
+            // identity matches the previous live frame, compares material values/revisions, and
+            // refreshes lights, particles and RT scalars even while geometry stores stay shared.
+            let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
+            if sceneRenderCollector.lastCollectWasCacheHit,
+               let previous = lastCapturedRasterFrameSnapshot,
+               capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
+                snapshot = RenderFrameSnapshot(
+                    reusingItemStoresFrom: previous, submission: submission, camera: camera,
+                    settings: settings, target: target, time: Float(time),
+                    materialCache: rasterMaterialCaptureCache)
+            } else {
+                snapshot = RenderFrameSnapshot(
+                    submission: submission, camera: camera, settings: settings, target: target,
+                    time: Float(time), capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot,
+                    materialCache: rasterMaterialCaptureCache)
+            }
+            lastCapturedRasterFrameSnapshot = snapshot
+        }
+        return LiveFrameCapture(
+            scene: ObjectIdentifier(scene), cameraNode: cameraNode, cameraWorldMatrix: cameraNode.worldMatrix,
+            renderMode: renderMode, revisions: Self.revisions(of: scene), settings: settings, target: target,
+            submission: submission, snapshot: snapshot, captureStart: captureStart,
+            collectSeconds: collectSeconds, collectItemsSeconds: collectItemsSeconds,
+            collectSortSeconds: collectSortSeconds,
+            snapshotSeconds: snapshot == nil ? 0 : CACurrentMediaTime() - snapshotStart)
+    }
+
+    /// Whether a capture taken ahead of admission still describes the frame: same scene, camera and
+    /// mode, no scene revision or renderer setting changed, and the same target. Only the previous
+    /// frame's completion ran in between, so this guards against a completion handler editing state.
+    private func liveFrameCaptureIsCurrent(_ capture: LiveFrameCapture, scene: Scene, cameraNode: Node) -> Bool {
+        let drawableSize = accumulatedStillTarget
+            .map { CGSize(width: $0.width, height: $0.height) }
+            ?? view?.drawableSize ?? .zero
+        return capture.scene == ObjectIdentifier(scene)
+            && capture.cameraNode === cameraNode
+            && capture.cameraWorldMatrix.simdMatrix == cameraNode.worldMatrix.simdMatrix
+            && capture.renderMode == renderMode
+            && capture.revisions == Self.revisions(of: scene)
+            && capture.settings == forwardRenderSettingsSnapshot()
+            && capture.target == forwardRenderTargetSnapshot(drawableSize: drawableSize)
+    }
+
     private func renderFrame(
         scene: Scene,
         cameraOverride: Node?,
@@ -1508,12 +1664,31 @@ public final class MetalRenderer: @MainActor Renderer {
         guard !isTornDown, accumulatedStillTarget == nil || isAccumulatedStillFrame else {
             completion(.skipped); return
         }
-        let frameResourceEpoch = resourceEpoch
         let usesAsyncWorkerSubmission = allowsAsyncWorkerSubmission && usesAsyncRenderWorker
         if !usesAsyncWorkerSubmission && renderWorker.hasAsyncFrameInFlight {
             renderWorker.waitUntilIdleEncoding()
         }
-        let frameStart = CACurrentMediaTime()
+        // Frame pipelining: while the previous asynchronous frame still encodes, collect and capture
+        // this one — that reads only the scene, the collector and value settings, never pass state —
+        // then finish the previous frame (wait for its encoding, run its main completion in order)
+        // before anything below touches pass state. A frame then costs the worker's encoding plus the
+        // rest of preparation, not all of preparation plus encoding, and no tick is dropped.
+        var aheadCapture: LiveFrameCapture?
+        var pipelineWaitSeconds: CFTimeInterval = 0
+        if usesAsyncWorkerSubmission, overlapsFrameCaptureWithEncoding, renderWorker.hasAsyncFrameInFlight {
+            if forwardPass.isReady,
+               let cameraNode = cameraOverride ?? scene.activeCamera,
+               let camera = cameraNode.getComponent(CameraComponent.self) {
+                aheadCapture = captureLiveFrame(scene: scene, cameraNode: cameraNode, camera: camera,
+                                                captureStart: CACurrentMediaTime())
+            }
+            let waitStart = CACurrentMediaTime()
+            renderWorker.finishInFlightFrameNow()
+            pipelineWaitSeconds = CACurrentMediaTime() - waitStart
+        }
+        // Read after finishing the previous frame: its completion may have reset the epoch.
+        let frameResourceEpoch = resourceEpoch
+        let frameStart = aheadCapture?.captureStart ?? CACurrentMediaTime()
         // The stats recorder owns the begin/skip/finalize/publish transitions. It
         // seeds this frame's row from the last published one (advancing the index, carrying fps) and
         // hands back a lifecycle token: the `defer` finalizes+publishes unless the token opted out
@@ -1566,54 +1741,25 @@ public final class MetalRenderer: @MainActor Renderer {
 
         applySceneBackgroundEnvironment(scene.environment.background)
 
-        // Advance shader time by real elapsed time so it is frame-rate independent.
-        if let lastFrameTimestamp {
-            time += min(max(frameStart - lastFrameTimestamp, 0), 0.1)
-        }
-        lastFrameTimestamp = frameStart
-
         let viewProjectionMatrix = camera.projectionMatrix * camera.viewMatrix
         let cameraPosition = cameraNode.worldPosition
-        sceneRenderCollector.cullsLightsOutsideFrustum = cullsLightsOutsideFrustum
-        sceneRenderCollector.useSpatialIndex = useSpatialIndex
-        sceneRenderCollector.incrementalIndexUpdatesEnabled = incrementalIndexUpdatesEnabled
-        // Only the path-tracer path consumes `sceneItems` — plus the hybrid RT-on-raster consumers
-        // (SSR ray-traced miss fallback, ray-traced shadows), whose shared acceleration structures
-        // build from the full pre-cull set. The realtime raster draw path itself reads
-        // `renderItems`, so skip building the full set otherwise (big per-frame ARC saving).
-        let ssrRayTracedFallbackActive = screenSpaceReflection.isEnabled
-            && screenSpaceReflection.isRayTracedFallbackEnabled
-            && pathTracerCoordinator.supportsHardwareRayTracing
-        sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
-            || ssrRayTracedFallbackActive
-            || collectsSceneItemsForRayTracedShadows
-        let collectStart = CACurrentMediaTime()
-        var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-        applyShadowTechniqueOverride(to: &submission)
-        frameStats.cpuCollectTimeSeconds = CACurrentMediaTime() - collectStart
-        if !sceneRenderCollector.lastCollectWasCacheHit {
-            frameStats.cpuCollectItemsTimeSeconds = submission.collectItemsSeconds
-            frameStats.cpuCollectSortTimeSeconds = submission.collectSortSeconds
+        // The capture taken ahead of admission, when nothing it read has changed since; otherwise
+        // capture now (the in-line path takes no capture ahead).
+        let capture: LiveFrameCapture
+        if let aheadCapture, liveFrameCaptureIsCurrent(aheadCapture, scene: scene, cameraNode: cameraNode) {
+            capture = aheadCapture
+            frameStats.cpuPipelineWaitTimeSeconds = pipelineWaitSeconds
+            frameStats.pipelinedFrameCapture = true
+        } else {
+            if aheadCapture != nil { retakenAheadCaptureCount += 1 }
+            capture = captureLiveFrame(scene: scene, cameraNode: cameraNode, camera: camera,
+                                       captureStart: aheadCapture == nil ? frameStart : CACurrentMediaTime())
         }
-        // Ray-traced shadows also need `sceneItems` (TLAS input), but unlike the SSR fallback the
-        // decision depends on the *light set*, which is only known after collection: the frame that
-        // first discovers a `.rayTraced` caster re-collects once, and the sticky flag keeps
-        // steady-state RT frames single-collect. No `.rayTraced` caster keeps the historical
-        // skip-`sceneItems` path byte-identical.
-        var wantsRayTracedShadows = false
-        if renderMode != .pathTracer {
-            // Cheap pre-gate before the plan (which allocates its layer arrays): a light set with
-            // no `.rayTraced` caster can never produce an active plan, so the default frame stays
-            // allocation-free here.
-            wantsRayTracedShadows = submission.lights.contains(
-                where: { $0.castsShadows && $0.shadowTechnique == .rayTraced }
-            ) && planRayTracedShadows(lights: submission.lights, settings: shadowSettings).isActive
-            if wantsRayTracedShadows && !sceneRenderCollector.collectsSceneItems {
-                sceneRenderCollector.collectsSceneItems = true
-                submission = sceneRenderCollector.collect(scene: scene, camera: camera)
-                applyShadowTechniqueOverride(to: &submission)
-            }
-            collectsSceneItemsForRayTracedShadows = wantsRayTracedShadows
+        let submission = capture.submission
+        frameStats.cpuCollectTimeSeconds = capture.collectSeconds
+        if let itemsSeconds = capture.collectItemsSeconds, let sortSeconds = capture.collectSortSeconds {
+            frameStats.cpuCollectItemsTimeSeconds = itemsSeconds
+            frameStats.cpuCollectSortTimeSeconds = sortSeconds
         }
         frameStats.visitedNodeCount = submission.visitedNodeCount
         frameStats.culledMeshCount = submission.culledMeshCount
@@ -1735,35 +1881,10 @@ public final class MetalRenderer: @MainActor Renderer {
             beforeSlotRelease: readTiling, afterSlotRelease: publishTiling)
         gpuCompletion = MetalCommandCompletionGroup(commands: [(cmd, "live raster")], policy: commandCompletionPolicy,
             gpuFrameTime: gpuFrameTime)
-        // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
-        // identity matches the previous live frame, compares material values/revisions, and
-        // refreshes lights, particles and RT scalars even while geometry stores stay shared.
-        let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
-        let snapshotStart = CACurrentMediaTime()
-        let capturedRasterFrameSnapshot: RenderFrameSnapshot
-        if sceneRenderCollector.lastCollectWasCacheHit,
-           let previous = lastCapturedRasterFrameSnapshot,
-           capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
-            capturedRasterFrameSnapshot = RenderFrameSnapshot(
-                reusingItemStoresFrom: previous,
-                submission: submission,
-                camera: camera,
-                settings: forwardRenderSettingsSnapshot(),
-                target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-                time: Float(time)
-            )
-        } else {
-            capturedRasterFrameSnapshot = RenderFrameSnapshot(
-                submission: submission,
-                camera: camera,
-                settings: forwardRenderSettingsSnapshot(),
-                target: forwardRenderTargetSnapshot(drawableSize: drawableSize),
-                time: Float(time),
-                capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot
-            )
+        guard let capturedRasterFrameSnapshot = capture.snapshot else {
+            preconditionFailure("a raster live frame is always captured with its snapshot")
         }
-        lastCapturedRasterFrameSnapshot = capturedRasterFrameSnapshot
-        frameStats.cpuSnapshotCaptureTimeSeconds = CACurrentMediaTime() - snapshotStart
+        frameStats.cpuSnapshotCaptureTimeSeconds = capture.snapshotSeconds
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: capturedRasterFrameSnapshot,
@@ -1772,7 +1893,9 @@ public final class MetalRenderer: @MainActor Renderer {
             usesHiZVisibilityCulling: usesHiZCullingThisFrame
         ))
         let rasterFrameSnapshot = workerFrame.input.snapshot
-        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
+        // A live view keeps its cascades' texels while the camera moves (`DirectionalShadowCache`);
+        // offscreen stills draw theirs whole unless `stillsReuseCascadeTexels` says otherwise.
+        let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot, wraps: cacheStaticShadows)
         let shadowStage = makeShadowStagePlan(from: rasterFrameSnapshot, shadowFrame: shadowFrame)
         updateShadowDiagnostics(
             snapshot: rasterFrameSnapshot,
@@ -1822,8 +1945,11 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         let hasRasterShaderAlphaBlendMainItems = forwardPass.hasRasterShaderAlphaBlendMainItems(in: rasterFrameSnapshot)
         let postProcessReady = rasterPostProcessPass.isReady
+        // Additive surfaces never draw into the OIT targets (they get their own scene-colour draw), so
+        // a frame whose only transparent surfaces add keeps sorted transparency.
         let hasWeightedOITPipeline = !hasRasterShaderAlphaBlendMainItems
             && forwardPass.transparentWeightedOITPipelineForRenderPass() != nil
+            && forwardPass.hasRasterNonAdditiveTransparentMainItems(in: rasterFrameSnapshot)
         // TAA replaces MSAA while requested: the frame renders single-sample with a
         // jittered projection and the TAA resolve provides the anti-aliasing.
         let taaRequested = antiAliasingStorage.isTemporal
@@ -2314,6 +2440,7 @@ public final class MetalRenderer: @MainActor Renderer {
             CACurrentMediaTime() - frameStart
                 - statsBox.stats.cpuDrawableWaitTimeSeconds
                 - statsBox.stats.cpuFrameThrottleTimeSeconds
+                - statsBox.stats.cpuPipelineWaitTimeSeconds
         )
 
         // Hand the built frame to the pacer, which owns the worker-vs-main submission policy and
@@ -2487,7 +2614,8 @@ public final class MetalRenderer: @MainActor Renderer {
         from snapshot: RenderFrameSnapshot,
         shadowFrame: MetalShadowFrame,
         updatesShadowSlotOwners: Bool = true,
-        cachesPointShadows: Bool? = nil
+        cachesPointShadows: Bool? = nil,
+        reusesCascadeTexels: Bool? = nil
     ) -> RasterShadowStagePlan {
         let settings = snapshot.settings.shadowSettings
         var pointShadowSlices = [Int](repeating: -1, count: snapshot.lights.count)
@@ -2568,7 +2696,8 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowAreaRadii: spotShadowAreaRadii,
             needsShadowMeshes: settings.isEnabled
                 && (shadowFrame.isEnabled || !spotLights.isEmpty || !pointLights.isEmpty),
-            cacheStaticShadows: cachesPointShadows ?? cacheStaticShadows
+            cacheStaticShadows: cachesPointShadows ?? cacheStaticShadows,
+            reusesCascadeTexels: reusesCascadeTexels ?? cacheStaticShadows
         )
     }
 
@@ -3354,7 +3483,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 && reducedColorTexture != nil
                 && reducedDepthTexture != nil
             if reducedScale != nil && !usesReducedResolution { return false }
-            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot)
+            let shadowFrame = shadowPass.makeFrame(from: rasterFrameSnapshot, wraps: stillsReuseCascadeTexels)
             // Rebuild or restore the IBL maps if the HDR environment changed (cheap no-op otherwise).
             prepareEnvironmentIBLIfNeeded()
             prepareAtmosphereLUTIfNeeded(
@@ -3367,7 +3496,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // without advancing the live viewport's sticky slot ownership.
             let shadowStage = makeShadowStagePlan(
                 from: rasterFrameSnapshot, shadowFrame: shadowFrame, updatesShadowSlotOwners: false,
-                cachesPointShadows: false
+                cachesPointShadows: false, reusesCascadeTexels: stillsReuseCascadeTexels
             )
             var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
             var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(

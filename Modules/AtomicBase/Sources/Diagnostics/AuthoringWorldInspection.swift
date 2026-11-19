@@ -175,6 +175,8 @@ public enum AuthoringWorldInspector {
             }
         case let camera as CameraComponent:
             object["fovYDegrees"] = DiagnosticJSON.number(Double(camera.fieldOfViewYDegrees))
+            object["fovDegrees"] = DiagnosticJSON.number(Double(camera.fieldOfViewDegrees))
+            object["fovAxis"] = camera.fieldOfViewAxis.rawValue
             object["near"] = DiagnosticJSON.number(Double(camera.near))
             object["far"] = DiagnosticJSON.number(Double(camera.far))
             object["aspect"] = DiagnosticJSON.number(Double(camera.aspect))

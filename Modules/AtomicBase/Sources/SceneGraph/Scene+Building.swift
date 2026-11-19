@@ -21,7 +21,7 @@ public extension Scene {
     }
 
     /// Adds a camera node and makes it the scene's ``Scene/activeCamera``. Pass `lookAt` to orient
-    /// it toward a point, or set `rotation` directly.
+    /// it toward a point, or set `rotation` directly. `fov` is in degrees along `fovAxis`.
     @discardableResult
     func addCamera(
         name: String = "Camera",
@@ -29,6 +29,7 @@ public extension Scene {
         lookAt target: Vector3? = nil,
         rotation: Vector3 = .zero,
         fov: Float = 65,
+        fovAxis: CameraFieldOfViewAxis = .vertical,
         near: Float = 0.1,
         far: Float = 1000,
         aperture: Float = CameraComponent.defaultAperture,
@@ -42,7 +43,8 @@ public extension Scene {
         }
 
         let camera = CameraComponent(
-            fov: fov,
+            fieldOfViewDegrees: fov,
+            axis: fovAxis,
             near: near,
             far: far,
             aperture: aperture,
@@ -72,6 +74,7 @@ public extension Scene {
         renderLayer: MeshRenderLayer = .main,
         contributesToPathTracing: Bool? = nil,
         ignoresClipPlane: Bool = false,
+        depthBias: MeshDepthBias = .none,
         parent: Node? = nil
     ) -> Node {
         let node = Node(name: name)
@@ -84,7 +87,8 @@ public extension Scene {
                                         castsShadows: castsShadows,
                                         renderLayer: renderLayer,
                                         contributesToPathTracing: contributesToPathTracing,
-                                        ignoresClipPlane: ignoresClipPlane))
+                                        ignoresClipPlane: ignoresClipPlane,
+                                        depthBias: depthBias))
         (parent ?? root).addChild(node)
         return node
     }

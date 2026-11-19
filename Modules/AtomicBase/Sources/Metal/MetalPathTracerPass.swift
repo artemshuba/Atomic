@@ -1687,6 +1687,7 @@ final class MetalPathTracerPass {
             textureSlotsByReference: textureSlotsByReference
         )
         let uvTransform = PathTracerInstancePlacementKey.uvTransform(of: item.material)
+        let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         for (offset, slot) in range.enumerated() {
             let base = offset * 3
             let i0: Int
@@ -1719,6 +1720,9 @@ final class MetalPathTracerPass {
                 vertexNormal0: worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: faceNormal),
                 vertexNormal1: worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: faceNormal),
                 vertexNormal2: worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: faceNormal),
+                vertexTangents: Self.packedTangents(
+                    worldTangent(vertices[i0].tangent), worldTangent(vertices[i1].tangent),
+                    worldTangent(vertices[i2].tangent)),
                 uv0: transformedUV(vertices[i0].uv, transform: uvTransform),
                 uv1: transformedUV(vertices[i1].uv, transform: uvTransform),
                 uv2: transformedUV(vertices[i2].uv, transform: uvTransform),
@@ -1954,6 +1958,7 @@ final class MetalPathTracerPass {
         let n0 = worldVertexNormal(vertices[i0].normal, by: item.normalMatrix, fallback: normal)
         let n1 = worldVertexNormal(vertices[i1].normal, by: item.normalMatrix, fallback: normal)
         let n2 = worldVertexNormal(vertices[i2].normal, by: item.normalMatrix, fallback: normal)
+        let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         triangles.append(GPUPathTracerTriangle(
             v0: SIMD4<Float>(p0.x, p0.y, p0.z, 0),
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
@@ -1987,7 +1992,10 @@ final class MetalPathTracerPass {
             lightLayerWeights: SIMD4<Float>(repeating: 1),
             vertexNormal0: SIMD4<Float>(n0.x, n0.y, n0.z, 0),
             vertexNormal1: SIMD4<Float>(n1.x, n1.y, n1.z, 0),
-            vertexNormal2: SIMD4<Float>(n2.x, n2.y, n2.z, 0)
+            vertexNormal2: SIMD4<Float>(n2.x, n2.y, n2.z, 0),
+            vertexTangents: packedTangents(
+                worldTangent(vertices[i0].tangent), worldTangent(vertices[i1].tangent),
+                worldTangent(vertices[i2].tangent))
         ))
     }
 
@@ -2054,8 +2062,23 @@ final class MetalPathTracerPass {
     /// Alpha-cutout threshold for a material, or `0` when it does not alpha-test. Portal backdrops and
     /// basic materials have no base-colour texture to read opacity from, so only textured materials
     /// can carry one.
+    ///
+    /// An additive surface (`SurfaceBlendMode.additive`) gets a threshold no opacity reaches, so every
+    /// ray passes through it: it only adds light, which the path tracer does not model for it.
     private static func opacityThreshold(for material: RenderMaterialSnapshot) -> Float {
+        let additiveThreshold: Float = 2
+        switch material {
+        case .basic(let basic) where basic.surface.blendMode == .additive: return additiveThreshold
+        case .grid(let grid) where grid.surface.blendMode == .additive: return additiveThreshold
+        case .texture(let texture) where texture.surface.blendMode == .additive: return additiveThreshold
+        default: break
+        }
         guard case .texture(let material) = material else { return 0 }
+        // An alpha-blended surface is approximated as a cutout at half coverage: the path tracer has
+        // no stochastic-opacity hit yet (see `SurfaceBlendMode.alphaBlend`).
+        if material.surface.blendMode == .alphaBlend {
+            return max(material.surface.opacityThreshold, 0.5)
+        }
         return material.surface.opacityThreshold
     }
 
@@ -2068,6 +2091,7 @@ final class MetalPathTracerPass {
         vertexNormal0: Vector3,
         vertexNormal1: Vector3,
         vertexNormal2: Vector3,
+        vertexTangents: SIMD4<UInt32>,
         uv0: Vector2,
         uv1: Vector2,
         uv2: Vector2,
@@ -2108,8 +2132,16 @@ final class MetalPathTracerPass {
             lightLayerWeights: lanes.lightLayerWeights,
             vertexNormal0: SIMD4<Float>(vertexNormal0.x, vertexNormal0.y, vertexNormal0.z, 0),
             vertexNormal1: SIMD4<Float>(vertexNormal1.x, vertexNormal1.y, vertexNormal1.z, 0),
-            vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 0)
+            vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 0),
+            vertexTangents: vertexTangents
         )
+    }
+
+    /// Three world-space tangents in one lane set, as the shader unpacks them.
+    private static func packedTangents(_ t0: VertexTangent, _ t1: VertexTangent, _ t2: VertexTangent)
+        -> SIMD4<UInt32>
+    {
+        SIMD4(t0.packed, t1.packed, t2.packed, 0)
     }
 
     /// Test seam: the equivalence suite packs the same triangles through an independently written
@@ -2139,6 +2171,7 @@ final class MetalPathTracerPass {
             vertexNormal0: triangle.vertexNormal0,
             vertexNormal1: triangle.vertexNormal1,
             vertexNormal2: triangle.vertexNormal2,
+            vertexTangents: packedTangents(triangle.vertexTangent0, triangle.vertexTangent1, triangle.vertexTangent2),
             uv0: triangle.uv0, uv1: triangle.uv1, uv2: triangle.uv2,
             lightmapUV0: triangle.lightmapUV0,
             lightmapUV1: triangle.lightmapUV1,
@@ -2420,7 +2453,10 @@ final class MetalPathTracerPass {
             material.displacementTexture,
             // Only atlased when the material actually alpha-tests, so an unused mask never spends
             // atlas bytes (the atlas is byte-budgeted).
-            material.surface.opacityThreshold > 0 ? material.opacityTexture : nil
+            material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
+                ? material.opacityTexture : nil,
+            // Likewise the subsurface mask, only for a material that scatters.
+            material.surface.subsurface > 0 ? material.subsurfaceTexture : nil
         ].compactMap { $0 }
         references.append(contentsOf: bakedLightingLayerReferences(for: material))
         return references
@@ -2503,10 +2539,14 @@ final class MetalPathTracerPass {
             textureSlot(for: material.emissionTexture, in: slotsByReference),
             // Dedicated alpha-cutout mask; -1 means the cutout reads the base-colour texture's alpha
             // (`pt_cutout_rejects`). Previously an unused lane, so the record layout is unchanged.
-            material.surface.opacityThreshold > 0
+            material.surface.opacityThreshold > 0 || material.surface.blendMode == .alphaBlend
                 ? textureSlot(for: material.opacityTexture, in: slotsByReference)
                 : -1,
-            -1,
+            // Subsurface mask (red channel weights the scalar subsurface amount); -1 = uniform.
+            // Previously an unused lane, so the record layout is unchanged.
+            material.surface.subsurface > 0
+                ? textureSlot(for: material.subsurfaceTexture, in: slotsByReference)
+                : -1,
             -1
         )
     }
@@ -2657,7 +2697,8 @@ extension GPUPathTracerTriangle {
         lightLayerWeights: SIMD4<Float>(repeating: 1),
         vertexNormal0: .zero,
         vertexNormal1: .zero,
-        vertexNormal2: .zero
+        vertexNormal2: .zero,
+        vertexTangents: .zero
     )
 }
 

@@ -249,6 +249,7 @@ extension RasterPassBundle {
                 shadowFrame: shadowFrame,
                 settings: shadowSettings,
                 frameSlot: frameSlot,
+                reusesTexels: shadowStage.reusesCascadeTexels,
                 commandBuffer: commandBuffer,
                 resourceCache: resourceCache,
                 stats: &stats

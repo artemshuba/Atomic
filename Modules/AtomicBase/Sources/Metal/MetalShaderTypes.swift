@@ -92,6 +92,33 @@ struct GPUFrameUniforms {
     /// Appended (rather than inserted beside the original atmosphere fields) so every established
     /// `ShaderMaterialFrame` offset remains stable. A zero slot is the no-ozone legacy behavior.
     var atmosphereOzone: SIMD4<Float> = .zero
+    /// Scene and sky inputs for shader materials (appended):
+    /// clip space to world, for turning a depth sample into a position.
+    var inverseViewProj: simd_float4x4 = matrix_identity_float4x4
+    /// xy = the pass target's size in pixels, zw = its reciprocal. Set per pass.
+    var viewportSize: SIMD4<Float> = .zero
+    /// x = texture(16) holds the opaque scene colour behind the draw, y = texture(32) holds its depth;
+    /// 0 = the slot holds a placeholder. Set per pass.
+    var sceneInputs: SIMD4<Float> = .zero
+    /// The frame's sky for reflections: rgb = linear zenith colour, w = sky kind (0 none, 1 gradient,
+    /// 2 environment cube in texture(9)).
+    var skyZenith: SIMD4<Float> = .zero
+    /// rgb = linear horizon colour, w = environment intensity.
+    var skyHorizon: SIMD4<Float> = .zero
+    /// rgb = linear ground colour, w = highest mip of texture(9).
+    var skyGround: SIMD4<Float> = .zero
+    /// xyz = direction toward the sky's sun, w = glow exponent.
+    var skySunDirection: SIMD4<Float> = .zero
+    /// rgb = linear sun colour, w = intensity.
+    var skySunColor: SIMD4<Float> = .zero
+    /// Per cascade (x..w): the offset added to the cascade's uv to reach its window in the wrapped
+    /// map (``DirectionalShadowWindow/wrapOffset``), across and down.
+    var shadowCascadeWrapU: SIMD4<Float> = .zero
+    var shadowCascadeWrapV: SIMD4<Float> = .zero
+    /// Section-cut bound (``ClipPlane/bound``) equation: with a bound, a fragment is cut only where
+    /// it is also on the culled side of this plane (`max(dot(clipPlane, p), dot(clipBound, p)) < 0`).
+    /// `.zero` (default) means no bound, so single-plane cuts are unchanged. Appended slot.
+    var clipBound: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -179,6 +206,20 @@ struct GPUVelocityFrameUniforms {
     var viewport: SIMD4<Float>
 }
 
+/// The section cut's two equations as the shadow passes bind them at vertex buffer(3): the plane and
+/// its bound (``ClipPlane/boundEquation``), zero for no cut and no bound. Mirrors the MSL
+/// `SectionCutEquations`.
+struct GPUSectionCutEquations: Equatable {
+    var plane: SIMD4<Float> = .zero
+    var bound: SIMD4<Float> = .zero
+
+    /// The equations of `clipPlane`, or zeros without one.
+    init(_ clipPlane: ClipPlane?) {
+        plane = clipPlane?.equation ?? .zero
+        bound = clipPlane?.boundEquation ?? .zero
+    }
+}
+
 /// Per-draw uniforms for the raster velocity pass. Mirrors the MSL `VelocityDrawUniforms`.
 /// `setVertexBytes` per draw, so layout changes are append-only like every shared GPU struct.
 struct GPUVelocityDrawUniforms {
@@ -190,6 +231,8 @@ struct GPUVelocityDrawUniforms {
     /// World-space section equation; zero for no cut or an exempt object. Appended to the
     /// velocity-only ABI; both scalar and instanced shaders evaluate it before writing depth.
     var clipPlane: SIMD4<Float> = .zero
+    /// The section's bound equation (``ClipPlane/boundEquation``); zero for none. Appended.
+    var clipBound: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the TAA resolve pass (`f_taa_resolve`). Mirrors the MSL
@@ -438,7 +481,8 @@ struct GPUPathTracerTriangle {
     var textureSlots: SIMD4<Float>
     /// x=packed ORM, y=specular, z=normal, w=displacement texture slot (-1 if absent).
     var textureSlots2: SIMD4<Float>
-    /// x=emission texture slot (-1 if absent), yzw=reserved.
+    /// x=emission texture slot, y=alpha-cutout mask slot, z=subsurface mask slot (-1 if absent),
+    /// w=reserved.
     var textureSlots3: SIMD4<Float>
     /// x=roughness factor, y=metallic factor, z=AO strength, w=displacement scale.
     var textureFactors: SIMD4<Float>
@@ -474,6 +518,10 @@ struct GPUPathTracerTriangle {
     var vertexNormal0: SIMD4<Float>
     var vertexNormal1: SIMD4<Float>
     var vertexNormal2: SIMD4<Float>
+    /// World-space authored tangents at `v0`/`v1`/`v2` (xyz, packed as ``VertexTangent``'s
+    /// `int1010102Normalized`; w reserved). Zero lanes derive the normal-map frame from the UVs.
+    /// Appended — GPU-struct layout is append-only.
+    var vertexTangents: SIMD4<UInt32>
 }
 
 struct GPUPathTracerBVHNode {
@@ -696,6 +744,10 @@ struct MetalShadowFrame {
     /// World size one shadow-map texel covers in each cascade — for constant-width penumbra across
     /// cascades and resolution-aware normal bias.
     var cascadeTexelWorldSizes: [Float]
+    /// Where each cascade's map lies on its world-fixed texel grid and how it is stored; the shader
+    /// takes each one's ``DirectionalShadowWindow/wrapOffset``. May be shorter than the matrices when a
+    /// cascade could not be fitted; such a cascade is drawn unwrapped.
+    var cascadeWindows: [DirectionalShadowWindow] = []
     /// Camera forward (world space), used to compute a fragment's view depth for cascade selection.
     var cameraForward: Vector3
     var isEnabled: Bool
