@@ -1073,6 +1073,13 @@ extension MetalResourceCache {
         return textureResourceCache[reference.unpinnedIdentity] != nil
     }
 
+    /// Diagnostics for tests: the cached texture for `reference`, if resident.
+    func cachedTexture(_ reference: TextureReference) -> MTLTexture? {
+        lock.lock()
+        defer { lock.unlock() }
+        return textureResourceCache[reference.unpinnedIdentity]
+    }
+
     /// Caller holds the lock.
     private func pinnedTextureIdentities() -> Set<TextureReference> {
         guard !preparationPins.isEmpty else { return [] }

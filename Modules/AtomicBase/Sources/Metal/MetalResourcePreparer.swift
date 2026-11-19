@@ -420,6 +420,9 @@ final class MetalResourcePreparer: @unchecked Sendable {
         descriptor.arrayLength = source.arrayLength
         descriptor.sampleCount = source.sampleCount
         descriptor.usage = source.usage
+        // A generated asset's channel swizzle lives on the texture, not in its texels; dropping it
+        // would sample a two-channel normal map or a swapped colour differently from a frame load.
+        descriptor.swizzle = source.swizzle
         descriptor.storageMode = .private
         let texture = device.makeTexture(descriptor: descriptor)
         texture?.label = source.label

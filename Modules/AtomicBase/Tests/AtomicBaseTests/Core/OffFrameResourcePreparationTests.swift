@@ -426,6 +426,33 @@ final class OffFrameResourcePreparationTests: XCTestCase {
         XCTAssertFalse(renderer.isTextureResident(missing))
         ticket.cancel()
     }
+
+    /// A generated asset's channel swizzle is part of the texture, not its texels: the off-frame copy
+    /// into private storage must carry it, or it samples unlike the same asset loaded in the frame.
+    func testPreparedGeneratedTextureKeepsItsChannelSwizzle() async throws {
+        let executor = ManualResourcePreparationExecutor()
+        let renderer = try makeRenderer(executor)
+        defer { renderer.teardown() }
+        let swizzle = TextureChannelSwizzle(red: .green, green: .red, blue: .zero, alpha: .one)
+        let asset = TextureAsset(width: 4, height: 4, pixelFormat: .rgba8Unorm,
+                                 bytes: Array(repeating: [40, 200, 90, 255], count: 16).flatMap { $0 },
+                                 channelSwizzle: swizzle)
+        let reference = TextureReference.generated(asset, colorEncoding: .linear)
+
+        let ticket = renderer.prepareResources(for: ResourcePreparationRequest(textures: [reference], meshes: []),
+                                               priority: .normal)
+        await drain(executor, renderer)
+        try await ticket.value
+        let prepared = try XCTUnwrap(renderer.residentTexture(reference))
+        let expected = TextureLoader.metalSwizzle(swizzle)
+        XCTAssertEqual(prepared.storageMode, .private)
+        XCTAssertEqual(prepared.swizzle.red, expected.red)
+        XCTAssertEqual(prepared.swizzle.green, expected.green)
+        XCTAssertEqual(prepared.swizzle.blue, expected.blue)
+        XCTAssertEqual(prepared.swizzle.alpha, expected.alpha)
+        XCTAssertEqual(prepared.swizzle.red, .green, "red reads the source's green channel")
+        ticket.cancel()
+    }
 }
 
 // MARK: - Small concurrency helpers

@@ -1219,6 +1219,11 @@ public final class MetalRenderer: @MainActor Renderer {
         resourceCache.hasCachedTexture(reference)
     }
 
+    /// Diagnostics for tests: the resident texture for `reference`, if any.
+    func residentTexture(_ reference: TextureReference) -> MTLTexture? {
+        resourceCache.cachedTexture(reference)
+    }
+
     /// Diagnostics for tests: cached static/dynamic texture entries and mesh generations.
     var resourceCacheEntryCounts: (textures: Int, meshGenerations: Int) {
         (resourceCache.textureResourceCacheCount, resourceCache.meshBufferCacheCount)
