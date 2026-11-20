@@ -119,6 +119,12 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
     ///   Material Graph.
     public var graphDocument: GraphAuthoringDocument?
 
+    /// Optional code-material document: hand-written surface-shader Metal with a parameter schema.
+    /// Carried **opaque** like ``graphDocument`` and decoded by
+    /// `AtomicMaterialLibrary`; a document holds at most one of the two. The scalar/texture fields stay
+    /// the material product drawn wherever the code is not compiled.
+    public var codeDocument: GraphAuthoringDocument?
+
     /// Opaque wrapper around a serialized node-graph authoring document. Decodes and re-encodes the graph
     /// JSON object verbatim (via `JSONValue`) so `AtomicBase` can carry it in `.amaterial` files without
     /// knowing the graph schema. The editor decodes `json` into its `GraphDocument`.
@@ -227,7 +233,8 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         subsurfaceTexture: String? = nil,
         uvTransform: TextureUVTransform? = nil,
         textureFactors: TextureFactors? = nil,
-        graphDocument: GraphAuthoringDocument? = nil
+        graphDocument: GraphAuthoringDocument? = nil,
+        codeDocument: GraphAuthoringDocument? = nil
     ) {
         self.version = version
         self.type = type
@@ -274,6 +281,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
         self.uvTransform = uvTransform
         self.textureFactors = textureFactors
         self.graphDocument = graphDocument
+        self.codeDocument = codeDocument
     }
 
     /// Creates a document from a runtime material, preserving supported Atomic material families.
