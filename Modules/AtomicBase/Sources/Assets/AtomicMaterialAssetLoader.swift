@@ -121,7 +121,7 @@ public struct AtomicMaterialAssetDocument: Codable, Equatable, Sendable {
 
     /// Optional code-material document: hand-written surface-shader Metal with a parameter schema.
     /// Carried **opaque** like ``graphDocument`` and decoded by
-    /// `AtomicMaterialLibrary`; a document holds at most one of the two. The scalar/texture fields stay
+    /// `AtomicAssetLibrary`; a document holds at most one of the two. The scalar/texture fields stay
     /// the material product drawn wherever the code is not compiled.
     public var codeDocument: GraphAuthoringDocument?
 
