@@ -563,6 +563,13 @@ static float sample_point_shadow(float3 worldPos,
     X(texture3d<float>,         atmosphereAerialTransmittanceLUT, 28) \
     X(texture2d_array<float>,   rtShadowMask,                     23)
 
+// Textures a surface shader receives beyond the shared list above, in `atomic_shade_surface`'s order after
+// it. They live in their own list because the one above mirrors `shade_surface`'s texture order exactly,
+// and in that signature these come later (after the LTC tables, which this ABI does not carry yet).
+// ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
+#define ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(X) \
+    X(texture2d<float>,         ssgiTexture,                      26)
+
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
 #define ATOMIC_FWD_TEX_DECL(type, name, slot)  , type name [[texture(slot)]] // fragment entry-point param
@@ -582,6 +589,7 @@ static float sample_point_shadow(float3 worldPos,
     , constant uint4* lightTileHeaders [[buffer(3)]] \
     , constant uint* lightTileIndices [[buffer(4)]] \
     ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_DECL) \
+    ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_DECL) \
     , sampler textureSampler [[sampler(0)]] \
     , sampler shadowSampler [[sampler(1)]]
 
@@ -589,6 +597,7 @@ static float sample_point_shadow(float3 worldPos,
 //   return atomic_shade_surface(surface, in ATOMIC_SURFACE_LIGHTING_ARGS);
 #define ATOMIC_SURFACE_LIGHTING_ARGS \
     ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG) \
+    ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG) \
     , textureSampler, shadowSampler, material, frame, lights, lightTileHeaders, lightTileIndices
 
 // --- Public procedural surface descriptor + engine lighting entry point ---
@@ -620,11 +629,13 @@ struct AtomicSurface {
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
 ///   texture(29) atmosphere multiple scattering
-///   texture(27)/(28) atmosphere aerial radiance/transmittance  sampler(0) texture  sampler(1) shadow
+///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
+///   sampler(0) texture  sampler(1) shadow
 /// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
 static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                                           ShaderMaterialVertex in
                                           ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                          ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
                                           , sampler textureSampler
                                           , sampler shadowSampler
                                           , constant MaterialUniforms& material
@@ -673,15 +684,15 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // is unchanged.
     texture2d<float> nullLTCMatrixLUT;
     texture2d<float> nullLTCMagnitudeLUT;
-    // The public surface-shader ABI carries neither the SSGI injection (texture 26) nor the LTC
-    // tables (24/25), so this path opts out of both — host surfaces keep ambient/IBL and skip
-    // analytic area lights (documented residuals). The refraction texture stands in for the
-    // never-sampled `ssgiTexture` argument.
-    s.allowsScreenSpaceGI = false;
+    // Opaque host surfaces receive the screen-space GI injection (texture 26) like `f_main`: where the
+    // gather hit something, its bounce replaces the ambient/IBL diffuse irradiance. Translucent ones keep
+    // ambient/IBL: they may draw into the reduced-resolution side target, whose fragment coordinates do
+    // not address the full-resolution injection.
+    s.allowsScreenSpaceGI = s.baseColor.a >= 1.0;
     return shade_surface(s, in.worldPos, in.position
                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG)
                          , nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false
-                         , refractiveSceneTexture  // stands in for the never-sampled ssgiTexture (opted out above)
+                         , ssgiTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices);
 }

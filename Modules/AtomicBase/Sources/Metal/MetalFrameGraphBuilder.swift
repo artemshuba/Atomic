@@ -77,7 +77,7 @@ struct MetalFrameGraphBuilder {
         let outputDithering: Bool
         /// Whether this frame runs the screen-space GI chain: the `ssgi` graph node
         /// gathers from the TAA-resolved HDR scene color after the `taa` node, and the forward
-        /// pass injects *last* frame's accumulated output (texture 24 + `ssgiOptions`). Implies
+        /// pass injects *last* frame's accumulated output (texture 26 + `ssgiOptions`). Implies
         /// `taaActive && hdrOrderingActive`; `false` adds no passes/bindings — byte-identical.
         let ssgiActive: Bool
     }

@@ -662,7 +662,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         return sceneDepthCopy
     }
 
-    /// 1x1 fully transparent RGBA16F stand-in for the SSGI injection slot (texture 24), bound when
+    /// 1x1 fully transparent RGBA16F stand-in for the SSGI injection slot (texture 26), bound when
     /// screen-space GI is inactive or has no history yet. Zero confidence (alpha 0) means even an
     /// accidental sample injects nothing; with `ssgiOptions.x == 0` the shader skips the sample.
     func placeholderSSGITexture() -> MTLTexture? {

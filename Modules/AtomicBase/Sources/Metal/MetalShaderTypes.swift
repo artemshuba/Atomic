@@ -78,7 +78,7 @@ struct GPUFrameUniforms {
     var viewTransformOptions: SIMD4<Float> = .zero
     /// Screen-space GI injection: x = active (0/1), y = intensity, z/w = 1/viewport
     /// width/height in pixels (to map `fragCoord` to the injection texture's uv). When x >= 0.5 the
-    /// forward shader samples the bound SSGI irradiance texture (texture 24) and, weighted by its
+    /// forward shader samples the bound SSGI irradiance texture (texture 26) and, weighted by its
     /// confidence, replaces the constant-ambient/IBL diffuse irradiance with the gathered bounce.
     /// `.zero` (the default, every SSGI-off frame) skips the sample — byte-identical. Appended
     /// slot — never reorder (shared GPU-layout rule).

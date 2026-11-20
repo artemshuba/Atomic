@@ -858,10 +858,10 @@ struct ForwardSurface {
     bool isEmissive;
     bool lightingEnabled;
     bool hasSpecular;
-    // Screen-space GI injection opt-in: true on the engine's stock forward path (which binds
-    // the SSGI texture at slot 24); false on the host surface-shader path, whose public ABI does
-    // not carry the SSGI binding — those surfaces keep ambient/IBL (documented residual). Gates the
-    // `ssgiTexture` sample in `shade_surface`, so the host path may pass any bound texture there.
+    // Screen-space GI injection opt-in: true on the engine's stock forward path and for opaque
+    // host surface shaders, which both bind the SSGI texture at slot 26; false for translucent host
+    // surfaces, which may draw at reduced resolution and keep ambient/IBL. Gates the `ssgiTexture`
+    // sample in `shade_surface`.
     bool allowsScreenSpaceGI;
 };
 
