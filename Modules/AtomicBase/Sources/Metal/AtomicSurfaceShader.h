@@ -619,30 +619,18 @@ struct AtomicSurface {
     float3 emission;          // linear additive emission (pre-exposure)
 };
 
-/// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final
-/// shaded color — the surface-output evolution of a final-color `ShaderMaterial`. Declare the lighting set
-/// the engine binds for a surface-shader draw with `ATOMIC_SURFACE_LIGHTING_BINDINGS` and forward it with
-/// `ATOMIC_SURFACE_LIGHTING_ARGS` — both expand from the single-source list above so you never hand-order
-/// the slots. The bindings, for reference:
-///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
-///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
-///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
-///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
-///   texture(29) atmosphere multiple scattering
-///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
-///   sampler(0) texture  sampler(1) shadow
-/// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
-static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
-                                          ShaderMaterialVertex in
-                                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
-                                          ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
-                                          , sampler textureSampler
-                                          , sampler shadowSampler
-                                          , constant MaterialUniforms& material
-                                          , constant FrameUniforms& frame
-                                          , constant SceneLight* lights
-                                          , constant uint4* lightTileHeaders
-                                          , constant uint* lightTileIndices) {
+/// Optional sheen lobe for a host surface: the soft rim light of fibres (cloth, velvet, peach skin), on
+/// top of the surface's specular. Pass it to `atomic_shade_surface_sheen`.
+struct AtomicSheen {
+    float amount;     // 0..1, 0 = no sheen
+    float3 tint;      // linear sheen colour
+    float roughness;  // 0..1: low = a tight rim at grazing angles, high = a broad soft glow
+};
+
+/// The `ForwardSurface` a host surface lights as: every channel `AtomicSurface` has, defaults for the rest.
+static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& surface,
+                                                    ShaderMaterialVertex in,
+                                                    constant FrameUniforms& frame) {
     ForwardSurface s;
     s.baseColor = float4(max(surface.baseColor, float3(0.0)), saturate(surface.opacity));
     // Host surface shaders carry no baked-lighting layers, so the overlay's albedo is the base color
@@ -677,6 +665,26 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     s.isEmissive = false;
     s.lightingEnabled = true;
     s.hasSpecular = false;
+    // Opaque host surfaces receive the screen-space GI injection (texture 26) like `f_main`: where the
+    // gather hit something, its bounce replaces the ambient/IBL diffuse irradiance. Translucent ones keep
+    // ambient/IBL: they may draw into the reduced-resolution side target, whose fragment coordinates do
+    // not address the full-resolution injection.
+    s.allowsScreenSpaceGI = s.baseColor.a >= 1.0;
+    return s;
+}
+
+/// Lights a prepared `ForwardSurface`, or shows one of its channels in the albedo and normal debug views.
+static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s,
+                                                  ShaderMaterialVertex in
+                                                  ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                  ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                  , sampler textureSampler
+                                                  , sampler shadowSampler
+                                                  , constant MaterialUniforms& material
+                                                  , constant FrameUniforms& frame
+                                                  , constant SceneLight* lights
+                                                  , constant uint4* lightTileHeaders
+                                                  , constant uint* lightTileIndices) {
     // LTC area-light tables are not part of this ABI revision: hosts keep the pre-area-light
     // signature, so null textures are passed and `shade_surface` skips analytic area lights on
     // this path (they are never sampled). Host surface shaders therefore receive no direct
@@ -684,11 +692,6 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // is unchanged.
     texture2d<float> nullLTCMatrixLUT;
     texture2d<float> nullLTCMagnitudeLUT;
-    // Opaque host surfaces receive the screen-space GI injection (texture 26) like `f_main`: where the
-    // gather hit something, its bounce replaces the ambient/IBL diffuse irradiance. Translucent ones keep
-    // ambient/IBL: they may draw into the reduced-resolution side target, whose fragment coordinates do
-    // not address the full-resolution injection.
-    s.allowsScreenSpaceGI = s.baseColor.a >= 1.0;
     // The albedo and normal debug views show the surface's own channels, as `f_main` does for built-in
     // materials; a host can read them back to bake the surface into textures.
     if (s.debugViewMode == debugViewAlbedo) {
@@ -703,6 +706,54 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
                          , ssgiTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices);
+}
+
+/// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final
+/// shaded color — the surface-output evolution of a final-color `ShaderMaterial`. Declare the lighting set
+/// the engine binds for a surface-shader draw with `ATOMIC_SURFACE_LIGHTING_BINDINGS` and forward it with
+/// `ATOMIC_SURFACE_LIGHTING_ARGS` — both expand from the single-source list above so you never hand-order
+/// the slots. The bindings, for reference:
+///   buffer(0) MaterialUniforms  buffer(1) FrameUniforms  buffer(2) SceneLight[]  buffer(3)/(4) light tiles
+///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
+///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
+///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
+///   texture(29) atmosphere multiple scattering
+///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
+///   sampler(0) texture  sampler(1) shadow
+/// (Your custom ShaderMaterial params stay at buffer(5) and custom textures at 18..21.)
+static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
+                                          ShaderMaterialVertex in
+                                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                          ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                          , sampler textureSampler
+                                          , sampler shadowSampler
+                                          , constant MaterialUniforms& material
+                                          , constant FrameUniforms& frame
+                                          , constant SceneLight* lights
+                                          , constant uint4* lightTileHeaders
+                                          , constant uint* lightTileIndices) {
+    ForwardSurface s = atomic_forward_surface(surface, in, frame);
+    return atomic_shade_forward_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
+}
+
+/// `atomic_shade_surface` with a sheen lobe for fibres (`AtomicSheen`): cloth, velvet. Same bindings.
+static inline float4 atomic_shade_surface_sheen(thread const AtomicSurface& surface,
+                                                thread const AtomicSheen& sheen,
+                                                ShaderMaterialVertex in
+                                                ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                , sampler textureSampler
+                                                , sampler shadowSampler
+                                                , constant MaterialUniforms& material
+                                                , constant FrameUniforms& frame
+                                                , constant SceneLight* lights
+                                                , constant uint4* lightTileHeaders
+                                                , constant uint* lightTileIndices) {
+    ForwardSurface s = atomic_forward_surface(surface, in, frame);
+    s.sheenAmount = saturate(sheen.amount);
+    s.sheenTint = max(sheen.tint, float3(0.0));
+    s.sheenRoughness = saturate(sheen.roughness);
+    return atomic_shade_forward_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
 }
 
 #endif // ATOMIC_SURFACE_SHADER_H
