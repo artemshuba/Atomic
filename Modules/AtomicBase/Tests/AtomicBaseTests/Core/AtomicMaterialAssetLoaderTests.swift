@@ -189,6 +189,27 @@ final class AtomicMaterialAssetLoaderTests: XCTestCase {
         let legacy = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: legacyData)
         XCTAssertNil(legacy.graphDocument)
     }
+
+    /// `codeDocument` (a code material) is opaque like `graphDocument`:
+    /// AtomicBase round-trips it verbatim and never renders it.
+    func testCodeMaterialDocumentRoundTrips() throws {
+        let codeJSON: JSONValue = .object([
+            "version": .number(1),
+            "entryPoint": .string("f_surface"),
+            "source": .string("fragment float4 f_surface() { return 0; }"),
+            "parameters": .array([])
+        ])
+        var document = AtomicMaterialAssetDocument(color: [0.5, 0.5, 0.5])
+        XCTAssertNil(document.codeDocument)
+
+        document.codeDocument = AtomicMaterialAssetDocument.GraphAuthoringDocument(json: codeJSON)
+        let decoded = try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: JSONEncoder().encode(document))
+        XCTAssertEqual(decoded.codeDocument?.json, codeJSON)
+        XCTAssertNil(decoded.graphDocument)
+
+        let legacyData = try JSONEncoder().encode(AtomicMaterialAssetDocument(color: [0.2, 0.2, 0.2]))
+        XCTAssertNil(try JSONDecoder().decode(AtomicMaterialAssetDocument.self, from: legacyData).codeDocument)
+    }
 }
 
 private final class AtomicMaterialStubRenderer: Renderer {

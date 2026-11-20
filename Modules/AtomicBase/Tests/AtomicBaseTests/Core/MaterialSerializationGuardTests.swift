@@ -10,13 +10,14 @@ final class MaterialSerializationGuardTests: XCTestCase {
     /// MaterialDescriptor -> live material), the editor `EditorSceneSerializer` (HSceneTexturedMaterial
     /// write) + `AtomicSceneAssetLoader` (read), and the round-trip checks below. Then update this count.
     ///
-    /// Exempt from the descriptor/scene wiring: `graphDocument` is an **opaque editor-authoring** section
-    /// (material workflow) that AtomicBase round-trips verbatim and never renders — it only needs `init` +
-    /// Codable (asserted by `AtomicMaterialAssetLoaderTests.testGraphAuthoringDocumentRoundTrips`), not a
-    /// material-descriptor or `.ascene` mapping.
+    /// Exempt from the descriptor/scene wiring: `graphDocument` and `codeDocument` are **opaque authoring**
+    /// sections (material workflow, material library) that AtomicBase round-trips verbatim and never
+    /// renders — they only need `init` + Codable (asserted by
+    /// `AtomicMaterialAssetLoaderTests.testGraphAuthoringDocumentRoundTrips` and
+    /// `testCodeMaterialDocumentRoundTrips`), not a material-descriptor or `.ascene` mapping.
     func testMaterialDocumentFieldCountTripwire() {
         XCTAssertEqual(
-            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 45,
+            Mirror(reflecting: AtomicMaterialAssetDocument()).children.count, 46,
             "AtomicMaterialAssetDocument field count changed — see the wiring checklist above")
     }
 
