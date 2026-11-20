@@ -689,6 +689,14 @@ static inline float4 atomic_shade_surface(thread const AtomicSurface& surface,
     // ambient/IBL: they may draw into the reduced-resolution side target, whose fragment coordinates do
     // not address the full-resolution injection.
     s.allowsScreenSpaceGI = s.baseColor.a >= 1.0;
+    // The albedo and normal debug views show the surface's own channels, as `f_main` does for built-in
+    // materials; a host can read them back to bake the surface into textures.
+    if (s.debugViewMode == debugViewAlbedo) {
+        return s.baseColor;
+    }
+    if (s.debugViewMode == debugViewNormals) {
+        return float4(s.N * 0.5 + 0.5, s.baseColor.a);
+    }
     return shade_surface(s, in.worldPos, in.position
                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG)
                          , nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false
