@@ -89,6 +89,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
     /// - Parameters:
     ///   - resolvedSceneColor: This frame's lit HDR scene color (post TAA resolve, pre tone map).
     ///   - sceneDepth: Opaque scene depth matching `unjitteredViewProjection` (velocity pass depth).
+    ///   - sceneNormals: The velocity pass's world normals for the same depth, or `nil` to rebuild
+    ///     normals from depth differences (the gather's fallback).
     ///   - motion: The velocity target (full-resolution pixel deltas current→previous).
     ///   - unjitteredViewProjection: The frame's jitter-free view-projection (matches `sceneDepth`).
     ///   - width:/height: Full-resolution render size in pixels; a change invalidates history.
@@ -100,6 +102,7 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
     func encode(
         resolvedSceneColor: MTLTexture,
         sceneDepth: MTLTexture,
+        sceneNormals: MTLTexture? = nil,
         motion: MTLTexture,
         unjitteredViewProjection: Matrix4x4,
         cameraPosition: Vector3,
@@ -142,7 +145,7 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
                 Float(settings.quality.stepCount),
                 max(0.05, settings.radius * 0.1)
             ),
-            params1: SIMD4<Float>(Float(frameIndex % 1024), feedback, historyValid ? 1 : 0, 0),
+            params1: SIMD4<Float>(Float(frameIndex % 1024), feedback, historyValid ? 1 : 0, sceneNormals != nil ? 1 : 0),
             depthParams: SIMD4<Float>(depthA, depthB, 0.1, projectionMatrix[1, 1])
         )
         frameIndex &+= 1
@@ -175,7 +178,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
             label: "SSGI Gather",
             pipeline: gatherPipeline,
             target: gather,
-            textures: [resolvedSceneColor, sceneDepth]
+            // Without normals the scene color fills slot 2 as well; the gather does not read it then.
+            textures: [resolvedSceneColor, sceneDepth, sceneNormals ?? resolvedSceneColor]
         ), encodeFullscreen(
             label: "SSGI Temporal",
             pipeline: temporalPipeline,

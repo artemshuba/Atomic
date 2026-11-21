@@ -4,6 +4,11 @@ using namespace metal;
 
 // Preserve the opaque no-discard pipeline (and early depth testing) when section clipping is off.
 constant bool kVelocitySectionClipping [[function_constant(0)]];
+// Screen-space GI normals: the `_normals` fragment entry points also write the interpolated world
+// normal to a second target. Optional, so the motion-only pipelines need not specify it.
+constant bool kVelocityWritesNormalsValue [[function_constant(1)]];
+constant bool kVelocityWritesNormals = is_function_constant_defined(kVelocityWritesNormalsValue)
+    && kVelocityWritesNormalsValue;
 
 // Raster velocity / motion-vector pass.
 //
@@ -43,6 +48,7 @@ struct VelocityDrawUniforms {
 
 struct VelocityVSIn {
     float3 position [[attribute(0)]];
+    float3 normal   [[attribute(2)]]; // read only by the normals variants
 };
 
 struct VelocityInOut {
@@ -53,7 +59,21 @@ struct VelocityInOut {
     float4 prevClip;
     float clipDistance; // perspective-correct signed distance, matching forward fragment clipping
     float boundDistance; // the same for the cut's bound; very negative when there is none
+    float3 worldNormal; // unnormalized; zero unless the normals variant is specialized
 };
+
+// Object→world normal transform without a stored normal matrix: the cofactor matrix of the model's
+// linear part is det(M)·M⁻ᵀ, the inverse transpose up to scale, so non-uniform scale bends the normal
+// correctly. A mirroring transform (det < 0) flips the cofactor, which the sign restores. The caller
+// normalizes after interpolation.
+static inline float3 velocity_world_normal(float4x4 model, float3 normal) {
+    float3 c0 = model[0].xyz;
+    float3 c1 = model[1].xyz;
+    float3 c2 = model[2].xyz;
+    float3x3 cofactor = float3x3(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+    float3 worldNormal = cofactor * normal;
+    return dot(c0, cross(c1, c2)) < 0.0 ? -worldNormal : worldNormal;
+}
 
 // Shared projection so the scalar and instanced entry points are byte-identical per vertex.
 static inline VelocityInOut velocity_project(VelocityVSIn in,
@@ -67,6 +87,7 @@ static inline VelocityInOut velocity_project(VelocityVSIn in,
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
     out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
+    out.worldNormal = kVelocityWritesNormals ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
     return out;
 }
 
@@ -86,12 +107,28 @@ vertex VelocityInOut v_velocity_instanced(VelocityVSIn in [[stage_in]],
     return velocity_project(in, frame, draws[instanceID]);
 }
 
+// Screen-space pixel delta current→previous (`prevPixel - curPixel`, y-down pixel coordinates — the
+// mapping of the PT motion AOV). Shared by every velocity fragment entry point.
+static inline float4 velocity_motion(float4 curClip, float4 prevClip, constant VelocityFrameUniforms& frame) {
+    if (fabs(curClip.w) < 1e-6 || fabs(prevClip.w) < 1e-6) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    float2 curNdc = curClip.xy / curClip.w;
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * frame.viewport.x,
+                             (0.5 - curNdc.y * 0.5) * frame.viewport.y);
+    float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * frame.viewport.x,
+                              (0.5 - prevNdc.y * 0.5) * frame.viewport.y);
+    return float4(prevPixel - curPixel, 0.0, 1.0);
+}
+
 // Alpha-cutout variants. Motion vectors must agree with what the colour pass actually drew: a masked
 // texel writes no colour, so it must write no motion either, or TAA reprojects a neighbouring pixel
 // through a hole that is not there. Separate entry points (and a separate vertex input carrying the
 // mesh UV) so ordinary opaque geometry keeps the leaner layout above.
 struct VelocityCutoutVSIn {
     float3 position [[attribute(0)]];
+    float3 normal   [[attribute(2)]]; // read only by the normals variants
     float2 uv       [[attribute(3)]];
 };
 
@@ -101,6 +138,7 @@ struct VelocityCutoutInOut {
     float4 prevClip;
     float clipDistance; // perspective-correct signed distance, matching forward fragment clipping
     float boundDistance; // the same for the cut's bound; very negative when there is none
+    float3 worldNormal; // unnormalized; zero unless the normals variant is specialized
     float2 uv;
 };
 
@@ -115,6 +153,7 @@ static inline VelocityCutoutInOut velocity_project_cutout(VelocityCutoutVSIn in,
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
     out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
+    out.worldNormal = kVelocityWritesNormals ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
     out.uv = in.uv;
     return out;
 }
@@ -132,8 +171,6 @@ vertex VelocityCutoutInOut v_velocity_instanced_cutout(VelocityCutoutVSIn in [[s
     return velocity_project_cutout(in, frame, draws[instanceID]);
 }
 
-// Motion encoding is copied from `f_velocity` rather than shared through a helper so the two stay
-// readable side by side; any change to the encoding must be made in both.
 fragment float4 f_velocity_cutout(VelocityCutoutInOut in [[stage_in]],
                                   constant AlphaCutoutUniforms& cutout [[buffer(0)]],
                                   constant VelocityFrameUniforms& frame [[buffer(1)]],
@@ -142,30 +179,64 @@ fragment float4 f_velocity_cutout(VelocityCutoutInOut in [[stage_in]],
         discard_fragment();
     }
     if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
-    if (fabs(in.curClip.w) < 1e-6 || fabs(in.prevClip.w) < 1e-6) {
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
-    float2 curNdc = in.curClip.xy / in.curClip.w;
-    float2 prevNdc = in.prevClip.xy / in.prevClip.w;
-    float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * frame.viewport.x,
-                             (0.5 - curNdc.y * 0.5) * frame.viewport.y);
-    float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * frame.viewport.x,
-                              (0.5 - prevNdc.y * 0.5) * frame.viewport.y);
-    return float4(prevPixel - curPixel, 0.0, 1.0);
+    return velocity_motion(in.curClip, in.prevClip, frame);
 }
 
 fragment float4 f_velocity(VelocityInOut in [[stage_in]],
                            constant VelocityFrameUniforms& frame [[buffer(1)]]) {
     if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
-    if (fabs(in.curClip.w) < 1e-6 || fabs(in.prevClip.w) < 1e-6) {
-        return float4(0.0, 0.0, 0.0, 1.0);
+    return velocity_motion(in.curClip, in.prevClip, frame);
+}
+
+// --- Screen-space GI normals (second target) ---
+//
+// The SSGI gather needs the surface normal at each ray origin. Rebuilt from depth differences it is
+// one flat normal per depth texel: a tessellated curve shades its bounce in facets, and a crease
+// inside a texel disappears. These variants write the interpolated vertex normal instead, so the
+// gather sees the same smooth normal the forward pass lights with (vertex normals only — normal maps
+// and surface-shader normals are not evaluated here). The normal is turned toward the side of the
+// triangle the camera sees, so a two-sided surface viewed from behind hemispheres the right way.
+// World space, octahedral-encoded into an `rg16Snorm` target (`MetalVelocityPass.normalPixelFormat`).
+
+struct VelocityNormalsOut {
+    float4 motion [[color(0)]];
+    float4 normal [[color(1)]];
+};
+
+// Octahedral encoding (Cigolle et al. 2014): the unit sphere folded onto the [-1, 1]² square.
+static inline float2 velocity_octahedral_encode(float3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 signs = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * signs;
+}
+
+static inline float4 velocity_encoded_normal(float3 worldNormal, bool frontFacing) {
+    float lengthSquared = dot(worldNormal, worldNormal);
+    float3 n = lengthSquared > 1e-12 ? worldNormal * rsqrt(lengthSquared) : float3(0.0, 1.0, 0.0);
+    return float4(velocity_octahedral_encode(frontFacing ? n : -n), 0.0, 0.0);
+}
+
+fragment VelocityNormalsOut f_velocity_normals(VelocityInOut in [[stage_in]],
+                                               bool frontFacing [[front_facing]],
+                                               constant VelocityFrameUniforms& frame [[buffer(1)]]) {
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityNormalsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.normal = velocity_encoded_normal(in.worldNormal, frontFacing);
+    return out;
+}
+
+fragment VelocityNormalsOut f_velocity_cutout_normals(VelocityCutoutInOut in [[stage_in]],
+                                                      bool frontFacing [[front_facing]],
+                                                      constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                                                      constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                                      texture2d<float> opacitySource [[texture(0)]]) {
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
     }
-    float2 curNdc = in.curClip.xy / in.curClip.w;
-    float2 prevNdc = in.prevClip.xy / in.prevClip.w;
-    // NDC → y-down pixel coordinates (identical mapping to the PT motion AOV).
-    float2 curPixel = float2((curNdc.x * 0.5 + 0.5) * frame.viewport.x,
-                             (0.5 - curNdc.y * 0.5) * frame.viewport.y);
-    float2 prevPixel = float2((prevNdc.x * 0.5 + 0.5) * frame.viewport.x,
-                              (0.5 - prevNdc.y * 0.5) * frame.viewport.y);
-    return float4(prevPixel - curPixel, 0.0, 1.0);
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityNormalsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.normal = velocity_encoded_normal(in.worldNormal, frontFacing);
+    return out;
 }

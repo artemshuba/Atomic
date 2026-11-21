@@ -137,7 +137,8 @@ struct GPURasterPostUniforms {
     /// x = bloom soft knee, yzw = reserved.
     var bloomOptions: SIMD4<Float>
     /// x = AO radius-mode flag (0 = pixels, 1 = world), y = world radius in metres, z = projection
-    /// vertical scale (P11), w = reserved. Packed by
+    /// vertical scale (P11), w = SSGI occlusion handoff (composite only: `1` fades AO toward 1 by
+    /// the SSGI hit confidence bound at texture 6; `0` everywhere else). xyz are packed by
     /// ``RendererAmbientOcclusionSettings/gpuWorldParams(projectionMatrix:)``. Appended slot —
     /// never reorder (shared GPU-layout rule).
     var aoWorldParams: SIMD4<Float> = SIMD4<Float>(0, 0.5, 1, 0)

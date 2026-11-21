@@ -6,8 +6,9 @@ using namespace metal;
 // Three fullscreen passes, owned by `MetalScreenSpaceGIPass`:
 //
 // 1. `f_ssgi_gather` (half resolution): for each pixel, reconstruct the world position from the
-//    opaque depth (the velocity pass depth — single-sample, jitter-free) and a world normal from
-//    min-side depth differences (the GTAO reconstruction — no G-buffer pass needed), then march
+//    opaque depth (the velocity pass depth — single-sample, jitter-free) and take the world normal
+//    the velocity pass wrote beside it (interpolated vertex normals, octahedral; when absent, a
+//    normal rebuilt from min-side depth differences — the GTAO reconstruction), then march
 //    `rayCount` cosine-weighted hemisphere rays through the depth buffer (the SSR world-space
 //    march). A ray that passes behind a surface within the thickness tolerance is a hit and
 //    samples the **TAA-resolved scene-referred HDR scene color** — the lit image of the frame the
@@ -65,7 +66,7 @@ struct SSGIUniforms {
     float4x4 invViewProj; // its inverse
     float4 cameraPos;     // xyz = world camera position
     float4 params0;       // x = radius (m), y = ray count, z = step count, w = thickness (m)
-    float4 params1;       // x = temporal jitter frame index, y = feedback, z = history valid (0/1), w = reserved
+    float4 params1;       // x = temporal jitter frame index, y = feedback, z = history valid (0/1), w = scene normals bound (0/1)
     float4 depthParams;   // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), z = bilateral depth tolerance, w = projection P11 (= 1/tan(fovY/2))
 };
 
@@ -149,9 +150,20 @@ static float3 ssgi_reconstruct_normal(float2 uv,
     return len > 1e-4 ? n / len : float3(0.0, 1.0, 0.0);
 }
 
+// Inverse of `velocity_octahedral_encode` (Velocity.metal).
+static float3 ssgi_octahedral_decode(float2 e) {
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        float2 signs = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signs;
+    }
+    return normalize(n);
+}
+
 fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
                               texture2d<float> sceneColor [[texture(0)]],
                               depth2d<float> sceneDepth [[texture(1)]],
+                              texture2d<float> sceneNormals [[texture(2)]],
                               constant SSGIUniforms& U [[buffer(0)]]) {
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -174,11 +186,19 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
     }
 
     float3 P = ssgi_world_position(uv, depth, U.invViewProj);
-    float3 N = ssgi_reconstruct_normal(uv, depth, P, sceneDepth, U.invViewProj);
-    // Flip toward the camera if the reconstruction faced away (grazing silhouettes).
-    float3 toCamera = normalize(U.cameraPos.xyz - P);
-    if (dot(N, toCamera) < 0.0) {
-        N = -N;
+    float3 N;
+    if (U.params1.w > 0.5) {
+        // The velocity pass already turned the normal toward the side of the triangle the camera
+        // sees. A smooth normal near a silhouette may lean slightly away from the camera; that is
+        // its true orientation, so it is not flipped.
+        N = ssgi_octahedral_decode(sceneNormals.sample(pointSampler, uv).xy);
+    } else {
+        N = ssgi_reconstruct_normal(uv, depth, P, sceneDepth, U.invViewProj);
+        // Flip toward the camera if the reconstruction faced away (grazing silhouettes).
+        float3 toCamera = normalize(U.cameraPos.xyz - P);
+        if (dot(N, toCamera) < 0.0) {
+            N = -N;
+        }
     }
 
     float radius = max(U.params0.x, 0.01);

@@ -330,16 +330,22 @@ public final class MetalRenderer: @MainActor Renderer {
         taaHistoryInvalidationPending = true
     }
 
-    /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
-    /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
-    /// since the last invalidation. Not used on the render path.
     /// The AO pass's accumulated factor texture (see `MetalAmbientOcclusionPass.accumulatedTextureForTesting`).
     func ambientOcclusionAccumulationTextureForTesting() -> MTLTexture? {
         ambientOcclusionPass?.accumulatedTextureForTesting
     }
 
+    /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
+    /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
+    /// since the last invalidation. Not used on the render path.
     func screenSpaceGIInjectionTextureForTesting() -> MTLTexture? {
         ssgiPass.injectionTexture
+    }
+
+    /// Test seam: the world normals the last velocity encode wrote for the SSGI gather
+    /// (octahedral `rg16Snorm`), or `nil` when it wrote none.
+    func screenSpaceGINormalTextureForTesting() -> MTLTexture? {
+        velocityPass.normalTexture
     }
 
     /// Test seam: whether a `globalIllumination` enable toggle deferred its SSGI-history reset to the

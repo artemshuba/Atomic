@@ -1065,6 +1065,10 @@ struct MetalFrameGraphBuilder {
                 }
             }
 
+            // This frame's SSGI output, when the gather runs: the post composite reads its hit
+            // confidence to hand occlusion over from AO (see the post node below).
+            var ssgiOutputForPost: RenderGraph.ResourceHandle?
+
             // TAA: velocity target + temporal resolve, after every world-content
             // writer (forward/transparent/volumetrics/SSR/OIT-compose) and before post. The
             // resolve output (the new history) *becomes* the frame's scene color for the post
@@ -1091,6 +1095,8 @@ struct MetalFrameGraphBuilder {
                         hiZCulledObjectIDs: inputs.hiZCulledObjectIDs,
                         frameSlot: frameSlot,
                         usesInstancing: rasterFrameSnapshot.settings.usesInstancedMeshDrawing,
+                        // The SSGI gather hemispheres around these instead of depth-rebuilt normals.
+                        writesNormals: inputs.ssgiActive,
                         commandBuffer: cmd,
                         stats: &statsBox.stats
                     )
@@ -1127,6 +1133,7 @@ struct MetalFrameGraphBuilder {
                 // uploads (the zero-upload idle assertions hold).
                 if inputs.ssgiActive {
                     let ssgiOutputResource = graph.importResource("ssgiOutput")
+                    ssgiOutputForPost = ssgiOutputResource
                     graph.addPass("ssgi", reads: [sceneColorResource, velocityMotionResource], writes: [ssgiOutputResource]) {
                         guard context.pipelineFailure == nil,
                               let resolvedColor = context.sceneColor,
@@ -1135,6 +1142,7 @@ struct MetalFrameGraphBuilder {
                         let encoded = ssgiPass.encode(
                             resolvedSceneColor: resolvedColor,
                             sceneDepth: depth,
+                            sceneNormals: velocityPass.normalTexture,
                             motion: motion,
                             unjitteredViewProjection: inputs.unjitteredViewProjectionMatrix,
                             cameraPosition: cameraPosition,
@@ -1154,7 +1162,8 @@ struct MetalFrameGraphBuilder {
             // bound: an unread write would get its producing pass culled from the plan.
             let postReads = [sceneColorResource]
                 + [oitAccumulationResource, oitRevealageResource, ambientOcclusionResource,
-                   ambientOcclusionTemporalResource, ambientOcclusionDenoisedResource].compactMap { $0 }
+                   ambientOcclusionTemporalResource, ambientOcclusionDenoisedResource,
+                   ssgiOutputForPost].compactMap { $0 }
             // At full scale the post pass writes the drawable directly (and marks the world colour done).
             // Under render scale it writes the reduced-size drawable-format target instead, and a
             // following upscale pass magnifies it to the full-resolution drawable.
@@ -1182,14 +1191,20 @@ struct MetalFrameGraphBuilder {
                 let outputDitherAmplitude = inputs.outputDithering
                     ? MetalRenderer.outputDitherAmplitude(for: postTarget.pixelFormat)
                     : 0
+                // SSGI occlusion handoff: with this frame's gather available, AO darkens only the
+                // share of the hemisphere SSGI missed — the forward pass already replaced the hit
+                // share's ambient/IBL with measured bounce, so AO there would count occlusion twice.
+                let ssgiOcclusionTexture = ssgiOutputForPost != nil ? ssgiPass.injectionTexture : nil
+                var aoWorldParams = rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
+                    projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
+                aoWorldParams.w = ssgiOcclusionTexture != nil ? 1 : 0
                 let postUniforms = GPURasterPostUniforms(
                     tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
                     aoParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuParams,
                     bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
                     bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions,
-                    aoWorldParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
-                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
+                    aoWorldParams: aoWorldParams,
                     aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
                         projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
                     // Dedicated AO texture active this frame (reduced estimate and/or denoise) →
@@ -1238,6 +1253,7 @@ struct MetalFrameGraphBuilder {
                             ? context.ambientOcclusionDenoised
                             : (aoTemporalActive ? context.ambientOcclusionTemporal : context.ambientOcclusion))
                         : nil,
+                    screenSpaceGITexture: ssgiOcclusionTexture,
                     postUniforms: postUniforms,
                     commandBuffer: cmd
                 ) {

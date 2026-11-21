@@ -131,22 +131,23 @@ enum MetalPipelineFactory {
     /// `v_velocity`/`f_velocity` into an `rg16Float` motion target (screen-space pixel delta
     /// current→previous) with a private single-sample depth buffer, independent of the
     /// multisampled forward pass — the same structure as the SSR G-buffer prepass.
+    ///
+    /// `writesNormals` selects the screen-space GI variant, which also writes the world normal to a
+    /// second ``MetalVelocityPass/normalPixelFormat`` target.
     static func makeVelocityPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         instanced: Bool = false,
-        sectionClipping: Bool = false
+        sectionClipping: Bool = false,
+        writesNormals: Bool = false
     ) throws -> MTLRenderPipelineState {
-        let constants = MTLFunctionConstantValues()
-        var clips = sectionClipping
-        constants.setConstantValue(&clips, type: .bool, index: 0)
+        let constants = makeVelocityConstants(sectionClipping: sectionClipping, writesNormals: writesNormals)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = try library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity", constantValues: constants)
-        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity", constantValues: constants)
-        descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
-        descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
-        descriptor.rasterSampleCount = 1
+        descriptor.fragmentFunction = try library.makeFunction(
+            name: writesNormals ? "f_velocity_normals" : "f_velocity", constantValues: constants)
+        configureVelocityAttachments(descriptor, writesNormals: writesNormals)
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -158,20 +159,40 @@ enum MetalPipelineFactory {
         device: MTLDevice,
         library: MTLLibrary,
         instanced: Bool = false,
-        sectionClipping: Bool = false
+        sectionClipping: Bool = false,
+        writesNormals: Bool = false
     ) throws -> MTLRenderPipelineState {
         let vertexName = instanced ? "v_velocity_instanced_cutout" : "v_velocity_cutout"
-        let constants = MTLFunctionConstantValues()
-        var clips = sectionClipping
-        constants.setConstantValue(&clips, type: .bool, index: 0)
+        let constants = makeVelocityConstants(sectionClipping: sectionClipping, writesNormals: writesNormals)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = try library.makeFunction(name: vertexName, constantValues: constants)
-        descriptor.fragmentFunction = try library.makeFunction(name: "f_velocity_cutout", constantValues: constants)
+        descriptor.fragmentFunction = try library.makeFunction(
+            name: writesNormals ? "f_velocity_cutout_normals" : "f_velocity_cutout", constantValues: constants)
+        configureVelocityAttachments(descriptor, writesNormals: writesNormals)
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Velocity function constants: 0 = section clipping, 1 = normals output. The normals constant is
+    /// set only when on, so the motion-only functions specialize exactly as before it existed.
+    private static func makeVelocityConstants(sectionClipping: Bool, writesNormals: Bool) -> MTLFunctionConstantValues {
+        let constants = MTLFunctionConstantValues()
+        var clips = sectionClipping
+        constants.setConstantValue(&clips, type: .bool, index: 0)
+        if writesNormals {
+            var normals = true
+            constants.setConstantValue(&normals, type: .bool, index: 1)
+        }
+        return constants
+    }
+
+    private static func configureVelocityAttachments(_ descriptor: MTLRenderPipelineDescriptor, writesNormals: Bool) {
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
+        if writesNormals {
+            descriptor.colorAttachments[1].pixelFormat = MetalVelocityPass.normalPixelFormat
+        }
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
         descriptor.rasterSampleCount = 1
-        return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     /// TAA resolve pipeline: a fullscreen triangle (`v_taa_fullscreen`)

@@ -13,7 +13,7 @@ struct RasterPostUniforms {
     float4 aoParams;          // x = enabled (0/1), y = intensity, z = radius pixels, w = depth bias
     float4 bloomParams;       // x = enabled (0/1), y = threshold, z = intensity, w = radius multiplier
     float4 bloomOptions;      // x = soft knee, yzw = reserved
-    float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = reserved
+    float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = SSGI occlusion handoff (0/1, composite only)
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
@@ -662,6 +662,7 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          depth2d<float> sceneDepth [[texture(3)]],
                                          texture2d<float> bloomTexture [[texture(4)]],
                                          texture2d<float> aoTexture [[texture(5)]],
+                                         texture2d<float> ssgiTexture [[texture(6)]],
                                          constant RasterPostUniforms& post [[buffer(0)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
@@ -672,6 +673,14 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     float ao = post.aoUpsampleParams.x > 0.5
         ? raster_ssao_upsample(in.uv, aoTexture, sceneDepth, post)
         : raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post);
+    // SSGI occlusion handoff (aoWorldParams.w): where the screen-space GI gather hit geometry
+    // (confidence in .a), the forward pass already replaced that share of the ambient/IBL irradiance
+    // with the measured bounce, so the occlusion is counted there. AO darkens only the share SSGI
+    // missed: ao' = 1 - (1 - ao)(1 - confidence). Off (0) on every SSGI-off frame — byte-identical.
+    if (post.aoWorldParams.w > 0.5) {
+        float ssgiConfidence = saturate(ssgiTexture.sample(colorSampler, in.uv).a);
+        ao = mix(ao, 1.0, ssgiConfidence);
+    }
 
     float3 bloom;
     if (post.bloomOptions.y > 0.5) {

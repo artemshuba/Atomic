@@ -413,6 +413,7 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         depthTexture: MTLTexture? = nil,
         bloomTexture: MTLTexture? = nil,
         ambientOcclusionTexture: MTLTexture? = nil,
+        screenSpaceGITexture: MTLTexture? = nil,
         postUniforms: GPURasterPostUniforms,
         commandBuffer: MTLCommandBuffer
     ) -> Bool {
@@ -442,6 +443,9 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         encoder.setFragmentTexture(depthTexture, index: 3)
         encoder.setFragmentTexture(bloomTexture ?? emptyBloom(), index: 4)
         encoder.setFragmentTexture(ambientOcclusionTexture ?? emptyAmbientOcclusion(), index: 5)
+        // Read only under the SSGI occlusion handoff (`aoWorldParams.w`); otherwise any bound
+        // texture satisfies the binding.
+        encoder.setFragmentTexture(screenSpaceGITexture ?? emptyAmbientOcclusion(), index: 6)
         var uniforms = postUniforms
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

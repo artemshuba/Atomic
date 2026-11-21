@@ -22,6 +22,10 @@ import Metal
 ///
 /// Pixels no geometry covers keep the clear value `(0, 0)` — background/sky is treated as static.
 ///
+/// While screen-space GI runs, the pass also writes each opaque fragment's interpolated world normal
+/// to a second target (``normalPixelFormat``, octahedral) for the SSGI gather; frames without SSGI
+/// keep the motion-only pipelines and allocate no normal target.
+///
 /// Encoded only while a temporal consumer (TAA) is active, so a build with TAA off encodes
 /// nothing and stays byte-identical. Targets are renderer-owned render targets, **not uploads** —
 /// the static-scene zero-upload assertions (`LiveRenderPathSmokeTests`) are unaffected.
@@ -35,12 +39,42 @@ final class MetalVelocityPass: @unchecked Sendable {
     static let motionPixelFormat: MTLPixelFormat = .rg16Float
     /// Private depth buffer format for the velocity re-draw.
     static let depthPixelFormat: MTLPixelFormat = .depth32Float
+    /// Screen-space GI normal target: the world normal, octahedral-encoded (`Velocity.metal`).
+    static let normalPixelFormat: MTLPixelFormat = .rg16Snorm
+
+    /// The four draw shapes' pipelines for one specialization (section clipping on or off, normals
+    /// written or not).
+    private struct PipelineSet {
+        let opaque: MTLRenderPipelineState
+        /// Instanced vertex variant (`v_velocity_instanced`); reads the per-object uniforms as a
+        /// buffer indexed by `instance_id`. Adjacent same-mesh opaque runs draw as one call.
+        let instanced: MTLRenderPipelineState
+        /// Alpha-tested variants, used only for masked items so opaque geometry keeps the leaner
+        /// vertex input.
+        let cutout: MTLRenderPipelineState
+        let instancedCutout: MTLRenderPipelineState
+
+        @MainActor
+        static func make(device: MTLDevice, library: MTLLibrary, clipped: Bool, normals: Bool) throws -> PipelineSet {
+            try PipelineSet(
+                opaque: MetalPipelineFactory.makeVelocityPipelineState(
+                    device: device, library: library, sectionClipping: clipped, writesNormals: normals),
+                instanced: MetalPipelineFactory.makeVelocityPipelineState(
+                    device: device, library: library, instanced: true, sectionClipping: clipped, writesNormals: normals),
+                cutout: MetalPipelineFactory.makeVelocityCutoutPipelineState(
+                    device: device, library: library, sectionClipping: clipped, writesNormals: normals),
+                instancedCutout: MetalPipelineFactory.makeVelocityCutoutPipelineState(
+                    device: device, library: library, instanced: true, sectionClipping: clipped, writesNormals: normals))
+        }
+    }
 
     private let device: MTLDevice
-    private var pipeline: MTLRenderPipelineState?
-    /// Instanced velocity vertex variant (`v_velocity_instanced`); reads the per-object uniforms as
-    /// a buffer indexed by `instance_id`. Adjacent same-mesh opaque runs draw as one call.
-    private var instancedPipeline: MTLRenderPipelineState?
+    /// Motion-only pipelines; section-clipped companions keep discard out of the ordinary ones.
+    private var pipelines: PipelineSet?
+    private var clippedPipelines: PipelineSet?
+    /// Motion + normal pipelines, built in ``configure(library:)`` next to the motion-only ones.
+    private var normalPipelines: PipelineSet?
+    private var clippedNormalPipelines: PipelineSet?
     /// Frame-slot-isolated draw-uniform ring for the instanced path (velocity carries model +
     /// prevModel, so it cannot share the forward `MetalDrawUniformRing`).
     private var uniformRing: MetalVelocityUniformRing?
@@ -55,15 +89,10 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// The velocity re-draw's depth (valid after a successful encode). TAA samples it for
     /// closest-depth velocity dilation.
     private(set) var depthTexture: MTLTexture?
-    /// Alpha-tested variants, used only for masked items so opaque geometry keeps the leaner
-    /// position-only vertex input.
-    private var cutoutPipeline: MTLRenderPipelineState?
-    private var instancedCutoutPipeline: MTLRenderPipelineState?
-    /// Section-specialized companions keep discard out of the ordinary opaque pipeline.
-    private var clippedPipeline: MTLRenderPipelineState?
-    private var clippedInstancedPipeline: MTLRenderPipelineState?
-    private var clippedCutoutPipeline: MTLRenderPipelineState?
-    private var clippedInstancedCutoutPipeline: MTLRenderPipelineState?
+    /// The world-normal target, allocated on the first encode that writes normals.
+    private var normalTargetStorage: MTLTexture?
+    /// Whether the last encode wrote ``normalTexture``.
+    private var lastEncodeWroteNormals = false
     private var motionTracker = ObjectMotionTracker()
     private let motionFlagLock = NSLock()
     private var hadObjectMotionStorage = false
@@ -76,25 +105,18 @@ final class MetalVelocityPass: @unchecked Sendable {
     }
 
     /// Whether the pipeline is ready (set once the shader library is configured).
-    var isReady: Bool { pipeline != nil }
+    var isReady: Bool { pipelines != nil }
+
+    /// The world normals the last encode wrote (`nil` when it wrote none): octahedral-encoded
+    /// ``normalPixelFormat``, same size and depth as ``motionTexture``.
+    var normalTexture: MTLTexture? { lastEncodeWroteNormals ? normalTargetStorage : nil }
 
     @MainActor
     func configure(library: MTLLibrary) throws {
-        pipeline = try MetalPipelineFactory.makeVelocityPipelineState(device: device, library: library)
-        instancedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
-            device: device, library: library, instanced: true)
-        cutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
-            device: device, library: library)
-        instancedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
-            device: device, library: library, instanced: true)
-        clippedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
-            device: device, library: library, sectionClipping: true)
-        clippedInstancedPipeline = try MetalPipelineFactory.makeVelocityPipelineState(
-            device: device, library: library, instanced: true, sectionClipping: true)
-        clippedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
-            device: device, library: library, sectionClipping: true)
-        clippedInstancedCutoutPipeline = try MetalPipelineFactory.makeVelocityCutoutPipelineState(
-            device: device, library: library, instanced: true, sectionClipping: true)
+        pipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: false)
+        clippedPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: false)
+        normalPipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: true)
+        clippedNormalPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: true)
         uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
@@ -106,6 +128,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     func reset() {
         motionTexture = nil
         depthTexture = nil
+        normalTargetStorage = nil
+        lastEncodeWroteNormals = false
         uniformRing?.reset()
         invalidateHistory()
     }
@@ -164,6 +188,20 @@ final class MetalVelocityPass: @unchecked Sendable {
         return (motion, depth)
     }
 
+    /// Ensures the world-normal target exists at `width`×`height`; `nil` on allocation failure.
+    private func normalTarget(width: Int, height: Int) -> MTLTexture? {
+        if let normals = normalTargetStorage, normals.width == width, normals.height == height {
+            return normals
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.normalPixelFormat, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        normalTargetStorage = device.makeTexture(descriptor: descriptor)
+        normalTargetStorage?.label = "Velocity Normals"
+        return normalTargetStorage
+    }
+
     /// Encodes the velocity re-draw for one frame and advances the per-object motion tracking.
     ///
     /// - Parameters:
@@ -176,6 +214,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     ///   - resourceCache: Mesh buffer cache shared with the forward pass (read-only here; the
     ///     buffers were uploaded for the forward draw, so this pass never uploads).
     ///   - hiZCulledObjectIDs: Objects Hi-Z visibility culled this frame (skipped, matching forward).
+    ///   - writesNormals: Also write world normals to ``normalTexture`` (screen-space GI). Falls back
+    ///     to motion only when the normal target cannot be allocated.
     ///   - commandBuffer: The live frame's command buffer.
     ///   - stats: Frame stats (draw calls accumulate).
     /// - Returns: `true` if the pass encoded (targets + pipeline ready), `false` otherwise.
@@ -191,12 +231,18 @@ final class MetalVelocityPass: @unchecked Sendable {
         hiZCulledObjectIDs: Set<UInt64>? = nil,
         frameSlot: Int = 0,
         usesInstancing: Bool = false,
+        writesNormals: Bool = false,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
-        let cutoutPipeline = clipPlane == nil ? self.cutoutPipeline : clippedCutoutPipeline
-        guard let pipeline = clipPlane == nil ? self.pipeline : clippedPipeline, let depthState,
-              let targets = targets(width: width, height: height) else {
+        lastEncodeWroteNormals = false
+        guard let depthState, let targets = targets(width: width, height: height) else {
+            return false
+        }
+        let normals = writesNormals ? normalTarget(width: width, height: height) : nil
+        let normalSet = clipPlane == nil ? normalPipelines : clippedNormalPipelines
+        let motionSet = clipPlane == nil ? pipelines : clippedPipelines
+        guard let pipelineSet = normals != nil ? normalSet : motionSet else {
             return false
         }
 
@@ -221,6 +267,12 @@ final class MetalVelocityPass: @unchecked Sendable {
         descriptor.colorAttachments[0].loadAction = .clear
         descriptor.colorAttachments[0].storeAction = .store
         descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        if let normals {
+            // Pixels no geometry covers have no normal; the gather skips them by depth.
+            descriptor.colorAttachments[1].texture = normals
+            descriptor.colorAttachments[1].loadAction = .dontCare
+            descriptor.colorAttachments[1].storeAction = .store
+        }
         descriptor.depthAttachment.texture = targets.depth
         descriptor.depthAttachment.loadAction = .clear
         descriptor.depthAttachment.clearDepth = 1
@@ -250,10 +302,11 @@ final class MetalVelocityPass: @unchecked Sendable {
         // maximal same-mesh runs, and draw each run as one instanced call. Any precondition failure
         // (no ring, no eligible item, over-limit upload) falls through to the scalar loop, so
         // motion is never dropped — the output is byte-identical either way (same per-vertex math).
+        lastEncodeWroteNormals = normals != nil
         if usesInstancing,
            encodeInstancedRuns(
                items: items, cold: cold, deltas: deltas, frameSlot: frameSlot, clipPlane: clipPlane,
-               cutoutState: &cutoutState,
+               pipelineSet: pipelineSet, cutoutState: &cutoutState,
                encoder: encoder, resourceCache: resourceCache,
                hiZCulledObjectIDs: hiZCulledObjectIDs, stats: &stats) {
             encoder.endEncoding()
@@ -277,8 +330,8 @@ final class MetalVelocityPass: @unchecked Sendable {
                 selectPipeline(
                     for: item,
                     cold: cold,
-                    opaquePipeline: pipeline,
-                    cutoutVariant: isCap ? nil : cutoutPipeline,
+                    opaquePipeline: pipelineSet.opaque,
+                    cutoutVariant: isCap ? nil : pipelineSet.cutout,
                     boundPipelineID: &boundPipelineID,
                     cutoutState: &cutoutState,
                     encoder: encoder,
@@ -388,17 +441,14 @@ final class MetalVelocityPass: @unchecked Sendable {
         deltas: [Int: Matrix4x4],
         frameSlot: Int,
         clipPlane: ClipPlane?,
+        pipelineSet: PipelineSet,
         cutoutState: inout MetalAlphaCutoutEncoderState,
         encoder: MTLRenderCommandEncoder,
         resourceCache: MetalResourceCache,
         hiZCulledObjectIDs: Set<UInt64>?,
         stats: inout RendererStats
     ) -> Bool {
-        let cutoutPipeline = clipPlane == nil ? self.cutoutPipeline : clippedCutoutPipeline
-        let instancedCutoutPipeline = clipPlane == nil ? self.instancedCutoutPipeline : clippedInstancedCutoutPipeline
-        guard let instancedPipeline = clipPlane == nil ? self.instancedPipeline : clippedInstancedPipeline,
-              let pipeline = clipPlane == nil ? self.pipeline : clippedPipeline,
-              let uniformRing, !items.isEmpty else { return false }
+        guard let uniformRing, !items.isEmpty else { return false }
         // This pass owns a compact uniform store: run.itemRange indexes that store, while
         // coldIndex and instanceBufferIndex keep their original snapshot identities. Filtering
         // transparent items must not turn a valid subset into a scalar-only frame.
@@ -456,8 +506,8 @@ final class MetalVelocityPass: @unchecked Sendable {
                     selectPipeline(
                         for: firstItem,
                         cold: cold,
-                        opaquePipeline: instancedPipeline,
-                        cutoutVariant: isCap ? nil : instancedCutoutPipeline,
+                        opaquePipeline: pipelineSet.instanced,
+                        cutoutVariant: isCap ? nil : pipelineSet.instancedCutout,
                         boundPipelineID: &boundPipelineID,
                         cutoutState: &cutoutState,
                         encoder: encoder,
@@ -494,8 +544,8 @@ final class MetalVelocityPass: @unchecked Sendable {
                         selectPipeline(
                             for: item,
                             cold: cold,
-                            opaquePipeline: pipeline,
-                            cutoutVariant: isCap ? nil : cutoutPipeline,
+                            opaquePipeline: pipelineSet.opaque,
+                            cutoutVariant: isCap ? nil : pipelineSet.cutout,
                             boundPipelineID: &boundPipelineID,
                             cutoutState: &cutoutState,
                             encoder: encoder,

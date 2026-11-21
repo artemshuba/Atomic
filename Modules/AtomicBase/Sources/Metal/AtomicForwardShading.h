@@ -365,6 +365,14 @@ static float fibre_highlight(float3 N, float3 L, float3 V, float3 fibre, float w
     return gaussian / max(halfDifference * halfDifference, 0.1);
 }
 
+// Specular occlusion from a scalar visibility (Lagarde & de Rousiers 2014, "Moving Frostbite to
+// PBR", §4.10.2): the share of the reflection lobe that still sees the environment, given the
+// hemisphere visibility `visibility`. A rough lobe follows the visibility; a smooth lobe at normal
+// incidence stays open longer, and grazing view occludes it sooner. Visibility 1 returns exactly 1.
+static inline float specular_occlusion_from_visibility(float NdotV, float visibility, float roughness) {
+    return saturate(pow(NdotV + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility);
+}
+
 static float specular_antialias_roughness(float roughness,
                                           float3 normal,
                                           constant FrameUniforms& frame) {
@@ -1151,22 +1159,30 @@ static float4 shade_surface(ForwardSurface surface,
     // injected value is last frame's temporally accumulated, depth-aware-upsampled gather (one
     // frame of latency — absorbed by the temporal accumulation; see SSGI.metal). Skipped entirely
     // (byte-identical) while `ssgiOptions.x == 0`.
-    if (frame.ssgiOptions.x > 0.5 && surface.allowsScreenSpaceGI) {
+    bool screenSpaceGIActive = frame.ssgiOptions.x > 0.5 && surface.allowsScreenSpaceGI;
+    float3 ssgiBounce = float3(0.0);
+    float ssgiConfidence = 0.0;
+    if (screenSpaceGIActive) {
         constexpr sampler ssgiSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         float4 ssgi = ssgiTexture.sample(ssgiSampler, fragCoord.xy * frame.ssgiOptions.zw);
-        float3 bounce = max(ssgi.rgb, float3(0.0)) * max(frame.ssgiOptions.y, 0.0);
-        diffuseIrradiance = mix(diffuseIrradiance, bounce, saturate(ssgi.a));
+        ssgiBounce = max(ssgi.rgb, float3(0.0)) * max(frame.ssgiOptions.y, 0.0);
+        ssgiConfidence = saturate(ssgi.a);
+        diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce, ssgiConfidence);
     }
 
     // Outgoing specular: prefiltered-environment split-sum when specular IBL is active, else
-    // the legacy flat scalar approximation. `specularReflectance` drives diffuse energy split.
+    // the legacy flat scalar approximation. `specularReflectance` drives diffuse energy split;
+    // `specularLobeWeight` is the environment-to-outgoing factor of every lobe, so the SSGI
+    // specular occlusion below can swap the radiance a lobe sees without re-deriving its BRDF.
     float3 indirectSpecular;
     float3 specularReflectance;
+    float3 specularLobeWeight;
     if (frame.iblParameters.y > 0.5) {
         float3 reflection = reflect(-viewDir, N);
         float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(specularRoughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
         float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, specularRoughness)).rg;
-        indirectSpecular = prefiltered * (fresnelIBL * brdf.x + brdf.y);
+        specularLobeWeight = fresnelIBL * brdf.x + brdf.y;
+        indirectSpecular = prefiltered * specularLobeWeight;
         specularReflectance = fresnelIBL;
 
         if (clearcoatAmount > 0.0) {
@@ -1177,21 +1193,37 @@ static float4 shade_surface(ForwardSurface surface,
                 level(clearcoatSpecularRoughness * frame.iblParameters.z)
             ).rgb * frame.iblParameters.w;
             float2 clearcoatBRDF = brdfLUT.sample(iblSampler, float2(NdotV, clearcoatSpecularRoughness)).rg;
+            // Products keep their historical order: the SSGI-off output stays byte-identical.
             indirectSpecular += clearcoatPrefiltered
                 * (clearcoatFresnel * clearcoatBRDF.x + clearcoatBRDF.y)
                 * clearcoatAmount;
+            specularLobeWeight += (clearcoatFresnel * clearcoatBRDF.x + clearcoatBRDF.y) * clearcoatAmount;
             specularReflectance = min(specularReflectance + clearcoatFresnel * clearcoatAmount, float3(1.0));
         }
     } else {
         indirectSpecular = F0 * max(frame.environmentSpecularLighting.rgb, float3(0.0)) * (1.0 - specularRoughness * 0.75);
+        specularLobeWeight = F0 * (1.0 - specularRoughness * 0.75);
         if (clearcoatAmount > 0.0) {
             float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
             indirectSpecular += clearcoatFresnel
                 * max(frame.environmentSpecularLighting.rgb, float3(0.0))
                 * (1.0 - clearcoatSpecularRoughness * 0.75)
                 * clearcoatAmount;
+            specularLobeWeight += clearcoatFresnel * (1.0 - clearcoatSpecularRoughness * 0.75) * clearcoatAmount;
         }
         specularReflectance = float3(0.0); // legacy path preserves the previous diffuse look
+    }
+
+    // SSGI specular occlusion: the gather's hit confidence is the share of the hemisphere that
+    // sees nearby geometry instead of the environment, so the environment reflection must not
+    // reach the lobe there — an interior otherwise mirrors the sky. Lagarde's visibility→lobe
+    // mapping decides how much of the lobe is blocked; the blocked share reflects the measured
+    // bounce radiance (what the occluders actually send) instead of going black, exactly as the
+    // diffuse injection above does. Confidence 0 leaves the specular term untouched.
+    if (screenSpaceGIActive) {
+        float specularVisibility = specular_occlusion_from_visibility(NdotV, 1.0 - ssgiConfidence, specularRoughness);
+        indirectSpecular = indirectSpecular * specularVisibility
+            + ssgiBounce * specularLobeWeight * (1.0 - specularVisibility);
     }
 
     // Diffuse outgoing radiance: energy-conserving (1 - specular) * non-metal albedo * irradiance.
