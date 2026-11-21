@@ -14,6 +14,21 @@ final class ShaderMaterialSourceSupportTests: XCTestCase {
         XCTAssertTrue(header.contains("float4 atomic_shade_surface("))
     }
 
+    /// The headers are no longer headers once inlined: their `#pragma once` goes, and the warnings only the
+    /// main file raises (unused helpers) are silenced over them alone, then restored for the host's code.
+    func testInlinedHeadersSilenceOnlyTheirOwnWarnings() throws {
+        for header in [try ShaderMaterialSourceSupport.inlinedSurfaceShaderHeader(),
+                       try ShaderMaterialSourceSupport.shaderMaterialHeader()] {
+            let lines = header.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            XCTAssertFalse(lines.contains("#pragma once"))
+            XCTAssertEqual(lines.first, "#pragma clang diagnostic push")
+            XCTAssertEqual(lines.last, "#pragma clang diagnostic pop")
+            for warning in ShaderMaterialSourceSupport.headerOnlyWarnings {
+                XCTAssertTrue(lines.contains("#pragma clang diagnostic ignored \"\(warning)\""), warning)
+            }
+        }
+    }
+
     func testInlinedSurfaceHeaderCompilesWithAFragment() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let fragment = """
