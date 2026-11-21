@@ -345,6 +345,26 @@ float3 sheen_brdf(float sheenAmount,
     return max(sheenTint, float3(0.0)) * saturate(sheenAmount) * glancing * (1.0 - metallic);
 }
 
+/// The subsurface highlight of fibres seen through a clear finish (Marschner, Westin, Arbree & Moon,
+/// "Measuring and modeling the appearance of finished wood", 2005), the term Liu, Marschner & Dye's
+/// procedural wood uses. Light refracts into the finish, scatters off fibres running along `fibre` into a
+/// cone around them, and leaves again: a Gaussian of width `width` (radians) in the half angle between
+/// the two directions' inclinations to the fibre, over the squared cosine of half their difference. Where
+/// fibres dive in and out of the surface (figure), the highlight moves as the eye does: chatoyance.
+static float fibre_highlight(float3 N, float3 L, float3 V, float3 fibre, float width) {
+    const float finishIOR = 1.5;
+    float3 inL = -refract(-L, N, 1.0 / finishIOR);
+    float3 inV = -refract(-V, N, 1.0 / finishIOR);
+    float psiI = asin(clamp(dot(inL, fibre), -1.0, 1.0));
+    float psiR = asin(clamp(dot(inV, fibre), -1.0, 1.0));
+    float psiH = psiI + psiR;
+    float psiD = psiR - psiI;
+    float beta = max(width, 0.02);
+    float gaussian = exp(-0.5 * psiH * psiH / (beta * beta)) / (2.5066283 * beta);
+    float halfDifference = cos(0.5 * psiD);
+    return gaussian / max(halfDifference * halfDifference, 0.1);
+}
+
 static float specular_antialias_roughness(float roughness,
                                           float3 normal,
                                           constant FrameUniforms& frame) {
@@ -841,6 +861,12 @@ struct ForwardSurface {
     float sheenRoughness;
     float anisotropyAmount;
     float anisotropyRotation;
+    // Subsurface highlight of fibres under a finish (`fibre_highlight`): wood's grain shimmer. Zero amount
+    // (every stock material) skips it.
+    float fibreAmount;
+    float3 fibreTint;
+    float3 fibreDirection;  // world-space, unit; may tilt out of the surface
+    float fibreWidth;       // the highlight cone's angular width, radians
     float transmission;
     float3 transmissionTint;
     float ior;
@@ -988,6 +1014,7 @@ static float4 shade_surface(ForwardSurface surface,
     float sheenRoughness = surface.sheenRoughness;
     float anisotropyAmount = surface.anisotropyAmount;
     float anisotropyRotation = surface.anisotropyRotation;
+    float fibreAmount = surface.fibreAmount;
     float transmission = surface.transmission;
     float3 transmissionTint = surface.transmissionTint;
     float ior = surface.ior;
@@ -1191,6 +1218,29 @@ static float4 shade_surface(ForwardSurface surface,
             * ambientOcclusion;
         litColor += sheenIBL;
         lightingOnlyColor += sheenIBL;
+    }
+
+    // Fibre highlight from the environment: the cone of directions it reflects towards the eye is
+    // dot(L, fibre) = -dot(V, fibre); sample it where it comes nearest the mirror direction.
+    if (fibreAmount > 0.0 && frame.iblParameters.y > 0.5) {
+        float3 fibre = surface.fibreDirection;
+        float3 mirror = reflect(-viewDir, N);
+        float coneHeight = -dot(viewDir, fibre);
+        float3 around = mirror - dot(mirror, fibre) * fibre;
+        if (dot(around, around) > 1e-6) {
+            float3 coneDirection = coneHeight * fibre + sqrt(saturate(1.0 - coneHeight * coneHeight)) * normalize(around);
+            float coneNdotL = dot(N, coneDirection);
+            if (coneNdotL > 0.0) {
+                float coneMip = saturate(surface.fibreWidth * 2.0) * frame.iblParameters.z;
+                float3 environment = prefilteredTexture.sample(iblSampler, coneDirection, level(coneMip)).rgb
+                    * frame.iblParameters.w;
+                float3 fibreIBL = surface.fibreTint * fibreAmount * environment * ambientOcclusion
+                    * fibre_highlight(N, coneDirection, viewDir, fibre, surface.fibreWidth)
+                    * coneNdotL * surface.fibreWidth;
+                litColor += fibreIBL;
+                lightingOnlyColor += fibreIBL;
+            }
+        }
     }
 
     bool hasTileGrid = frame.forwardTileOptions.x > 0.5
@@ -1425,6 +1475,13 @@ static float4 shade_surface(ForwardSurface surface,
 
             if (sheenAmount > 0.0) {
                 contribution += sheen_brdf(sheenAmount, sheenTint, sheenRoughness, HdotV, metallic)
+                    * radiance
+                    * NdotL;
+            }
+
+            if (fibreAmount > 0.0) {
+                contribution += surface.fibreTint * fibreAmount
+                    * fibre_highlight(N, lightDir, viewDir, surface.fibreDirection, surface.fibreWidth)
                     * radiance
                     * NdotL;
             }

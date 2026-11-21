@@ -692,6 +692,10 @@ static float4 shade_forward_main(VSOut in,
     surface.sheenRoughness = sheenRoughness;
     surface.anisotropyAmount = anisotropyAmount;
     surface.anisotropyRotation = anisotropyRotation;
+    surface.fibreAmount = 0.0;
+    surface.fibreTint = float3(0.0);
+    surface.fibreDirection = float3(0.0, 0.0, 1.0);
+    surface.fibreWidth = 0.2;
     surface.transmission = transmission;
     surface.transmissionTint = transmissionTint;
     surface.ior = ior;

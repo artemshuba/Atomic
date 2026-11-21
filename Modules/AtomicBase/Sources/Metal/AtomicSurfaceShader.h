@@ -627,6 +627,17 @@ struct AtomicSheen {
     float roughness;  // 0..1: low = a tight rim at grazing angles, high = a broad soft glow
 };
 
+/// Optional fibre highlight for a host surface: the shimmer of wood grain under a finish, light scattered
+/// off fibres into a cone around them (Marschner et al. 2005). Fibres that dive in and out of the surface
+/// move the highlight as the eye moves (chatoyance, the figure of curly maple). Pass it to
+/// `atomic_shade_surface_fibre`.
+struct AtomicFibre {
+    float amount;     // 0..1, 0 = no fibre highlight
+    float3 tint;      // linear highlight colour (a wood's own colour, less saturated)
+    float3 direction; // world-space fibre direction; tilt it out of the surface for figure
+    float width;      // the highlight cone's angular width, radians (wood: about 0.17-0.26)
+};
+
 /// The `ForwardSurface` a host surface lights as: every channel `AtomicSurface` has, defaults for the rest.
 static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& surface,
                                                     ShaderMaterialVertex in,
@@ -652,6 +663,10 @@ static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& 
     s.sheenRoughness = 0.5;
     s.anisotropyAmount = 0.0;
     s.anisotropyRotation = 0.0;
+    s.fibreAmount = 0.0;
+    s.fibreTint = float3(0.0);
+    s.fibreDirection = float3(0.0, 0.0, 1.0);
+    s.fibreWidth = 0.2;
     s.transmission = 0.0;
     s.transmissionTint = float3(1.0);
     s.ior = 1.5;
@@ -753,6 +768,30 @@ static inline float4 atomic_shade_surface_sheen(thread const AtomicSurface& surf
     s.sheenAmount = saturate(sheen.amount);
     s.sheenTint = max(sheen.tint, float3(0.0));
     s.sheenRoughness = saturate(sheen.roughness);
+    return atomic_shade_forward_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
+}
+
+/// `atomic_shade_surface` with a fibre highlight (`AtomicFibre`): finished wood. Same bindings.
+static inline float4 atomic_shade_surface_fibre(thread const AtomicSurface& surface,
+                                                thread const AtomicFibre& fibre,
+                                                ShaderMaterialVertex in
+                                                ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
+                                                , sampler textureSampler
+                                                , sampler shadowSampler
+                                                , constant MaterialUniforms& material
+                                                , constant FrameUniforms& frame
+                                                , constant SceneLight* lights
+                                                , constant uint4* lightTileHeaders
+                                                , constant uint* lightTileIndices) {
+    ForwardSurface s = atomic_forward_surface(surface, in, frame);
+    float3 direction = fibre.direction;
+    if (dot(direction, direction) > 1e-8) {
+        s.fibreAmount = saturate(fibre.amount);
+        s.fibreTint = max(fibre.tint, float3(0.0));
+        s.fibreDirection = normalize(direction);
+        s.fibreWidth = clamp(fibre.width, 0.02, 1.0);
+    }
     return atomic_shade_forward_surface(s, in ATOMIC_SURFACE_LIGHTING_ARGS);
 }
 

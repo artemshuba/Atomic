@@ -175,6 +175,70 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             "surface shader must be lit within 25% of the equivalent BasicMaterial, not diverge")
     }
 
+    /// A surface fragment with a fibre highlight (`AtomicFibre`) whose amount is `params.vector2.x`, fibres
+    /// running up the sphere.
+    private static let fibreFragment = """
+    fragment float4 f_fibre_test(ShaderMaterialVertex in [[stage_in]],
+        constant ShaderMaterialParameters& params [[buffer(5)]]
+        ATOMIC_SURFACE_LIGHTING_BINDINGS) {
+        AtomicSurface s;
+        s.baseColor = params.vector0.rgb;
+        s.opacity = 1.0;
+        s.normal = in.normal;
+        s.roughness = 0.5;
+        s.metallic = 0.0;
+        s.specular = 1.0;
+        s.clearcoat = 0.0;
+        s.clearcoatRoughness = 0.1;
+        s.ambientOcclusion = 1.0;
+        s.emission = float3(0.0);
+        AtomicFibre fibre;
+        fibre.amount = params.vector2.x;
+        fibre.tint = params.vector0.rgb;
+        fibre.direction = float3(0.0, 1.0, 0.0);
+        fibre.width = 0.2;
+        return atomic_shade_surface_fibre(s, fibre, in ATOMIC_SURFACE_LIGHTING_ARGS);
+    }
+    """
+
+    /// The fibre highlight adds light where fibres scatter it to the eye, and with no amount the surface
+    /// draws exactly as `atomic_shade_surface` does.
+    func testFibreHighlightAddsLightAndVanishesAtZero() async throws {
+        let renderer = try MetalRenderer()
+        let source = try surfaceShaderSource(fragmentBody: Self.surfaceFragment + "\n" + Self.fibreFragment)
+        let library = try await renderer.device.makeLibrary(source: source, options: nil)
+        for (id, function) in [("atomic.test.surface.plain", "f_surface_test"), ("atomic.test.surface.fibre", "f_fibre_test")] {
+            try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+                shaderID: id, fragmentFunctionName: function, library: library))
+        }
+
+        func total(_ shaderID: String, fibre: Float) async throws -> Int {
+            let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+            let camera = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 50)
+            scene.addLight(type: .directional, intensity: 1, rotation: Vector3(-0.4, 0.3, 0))
+            let material = ShaderMaterial(
+                shaderID: shaderID,
+                parameters: ShaderMaterialParameters([
+                    SIMD4<Float>(0.5, 0.35, 0.2, 1), SIMD4<Float>(0.5, 0, 0, 0), SIMD4<Float>(fibre, 0, 0, 0)
+                ]),
+                fallbackSurface: SurfaceProperties(baseColor: Vector3(0.5, 0.35, 0.2), roughness: 0.5),
+                rasterBlendMode: .opaque)
+            scene.addMesh(name: "Sphere", mesh: Primitives.sphere(radius: 1), material: material)
+            let rendered = await renderer.renderImage(
+                scene: scene, camera: camera, size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+            let image = try XCTUnwrap(rendered)
+            return stride(from: 0, to: image.rgba8Pixels.count, by: 4).reduce(0) {
+                $0 + Int(image.rgba8Pixels[$1]) + Int(image.rgba8Pixels[$1 + 1]) + Int(image.rgba8Pixels[$1 + 2])
+            }
+        }
+
+        let plain = try await total("atomic.test.surface.plain", fibre: 0)
+        let none = try await total("atomic.test.surface.fibre", fibre: 0)
+        let full = try await total("atomic.test.surface.fibre", fibre: 1)
+        XCTAssertEqual(none, plain, "no fibre amount draws as atomic_shade_surface")
+        XCTAssertGreaterThan(Double(full), Double(plain) * 1.05, "the fibre highlight adds light")
+    }
+
     /// Append-only channel contract for the public `AtomicSurface`. Guards against silent reordering/removal
     /// that would break host surface shaders pinned to this header.
     func testAtomicSurfaceExposesExpectedChannels() throws {
