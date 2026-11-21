@@ -761,14 +761,31 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("1.0 + ssgi_luminance"), "Karis-weighted HDR feedback")
         XCTAssertTrue(source.contains("exp(-abs(tapMetric - centerMetric)"), "depth-aware upsample")
 
-        // The forward injection replaces ambient/IBL by confidence (energy fallback contract).
+        // The gather hemispheres around the velocity pass's normals when they are bound, and
+        // rebuilds them from depth otherwise.
+        XCTAssertTrue(source.contains("ssgi_octahedral_decode(sceneNormals.sample(pointSampler, uv).xy)"),
+                      "velocity-pass normals")
+        XCTAssertTrue(source.contains("ssgi_reconstruct_normal(uv, depth, P, sceneDepth, U.invViewProj)"),
+                      "depth-reconstructed fallback")
+
+        // The forward injection replaces ambient/IBL by confidence (energy fallback contract) and
+        // occludes the environment reflection by the same confidence.
         let forwardURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .appendingPathComponent("../../../Sources/Metal/AtomicForwardShading.h")
             .standardizedFileURL
         let forward = try String(contentsOf: forwardURL, encoding: .utf8)
         XCTAssertTrue(forward.contains("frame.ssgiOptions.x > 0.5"))
-        XCTAssertTrue(forward.contains("diffuseIrradiance = mix(diffuseIrradiance, bounce, saturate(ssgi.a))"))
+        XCTAssertTrue(forward.contains("diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce, ssgiConfidence)"))
+        XCTAssertTrue(forward.contains("specular_occlusion_from_visibility(NdotV, 1.0 - ssgiConfidence, specularRoughness)"))
+
+        // The post composite hands AO's occlusion over to SSGI where the gather hit.
+        let postURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../../Sources/Metal/PostProcess.metal")
+            .standardizedFileURL
+        let post = try String(contentsOf: postURL, encoding: .utf8)
+        XCTAssertTrue(post.contains("ao = mix(ao, 1.0, ssgiConfidence);"))
     }
 
     func testViewportBillboardShaderLayouts() throws {
