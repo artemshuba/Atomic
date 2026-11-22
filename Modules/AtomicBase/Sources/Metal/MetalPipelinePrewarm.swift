@@ -86,7 +86,7 @@ nonisolated enum MetalPipelinePrewarm {
 
     /// Runs `count` builds side by side (Metal's compiler compiles them in parallel) and counts them. A
     /// build that fails only leaves its pipeline cold.
-    private static func perform(_ count: Int, build: (Int) throws -> Void) -> Outcome {
+    private static func perform(_ count: Int, build: @Sendable (Int) throws -> Void) -> Outcome {
         let outcome = Mutex(Outcome())
         DispatchQueue.concurrentPerform(iterations: count) { index in
             let succeeded = (try? build(index)) != nil
@@ -102,10 +102,10 @@ nonisolated enum MetalPipelinePrewarm {
     }
 
     private static func forwardBuilds(device: MTLDevice, library: MTLLibrary, colorPixelFormat: MTLPixelFormat,
-                                      viewSampleCount: Int) -> [() throws -> MTLRenderPipelineState] {
+                                      viewSampleCount: Int) -> [@Sendable () throws -> MTLRenderPipelineState] {
         let depth = depthPixelFormat
         let scene = sceneColorPixelFormat
-        var builds: [() throws -> MTLRenderPipelineState] = [
+        var builds: [@Sendable () throws -> MTLRenderPipelineState] = [
             // configureCore
             { try MetalPipelineFactory.makeForwardWeightedOITPipelineState(device: device, library: library,
                                                                             depthPixelFormat: depth) },
