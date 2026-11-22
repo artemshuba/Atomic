@@ -391,6 +391,61 @@ static float3 height_bump_normal(float3 surfaceNormal,
 // showed whatever was drawn before (see
 // `AlphaCutoutTests.testRasterMaskedTexelsDoNotOccludeSurfacesDrawnAfterThem`).
 #include "AtomicForwardShading.h"
+// World-space triplanar texture mapping (`MaterialTextureMapping.worldTriplanar`): each map is sampled on
+// the three axis planes, x-facing through world (z, y), y-facing through (x, z), z-facing through (x, y),
+// in the material's UV transform, and blended by the geometric normal to the fourth power — the mapping
+// procedural surface shaders use, so a bake of one draws where its shader drew.
+struct TriplanarMapping {
+    float2 uvX;
+    float2 uvY;
+    float2 uvZ;
+    float3 weights;
+};
+
+static TriplanarMapping triplanar_mapping(float3 worldPos, float3 geometricNormal, float4 uvTransform) {
+    TriplanarMapping mapping;
+    mapping.uvX = worldPos.zy * uvTransform.zw + uvTransform.xy;
+    mapping.uvY = worldPos.xz * uvTransform.zw + uvTransform.xy;
+    mapping.uvZ = worldPos.xy * uvTransform.zw + uvTransform.xy;
+    float3 weights = pow(abs(geometricNormal), float3(4.0));
+    mapping.weights = weights / max(weights.x + weights.y + weights.z, 1e-5);
+    return mapping;
+}
+
+/// A material map at `uv`, or blended over the three planes when `triplanar`.
+static float4 sample_material_map(texture2d<float> map, sampler textureSampler, float2 uv,
+                                  bool triplanar, TriplanarMapping mapping) {
+    if (!triplanar) {
+        return map.sample(textureSampler, uv);
+    }
+    return map.sample(textureSampler, mapping.uvX) * mapping.weights.x
+        + map.sample(textureSampler, mapping.uvY) * mapping.weights.y
+        + map.sample(textureSampler, mapping.uvZ) * mapping.weights.z;
+}
+
+/// A tangent-space normal map read through `uv`, unpacked; Z rebuilt for a two-channel map.
+static float3 unpack_normal_map(texture2d<float> map, sampler textureSampler, float2 uv, bool twoChannel) {
+    float3 normal = map.sample(textureSampler, uv).rgb * 2.0 - 1.0;
+    if (twoChannel) {
+        normal.z = sqrt(saturate(1.0 - dot(normal.xy, normal.xy)));
+    }
+    return normal;
+}
+
+/// A tangent-space normal map applied triplanar (whiteout blend): each plane's map is tangent +u, bitangent
+/// +v, normal out of the plane, so its x and y add to the world normal's two in-plane components.
+static float3 triplanar_normal(texture2d<float> map, sampler textureSampler, TriplanarMapping mapping,
+                               float3 geometricNormal, bool twoChannel) {
+    float3 normalX = unpack_normal_map(map, textureSampler, mapping.uvX, twoChannel);
+    float3 normalY = unpack_normal_map(map, textureSampler, mapping.uvY, twoChannel);
+    float3 normalZ = unpack_normal_map(map, textureSampler, mapping.uvZ, twoChannel);
+    normalX = float3(normalX.xy + geometricNormal.zy, abs(normalX.z) * geometricNormal.x);
+    normalY = float3(normalY.xy + geometricNormal.xz, abs(normalY.z) * geometricNormal.y);
+    normalZ = float3(normalZ.xy + geometricNormal.xy, abs(normalZ.z) * geometricNormal.z);
+    return normalize(normalX.zyx * mapping.weights.x + normalY.xzy * mapping.weights.y
+                     + normalZ.xyz * mapping.weights.z);
+}
+
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
                                  texture2d<float> diffuseTexture,
@@ -482,12 +537,15 @@ static float4 shade_forward_main(VSOut in,
     if (!frontFacing) {
         N = -N;
     }
+    // `MaterialTextureMapping` in `anisotropy.w`: 1 maps the material's textures triplanar in world space.
+    bool triplanar = material.anisotropy.w > 0.5;
+    TriplanarMapping triplanarMapping = triplanar_mapping(in.worldPos, N, material.uvTransform);
     float roughnessTextureFactor = max(material.textureFactors.x, 0.0);
     float metallicTextureFactor = max(material.textureFactors.y, 0.0);
     float ambientOcclusionStrength = saturate(material.textureFactors.z);
     float displacementScale = clamp(material.textureFactors.w, 0.0, 0.25);
 
-    if (hasDisplacement && displacementScale > 0.0) {
+    if (hasDisplacement && displacementScale > 0.0 && !triplanar) {
         materialUV = apply_parallax_height(materialUV,
                                            N,
                                            vertexTangent,
@@ -552,7 +610,8 @@ static float4 shade_forward_main(VSOut in,
     
     // Diffuse Map
     if (hasDiffuse) {
-        float4 textureColor = diffuseTexture.sample(textureSampler, materialUV);
+        float4 textureColor = sample_material_map(diffuseTexture, textureSampler, materialUV, triplanar,
+                                                  triplanarMapping);
         baseColor *= textureColor;
         overlayAlbedo *= textureColor.rgb;
     }
@@ -595,31 +654,38 @@ static float4 shade_forward_main(VSOut in,
 
     float ambientOcclusion = 1.0;
     if (hasOcclusionRoughnessMetallic) {
-        float3 orm = saturate(occlusionRoughnessMetallicTexture.sample(textureSampler, materialUV).rgb);
+        float3 orm = saturate(sample_material_map(occlusionRoughnessMetallicTexture, textureSampler, materialUV,
+                                                  triplanar, triplanarMapping).rgb);
         ambientOcclusion = mix(1.0, orm.r, ambientOcclusionStrength);
         roughness = clamp(orm.g * roughnessTextureFactor, 0.04, 1.0);
         metallic = saturate(orm.b * metallicTextureFactor);
     }
 
     if (hasRoughness) {
-        roughness = clamp(roughnessTexture.sample(textureSampler, materialUV).r * roughnessTextureFactor, 0.04, 1.0);
+        roughness = clamp(sample_material_map(roughnessTexture, textureSampler, materialUV, triplanar,
+                                              triplanarMapping).r * roughnessTextureFactor, 0.04, 1.0);
     }
 
     if (hasMetallic) {
-        metallic = saturate(metallicTexture.sample(textureSampler, materialUV).r * metallicTextureFactor);
+        metallic = saturate(sample_material_map(metallicTexture, textureSampler, materialUV, triplanar,
+                                                triplanarMapping).r * metallicTextureFactor);
     }
 
     if (hasAmbientOcclusion) {
-        float sampledAmbientOcclusion = saturate(ambientOcclusionTexture.sample(textureSampler, materialUV).r);
+        float sampledAmbientOcclusion = saturate(sample_material_map(ambientOcclusionTexture, textureSampler,
+                                                                     materialUV, triplanar, triplanarMapping).r);
         ambientOcclusion = mix(1.0, sampledAmbientOcclusion, ambientOcclusionStrength);
     }
 
     if (hasEmissionTexture) {
-        explicitEmission *= max(emissionTexture.sample(textureSampler, materialUV).rgb, float3(0.0));
+        explicitEmission *= max(sample_material_map(emissionTexture, textureSampler, materialUV, triplanar,
+                                                    triplanarMapping).rgb, float3(0.0));
     }
 
     // Normal Mapping
-    if (hasNormal) {
+    if (hasNormal && triplanar) {
+        N = triplanar_normal(normalTexture, textureSampler, triplanarMapping, N, material.flags.z > 1.5);
+    } else if (hasNormal) {
         float3 mapNormal = normalTexture.sample(textureSampler, materialUV).rgb;
         mapNormal = mapNormal * 2.0 - 1.0; // Unpack [0,1] to [-1,1]
         if (material.flags.z > 1.5) {
@@ -632,7 +698,7 @@ static float4 shade_forward_main(VSOut in,
         if (dot(TBN[0], TBN[0]) + dot(TBN[1], TBN[1]) > 0.0) {
             N = normalize(TBN * mapNormal);
         }
-    } else if (hasDisplacement && displacementScale > 0.0) {
+    } else if (hasDisplacement && displacementScale > 0.0 && !triplanar) {
         N = height_bump_normal(N, vertexTangent, in.worldPos, materialUV, displacementTexture, textureSampler,
                                displacementScale);
     }

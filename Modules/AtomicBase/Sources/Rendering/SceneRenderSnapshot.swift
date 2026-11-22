@@ -394,7 +394,7 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                 material: material,
                 pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            if let textured = material.nonRasterFallback {
+            if let textured = material.nonRasterFallback ?? material.baked {
                 self = .texture(RenderTextureMaterialSnapshot(
                     material: textured,
                     pinningWith: &texturePins))
@@ -542,6 +542,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let cullMode: MaterialCullMode
     /// How the raster path filters the maps.
     public let textureFiltering: MaterialTextureFiltering
+    /// How the raster path lays the maps onto the surface.
+    public let textureMapping: MaterialTextureMapping
 
     /// Captures a live texture material.
     public init(material: TextureMaterial) {
@@ -580,6 +582,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.usesVertexColor = material.usesVertexColor
         self.cullMode = material.cullMode
         self.textureFiltering = material.textureFiltering
+        self.textureMapping = material.textureMapping
     }
 
     /// Cache-key projection that preserves material equality while dropping frame-owned historical
@@ -612,6 +615,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.usesVertexColor = snapshot.usesVertexColor
         self.cullMode = snapshot.cullMode
         self.textureFiltering = snapshot.textureFiltering
+        self.textureMapping = snapshot.textureMapping
     }
 }
 

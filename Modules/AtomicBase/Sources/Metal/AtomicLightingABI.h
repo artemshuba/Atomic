@@ -51,7 +51,7 @@ struct MaterialUniforms {
     float4 emission; // rgb=linear emission color, w=strength
     float4 clearcoat; // x=amount, y=roughness, z=unlit dynamic-light overlay enabled (0/1), w=overlay N-dot-L influence [0,1]
     float4 sheen; // rgb=linear tint, w=amount
-    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
+    float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=texture mapping (MaterialTextureMapping)
     float4 subsurface; // rgb=linear scattering color, w=amount
     float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     float4 attenuation; // rgb=linear attenuation color, w=the draw's lighting channels (0 = every channel; see atomic_lighting_channels_meet)

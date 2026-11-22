@@ -376,6 +376,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasOpacityTexture: opacityTexture != nil,
             hasSubsurfaceTexture: subsurfaceTexture != nil
         )
+        // `anisotropy.w`: the texture mapping `f_main` lays the maps on with.
+        uniforms.anisotropy.w = Float(material.textureMapping.rawValue)
         setMaterialUniforms(&uniforms, encoder: encoder)
     }
 

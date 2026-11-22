@@ -192,6 +192,10 @@ public final class MaterialThumbnailRenderer {
                 "fade:\(g.fadeStartDistance),\(g.fadeEndDistance)", "\(g.colorEncoding)"
             ].joined(separator: "|")
         case let shader as ShaderMaterial:
+            // A bake draws instead of the shader, so it keys like the textured material it is.
+            if let baked = shader.baked {
+                return "shader-baked|" + signature(for: baked)
+            }
             // The thumbnail runtime does not register editor graph definitions, so ShaderMaterial draws
             // through its fallback surface. Key exactly the state that fallback renderer consumes.
             return [

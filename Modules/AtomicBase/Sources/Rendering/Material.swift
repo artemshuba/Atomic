@@ -1964,7 +1964,8 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
 /// custom code only after a host registers a matching ``MetalShaderMaterialDefinition`` with
 /// ``MetalRenderer/registerShaderMaterial(_:)``. Non-Metal renderers, RT/PT paths, shadow/depth
 /// passes, and unregistered shader IDs use ``fallbackSurface``; RT/PT paths use
-/// ``nonRasterFallback`` instead when one is set.
+/// ``nonRasterFallback`` instead when one is set. A material with a ``baked`` stand-in draws that
+/// everywhere instead of its fragment.
 ///
 /// - Important: Do not store raw Metal objects or shader source strings in the material. Register
 ///   compiled Metal functions on the renderer and keep the material as serializable scene data.
@@ -1999,6 +2000,11 @@ public final class ShaderMaterial: Material {
     /// non-raster paths also take their cull mode from this material, so keep the two in agreement.
     /// Nil (the default) preserves the scalar-fallback behaviour.
     public var nonRasterFallback: TextureMaterial?
+    /// A textured bake of this material, drawn instead of its fragment wherever it is set: the
+    /// realtime raster path and, unless ``nonRasterFallback`` names another, the path tracer and
+    /// ray-traced passes. Set it when a bake of the shader lands; the next frame draws it without the
+    /// scene changing, and nil goes back to the fragment. Keep its cull mode the material's.
+    public var baked: TextureMaterial?
     /// Raster blending policy used when a registered shader fragment is available.
     public var rasterBlendMode: ShaderMaterialRasterBlendMode
     /// Face culling mode for raster, depth, and shadow passes.
@@ -2018,6 +2024,7 @@ public final class ShaderMaterial: Material {
         fallbackLightingEnabled: Bool = true,
         fallbackUsesVertexColor: Bool = false,
         nonRasterFallback: TextureMaterial? = nil,
+        baked: TextureMaterial? = nil,
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back,
         reducedResolution: RendererReducedResolutionSettings? = nil
@@ -2030,6 +2037,7 @@ public final class ShaderMaterial: Material {
         self.fallbackLightingEnabled = fallbackLightingEnabled
         self.fallbackUsesVertexColor = fallbackUsesVertexColor
         self.nonRasterFallback = nonRasterFallback
+        self.baked = baked
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode
         self.reducedResolution = reducedResolution
@@ -2055,7 +2063,7 @@ struct MaterialUniforms {
     var emission: SIMD4<Float> // rgb=linear emission color, w=strength
     var clearcoat: SIMD4<Float> // x=amount, y=roughness, z=unlit dynamic-light overlay enabled (0/1), w=overlay N·L influence [0,1]
     var sheen: SIMD4<Float> // rgb=linear tint, w=amount
-    var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
+    var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=texture mapping (MaterialTextureMapping)
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
     var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
     var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=the draw's lighting channels (LightingChannels.shaderValue; 0 = every channel)
@@ -2507,6 +2515,10 @@ public class TextureMaterial: Material {
     }
     /// Tiling/offset applied to all texture lookups.
     public var uvTransform: MaterialUVTransform {
+        didSet { captureRevision &+= 1 }
+    }
+    /// How the maps are laid onto the surface: through UVs (the default) or triplanar in world space.
+    public var textureMapping: MaterialTextureMapping = .uv {
         didSet { captureRevision &+= 1 }
     }
     /// Scalar multipliers over the sampled data maps (and displacement height).

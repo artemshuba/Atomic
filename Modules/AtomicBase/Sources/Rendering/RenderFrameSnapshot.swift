@@ -874,9 +874,15 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
                 material: material,
                 pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            self = .shader(RasterShaderMaterialSnapshot(
-                material: material,
-                pinningWith: &texturePins))
+            if let baked = material.baked {
+                self = .texture(RenderTextureMaterialSnapshot(
+                    material: baked,
+                    pinningWith: &texturePins))
+            } else {
+                self = .shader(RasterShaderMaterialSnapshot(
+                    material: material,
+                    pinningWith: &texturePins))
+            }
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
         case nil:

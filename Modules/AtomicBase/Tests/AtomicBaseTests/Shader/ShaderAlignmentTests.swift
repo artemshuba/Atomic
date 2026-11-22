@@ -229,7 +229,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(source.contains("transmittance"))
         XCTAssertTrue(source.contains("float4 emissionTextureOptions"))
         XCTAssertTrue(source.contains("texture2d<float> emissionTexture [[texture(17)]]"))
-        XCTAssertTrue(source.contains("explicitEmission *= max(emissionTexture.sample"))
+        XCTAssertTrue(source.contains("explicitEmission *= max(sample_material_map(emissionTexture"))
     }
 
     func testForwardShaderUsesTiledLightListsInsteadOfLegacyEightLightLoop() throws {

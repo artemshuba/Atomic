@@ -316,6 +316,33 @@ final class MaterialTests: XCTestCase {
         XCTAssertEqual(scalar.surface.baseColor, Vector3(0.2, 0.3, 0.4))
     }
 
+    func testShaderMaterialBakeDrawsInsteadOfTheShaderEverywhere() {
+        let bakedBase = TextureReference.file(URL(fileURLWithPath: "/tmp/bake-base.png"), colorEncoding: .sRGB)
+        let pathTracerBase = TextureReference.file(URL(fileURLWithPath: "/tmp/pt-base.png"), colorEncoding: .sRGB)
+        let material = ShaderMaterial(shaderID: "example.bakeable", baked: TextureMaterial(diffuse: bakedBase))
+
+        guard case .texture(let raster) = RasterMaterialSnapshot(material: material) else {
+            return XCTFail("A baked shader material draws its bake in raster")
+        }
+        XCTAssertEqual(raster.diffuseTexture, bakedBase)
+        guard case .texture(let nonRaster) = RenderMaterialSnapshot(material: material) else {
+            return XCTFail("and off raster")
+        }
+        XCTAssertEqual(nonRaster.diffuseTexture, bakedBase)
+
+        // An explicit path-tracer stand-in still wins off raster.
+        material.nonRasterFallback = TextureMaterial(diffuse: pathTracerBase)
+        guard case .texture(let explicit) = RenderMaterialSnapshot(material: material) else {
+            return XCTFail("Expected the explicit stand-in")
+        }
+        XCTAssertEqual(explicit.diffuseTexture, pathTracerBase)
+
+        material.baked = nil
+        guard case .shader = RasterMaterialSnapshot(material: material) else {
+            return XCTFail("Clearing the bake draws the shader again")
+        }
+    }
+
     func testShaderMaterialRasterBlendModeClassifiesTransparencyIndependentOfFallback() {
         let transparentFallback = SurfaceProperties(transmission: 0.35)
 
