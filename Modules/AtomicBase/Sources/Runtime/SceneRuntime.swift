@@ -86,6 +86,14 @@ public final class SceneRuntime {
         renderLoop.setScene(scene)
     }
 
+    /// Puts `scene` in place of the current one, keeping the renderer's GPU resources, superseding pending
+    /// async installations: for a host that rebuilds the same model as a new scene. See
+    /// ``RenderLoop/replaceScene(_:)``.
+    public func replaceScene(_ scene: Scene) {
+        sceneInstallationID = UUID()
+        renderLoop.replaceScene(scene)
+    }
+
     /// Whether the scene's ``Scene/renderSettings`` drive the renderer: when on, the loop applies
     /// them before the next frame and again after every change to them or a scene swap. Off by
     /// default; see ``RenderLoop/appliesSceneRenderSettings``.

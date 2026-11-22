@@ -179,9 +179,24 @@ public final class RenderLoop {
     
     /// Sets the scene driven by this loop and clears renderer resource caches.
     public func setScene(_ scene: Scene) {
+        renderer.clearResourceCache()
+        install(scene)
+    }
+
+    /// Puts `scene` in place of the current scene, keeping the renderer's GPU resources: for a host that
+    /// rebuilds the same model as a new scene (after an edit). Meshes and textures the new scene shares
+    /// with the old one keep their buffers instead of uploading again; the next frame releases whatever
+    /// it no longer draws, as it does after any edit. Temporal history (antialiasing, upscalers,
+    /// path-tracer accumulation) carries on and resets itself where the content changed.
+    ///
+    /// To switch to an unrelated scene, use ``setScene(_:)``.
+    public func replaceScene(_ scene: Scene) {
+        install(scene)
+    }
+
+    private func install(_ scene: Scene) {
         self.scene = scene
         appliedRenderSettings = nil
-        renderer.clearResourceCache()
         if currentDrawableSize.width > 0 && currentDrawableSize.height > 0 {
             updateDrawableSize(to: currentDrawableSize)
         }
