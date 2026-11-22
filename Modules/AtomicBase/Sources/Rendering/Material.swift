@@ -2002,7 +2002,7 @@ public final class ShaderMaterial: Material {
     public var nonRasterFallback: TextureMaterial?
     /// A textured bake of this material, drawn instead of its fragment wherever it is set: the
     /// realtime raster path and, unless ``nonRasterFallback`` names another, the path tracer and
-    /// ray-traced passes. Set it when a bake of the shader lands; the next frame draws it without the
+    /// ray-traced passes when the bake maps through UVs (they cannot sample a triplanar one yet). Set it when a bake of the shader lands; the next frame draws it without the
     /// scene changing, and nil goes back to the fragment. Keep its cull mode the material's.
     public var baked: TextureMaterial?
     /// Raster blending policy used when a registered shader fragment is available.
