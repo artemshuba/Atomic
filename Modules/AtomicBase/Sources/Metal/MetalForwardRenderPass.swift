@@ -68,6 +68,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var rtShadowMaskTexture: MTLTexture? = nil
         /// The sky-occlusion height map (fragment `texture(33)`), or `nil` when sky occlusion is off.
         var skyOcclusion: MetalSkyOcclusionPass.Output? = nil
+        /// The probe volume's atlases and grid (fragment `texture(34)`/`texture(35)`), or `nil` when off.
+        var probeVolume: MetalProbeVolumePass.Output? = nil
     }
 
     struct RenderOptions {
@@ -502,6 +504,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                                                       sky.texelWorldSize * 1.5, settings.softness)
         }
 
+        // Probe volume: zero (off) unless the probes hold light this frame.
+        if let probes = shadows.probeVolume {
+            uniforms.probeVolumeOrigin = probes.origin
+            uniforms.probeVolumeSpacing = probes.spacing
+            uniforms.probeVolumeCounts = probes.counts
+            uniforms.probeVolumeParams = probes.params
+        }
+
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
         for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
             let offset = window.wrapOffset
@@ -836,6 +846,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
             bindTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
             bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
+            bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
+            bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
             bindTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
@@ -1405,7 +1417,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     // MARK: - Uniform helpers
 
-    private func environmentLightingUniforms(from environment: SceneEnvironment) -> (diffuse: SIMD4<Float>, specular: SIMD4<Float>) {
+    func environmentLightingUniforms(from environment: SceneEnvironment) -> (diffuse: SIMD4<Float>, specular: SIMD4<Float>) {
         if let imageBasedLighting = environment.imageBasedLighting {
             let diffuse = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.diffuseColor)
             let specular = imageBasedLighting.colorEncoding.decodeToLinear(imageBasedLighting.specularColor)

@@ -266,6 +266,21 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
     private var globalIlluminationStorage = RendererGlobalIlluminationSettings()
+
+    /// Irradiance probes over a region of the scene (``RendererProbeVolumeSettings``).
+    /// Off by default. Realtime raster only, on devices with hardware ray tracing; the live viewport
+    /// keeps rendering while the probes update, and the offscreen still path runs every update cycle
+    /// before it shades.
+    public var probeVolume: RendererProbeVolumeSettings {
+        get { probeVolumeStorage }
+        set { probeVolumeStorage = newValue.sanitized() }
+    }
+    private var probeVolumeStorage = RendererProbeVolumeSettings()
+
+    /// Whether this frame's probes need the traced scene: active settings on a ray-tracing device.
+    private var probeVolumeTraceActive: Bool {
+        probeVolumeStorage.isActive && probeVolumePass.isSupported
+    }
     /// Position in the TAA jitter sequence; advances once per live raster frame while TAA is on.
     private var taaFrameIndex: UInt32 = 0
     /// Bounded convergence window for the on-demand keepalive: re-armed to
@@ -337,6 +352,9 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Test seam: how many times the sky-occlusion height map has been drawn.
     var skyOcclusionDrawCountForTesting: Int { skyOcclusionPass.drawCount }
+
+    /// Test seam: probe-volume update cycles run since the renderer was created.
+    var probeVolumeCycleCountForTesting: Int { probeVolumePass.totalCycles }
 
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
@@ -609,7 +627,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // or a history invalidation, decremented per rendered static frame). Once converged
             // it reads zero and the on-demand viewport idles; it is never derived from an
             // in-flight worker frame (which would keep the viewport awake forever).
-            return antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0
+            // Probe updates are the other bounded keepalive: cycles run after a change, then stop.
+            return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
+                || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
         }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
@@ -754,6 +774,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let spotShadowPass: MetalSpotShadowPass
     /// The top-down height map of ``RendererSkyOcclusionSettings``.
     private let skyOcclusionPass: MetalSkyOcclusionPass
+    /// The irradiance probes of ``RendererProbeVolumeSettings``.
+    private let probeVolumePass: MetalProbeVolumePass
     /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`),
     /// sized at init from the configured shadow budgets.
     private var pointShadowSlotAssigner: MetalShadowSlotAssigner
@@ -910,6 +932,7 @@ public final class MetalRenderer: @MainActor Renderer {
             maxLights: self.shadowSettings.maxSpotShadowLights
         )
         self.skyOcclusionPass = MetalSkyOcclusionPass(device: device)
+        self.probeVolumePass = MetalProbeVolumePass(device: device)
         self.pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: pointShadowPass.maxLights)
         self.spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: spotShadowPass.maxLights)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
@@ -1074,6 +1097,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
         try skyOcclusionPass.configure(library: lib)
+        try probeVolumePass.configure(library: lib)
         try environmentCoordinator.configure(library: lib)
         particlePass.configure(library: lib)
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.metalColorPixelFormat)
@@ -1481,6 +1505,7 @@ public final class MetalRenderer: @MainActor Renderer {
             isWireframeModeEnabled: isWireframeModeEnabled
         )
         settings.usesInstancedMeshDrawing = usesInstancedMeshDrawing
+        settings.probeVolume = probeVolumeStorage
         return settings
     }
 
@@ -1592,6 +1617,7 @@ public final class MetalRenderer: @MainActor Renderer {
         sceneRenderCollector.collectsSceneItems = renderMode == .pathTracer
             || ssrRayTracedFallbackActive
             || collectsSceneItemsForRayTracedShadows
+            || probeVolumeTraceActive
         let collectStart = CACurrentMediaTime()
         var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         applyShadowTechniqueOverride(to: &submission)
@@ -1632,6 +1658,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // identity matches the previous live frame, compares material values/revisions, and
             // refreshes lights, particles and RT scalars even while geometry stores stay shared.
             let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
+                || probeVolumeTraceActive
             if sceneRenderCollector.lastCollectWasCacheHit,
                let previous = lastCapturedRasterFrameSnapshot,
                capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
@@ -2552,6 +2579,7 @@ public final class MetalRenderer: @MainActor Renderer {
         pointShadowPass.invalidateCachedContents()
         spotShadowPass.invalidateCachedContents()
         skyOcclusionPass.invalidateCachedContents()
+        probeVolumePass.invalidateCachedContents()
         lastRenderFailure = failure
     }
 
@@ -2597,6 +2625,7 @@ public final class MetalRenderer: @MainActor Renderer {
             pointShadowPass: pointShadowPass,
             spotShadowPass: spotShadowPass,
             skyOcclusionPass: skyOcclusionPass,
+            probeVolumePass: probeVolumePass,
             selectionOutlinePass: selectionOutlinePass,
             selectionWirePass: selectionWirePass,
             viewportOverlayPass: viewportOverlayPass,
@@ -3450,6 +3479,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     && pathTracerCoordinator.supportsHardwareRayTracing)
                     || submission.lights.contains(
                         where: { $0.castsShadows && $0.shadowTechnique == .rayTraced })
+                    || probeVolumeTraceActive
             )
             // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
             // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
@@ -3550,8 +3580,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 pointShadowPass.cacheStaticShadows = savedPointShadowCache
                 spotShadowPass.cacheStaticShadows = savedSpotShadowCache
             }
+            // A still runs every pending probe cycle before it shades.
             var forwardShadows = contentPasses.encodeShadows(plan: contentPlan,
-                frameSlot: frameSlot, commandBuffer: commandBuffer, stats: &stats)
+                frameSlot: frameSlot, probeCycles: Int.max, commandBuffer: commandBuffer, stats: &stats)
 
             updateShadowDiagnostics(
                 snapshot: rasterFrameSnapshot,

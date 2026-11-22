@@ -1074,6 +1074,8 @@ static float4 shade_surface(ForwardSurface surface,
                             bool ltcTablesBound,
                             texture2d<float> ssgiTexture,
                             depth2d<float> skyOcclusionTexture,
+                            texture2d<float> probeIrradianceTexture,
+                            texture2d<float> probeDepthTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1240,6 +1242,21 @@ static float4 shade_surface(ForwardSurface surface,
         diffuseIrradiance *= skyVisibility;
     }
 
+    // Probe volume: inside the volume the probes' irradiance — sky through openings,
+    // the sun's bounce, emissive surfaces — replaces the ambient and environment terms, scaled by the
+    // host's intensity for open and covered surfaces. Off: nothing here runs.
+    bool probeVolumeActive = frame.probeVolumeOrigin.w > 0.5;
+    float3 probeIrradiance = float3(0.0);
+    float probeCoverage = 0.0;
+    if (probeVolumeActive) {
+        AtomicProbeVolumeGrid probeGrid = atomic_probe_volume_grid(frame.probeVolumeOrigin, frame.probeVolumeSpacing,
+                                                                   frame.probeVolumeCounts, frame.probeVolumeParams);
+        probeIrradiance = atomic_probe_volume_irradiance(worldPos, N, viewDir, probeGrid,
+                                                         probeIrradianceTexture, probeDepthTexture, probeCoverage);
+        probeIrradiance *= mix(frame.probeVolumeParams.y, frame.probeVolumeParams.x, skyVisibility);
+        diffuseIrradiance = mix(diffuseIrradiance, probeIrradiance, probeCoverage);
+    }
+
     // Screen-space GI injection: where the SSGI gather has data (rays hit lit
     // geometry — confidence in .a), that fraction of the hemisphere is occluded from the constant
     // ambient / environment, so the measured bounce radiance *replaces* the ambient/IBL irradiance
@@ -1306,6 +1323,13 @@ static float4 shade_surface(ForwardSurface surface,
     // ceiling stops mirroring the sky.
     if (skyOcclusionActive) {
         indirectSpecular *= specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
+    }
+    // Under cover the probes stand in for the sky the lobe no longer sees: a floor indoors keeps a
+    // soft sheen of the room's light instead of going flat.
+    if (probeVolumeActive && probeCoverage > 0.0) {
+        float probeSpecularVisibility = skyOcclusionActive
+            ? specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness) : 1.0;
+        indirectSpecular += probeIrradiance * specularLobeWeight * (1.0 - probeSpecularVisibility) * probeCoverage;
     }
 
     // SSGI specular occlusion: the gather's hit confidence is the share of the hemisphere that

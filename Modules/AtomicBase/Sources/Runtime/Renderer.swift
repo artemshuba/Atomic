@@ -3018,6 +3018,13 @@ public struct RendererStats: Equatable, Sendable {
     /// Times this frame redrew the sky-occlusion height map (``RendererSkyOcclusionSettings``): 1 when
     /// the casters, the region or the size changed, 0 while the cached map is reused.
     public var skyOcclusionRedrawCount: Int = 0
+    /// Probe-volume update cycles this frame ran (``RendererProbeVolumeSettings``): 0 once the probes
+    /// have settled and nothing changed.
+    public var probeVolumeUpdateCycleCount: Int = 0
+    /// Probes in the volume this frame lit with; 0 while the volume is off.
+    public var probeVolumeProbeCount: Int = 0
+    /// Whether the probes still have update cycles to run; the live viewport keeps rendering meanwhile.
+    public var probeVolumeUpdatePending: Bool = false
     /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
     /// (Metal RT) backend — distinct immutable mesh generations, even when many instances share one.
     /// New or deformed generations build once; coexisting generations of one mesh ID remain separate. A

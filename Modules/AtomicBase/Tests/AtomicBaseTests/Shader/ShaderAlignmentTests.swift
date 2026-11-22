@@ -523,8 +523,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1248 → 1280: the directional cascades' wrap offsets appended after the sky inputs.
         // 1280 → 1296: the section cut's bound appended after them.
         // 1296 → 1392: the sky-occlusion matrix and two parameter slots appended after it.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1392)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1392)
+        // 1392 → 1456: the probe volume's four grid slots.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1456)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1456)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -586,6 +587,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionViewProj), 1296)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionParams), 1360)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionDepth), 1376)
+        // Probe volume, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.probeVolumeOrigin), 1392)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.probeVolumeParams), 1440)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1032,6 +1036,10 @@ private struct RasterFrameUniformsLayout {
     var skyOcclusionViewProj: simd_float4x4
     var skyOcclusionParams: SIMD4<Float>
     var skyOcclusionDepth: SIMD4<Float>
+    var probeVolumeOrigin: SIMD4<Float>
+    var probeVolumeSpacing: SIMD4<Float>
+    var probeVolumeCounts: SIMD4<Float>
+    var probeVolumeParams: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1076,6 +1084,10 @@ private struct ShaderMaterialFrameLayout {
     var skyOcclusionViewProj: simd_float4x4
     var skyOcclusionParams: SIMD4<Float>
     var skyOcclusionDepth: SIMD4<Float>
+    var probeVolumeOrigin: SIMD4<Float>
+    var probeVolumeSpacing: SIMD4<Float>
+    var probeVolumeCounts: SIMD4<Float>
+    var probeVolumeParams: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

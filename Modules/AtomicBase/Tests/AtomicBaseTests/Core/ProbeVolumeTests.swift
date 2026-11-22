@@ -1,0 +1,135 @@
+import Metal
+import XCTest
+@testable import AtomicBase
+
+/// The probe volume (`RendererProbeVolumeSettings`): world-space irradiance probes that carry the sun's
+/// bounce and the sky through openings, without leaking through walls.
+///
+/// A 4 × 4 × 2.5 m room of 20 cm thick walls with a red floor and white walls and ceiling. The sun
+/// shines through a window in the east wall onto the floor. Sky occlusion takes the ambient out of the
+/// room, so without probes the ceiling — which no direct light reaches — stays black. The probes cover
+/// the room and the space around it, so probes outside in the sun sit right next to the walls.
+@MainActor
+final class ProbeVolumeTests: XCTestCase {
+    private static let imageSize = CGSize(width: 48, height: 48)
+    /// The probes' region: the room and a metre around it, so some probes sit outside the walls.
+    private static let bounds = AxisAlignedBoundingBox(min: Vector3(-3, 0.1, -3), max: Vector3(3, 2.4, 3))
+
+    override func setUp() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else {
+            throw XCTSkip("The probe volume traces through hardware ray tracing.")
+        }
+    }
+
+    func testTheSunsBounceLightsTheCeilingInTheFloorsColour() async throws {
+        let without = try await renderCeiling(probes: false, window: true)
+        let with = try await renderCeiling(probes: true, window: true)
+
+        XCTAssertLessThan(without.red, 4, "without probes nothing reaches the ceiling")
+        XCTAssertGreaterThan(with.red, 20, "the sunlit floor lights the ceiling")
+        XCTAssertGreaterThan(with.red, with.green * 1.3, "the bounce takes the red floor's colour")
+    }
+
+    func testLightDoesNotLeakIntoAClosedRoom() async throws {
+        let open = try await renderCeiling(probes: true, window: true)
+        let closed = try await renderCeiling(probes: true, window: false)
+
+        XCTAssertLessThan(closed.red, open.red * 0.1, "probes outside the walls must not light the room")
+    }
+
+    func testProbesStopUpdatingOnceSettledAndResumeWhenTheSunMoves() async throws {
+        let renderer = try makeRenderer(probes: true)
+        let (scene, camera, sun) = makeRoom(window: true)
+
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, supersampleFactor: 1)
+        let settled = renderer.probeVolumeCycleCountForTesting
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, supersampleFactor: 1)
+        let unchanged = renderer.probeVolumeCycleCountForTesting
+        sun.lookAt(target: sun.position + Vector3(-1, -1.2, 0.3))
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, supersampleFactor: 1)
+
+        XCTAssertEqual(settled, renderer.probeVolume.updateCycles, "a still runs every cycle before it shades")
+        XCTAssertEqual(unchanged, settled, "settled probes cost no cycles")
+        XCTAssertGreaterThan(renderer.probeVolumeCycleCountForTesting, settled, "a new sun restarts the updates")
+    }
+
+    func testTheLayoutWidensItsSpacingToStayWithinTheBudget() {
+        let settings = RendererProbeVolumeSettings(
+            isEnabled: true,
+            bounds: AxisAlignedBoundingBox(min: Vector3(0, 0, 0), max: Vector3(40, 6, 40)),
+            spacing: 0.25, maxProbeCount: 4096)
+
+        let layout = try? XCTUnwrap(MetalProbeVolumePass.layout(for: settings))
+
+        XCTAssertLessThanOrEqual(layout?.probeCount ?? .max, 4096)
+        XCTAssertGreaterThan(layout?.spacing ?? 0, 0.25)
+    }
+
+    // MARK: - Fixture
+
+    private func makeRenderer(probes: Bool) throws -> MetalRenderer {
+        let renderer = try MetalRenderer()
+        var shadows = renderer.shadowSettings
+        shadows.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
+        renderer.shadowSettings = shadows
+        renderer.probeVolume = RendererProbeVolumeSettings(isEnabled: probes, bounds: Self.bounds)
+        return renderer
+    }
+
+    /// Mean red and green (0–255) of the ceiling, seen from the middle of the room.
+    private func renderCeiling(probes: Bool, window: Bool) async throws -> (red: Float, green: Float) {
+        let renderer = try makeRenderer(probes: probes)
+        let (scene, camera, _) = makeRoom(window: window)
+
+        let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
+                                                  supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        var red: Float = 0
+        var green: Float = 0
+        var count: Float = 0
+        for y in (image.height / 4)..<(image.height * 3 / 4) {
+            for x in (image.width / 4)..<(image.width * 3 / 4) {
+                red += Float(image.rgba8Pixels[(y * image.width + x) * 4])
+                green += Float(image.rgba8Pixels[(y * image.width + x) * 4 + 1])
+                count += 1
+            }
+        }
+        return (red / count, green / count)
+    }
+
+    /// The room, a camera under its ceiling looking up, and the sun.
+    private func makeRoom(window: Bool) -> (Scene, Node, Node) {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)),
+                                                        ambientLight: .color(Vector3(0.3, 0.3, 0.3))))
+        let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear,
+                                  specularStrength: 0, roughness: 1)
+        let red = BasicMaterial(color: Vector3(0.8, 0.15, 0.15), colorEncoding: .linear,
+                                specularStrength: 0, roughness: 1)
+        func box(_ name: String, center: Vector3, size: Vector3, material: BasicMaterial = white) {
+            scene.addMesh(name: name, mesh: Primitives.cube(size: 1), material: material,
+                          position: center, scale: size)
+        }
+
+        box("Floor", center: Vector3(0, -0.1, 0), size: Vector3(4.4, 0.2, 4.4), material: red)
+        box("Ceiling", center: Vector3(0, 2.6, 0), size: Vector3(4.4, 0.2, 4.4))
+        box("West", center: Vector3(-2.1, 1.25, 0), size: Vector3(0.2, 2.5, 4.4))
+        box("North", center: Vector3(0, 1.25, -2.1), size: Vector3(4.4, 2.5, 0.2))
+        box("South", center: Vector3(0, 1.25, 2.1), size: Vector3(4.4, 2.5, 0.2))
+        if window {
+            // A 1.2 × 1.2 m opening from 0.8 m to 2 m up.
+            box("East Below", center: Vector3(2.1, 0.4, 0), size: Vector3(0.2, 0.8, 4.4))
+            box("East Above", center: Vector3(2.1, 2.25, 0), size: Vector3(0.2, 0.5, 4.4))
+            box("East Left", center: Vector3(2.1, 1.4, -1.4), size: Vector3(0.2, 1.2, 1.6))
+            box("East Right", center: Vector3(2.1, 1.4, 1.4), size: Vector3(0.2, 1.2, 1.6))
+        } else {
+            box("East", center: Vector3(2.1, 1.25, 0), size: Vector3(0.2, 2.5, 4.4))
+        }
+
+        // Low in the east, so it falls through the window onto the floor.
+        let sun = scene.addLight(name: "Sun", type: .directional, intensity: 3, castsShadows: true,
+                                 position: Vector3(10, 8, 0))
+        sun.lookAt(target: sun.position + Vector3(-1, -0.8, 0))
+        let camera = scene.addCamera(position: Vector3(0, 1, 0), lookAt: Vector3(0.3, 2.5, 0), fov: 60)
+        return (scene, camera, sun)
+    }
+}

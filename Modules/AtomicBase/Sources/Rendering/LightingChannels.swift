@@ -1,5 +1,3 @@
-// atomic-feature: lighting.analytic_lights
-
 import Foundation
 
 /// Which lights reach which meshes: a light lights a mesh only when their channels share one.

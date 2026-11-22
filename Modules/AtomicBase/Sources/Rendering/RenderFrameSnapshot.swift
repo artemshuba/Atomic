@@ -1099,6 +1099,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var objectOutlines: RendererObjectOutlineSettings?
     /// Whether the raster path should force wireframe rendering.
     public var isWireframeModeEnabled: Bool
+    /// Probe-volume settings captured for this frame. Off by default.
+    public var probeVolume = RendererProbeVolumeSettings()
     /// Internal per-frame A/B capture for automatic opaque mesh instancing. Kept out of the public
     /// renderer contract; tests and emergency fallback toggle it on `MetalRenderer` before capture.
     var usesInstancedMeshDrawing = true

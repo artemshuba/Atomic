@@ -24,7 +24,8 @@ extension RasterPassBundle {
             spotShadowAreaRadii: spotShadowAreaRadii,
             rtShadowLayers: rtShadowLayers,
             rtShadowMaskTexture: rtShadowMaskTexture,
-            skyOcclusion: skyOcclusionPass.output
+            skyOcclusion: skyOcclusionPass.output,
+            probeVolume: probeVolumePass.output
         )
     }
 
@@ -222,14 +223,49 @@ extension RasterPassBundle {
 
     /// Encodes the shared content shadow plan, then returns bindings containing the just-produced
     /// spot matrices and textures. Consumers cannot accidentally snapshot last frame's output.
-    func encodeShadows(plan: RasterContentPlan, frameSlot: Int,
+    /// `probeCycles` bounds this frame's probe-volume update cycles: one per live frame keeps the
+    /// viewport responsive, the offscreen still runs them all.
+    func encodeShadows(plan: RasterContentPlan, frameSlot: Int, probeCycles: Int = 1,
                        commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
         -> MetalForwardRenderPass.ShadowBindings {
         encodeShadows(snapshot: plan.snapshot, shadowFrame: plan.shadowFrame,
                       shadowStage: plan.shadowStage, frameSlot: frameSlot,
                       commandBuffer: commandBuffer, stats: &stats)
+        encodeProbeVolume(snapshot: plan.snapshot, environment: plan.environment, maxCycles: probeCycles,
+                          commandBuffer: commandBuffer, stats: &stats)
         return forwardShadowBindings(for: plan.shadowStage,
                                      rtShadowLayers: plan.rayTracedShadows.layerForLightIndex)
+    }
+
+    /// Updates the probe volume when its settings are active and its inputs changed. The traced scene
+    /// is prepared only when a cycle actually runs, so settled probes cost nothing here.
+    func encodeProbeVolume(snapshot: RenderFrameSnapshot,
+                           environment: MetalForwardRenderPass.EnvironmentBindings,
+                           maxCycles: Int,
+                           commandBuffer: MTLCommandBuffer,
+                           stats: inout RendererStats) {
+        let settings = snapshot.settings.probeVolume
+        let ambient = snapshot.ambientLight
+        let environmentDiffuse = forwardPass.environmentLightingUniforms(from: snapshot.environment).diffuse
+        let sky = SIMD4<Float>(ambient.x + max(environmentDiffuse.x, 0),
+                               ambient.y + max(environmentDiffuse.y, 0),
+                               ambient.z + max(environmentDiffuse.z, 0), 0)
+        let casterGeneration = settings.isActive ? shadowCasterGeneration(snapshot) : 0
+        let coordinator = pathTracerCoordinator
+        probeVolumePass.update(
+            settings: settings,
+            snapshot: snapshot,
+            environment: environment,
+            sky: sky,
+            casterGeneration: casterGeneration,
+            maxCycles: maxCycles,
+            traceResources: {
+                guard let sceneSnapshot = snapshot.rayTracedSceneSnapshot else { return nil }
+                return coordinator.prepareRasterRTReflectionResourcesIfNeeded(
+                    snapshot: sceneSnapshot, commandBuffer: commandBuffer)
+            },
+            commandBuffer: commandBuffer,
+            stats: &stats)
     }
 
     func encodeShadows(

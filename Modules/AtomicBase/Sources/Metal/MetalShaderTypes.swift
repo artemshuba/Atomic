@@ -126,6 +126,14 @@ struct GPUFrameUniforms {
     /// x = depth range (m) below the top plane, y = texel world size (m), z = normal offset (m),
     /// w = softness (m).
     var skyOcclusionDepth: SIMD4<Float> = .zero
+    /// xyz = world position of probe (0,0,0), w = enabled (0/1). Appended slot.
+    var probeVolumeOrigin: SIMD4<Float> = .zero
+    /// xyz = metres between probes per axis, w = distance cap of the depth maps (m).
+    var probeVolumeSpacing: SIMD4<Float> = .zero
+    /// xyz = probes per axis, w = probe tiles per atlas row.
+    var probeVolumeCounts: SIMD4<Float> = .zero
+    /// x = intensity open to the sky, y = intensity under cover, z = normal bias (m), w = view bias (m).
+    var probeVolumeParams: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

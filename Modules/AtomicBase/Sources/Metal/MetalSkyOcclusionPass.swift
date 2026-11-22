@@ -1,5 +1,3 @@
-// atomic-feature: lighting.raster_gi
-
 import Foundation
 import Metal
 import simd

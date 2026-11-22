@@ -163,4 +163,172 @@ struct FrameUniforms {
     float4x4 skyOcclusionViewProj;   // world -> clip of the top-down sky-occlusion map (texture 33)
     float4 skyOcclusionParams;       // x = enabled (0/1), y = strength [0,1], z = ray reach (m), w = world height of the map's top plane
     float4 skyOcclusionDepth;        // x = depth range (m) the map spans below its top, y = texel world size (m), z = normal offset (m), w = softness (m)
+    // --- Probe volume (append-only; see `atomic_probe_volume_irradiance`) ---
+    float4 probeVolumeOrigin;        // xyz = world position of probe (0,0,0), w = enabled (0/1)
+    float4 probeVolumeSpacing;       // xyz = metres between probes per axis, w = distance cap of the probes' depth maps (m)
+    float4 probeVolumeCounts;        // xyz = probes per axis, w = probe tiles per atlas row
+    float4 probeVolumeParams;        // x = intensity open to the sky, y = intensity under cover, z = normal bias (m), w = view bias (m)
 };
+
+// =============================================================================
+// Probe volume: a grid of irradiance probes, each with two octahedral tiles in two
+// atlases — irradiance (rgb, alpha = probe active) in 8×8 texels and distance moments (mean, mean²) in
+// 16×16 texels, a one-texel border around each tile so bilinear filtering wraps across the octahedron's
+// seams. Shared by the forward shader and the probes' own update (bounces read the previous cycle).
+// =============================================================================
+
+/// Texels per side of a probe's irradiance tile, border included.
+constant uint atomicProbeIrradianceTile = 8;
+/// Texels per side of a probe's distance tile, border included.
+constant uint atomicProbeDepthTile = 16;
+
+/// The grid of one probe volume, unpacked from the four `probeVolume*` uniforms.
+struct AtomicProbeVolumeGrid {
+    float3 origin;
+    float3 spacing;
+    int3 counts;
+    uint columns;
+    float maxDistance;
+    float normalBias;
+    float viewBias;
+};
+
+static inline AtomicProbeVolumeGrid atomic_probe_volume_grid(float4 origin, float4 spacing, float4 counts, float4 params) {
+    AtomicProbeVolumeGrid grid;
+    grid.origin = origin.xyz;
+    grid.spacing = max(spacing.xyz, float3(1.0e-3));
+    grid.counts = max(int3(counts.xyz + 0.5), int3(1));
+    grid.columns = max(uint(counts.w + 0.5), 1u);
+    grid.maxDistance = max(spacing.w, 1.0e-3);
+    grid.normalBias = params.z;
+    grid.viewBias = params.w;
+    return grid;
+}
+
+static inline float2 atomic_probe_sign_not_zero(float2 v) {
+    return float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+/// Unit direction → octahedral coordinates in [-1, 1]², +Y at the centre.
+static inline float2 atomic_probe_oct_encode(float3 n) {
+    float3 a = abs(n);
+    float2 p = n.xz / max(a.x + a.y + a.z, 1.0e-6);
+    if (n.y < 0.0) {
+        p = (1.0 - abs(p.yx)) * atomic_probe_sign_not_zero(p);
+    }
+    return p;
+}
+
+/// Octahedral coordinates in [-1, 1]² → unit direction.
+static inline float3 atomic_probe_oct_decode(float2 e) {
+    float3 v = float3(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+    if (v.y < 0.0) {
+        v.xz = (1.0 - abs(v.zx)) * atomic_probe_sign_not_zero(v.xz);
+    }
+    return normalize(v);
+}
+
+static inline uint atomic_probe_index(int3 c, int3 counts) {
+    return uint(c.x + counts.x * (c.z + counts.z * c.y));
+}
+
+/// The atlas texel where probe `index`'s tile starts.
+static inline uint2 atomic_probe_tile_origin(uint index, uint columns, uint tile) {
+    return uint2(index % columns, index / columns) * tile;
+}
+
+/// Normalised atlas coordinates of direction `dir` in probe `index`'s tile.
+static inline float2 atomic_probe_atlas_uv(uint index, float3 dir, uint columns, uint tile, float2 atlasSize) {
+    float interior = float(tile - 2);
+    float2 texel = float2(atomic_probe_tile_origin(index, columns, tile)) + 1.0
+        + (atomic_probe_oct_encode(dir) * 0.5 + 0.5) * interior;
+    return texel / atlasSize;
+}
+
+/// How strongly a surface at `position` sits inside the volume: 1 up to one spacing past the outer
+/// probes (a floor or ceiling just beyond the last layer is still the room's), falling to 0 one spacing
+/// further.
+static inline float atomic_probe_volume_coverage(float3 position, AtomicProbeVolumeGrid grid) {
+    float3 extent = float3(grid.counts - 1) * grid.spacing;
+    float3 outside = max(grid.origin - position, float3(0.0)) + max(position - (grid.origin + extent), float3(0.0));
+    float3 fade = saturate(2.0 - outside / grid.spacing);
+    return fade.x * fade.y * fade.z;
+}
+
+/// Irradiance (pre-albedo, in the units of the ambient term) a surface at `position` with normal `N`
+/// receives from the probes, seen from `V` (toward the viewer). The eight probes of the surrounding
+/// cell are blended trilinearly, weighted toward the probes in front of the surface and by Chebyshev
+/// visibility from their distance maps, so light does not pass through walls. Inactive probes (inside
+/// geometry) are skipped. `coverage` returns how much of the result to use (0 outside the volume or
+/// with no usable probe).
+static inline float3 atomic_probe_volume_irradiance(float3 position,
+                                             float3 N,
+                                             float3 V,
+                                             AtomicProbeVolumeGrid grid,
+                                             texture2d<float> irradianceAtlas,
+                                             texture2d<float> depthAtlas,
+                                             thread float& coverage) {
+    coverage = atomic_probe_volume_coverage(position, grid);
+    if (coverage <= 0.0) {
+        return float3(0.0);
+    }
+    constexpr sampler atlasSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 irradianceSize = float2(irradianceAtlas.get_width(), irradianceAtlas.get_height());
+    float2 depthSize = float2(depthAtlas.get_width(), depthAtlas.get_height());
+
+    float3 biased = position + N * grid.normalBias + V * grid.viewBias;
+    float3 cell = (biased - grid.origin) / grid.spacing;
+    int3 base = clamp(int3(floor(cell)), int3(0), max(grid.counts - 2, int3(0)));
+    float3 alpha = saturate(cell - float3(base));
+
+    float3 sum = float3(0.0);
+    float weightSum = 0.0;
+    for (uint corner = 0; corner < 8; ++corner) {
+        int3 offset = int3(corner & 1u, (corner >> 1) & 1u, (corner >> 2) & 1u);
+        int3 c = min(base + offset, grid.counts - 1);
+        uint index = atomic_probe_index(c, grid.counts);
+        uint2 tile = atomic_probe_tile_origin(index, grid.columns, atomicProbeIrradianceTile);
+        if (irradianceAtlas.read(tile + 1u).a < 0.5) {
+            continue;
+        }
+        float3 probePosition = grid.origin + float3(c) * grid.spacing;
+
+        // Probes behind the surface count less, never nothing (a thin wall still gets light).
+        float3 toProbe = normalize(probePosition - position);
+        float facing = (dot(toProbe, N) + 1.0) * 0.5;
+        float weight = facing * facing + 0.2;
+
+        // Chebyshev visibility: is the biased point nearer the probe than the surfaces it saw that way?
+        float3 probeToPoint = biased - probePosition;
+        float distance = length(probeToPoint);
+        float3 direction = distance > 1.0e-5 ? probeToPoint / distance : float3(0.0, 1.0, 0.0);
+        float2 moments = depthAtlas.sample(atlasSampler,
+            atomic_probe_atlas_uv(index, direction, grid.columns, atomicProbeDepthTile, depthSize)).rg;
+        if (distance > moments.x) {
+            float variance = abs(moments.x * moments.x - moments.y);
+            float excess = distance - moments.x;
+            float visibility = variance / (variance + excess * excess);
+            weight *= max(visibility * visibility * visibility, 0.0);
+        }
+        weight = max(weight, 1.0e-6);
+        // Crush tiny weights so a probe that barely sees the point cannot tint it.
+        const float crush = 0.2;
+        if (weight < crush) {
+            weight *= weight * weight / (crush * crush);
+        }
+        float3 trilinear = mix(1.0 - alpha, alpha, float3(offset));
+        weight *= trilinear.x * trilinear.y * trilinear.z;
+
+        float3 irradiance = irradianceAtlas.sample(atlasSampler,
+            atomic_probe_atlas_uv(index, N, grid.columns, atomicProbeIrradianceTile, irradianceSize)).rgb;
+        // Blend in square-root space: smoother gradients between a lit and a dark probe.
+        sum += weight * sqrt(max(irradiance, float3(0.0)));
+        weightSum += weight;
+    }
+    if (weightSum <= 1.0e-6) {
+        coverage = 0.0;
+        return float3(0.0);
+    }
+    float3 blended = sum / weightSum;
+    return blended * blended;
+}

@@ -1,5 +1,3 @@
-// atomic-feature: lighting.raster_gi
-
 import Foundation
 
 /// Sky occlusion for the realtime raster path: the ambient and environment terms reach a surface only
