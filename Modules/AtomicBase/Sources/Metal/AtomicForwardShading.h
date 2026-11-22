@@ -1039,6 +1039,11 @@ static float sky_occlusion_visibility(float3 worldPos,
             float rayHeight = origin.y + travelled;
             float height = sky_occlusion_top_height(position, skyOcclusionTexture, frame);
             blocked = max(blocked, smoothstep(-softness, softness, height - rayHeight));
+            // A fully blocked ray stays blocked: indoors the first probe meets the ceiling, so a room
+            // costs one probe per ray instead of four.
+            if (blocked >= 1.0) {
+                break;
+            }
         }
         visibility += rayWeight * (1.0 - blocked);
         weight += rayWeight;
