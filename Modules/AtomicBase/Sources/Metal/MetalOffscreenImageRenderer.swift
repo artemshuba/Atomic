@@ -295,11 +295,7 @@ final class MetalOffscreenImageRenderer {
 
         // The render target is BGRA; swizzle to RGBA so hosts get a canonical layout.
         if format == .bgra8Unorm || format == .bgra8Unorm_srgb {
-            var index = 0
-            while index + 2 < pixels.count {
-                pixels.swapAt(index, index + 2)
-                index += 4
-            }
+            BGRAReadback.swapRedAndBlue(&pixels, width: width, height: height)
         }
 
         return RenderedImage(width: width, height: height, rgba8Pixels: pixels, gpuTimeSeconds: gpuTimeSeconds)

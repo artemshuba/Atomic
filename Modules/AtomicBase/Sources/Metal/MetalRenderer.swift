@@ -3296,11 +3296,7 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
         if configuration.metalColorPixelFormat == .bgra8Unorm || configuration.metalColorPixelFormat == .bgra8Unorm_srgb {
-            var index = 0
-            while index + 2 < pixels.count {
-                pixels.swapAt(index, index + 2)
-                index += 4
-            }
+            BGRAReadback.swapRedAndBlue(&pixels, width: width, height: height)
         }
         producedImage = true
         lastRenderFailure = nil
