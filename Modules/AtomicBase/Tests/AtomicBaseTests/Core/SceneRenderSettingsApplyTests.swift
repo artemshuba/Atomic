@@ -126,4 +126,18 @@ final class SceneRenderSettingsApplyTests: XCTestCase {
         XCTAssertEqual(renderer.pathTracerSettings.maxBounces, RendererQualityPreset.balanced.settings.pathTracerSettings.maxBounces,
                        "the tier's cost settings still apply")
     }
+
+    /// The ambient's meaning in the path tracer is the host's lighting model, not a cost, so a tier
+    /// keeps it like the display transform.
+    func testQualityPresetKeepsThePathTracerAmbientLighting() throws {
+        guard let renderer = try? MetalRenderer() else { throw XCTSkip("Metal device unavailable") }
+        defer { renderer.teardown() }
+        var pathTracer = renderer.pathTracerSettings
+        pathTracer.ambientLighting = .sky
+        renderer.pathTracerSettings = pathTracer
+
+        renderer.qualityPreset = .quality
+
+        XCTAssertEqual(renderer.pathTracerSettings.ambientLighting, .sky)
+    }
 }

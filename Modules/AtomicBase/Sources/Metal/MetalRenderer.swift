@@ -132,6 +132,8 @@ public final class MetalRenderer: @MainActor Renderer {
             // tier right after the scene settings, so the scene's `none` never reached the viewport.
             var pathTracer = settings.pathTracerSettings
             pathTracer.pathTracerDisplayTransform = pathTracerSettings.pathTracerDisplayTransform
+            // The ambient's meaning is the host's lighting model, not a cost: it stays too.
+            pathTracer.ambientLighting = pathTracerSettings.ambientLighting
             pathTracerSettings = pathTracer
             shadowSettings = settings.shadowSettings
         }
