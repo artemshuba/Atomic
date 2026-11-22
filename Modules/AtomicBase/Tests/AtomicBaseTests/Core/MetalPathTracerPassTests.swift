@@ -1413,7 +1413,8 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertTrue(source.contains("preview_firefly_clamp"))
         // Both backends accumulate through the shared `preview_accumulate_pixel`, so the sample-path
         // firefly clamp appears once (it was duplicated per-kernel before the SceneQuery consolidation).
-        XCTAssertEqual(source.components(separatedBy: "color = preview_firefly_clamp(color);").count - 1, 1)
+        // The cap is measured after the exposure (`viewOptions.x`).
+        XCTAssertEqual(source.components(separatedBy: "color = preview_firefly_clamp(color, uniforms.viewOptions.x);").count - 1, 1)
         XCTAssertTrue(source.contains("preview_bloom_extract"))
         XCTAssertTrue(source.contains("resolvedColor += bloomColor"))
     }

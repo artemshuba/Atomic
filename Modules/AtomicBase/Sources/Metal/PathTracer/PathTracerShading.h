@@ -450,10 +450,14 @@ static inline float preview_luminance(float3 color) {
     return dot(color, float3(0.2126, 0.7152, 0.0722));
 }
 
-static inline float3 preview_firefly_clamp(float3 color) {
+// Caps one sample's luminance at 24 times display white: a rare path that finds a small, very bright
+// patch (a lamp-lit wall seen by a diffuse bounce) would otherwise leave a speck that takes thousands of
+// samples to average away. Measured on the display, after `exposure` (EV), so an interior exposed up
+// several stops is protected as well as a daylit view; at 0 EV the cap is the historical 24.
+static inline float3 preview_firefly_clamp(float3 color, float exposure) {
     float3 safeColor = max(color, float3(0.0));
     float luminance = preview_luminance(safeColor);
-    float maximumLuminance = 24.0;
+    float maximumLuminance = 24.0 * exp2(-clamp(exposure, -10.0, 10.0));
     if (luminance <= maximumLuminance) {
         return safeColor;
     }
