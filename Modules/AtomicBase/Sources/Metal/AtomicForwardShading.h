@@ -1029,11 +1029,13 @@ static float sky_occlusion_visibility(float3 worldPos,
             continue;
         }
         float blocked = 0.0;
-        // Probes crowd near the surface (quadratic spacing): a ray from just under a thin ceiling must
-        // meet it before it climbs past the ceiling's top.
+        // Probes crowd near the surface (cubic spacing; at a 2.5 m reach the first is 4 cm out): a ray
+        // from just under a thin ceiling must meet it before it climbs past the ceiling's top, or the
+        // top of every wall under a ceiling shows a lit strip. Quadratic spacing put the first probe
+        // 16 cm out, past the top of a 10-20 cm ceiling slab.
         for (uint probe = 1; probe <= 4; ++probe) {
             float fraction = float(probe) / 4.0;
-            float travelled = reach * fraction * fraction;
+            float travelled = reach * fraction * fraction * fraction;
             float3 position = origin + float3(across.x, 0.0, across.y) * travelled;
             // The 45-degree ray has climbed as far as it has travelled.
             float rayHeight = origin.y + travelled;

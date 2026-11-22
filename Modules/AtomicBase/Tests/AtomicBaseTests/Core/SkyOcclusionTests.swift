@@ -63,6 +63,24 @@ final class SkyOcclusionTests: XCTestCase {
         XCTAssertLessThan(coveredTop, openTop * 0.3)
     }
 
+    /// Nor does the strip right under the ceiling: the first probe of a slanted ray must meet a
+    /// ceiling of 10 cm before it climbs past the ceiling's top, or the top of every wall under a
+    /// ceiling shows a lit band.
+    func testTheStripRightUnderAThinCeilingStaysDark() async throws {
+        let covered = try await renderWall(withCeiling: true)
+        let open = try await renderWall(withCeiling: false)
+
+        let litRows = (0..<open.height).filter { rowBrightness(open, row: $0) > 10 }
+        let top = try XCTUnwrap(litRows.first)
+        let bottom = try XCTUnwrap(litRows.last)
+        // The top tenth of the wall: its highest 25 cm.
+        let band = top...(top + (bottom - top) / 10)
+        let coveredTop = band.map { rowBrightness(covered, row: $0) }.max() ?? 0
+        let openTop = band.map { rowBrightness(open, row: $0) }.reduce(0, +) / Float(band.count)
+
+        XCTAssertLessThan(coveredTop, openTop * 0.2)
+    }
+
     // MARK: - Fixture
 
     /// A 6 × 2.5 m wall facing +x, seen from +x, lit by ambient light alone under sky occlusion; with a
