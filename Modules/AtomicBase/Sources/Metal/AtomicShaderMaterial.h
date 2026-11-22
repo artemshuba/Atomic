@@ -86,6 +86,9 @@ struct ShaderMaterialFrame {
     float4 shadowCascadeWrapU;        // engine directional-cascade storage offsets (appended, inert for hosts)
     float4 shadowCascadeWrapV;        // engine directional-cascade storage offsets (appended, inert for hosts)
     float4 clipBound;                 // section-cut bound plane; .zero = no bound (appended, inert for hosts)
+    float4x4 skyOcclusionViewProj;    // engine sky-occlusion map transform (appended, inert for hosts)
+    float4 skyOcclusionParams;        // engine sky-occlusion parameters (appended, inert for hosts)
+    float4 skyOcclusionDepth;         // engine sky-occlusion depth terms (appended, inert for hosts)
 };
 
 struct SceneLight {

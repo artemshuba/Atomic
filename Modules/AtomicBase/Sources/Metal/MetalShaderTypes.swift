@@ -119,6 +119,13 @@ struct GPUFrameUniforms {
     /// it is also on the culled side of this plane (`max(dot(clipPlane, p), dot(clipBound, p)) < 0`).
     /// `.zero` (default) means no bound, so single-plane cuts are unchanged. Appended slot.
     var clipBound: SIMD4<Float> = .zero
+    /// World → clip of the top-down sky-occlusion map (texture 33). Appended slot.
+    var skyOcclusionViewProj: simd_float4x4 = matrix_identity_float4x4
+    /// x = enabled (0/1), y = strength, z = ray reach (m), w = world height of the map's top plane.
+    var skyOcclusionParams: SIMD4<Float> = .zero
+    /// x = depth range (m) below the top plane, y = texel world size (m), z = normal offset (m),
+    /// w = softness (m).
+    var skyOcclusionDepth: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

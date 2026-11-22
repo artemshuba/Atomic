@@ -522,8 +522,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1072 → 1248: scene and sky inputs for shader materials appended after atmosphereOzone.
         // 1248 → 1280: the directional cascades' wrap offsets appended after the sky inputs.
         // 1280 → 1296: the section cut's bound appended after them.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1296)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1296)
+        // 1296 → 1392: the sky-occlusion matrix and two parameter slots appended after it.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1392)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1392)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -581,6 +582,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeWrapV), 1264)
         // The section cut's bound, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.clipBound), 1280)
+        // Sky occlusion, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionViewProj), 1296)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionParams), 1360)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionDepth), 1376)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1024,6 +1029,9 @@ private struct RasterFrameUniformsLayout {
     var shadowCascadeWrapU: SIMD4<Float>
     var shadowCascadeWrapV: SIMD4<Float>
     var clipBound: SIMD4<Float>
+    var skyOcclusionViewProj: simd_float4x4
+    var skyOcclusionParams: SIMD4<Float>
+    var skyOcclusionDepth: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1065,6 +1073,9 @@ private struct ShaderMaterialFrameLayout {
     var shadowCascadeWrapU: SIMD4<Float>
     var shadowCascadeWrapV: SIMD4<Float>
     var clipBound: SIMD4<Float>
+    var skyOcclusionViewProj: simd_float4x4
+    var skyOcclusionParams: SIMD4<Float>
+    var skyOcclusionDepth: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

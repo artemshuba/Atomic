@@ -568,10 +568,12 @@ static float sample_point_shadow(float3 worldPos,
 // in that signature these come later, around the `ltcTablesBound` flag.
 // ltcMatrixLUT (24), ltcMagnitudeLUT (25): the baked LTC fit tables of rect area lights.
 // ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
+//   skyOcclusionTexture (33): the top-down sky-occlusion height map (`RendererSkyOcclusionSettings`).
 #define ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(X) \
     X(texture2d<float>,         ltcMatrixLUT,                     24) \
     X(texture2d<float>,         ltcMagnitudeLUT,                  25) \
-    X(texture2d<float>,         ssgiTexture,                      26)
+    X(texture2d<float>,         ssgiTexture,                      26) \
+    X(depth2d<float>,           skyOcclusionTexture,              33)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
@@ -716,7 +718,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          // The engine binds the LTC tables for every draw that declares them, so rect
                          // area lights reach host surfaces exactly as they reach `f_main`.
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
-                         , ssgiTexture
+                         , ssgiTexture, skyOcclusionTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices);
 }
@@ -730,7 +732,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
-///   texture(24)/(25) LTC area-light matrix/magnitude tables
+///   texture(24)/(25) LTC area-light matrix/magnitude tables  texture(33) sky-occlusion height map
 ///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
 ///   sampler(0) texture  sampler(1) shadow

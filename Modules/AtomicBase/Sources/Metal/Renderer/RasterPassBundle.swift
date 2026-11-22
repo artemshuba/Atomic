@@ -7,6 +7,7 @@ struct RasterPassBundle {
     let shadowPass: MetalShadowPass
     let pointShadowPass: MetalPointShadowPass
     let spotShadowPass: MetalSpotShadowPass
+    let skyOcclusionPass: MetalSkyOcclusionPass
     let selectionOutlinePass: MetalSelectionOutlinePass
     let selectionWirePass: MetalSelectionWirePass
     let viewportOverlayPass: MetalViewportOverlayPass

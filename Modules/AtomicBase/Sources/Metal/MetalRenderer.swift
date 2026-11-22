@@ -335,6 +335,9 @@ public final class MetalRenderer: @MainActor Renderer {
         ambientOcclusionPass?.accumulatedTextureForTesting
     }
 
+    /// Test seam: how many times the sky-occlusion height map has been drawn.
+    var skyOcclusionDrawCountForTesting: Int { skyOcclusionPass.drawCount }
+
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
     /// since the last invalidation. Not used on the render path.
@@ -749,6 +752,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let shadowPass: MetalShadowPass
     private let pointShadowPass: MetalPointShadowPass
     private let spotShadowPass: MetalSpotShadowPass
+    /// The top-down height map of ``RendererSkyOcclusionSettings``.
+    private let skyOcclusionPass: MetalSkyOcclusionPass
     /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`),
     /// sized at init from the configured shadow budgets.
     private var pointShadowSlotAssigner: MetalShadowSlotAssigner
@@ -904,6 +909,7 @@ public final class MetalRenderer: @MainActor Renderer {
             mapSize: self.shadowSettings.spotShadowMapSize,
             maxLights: self.shadowSettings.maxSpotShadowLights
         )
+        self.skyOcclusionPass = MetalSkyOcclusionPass(device: device)
         self.pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: pointShadowPass.maxLights)
         self.spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: spotShadowPass.maxLights)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
@@ -1067,6 +1073,7 @@ public final class MetalRenderer: @MainActor Renderer {
         try shadowPass.configure(library: lib)
         try pointShadowPass.configure(library: lib)
         try spotShadowPass.configure(library: lib)
+        try skyOcclusionPass.configure(library: lib)
         try environmentCoordinator.configure(library: lib)
         particlePass.configure(library: lib)
         try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.metalColorPixelFormat)
@@ -2587,6 +2594,7 @@ public final class MetalRenderer: @MainActor Renderer {
             shadowPass: shadowPass,
             pointShadowPass: pointShadowPass,
             spotShadowPass: spotShadowPass,
+            skyOcclusionPass: skyOcclusionPass,
             selectionOutlinePass: selectionOutlinePass,
             selectionWirePass: selectionWirePass,
             viewportOverlayPass: viewportOverlayPass,

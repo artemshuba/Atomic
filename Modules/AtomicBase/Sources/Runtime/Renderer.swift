@@ -1935,6 +1935,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// shading samples it. Default `true`. Temporal accumulation is the documented upgrade path once a
     /// history/TAA path exists; this slice is spatial-only.
     public var rayTracedShadowDenoise: Bool
+    /// The sky's shadow on the ambient and environment terms (``RendererSkyOcclusionSettings``). Off by
+    /// default.
+    public var skyOcclusion = RendererSkyOcclusionSettings()
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
@@ -2050,7 +2053,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererShadowSettings {
-        RendererShadowSettings(
+        var sanitized = RendererShadowSettings(
             isEnabled: isEnabled,
             technique: technique,
             mapSize: mapSize,
@@ -2067,6 +2070,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
             rayTracedShadowDenoise: rayTracedShadowDenoise
         )
+        sanitized.skyOcclusion = skyOcclusion.sanitized()
+        return sanitized
     }
 
     /// Default ``depthBias``, in shadow-map texels.
@@ -3011,6 +3016,9 @@ public struct RendererStats: Equatable, Sendable {
     /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
     /// static-shadow cache is validated the same counter-based way as the point pass.
     public var spotShadowRerenderCount: Int = 0
+    /// Times this frame redrew the sky-occlusion height map (``RendererSkyOcclusionSettings``): 1 when
+    /// the casters, the region or the size changed, 0 while the cached map is reused.
+    public var skyOcclusionRedrawCount: Int = 0
     /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
     /// (Metal RT) backend — distinct immutable mesh generations, even when many instances share one.
     /// New or deformed generations build once; coexisting generations of one mesh ID remain separate. A

@@ -159,4 +159,8 @@ struct FrameUniforms {
     float4 shadowCascadeWrapV;       // per cascade (x..w): the same for uv.y
     // --- Section-cut bound (append-only) ---
     float4 clipBound;                // second cut plane (nx,ny,nz,-distance): cut only where both planes cut. .zero = no bound.
+    // --- Sky occlusion (append-only; see `sky_occlusion_visibility`) ---
+    float4x4 skyOcclusionViewProj;   // world -> clip of the top-down sky-occlusion map (texture 33)
+    float4 skyOcclusionParams;       // x = enabled (0/1), y = strength [0,1], z = ray reach (m), w = world height of the map's top plane
+    float4 skyOcclusionDepth;        // x = depth range (m) the map spans below its top, y = texel world size (m), z = normal offset (m), w = softness (m)
 };

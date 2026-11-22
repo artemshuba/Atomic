@@ -23,7 +23,8 @@ extension RasterPassBundle {
             spotShadowNormalOffset: spotShadowNormalOffset,
             spotShadowAreaRadii: spotShadowAreaRadii,
             rtShadowLayers: rtShadowLayers,
-            rtShadowMaskTexture: rtShadowMaskTexture
+            rtShadowMaskTexture: rtShadowMaskTexture,
+            skyOcclusion: skyOcclusionPass.output
         )
     }
 
@@ -242,6 +243,11 @@ extension RasterPassBundle {
         let shadowSettings = shadowStage.settings
         spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights,
                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+        skyOcclusionPass.render(snapshot: snapshot,
+                                settings: shadowSettings.skyOcclusion,
+                                casterGeneration: shadowSettings.skyOcclusion.isEnabled
+                                    ? shadowCasterGeneration(snapshot) : 0,
+                                commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {
             shadowPass.render(

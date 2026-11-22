@@ -981,6 +981,70 @@ static inline float directional_shadow_thickness(float3 worldPos, depth2d_array<
     return max(projected.z - occluderDepth, 0.0) / max(depthPerMetre, 1e-6);
 }
 
+// Sky occlusion (top-down height map, texture 33): the world height of the highest shadow caster
+// above `position`'s ground point, or a very low value where the map holds nothing or does not reach.
+static float sky_occlusion_top_height(float3 position,
+                                      depth2d<float> skyOcclusionTexture,
+                                      constant FrameUniforms& frame) {
+    constexpr sampler heightSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 clip = frame.skyOcclusionViewProj * float4(position, 1.0);
+    float2 uv = clip.xy * 0.5 + 0.5;
+    uv.y = 1.0 - uv.y;
+    if (any(uv < float2(0.0)) || any(uv > float2(1.0))) {
+        return -1.0e6;
+    }
+    float depth = skyOcclusionTexture.sample(heightSampler, uv);
+    return frame.skyOcclusionParams.w - depth * frame.skyOcclusionDepth.x;
+}
+
+// How much of the sky a surface sees, 0...1, from the top-down height map of the shadow casters: one
+// ray straight up and eight rays at 45 degrees, each blocked where the map rises above it within
+// `reach`, weighted by how much the ray faces the surface. A room under a ceiling sees none; a wall
+// outside sees the half of the sky in front of it; the ground at a wall's foot loses the half the wall
+// hides. Deterministic and smooth (no sampling noise): the blocking is a soft step of `softness` metres.
+// A surface facing down sees the sky only when nothing is above it.
+static float sky_occlusion_visibility(float3 worldPos,
+                                      float3 N,
+                                      depth2d<float> skyOcclusionTexture,
+                                      constant FrameUniforms& frame) {
+    if (frame.skyOcclusionParams.x < 0.5) {
+        return 1.0;
+    }
+    float softness = max(frame.skyOcclusionDepth.w, 0.001);
+    float reach = max(frame.skyOcclusionParams.z, 0.05);
+    float3 origin = worldPos + N * frame.skyOcclusionDepth.z;
+
+    float upBlocked = smoothstep(-softness, softness,
+                                 sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
+    float upWeight = max(N.y, 0.0);
+    float visibility = upWeight * (1.0 - upBlocked);
+    float weight = upWeight;
+
+    const float slant = 0.70710678; // cos and sin of the 45-degree rays
+    for (uint ray = 0; ray < 8; ++ray) {
+        float angle = float(ray) * (pi / 4.0);
+        float2 across = float2(cos(angle), sin(angle));
+        float rayWeight = max(dot(N, float3(across.x * slant, slant, across.y * slant)), 0.0);
+        if (rayWeight <= 0.0) {
+            continue;
+        }
+        float blocked = 0.0;
+        for (uint probe = 1; probe <= 3; ++probe) {
+            float travelled = reach * float(probe) / 3.0;
+            float3 position = origin + float3(across.x, 0.0, across.y) * travelled;
+            // The 45-degree ray has climbed as far as it has travelled.
+            float rayHeight = origin.y + travelled;
+            float height = sky_occlusion_top_height(position, skyOcclusionTexture, frame);
+            blocked = max(blocked, smoothstep(-softness, softness, height - rayHeight));
+        }
+        visibility += rayWeight * (1.0 - blocked);
+        weight += rayWeight;
+    }
+
+    float seen = weight > 1.0e-4 ? visibility / weight : 1.0 - upBlocked;
+    return mix(1.0, seen, saturate(frame.skyOcclusionParams.y));
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1001,6 +1065,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> ltcMagnitudeLUT,
                             bool ltcTablesBound,
                             texture2d<float> ssgiTexture,
+                            depth2d<float> skyOcclusionTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1157,6 +1222,16 @@ static float4 shade_surface(ForwardSurface surface,
         diffuseIrradiance += max(irradianceTexture.sample(iblSampler, N).rgb, float3(0.0)) * frame.iblParameters.w;
     }
 
+    // Sky occlusion: the ambient and environment terms stand for the sky, so only the share of it the
+    // surface sees reaches it — a room under its ceiling keeps none. Off: visibility is exactly 1.
+    bool skyOcclusionActive = frame.skyOcclusionParams.x > 0.5;
+    float skyVisibility = skyOcclusionActive
+        ? sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, frame)
+        : 1.0;
+    if (skyOcclusionActive) {
+        diffuseIrradiance *= skyVisibility;
+    }
+
     // Screen-space GI injection: where the SSGI gather has data (rays hit lit
     // geometry — confidence in .a), that fraction of the hemisphere is occluded from the constant
     // ambient / environment, so the measured bounce radiance *replaces* the ambient/IBL irradiance
@@ -1217,6 +1292,12 @@ static float4 shade_surface(ForwardSurface surface,
             specularLobeWeight += clearcoatFresnel * (1.0 - clearcoatSpecularRoughness * 0.75) * clearcoatAmount;
         }
         specularReflectance = float3(0.0); // legacy path preserves the previous diffuse look
+    }
+
+    // Sky occlusion of the environment reflection (the same Lagarde mapping as below): a floor under a
+    // ceiling stops mirroring the sky.
+    if (skyOcclusionActive) {
+        indirectSpecular *= specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
     }
 
     // SSGI specular occlusion: the gather's hit confidence is the share of the hemisphere that

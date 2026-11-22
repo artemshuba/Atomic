@@ -66,6 +66,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         /// Ray-traced shadow-mask texture array (one r8Unorm layer per ray-traced light), or `nil` when
         /// inactive. Bound at fragment `texture(23)`; a placeholder is bound in its place when `nil`.
         var rtShadowMaskTexture: MTLTexture? = nil
+        /// The sky-occlusion height map (fragment `texture(33)`), or `nil` when sky occlusion is off.
+        var skyOcclusion: MetalSkyOcclusionPass.Output? = nil
     }
 
     struct RenderOptions {
@@ -490,6 +492,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // The section cut's bound: zero without one, so single-plane cuts are unchanged.
         uniforms.clipBound = snapshot.clipPlane?.boundEquation ?? .zero
 
+        // Sky occlusion: zero parameters (off) unless this frame drew or reused the height map.
+        if let sky = shadows.skyOcclusion {
+            let settings = shadowSettings.skyOcclusion
+            uniforms.skyOcclusionViewProj = sky.viewProjection.metalSIMD
+            uniforms.skyOcclusionParams = SIMD4<Float>(1, settings.strength, settings.reach, sky.top)
+            // A 1.5-texel push along the normal keeps a surface from finding itself in the map.
+            uniforms.skyOcclusionDepth = SIMD4<Float>(sky.depthRange, sky.texelWorldSize,
+                                                      sky.texelWorldSize * 1.5, settings.softness)
+        }
+
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
         for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
             let offset = window.wrapOffset
@@ -823,6 +835,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
             bindTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
             bindTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
+            bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
             bindTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)
