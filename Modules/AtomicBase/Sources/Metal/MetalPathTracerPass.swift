@@ -1511,6 +1511,9 @@ final class MetalPathTracerPass {
         // First frame (or after a reset) reprojects onto itself → zero motion; afterwards we carry the
         // prior frame's matrix forward so a moving camera produces real screen-space motion vectors.
         let previousViewProjection = previousViewProjectionMatrix ?? currentViewProjection
+        let ambientAndEnvironment = Self.ambientAndEnvironmentLighting(
+            ambient: snapshot.ambientLight, environment: snapshot.environment,
+            mode: qualitySettings.ambientLighting)
         return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
@@ -1528,7 +1531,8 @@ final class MetalPathTracerPass {
                 Float(triangleCount),
                 Float(min(snapshot.lights.count, MetalRenderer.maxPathTracerAnalyticLights))
             ),
-            ambient: SIMD4<Float>(snapshot.ambientLight.x, snapshot.ambientLight.y, snapshot.ambientLight.z,
+            ambient: SIMD4<Float>(ambientAndEnvironment.fill.x, ambientAndEnvironment.fill.y,
+                                  ambientAndEnvironment.fill.z,
                                   reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
             backgroundZenith: background.zenith,
             backgroundHorizon: background.horizon,
@@ -1577,8 +1581,30 @@ final class MetalPathTracerPass {
                 // it rides the uniforms instead of costing 4 bytes on every packed triangle.
                 Float(qualitySettings.bakedLightingMode.rawValue)
             ),
-            environmentLighting: Self.environmentLightingRadiance(snapshot.environment)
+            environmentLighting: ambientAndEnvironment.environment
         )
+    }
+
+    /// The per-vertex ambient fill and the escaping-ray environment light for `mode`. As a fill the
+    /// ambient keeps its historical place; as sky it joins the environment light, so only rays that
+    /// leave the scene gather it. With no environment light authored, the ambient becomes it.
+    static func ambientAndEnvironmentLighting(
+        ambient: Vector3,
+        environment: SceneEnvironment,
+        mode: RendererPathTracerAmbientLighting
+    ) -> (fill: Vector3, environment: SIMD4<Float>) {
+        let environmentLight = environmentLightingRadiance(environment)
+        switch mode {
+        case .fill:
+            return (ambient, environmentLight)
+        case .sky:
+            let sky = SIMD4<Float>(max(ambient.x, 0), max(ambient.y, 0), max(ambient.z, 0), 0)
+            guard environmentLight.w > 0.5 || sky.x + sky.y + sky.z > 0 else {
+                return (Vector3(0, 0, 0), environmentLight)
+            }
+            let light = environmentLight.w > 0.5 ? environmentLight : .zero
+            return (Vector3(0, 0, 0), SIMD4<Float>(light.x + sky.x, light.y + sky.y, light.z + sky.z, 1))
+        }
     }
 
     /// The environment's contribution as *light*, mirroring the raster forward pass's
@@ -1632,8 +1658,10 @@ final class MetalPathTracerPass {
         let textureSlotsByReference = Self.textureSlotsByReference(textureReferences)
         // BVH leaf order interleaves items, so the lanes are resolved once per *item* into a
         // geometry-indexed table and looked up per triangle rather than recomputed from the material.
-        let lanesByGeometryIndex = snapshot.items.map {
-            materialTriangleLanes(for: $0.material, textureSlotsByReference: textureSlotsByReference)
+        let lanesByGeometryIndex = snapshot.items.map { item in
+            var lanes = materialTriangleLanes(for: item.material, textureSlotsByReference: textureSlotsByReference)
+            lanes.cameraVisibility |= PathTracerCameraVisibility.itemBits(item)
+            return lanes
         }
         let motionRowsByGeometryIndex = snapshot.items.indices.map {
             motionDeltaRows(motionDeltas[$0])
@@ -1682,10 +1710,11 @@ final class MetalPathTracerPass {
         let vertices = item.vertices
         let indices = item.indices
         // Resolved once per item, not once per triangle.
-        let lanes = materialTriangleLanes(
+        var lanes = materialTriangleLanes(
             for: item.material,
             textureSlotsByReference: textureSlotsByReference
         )
+        lanes.cameraVisibility |= PathTracerCameraVisibility.itemBits(item)
         let uvTransform = PathTracerInstancePlacementKey.uvTransform(of: item.material)
         let worldTangent = WorldTangentTransform(worldMatrix: item.worldMatrix, material: item.material)
         for (offset, slot) in range.enumerated() {
@@ -1995,7 +2024,9 @@ final class MetalPathTracerPass {
             vertexNormal2: SIMD4<Float>(n2.x, n2.y, n2.z, 0),
             vertexTangents: packedTangents(
                 worldTangent(vertices[i0].tangent), worldTangent(vertices[i1].tangent),
-                worldTangent(vertices[i2].tangent))
+                worldTangent(vertices[i2].tangent),
+                cameraVisibility: PathTracerCameraVisibility.bits(cullMode: item.material.cullMode)
+                    | PathTracerCameraVisibility.itemBits(item))
         ))
     }
 
@@ -2027,6 +2058,34 @@ final class MetalPathTracerPass {
         /// Alpha-cutout threshold; 0 (the default for every material without the channel) keeps the
         /// packed lane at the zero it always held.
         var opacityThreshold: Float
+        /// What camera rays skip (`PathTracerCameraVisibility` bits, `vertexTangents.w`): the faces the
+        /// material's cull mode hides from the raster camera, and the whole item when it is hidden from
+        /// the camera. Every other ray meets them.
+        var cameraVisibility: UInt32 = 0
+    }
+
+    /// `vertexTangents.w` bits: what the path tracer's camera rays pass through, so they see exactly
+    /// what the raster camera draws while light meets everything.
+    enum PathTracerCameraVisibility {
+        /// The item is hidden from the camera (``RenderGeometrySnapshot/isHiddenFromCamera``).
+        static let hidden: UInt32 = 1
+        /// The material culls back faces: a camera ray hitting one passes through.
+        static let culledBackFaces: UInt32 = 2
+        /// The material culls front faces.
+        static let culledFrontFaces: UInt32 = 4
+
+        static func bits(cullMode: MaterialCullMode) -> UInt32 {
+            switch cullMode {
+            case .none: 0
+            case .back: culledBackFaces
+            case .front: culledFrontFaces
+            }
+        }
+
+        /// The item's own bit, added to its material's lanes.
+        static func itemBits(_ item: RenderGeometrySnapshot) -> UInt32 {
+            item.isHiddenFromCamera ? hidden : 0
+        }
     }
 
     /// Resolves a material's constant triangle lanes. Every call is the same expression the per-triangle
@@ -2055,7 +2114,8 @@ final class MetalPathTracerPass {
             lightmapSlots: baked.slots,
             lightmapLayerCount: baked.count,
             lightLayerWeights: bakedLightingWeights(for: material),
-            opacityThreshold: opacityThreshold(for: material)
+            opacityThreshold: opacityThreshold(for: material),
+            cameraVisibility: PathTracerCameraVisibility.bits(cullMode: material.cullMode)
         )
     }
 
@@ -2133,15 +2193,16 @@ final class MetalPathTracerPass {
             vertexNormal0: SIMD4<Float>(vertexNormal0.x, vertexNormal0.y, vertexNormal0.z, 0),
             vertexNormal1: SIMD4<Float>(vertexNormal1.x, vertexNormal1.y, vertexNormal1.z, 0),
             vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 0),
-            vertexTangents: vertexTangents
+            vertexTangents: SIMD4<UInt32>(vertexTangents.x, vertexTangents.y, vertexTangents.z,
+                                          lanes.cameraVisibility)
         )
     }
 
     /// Three world-space tangents in one lane set, as the shader unpacks them.
-    private static func packedTangents(_ t0: VertexTangent, _ t1: VertexTangent, _ t2: VertexTangent)
-        -> SIMD4<UInt32>
+    private static func packedTangents(_ t0: VertexTangent, _ t1: VertexTangent, _ t2: VertexTangent,
+                                       cameraVisibility: UInt32 = 0) -> SIMD4<UInt32>
     {
-        SIMD4(t0.packed, t1.packed, t2.packed, 0)
+        SIMD4(t0.packed, t1.packed, t2.packed, cameraVisibility)
     }
 
     /// Test seam: the equivalence suite packs the same triangles through an independently written

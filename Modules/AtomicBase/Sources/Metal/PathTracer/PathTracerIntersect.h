@@ -330,6 +330,18 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // constructed locally inside the intersect helpers — only the acceleration-structure handle and
 // the geometry buffers are stored here.
 
+// Whether a camera ray passes through `hit`: its item is hidden from the camera, or its material culls
+// the face the ray met. The raster camera draws neither, so the camera sees the same scene in both
+// renderers; shadow, bounce and environment rays never pass, so the light still meets it.
+static inline bool pt_camera_ray_skips(thread const PreviewHit& hit) {
+    uint visibility = hit.triangle.vertexTangents.w;
+    if ((visibility & ptCameraHidden) != 0u) {
+        return true;
+    }
+    uint culledFace = hit.frontFacing ? ptCameraCullsFrontFaces : ptCameraCullsBackFaces;
+    return (visibility & culledFace) != 0u;
+}
+
 // Alpha-cutout re-trace, shared by both backends.
 //
 // A closest hit whose texel is masked out is not a hit at all: the ray must continue as if the
@@ -350,14 +362,15 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // toward light leaking through very deep foliage rather than a black hole in the image.
 #define PT_DEFINE_CUTOUT_CLOSEST_HIT(TRAVERSAL_EXPR)                                              \
     PreviewHit closestHit(float3 origin, float3 direction, float maxDistance,                     \
-                          float minDistance = 0.0001) const {                                                                \
+                          float minDistance = 0.0001, bool cameraRay = false) const {                \
         PreviewHit hit;                                                                            \
         for (uint skip = 0; skip < ptMaxCutoutSkips; ++skip) {                                     \
             hit = TRAVERSAL_EXPR;                                                                  \
             if (!hit.didHit) {                                                                     \
                 return hit;                                                                        \
             }                                                                                      \
-            if (!pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                                \
+            bool skipped = cameraRay && pt_camera_ray_skips(hit);                                  \
+            if (!skipped && !pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                    \
                 return hit;                                                                        \
             }                                                                                      \
             /* Keep the same ray and exclude only this representable distance. A relative nudge    \

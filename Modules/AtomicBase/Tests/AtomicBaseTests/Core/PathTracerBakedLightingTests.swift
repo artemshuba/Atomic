@@ -203,7 +203,7 @@ final class PathTracerBakedLightingTests: XCTestCase {
         material.lightmapTexture = makeReference(seed: 9, value: 128)
         material.lightLayerWeights = [1]
         let quad = scene.addMesh(name: "Baked", mesh: Primitives.plane(width: 4, depth: 4), material: material)
-        quad.rotation = Vector3(-Float.pi / 2, 0, 0)
+        quad.rotation = Vector3(Float.pi / 2, 0, 0) // faces the camera on +z
 
         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())

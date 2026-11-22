@@ -75,7 +75,8 @@ static inline float3 pt_trace_path(float3 origin,
 
     bool envImportanceSampling = uniforms.samplingParams.z > 0.5;
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
-        PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY);
+        // The camera ray sees what the raster camera draws; every later ray meets all geometry.
+        PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY, 0.0001, bounce == 0u);
         if (!hit.didHit) {
             // Background (analytic environment). A diffuse continuation that misses is the BSDF-sampling
             // partner of the environment NEE below; balance-MIS combine them. The camera ray (bounce 0) and

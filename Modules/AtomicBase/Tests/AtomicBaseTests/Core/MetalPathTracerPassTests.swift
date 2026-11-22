@@ -2679,7 +2679,8 @@ final class MetalPathTracerPassTests: XCTestCase {
                         material.metallic = metallic
                         let plane = scene.addMesh(name: "Surface", mesh: Primitives.plane(width: 8, depth: 8),
                                                   material: material)
-                        plane.rotation = Vector3(-Float.pi / 2, 0, 0)
+                        // Turned to face the camera on +z: the camera sees only faces the raster draws.
+                        plane.rotation = Vector3(Float.pi / 2, 0, 0)
                         let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
                         let pass = MetalPathTracerPass(device: device, maximumDimension: 33, frameSlotCount: 1)
                         try pass.configure(library: library)

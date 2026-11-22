@@ -283,6 +283,9 @@ public struct RenderGeometrySnapshot: Sendable {
     /// Whether this geometry opts out of the scene clip plane (see ``MeshComponent/ignoresClipPlane``).
     /// Carried for a future RT/preview clip path; v1 RT does not consume it.
     public let ignoresClipPlane: Bool
+    /// Whether camera rays pass through this geometry while light still meets it (see
+    /// ``RenderItem/isHiddenFromCamera``).
+    public let isHiddenFromCamera: Bool
     /// Value-type material snapshot for non-raster shading.
     public let material: RenderMaterialSnapshot
 
@@ -322,6 +325,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.traversalIndex = item.traversalIndex
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
+        self.isHiddenFromCamera = item.isHiddenFromCamera
         self.material = memo.snapshot(for: item, pinningWith: &texturePins)
     }
 

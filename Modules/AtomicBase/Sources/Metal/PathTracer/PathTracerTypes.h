@@ -58,9 +58,17 @@ struct PathTracerTriangle {
     float4 vertexNormal1;
     float4 vertexNormal2;
     // World-space authored tangents at v0/v1/v2 in x/y/z, each packed as `int1010102Normalized`
-    // (`VertexTangent`: xyz along +u, the bitangent's sign in the 2-bit w); zero for none. w reserved.
+    // (`VertexTangent`: xyz along +u, the bitangent's sign in the 2-bit w); zero for none. w: what camera
+    // rays pass through (`ptCameraHidden`, `ptCameraCullsBackFaces`, `ptCameraCullsFrontFaces`).
     uint4 vertexTangents;
 };
+
+// `vertexTangents.w` bits. Camera rays see what the raster camera draws — no hidden item, no face the
+// material culls — while every other ray meets all geometry, so a room shown open to the camera is
+// still closed to the light.
+constant uint ptCameraHidden = 1u;
+constant uint ptCameraCullsBackFaces = 2u;
+constant uint ptCameraCullsFrontFaces = 4u;
 
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
 // motion delta (identity → returns `point` unchanged, the static / camera-only path).

@@ -88,6 +88,10 @@ public struct RenderItem {
     public var depthBias: MeshDepthBias
     /// The lights this mesh receives (see ``MeshComponent/lightingChannels``).
     public var lightingChannels: LightingChannels = .all
+    /// Whether the camera never sees this mesh while light still does: a shadow-only mesh
+    /// (``MeshComponent/isShadowOnly``). Ray tracing keeps it in the scene for shadows and bounces;
+    /// the path tracer's camera rays pass through it.
+    public var isHiddenFromCamera = false
     /// Dense identity of the resolved material within this collector invocation (0 means no
     /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
     /// compatibility keys without retaining the live material object.
@@ -953,6 +957,7 @@ public final class SceneRenderCollector {
                 depthBias: entry.depthBias
             )
             item.lightingChannels = entry.lightingChannels
+            item.isHiddenFromCamera = entry.isShadowOnly
             item.instances = entry.instances
             item.instanceRange = entry.instanceRange
             item.instanceCluster = entry.instanceCluster
@@ -977,7 +982,9 @@ public final class SceneRenderCollector {
             sortKeys.append(key)
             cache.items.append(item)
             cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
-            cache.contributesToPathTracing.append(entry.contributesToPathTracing && !entry.isShadowOnly)
+            // A shadow-only mesh stays in the traced scene, hidden from camera rays only: light must
+            // still meet it, or a room under a shadow-only slab opens to the sky in the path tracer.
+            cache.contributesToPathTracing.append(entry.contributesToPathTracing)
             cache.isShadowOnly.append(entry.isShadowOnly)
 
             // An instance-set cluster that chooses by distance: its coarser meshes get their slots and
@@ -1390,6 +1397,7 @@ public final class SceneRenderCollector {
             depthBias: depthBias
         )
         renderItem.lightingChannels = lightingChannels
+        renderItem.isHiddenFromCamera = isShadowOnly
         renderItem.instances = instances
         renderItem.instanceRange = instanceRange
         renderItem.instanceCluster = instanceCluster
@@ -1407,7 +1415,7 @@ public final class SceneRenderCollector {
         )
         // `sceneItems` (full pre-cull set) is only consumed by the RT/preview snapshot; skip it on the
         // realtime raster path (saves ~all-mesh RenderItem allocs + ARC every frame).
-        if collectsSceneItems && contributesToPathTracing && !isShadowOnly {
+        if collectsSceneItems && contributesToPathTracing {
             // Ray tracing and the path tracer see the full-detail mesh of a set drawing a coarser level.
             if let sceneMesh, sceneMesh.id != mesh.id || sceneMesh.contentVersion != mesh.contentVersion {
                 var full = renderItem

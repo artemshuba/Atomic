@@ -155,9 +155,11 @@ public class MeshComponent: Component {
     }
 
     /// Whether this mesh only casts shadows: it draws into the shadow maps (when ``castsShadows``) but
-    /// not into the camera's view — the forward pass, the depth prepass, motion vectors and occlusion —
-    /// and is left out of the ray-traced and path-traced scene. For geometry a host hides from view
-    /// whose shadow should stay, such as an occluder cut away to show what is behind it. Default
+    /// not into the camera's view — the forward pass, the depth prepass, motion vectors and occlusion.
+    /// The ray-traced and path-traced scene keeps it (unless ``contributesToPathTracing`` is off): the
+    /// path tracer's camera rays pass through it, every other ray meets it, so it shadows and bounces
+    /// light there as well. For geometry a host hides from view whose effect on the light should stay,
+    /// such as an occluder cut away to show what is behind it. Default
     /// `false`. Picking is separate: set ``isSelectable`` as well.
     public var isShadowOnly: Bool = false {
         didSet { Node.bumpContentRevision(for: node) }

@@ -1624,6 +1624,11 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// the power-weighted alias table. Used only by the convergence probe to A/B the importance-sampling
     /// win against a uniform baseline; leave `false` in production.
     var debugUniformEmitterSelection: Bool = false
+    /// What the scene's ambient light means to the path tracer (``RendererPathTracerAmbientLighting``).
+    /// Default ``RendererPathTracerAmbientLighting/fill``, the historical behaviour; hosts that use the
+    /// path tracer as a lighting reference set ``RendererPathTracerAmbientLighting/sky``. Changing it
+    /// restarts accumulation.
+    public var ambientLighting: RendererPathTracerAmbientLighting = .fill
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -1714,6 +1719,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
             bakedLightingMode: bakedLightingMode
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
+        sanitizedCopy.ambientLighting = ambientLighting
         return sanitizedCopy
     }
 

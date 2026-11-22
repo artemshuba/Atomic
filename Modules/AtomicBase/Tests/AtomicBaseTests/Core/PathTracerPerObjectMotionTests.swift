@@ -35,7 +35,7 @@ final class PathTracerPerObjectMotionTests: XCTestCase {
         // A quad small enough to leave background around it, centered on the axis.
         let mover = scene.addMesh(name: "Mover", mesh: Primitives.plane(width: 2, depth: 2), material: material)
         // Face the plane toward the camera so it fills screen center (plane is XZ by default → rotate).
-        mover.rotation = Vector3(-Float.pi / 2, 0, 0)
+        mover.rotation = Vector3(Float.pi / 2, 0, 0) // faces the camera on +z
 
         let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
         try pass.configure(library: library)
@@ -93,7 +93,7 @@ final class PathTracerPerObjectMotionTests: XCTestCase {
         scene.addLight(type: .point, color: Vector3(1, 1, 1), intensity: 12, range: 40, position: Vector3(0, 2, 6))
         let material = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear)
         let mover = scene.addMesh(name: "Mover", mesh: Primitives.plane(width: 2, depth: 2), material: material)
-        mover.rotation = Vector3(-Float.pi / 2, 0, 0)
+        mover.rotation = Vector3(Float.pi / 2, 0, 0) // faces the camera on +z
 
         let pass = MetalPathTracerPass(device: device, maximumDimension: max(width, height), frameSlotCount: 1)
         try pass.configure(library: library)
@@ -156,7 +156,7 @@ final class PathTracerPerObjectMotionTests: XCTestCase {
             let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
             let plane = scene.addMesh(name: "Surface", mesh: Primitives.plane(width: 8, depth: 8),
                                       material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8)))
-            plane.rotation = Vector3(-Float.pi / 2, 0, 0)
+            plane.rotation = Vector3(Float.pi / 2, 0, 0) // faces the camera on +z
             var settings = RendererPathTracerSettings()
             settings.upscalerMode = .temporal
             settings.temporalSamplesPerFrame = samples

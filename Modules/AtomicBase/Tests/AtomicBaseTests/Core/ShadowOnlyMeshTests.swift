@@ -40,12 +40,19 @@ final class ShadowOnlyMeshTests: XCTestCase {
             let drawn = Set(submission.renderItems.map { ObjectIdentifier($0.node) })
             let casters = Set(submission.shadowItems.map { ObjectIdentifier($0.node) })
             let traced = Set(submission.sceneItems.map { ObjectIdentifier($0.node) })
+            let hiddenFromCamera = Set(submission.sceneItems.filter(\.isHiddenFromCamera).map { ObjectIdentifier($0.node) })
 
             XCTAssertEqual(drawn, [ObjectIdentifier(seen)], "collect \(pass): only the seen mesh draws")
             XCTAssertEqual(
                 casters, [ObjectIdentifier(seen), ObjectIdentifier(hidden), ObjectIdentifier(setNode)],
                 "collect \(pass): every one casts")
-            XCTAssertEqual(traced, [ObjectIdentifier(seen)], "collect \(pass): only the seen mesh is traced")
+            // Ray tracing keeps them so light meets them; only camera rays pass through them.
+            XCTAssertEqual(
+                traced, [ObjectIdentifier(seen), ObjectIdentifier(hidden), ObjectIdentifier(setNode)],
+                "collect \(pass): every one is traced")
+            XCTAssertEqual(
+                hiddenFromCamera, [ObjectIdentifier(hidden), ObjectIdentifier(setNode)],
+                "collect \(pass): the shadow-only ones are hidden from camera rays")
             XCTAssertEqual(submission.culledMeshCount, 0, "collect \(pass): nothing counts as culled")
         }
     }
