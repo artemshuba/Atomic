@@ -8,9 +8,17 @@ import QuartzCore
 /// the next frame's stats on the main thread. The values are therefore always
 /// one frame late.
 final class MetalGPUFrameTimeStore: @unchecked Sendable {
+    /// Weight of the newest completion interval in the running average.
+    private static let intervalSmoothing = 0.1
+    /// A gap between completions longer than this, in seconds, is the viewport idling, not a slow
+    /// frame: the average starts over from the next interval instead of averaging the pause in.
+    static let idleGapSeconds: CFTimeInterval = 1
+
     private let lock = NSLock()
     private var storedSeconds: Double = 0
     private var previousCompletionTime: CFTimeInterval?
+    /// Running average of the time between completed frames; `nil` until two frames completed in a row.
+    private var smoothedInterval: Double?
     private var storedFramesPerSecond: Double = 0
 
     var lastFrameSeconds: Double {
@@ -35,13 +43,19 @@ final class MetalGPUFrameTimeStore: @unchecked Sendable {
         // The completion group supplies the sum for one fully successful frame. No shared partial
         // accumulator can carry a failed frame's GPU time into a later successful frame.
         storedSeconds = max(seconds, 0)
+        // The rate is the inverse of the average interval, not an average of per-frame rates: frames
+        // completing in bursts (one right behind another, then a long wait) would otherwise read as
+        // hundreds of frames per second while the viewport updates a few times a second.
         if let previousCompletionTime {
             let frameInterval = timestamp - previousCompletionTime
-            if frameInterval > 0 {
-                let instantaneousFramesPerSecond = 1 / frameInterval
-                storedFramesPerSecond = storedFramesPerSecond > 0
-                    ? storedFramesPerSecond * 0.9 + instantaneousFramesPerSecond * 0.1
-                    : instantaneousFramesPerSecond
+            if frameInterval > Self.idleGapSeconds {
+                smoothedInterval = nil
+            } else if frameInterval > 0 {
+                let interval = smoothedInterval.map {
+                    $0 + (frameInterval - $0) * Self.intervalSmoothing
+                } ?? frameInterval
+                smoothedInterval = interval
+                storedFramesPerSecond = 1 / interval
             }
         }
         previousCompletionTime = timestamp
