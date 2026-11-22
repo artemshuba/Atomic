@@ -35,9 +35,9 @@ public struct RendererProbeVolumeSettings: Equatable, Sendable {
     public var updateCycles: Int
     /// Scale of the probes' light on surfaces open to the sky. Clamped to `0...64`. Default `1`.
     public var intensity: Float
-    /// Scale of the probes' light on surfaces the sky does not reach, as sky occlusion
-    /// (``RendererSkyOcclusionSettings``) measures them; without sky occlusion ``intensity`` applies
-    /// everywhere. Hosts use it as an interior exposure. Clamped to `0...64`. Default `1`.
+    /// Scale of the probes' light on surfaces under a roof: something stands above them in sky
+    /// occlusion's height map (``RendererSkyOcclusionSettings``). A wall outside counts as open. Without
+    /// sky occlusion ``intensity`` applies everywhere. Hosts use it as an interior exposure. Clamped to `0...64`. Default `1`.
     public var shelteredIntensity: Float
     /// Upper bound on the number of probes. Clamped to `8...65536`. Default `32768`.
     public var maxProbeCount: Int

@@ -53,6 +53,17 @@ final class ProbeVolumeTests: XCTestCase {
         XCTAssertGreaterThan(renderer.probeVolumeCycleCountForTesting, settled, "a new sun restarts the updates")
     }
 
+    func testTheCoveredIntensityBrightensTheRoomButNotTheWallsOutside() async throws {
+        let roomPlain = try await renderCeiling(probes: true, window: true)
+        let roomBright = try await renderCeiling(probes: true, window: true, shelteredIntensity: 4)
+        let outsidePlain = try await renderOutsideWall(shelteredIntensity: 1)
+        let outsideBright = try await renderOutsideWall(shelteredIntensity: 4)
+
+        XCTAssertGreaterThan(roomBright.red, roomPlain.red * 1.8, "under the roof the probes' light is scaled")
+        XCTAssertEqual(outsideBright, outsidePlain, accuracy: max(outsidePlain * 0.05, 1),
+                       "a wall outside counts as open")
+    }
+
     func testTheLayoutWidensItsSpacingToStayWithinTheBudget() {
         let settings = RendererProbeVolumeSettings(
             isEnabled: true,
@@ -67,18 +78,20 @@ final class ProbeVolumeTests: XCTestCase {
 
     // MARK: - Fixture
 
-    private func makeRenderer(probes: Bool) throws -> MetalRenderer {
+    private func makeRenderer(probes: Bool, shelteredIntensity: Float = 1) throws -> MetalRenderer {
         let renderer = try MetalRenderer()
         var shadows = renderer.shadowSettings
         shadows.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
         renderer.shadowSettings = shadows
-        renderer.probeVolume = RendererProbeVolumeSettings(isEnabled: probes, bounds: Self.bounds)
+        renderer.probeVolume = RendererProbeVolumeSettings(isEnabled: probes, bounds: Self.bounds,
+                                                           shelteredIntensity: shelteredIntensity)
         return renderer
     }
 
     /// Mean red and green (0–255) of the ceiling, seen from the middle of the room.
-    private func renderCeiling(probes: Bool, window: Bool) async throws -> (red: Float, green: Float) {
-        let renderer = try makeRenderer(probes: probes)
+    private func renderCeiling(probes: Bool, window: Bool,
+                               shelteredIntensity: Float = 1) async throws -> (red: Float, green: Float) {
+        let renderer = try makeRenderer(probes: probes, shelteredIntensity: shelteredIntensity)
         let (scene, camera, _) = makeRoom(window: window)
 
         let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
@@ -95,6 +108,20 @@ final class ProbeVolumeTests: XCTestCase {
             }
         }
         return (red / count, green / count)
+    }
+
+    /// Mean green (0–255) of the west wall's outer face, seen from outside in the sky's light alone.
+    private func renderOutsideWall(shelteredIntensity: Float) async throws -> Float {
+        let renderer = try makeRenderer(probes: true, shelteredIntensity: shelteredIntensity)
+        let (scene, _, sun) = makeRoom(window: true)
+        sun.getComponent(LightComponent.self)?.intensity = 0
+        let camera = scene.addCamera(position: Vector3(-2.8, 1.2, 0), lookAt: Vector3(-2.2, 1.2, 0), fov: 40)
+
+        let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
+                                                  supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        let middle = (image.height / 2 * image.width + image.width / 2) * 4
+        return Float(image.rgba8Pixels[middle + 1])
     }
 
     /// The room, a camera under its ceiling looking up, and the sun.

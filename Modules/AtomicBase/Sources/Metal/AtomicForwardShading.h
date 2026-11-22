@@ -1053,6 +1053,18 @@ static float sky_occlusion_visibility(float3 worldPos,
     return mix(1.0, seen, saturate(frame.skyOcclusionParams.y));
 }
 
+// Whether something stands above a surface in the sky-occlusion height map — a roof or a ceiling —
+// 0...1 with the map's soft step. Unlike `sky_occlusion_visibility` it ignores the slanted rays, so a
+// wall outside counts as open although it sees only half the sky.
+static float sky_occlusion_covered(float3 worldPos,
+                                   float3 N,
+                                   depth2d<float> skyOcclusionTexture,
+                                   constant FrameUniforms& frame) {
+    float softness = max(frame.skyOcclusionDepth.w, 0.001);
+    float3 origin = worldPos + N * frame.skyOcclusionDepth.z;
+    return smoothstep(-softness, softness, sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1244,7 +1256,8 @@ static float4 shade_surface(ForwardSurface surface,
 
     // Probe volume: inside the volume the probes' irradiance — sky through openings,
     // the sun's bounce, emissive surfaces — replaces the ambient and environment terms, scaled by the
-    // host's intensity for open and covered surfaces. Off: nothing here runs.
+    // host's intensity for open surfaces and for surfaces under a roof (sky occlusion's height map).
+    // Off: nothing here runs.
     bool probeVolumeActive = frame.probeVolumeOrigin.w > 0.5;
     float3 probeIrradiance = float3(0.0);
     float probeCoverage = 0.0;
@@ -1253,7 +1266,8 @@ static float4 shade_surface(ForwardSurface surface,
                                                                    frame.probeVolumeCounts, frame.probeVolumeParams);
         probeIrradiance = atomic_probe_volume_irradiance(worldPos, N, viewDir, probeGrid,
                                                          probeIrradianceTexture, probeDepthTexture, probeCoverage);
-        probeIrradiance *= mix(frame.probeVolumeParams.y, frame.probeVolumeParams.x, skyVisibility);
+        float covered = skyOcclusionActive ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame) : 0.0;
+        probeIrradiance *= mix(frame.probeVolumeParams.x, frame.probeVolumeParams.y, covered);
         diffuseIrradiance = mix(diffuseIrradiance, probeIrradiance, probeCoverage);
     }
 
