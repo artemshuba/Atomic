@@ -7,4 +7,9 @@ public enum MaterialTextureMapping: Int, Sendable, Equatable, CaseIterable {
     /// UV transform. Needs no UVs, shows no seams, and matches a procedural surface shader that maps itself
     /// the same way, so a bake of one draws where it did. Raster only: the path tracer keeps UVs.
     case worldTriplanar = 1
+    /// Through the mesh's UVs, each part shifted across the (tiling) maps by a hash of the seed in the
+    /// fraction of its `uv1.x`: parts that carry their own frame and seed (furniture boards, laid on along
+    /// their grain) each show their own stretch of the texture instead of the same one. The path tracer
+    /// reads the UVs without the shift.
+    case partUV = 2
 }

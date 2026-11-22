@@ -412,6 +412,12 @@ static TriplanarMapping triplanar_mapping(float3 worldPos, float3 geometricNorma
     return mapping;
 }
 
+/// Where a part with seed `seed` (the fraction of its `uv1.x`) starts on tiling maps, 0...1 each way.
+static float2 part_texture_offset(float packedSeed) {
+    float seed = fract(packedSeed);
+    return fract(float2(sin(seed * 127.1 + 0.3) * 43758.5453, sin(seed * 311.7 + 1.7) * 24634.6345));
+}
+
 /// A material map at `uv`, or blended over the three planes when `triplanar`.
 static float4 sample_material_map(texture2d<float> map, sampler textureSampler, float2 uv,
                                   bool triplanar, TriplanarMapping mapping) {
@@ -537,8 +543,13 @@ static float4 shade_forward_main(VSOut in,
     if (!frontFacing) {
         N = -N;
     }
-    // `MaterialTextureMapping` in `anisotropy.w`: 1 maps the material's textures triplanar in world space.
-    bool triplanar = material.anisotropy.w > 0.5;
+    // `MaterialTextureMapping` in `anisotropy.w`: 1 maps the material's textures triplanar in world space,
+    // 2 through the UVs shifted per part by the seed in `uv1.x`'s fraction.
+    uint textureMapping = (uint)round(material.anisotropy.w);
+    bool triplanar = textureMapping == 1;
+    if (textureMapping == 2) {
+        materialUV += part_texture_offset(in.uv1.x);
+    }
     TriplanarMapping triplanarMapping = triplanar_mapping(in.worldPos, N, material.uvTransform);
     float roughnessTextureFactor = max(material.textureFactors.x, 0.0);
     float metallicTextureFactor = max(material.textureFactors.y, 0.0);

@@ -395,7 +395,7 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                 pinningWith: &texturePins))
         case let material as ShaderMaterial:
             // A triplanar bake stays raster-only: the path tracer samples maps through UVs.
-            let uvBake = material.baked.flatMap { $0.textureMapping == .uv ? $0 : nil }
+            let uvBake = material.baked.flatMap { $0.textureMapping == .worldTriplanar ? nil : $0 }
             if let textured = material.nonRasterFallback ?? uvBake {
                 self = .texture(RenderTextureMaterialSnapshot(
                     material: textured,
