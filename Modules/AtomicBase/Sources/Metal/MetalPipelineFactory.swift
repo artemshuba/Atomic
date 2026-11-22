@@ -33,7 +33,7 @@ enum MetalPipelineFactory {
         )
     }
 
-    static func makeSkyboxPipelineState(
+    nonisolated static func makeSkyboxPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,
@@ -64,7 +64,7 @@ enum MetalPipelineFactory {
         )
     }
 
-    static func makeForwardPipelineState(
+    nonisolated static func makeForwardPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,
@@ -303,7 +303,7 @@ enum MetalPipelineFactory {
     /// Light-source visual: a fullscreen-triangle disc + HDR glare drawn into scene color with
     /// a depth attachment (so a read-only depth test can occlude it behind geometry) and additive HDR
     /// blending (so the glare accumulates over the scene and bloom feathers it).
-    static func makeLightVisualPipelineState(
+    nonisolated static func makeLightVisualPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,
@@ -437,7 +437,7 @@ enum MetalPipelineFactory {
         return try makeShaderMaterialPipeline(device: device, descriptor: descriptor)
     }
 
-    static func makeForwardWeightedOITPipelineState(
+    nonisolated static func makeForwardWeightedOITPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         depthPixelFormat: MTLPixelFormat
@@ -675,7 +675,7 @@ enum MetalPipelineFactory {
     /// Format-parameterized viewport-grid-plane pipeline (HDR ordering): the HDR scene-color
     /// path needs a variant targeting the `rgba16Float` transient instead of the view's drawable
     /// format. Same shader and alpha-blend state as the view-based overload above.
-    static func makeViewportGridPlanePipelineState(
+    nonisolated static func makeViewportGridPlanePipelineState(
         device: MTLDevice,
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,

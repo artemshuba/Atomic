@@ -1066,6 +1066,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// path and the offscreen still render. Idempotent: safe to call from
     /// `attachTo` and from `renderImage` without an attached view.
     @discardableResult
+    /// Builds the core pipelines on first use. `MetalPipelinePrewarm` mirrors this list off the main
+    /// thread; keep the two together.
     private func loadCoreResourcesIfNeeded() throws -> MTLLibrary {
         guard !isTornDown else { throw MetalRendererError.rendererTornDown }
         if let library {

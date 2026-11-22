@@ -131,6 +131,10 @@ final class MetalPathTracerPass {
     private var pipeline: MTLComputePipelineState?
     private var metalRTPipeline: MTLComputePipelineState?
     private var resolvePipeline: MTLComputePipelineState?
+    /// The library ``configure(library:)`` was given. The pipelines build from it on the first render:
+    /// on a cold Metal cache they take most of a second, which a renderer that never path-traces would
+    /// otherwise pay when it starts.
+    private var library: MTLLibrary?
     /// SVGF-class fallback denoiser: temporal accumulation + à-trous pipelines, and the
     /// ping-pong HDR + moments history textures. Lazily created on first `.svgfFallback` frame.
     private var denoiseTemporalPipeline: MTLComputePipelineState?
@@ -262,7 +266,35 @@ final class MetalPathTracerPass {
             byteBudget: qualitySettings.materialTextureAtlasByteBudget)
     }
 
+    /// Every kernel the pass compiles, checked when the pass is configured.
+    private static let functionNames = [
+        "path_tracer_first_hit", "path_tracer_metal_rt_first_hit", "path_tracer_resolve",
+        "path_tracer_denoise_temporal", "path_tracer_denoise_atrous",
+    ]
+
+    /// Keeps `library` for the pipelines, which build on the first render. Throws now, as building them
+    /// would, when a kernel is missing.
     func configure(library: MTLLibrary) throws {
+        for name in Self.functionNames where library.makeFunction(name: name) == nil {
+            throw MetalRendererError.functionNotFound(name)
+        }
+        self.library = library
+    }
+
+    /// Builds the pipelines on first use. False when the pass is not configured or a build failed.
+    private func preparePipelinesIfNeeded() -> Bool {
+        if resolvePipeline != nil { return true }
+        guard let library else { return false }
+
+        do {
+            try makePipelines(library: library)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func makePipelines(library: MTLLibrary) throws {
         pipeline = try makeTracePipeline(library: library, function: "path_tracer_first_hit")
         metalRTPipeline = try makeTracePipeline(library: library, function: "path_tracer_metal_rt_first_hit")
         resolvePipeline = try MetalPipelineFactory.makeComputePipelineState(
@@ -301,7 +333,8 @@ final class MetalPathTracerPass {
     }
 
     var configuredTraceThreadgroupLimits: [Int] {
-        [pipeline, metalRTPipeline].compactMap { $0?.maxTotalThreadsPerThreadgroup }
+        _ = preparePipelinesIfNeeded()
+        return [pipeline, metalRTPipeline].compactMap { $0?.maxTotalThreadsPerThreadgroup }
     }
 
     func setMaximumDimension(_ dimension: Int) {
@@ -337,6 +370,7 @@ final class MetalPathTracerPass {
     /// the pass's lifetime, so drop them here too. After this the pass must be `configure`d again before use.
     func teardown() {
         reset()
+        library = nil
         pipeline = nil
         metalRTPipeline = nil
         resolvePipeline = nil
@@ -465,7 +499,7 @@ final class MetalPathTracerPass {
         stats: inout RendererStats,
         defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
-        guard let pipeline else { return nil }
+        guard preparePipelinesIfNeeded(), let pipeline else { return nil }
         return renderUsingPipeline(
             pipeline,
             backend: .compute,
@@ -496,7 +530,7 @@ final class MetalPathTracerPass {
         stats: inout RendererStats,
         defersDisplayTransform: Bool = false
     ) -> MetalPathTracerFrame? {
-        guard let metalRTPipeline else { return nil }
+        guard preparePipelinesIfNeeded(), let metalRTPipeline else { return nil }
         return renderUsingPipeline(
             metalRTPipeline,
             backend: .hardware,
