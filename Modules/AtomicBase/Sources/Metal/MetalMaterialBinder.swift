@@ -9,6 +9,8 @@ import Metal
 final class MetalMaterialBinder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
     private let placeholderTexture2D: MTLTexture?
+    /// Lighting channels of the draw being bound; set by ``bind(_:usage:lightingChannels:state:encoder:stats:)``.
+    private var drawLightingChannels = LightingChannels.all
 
     init(resourceCache: MetalResourceCache) {
         self.resourceCache = resourceCache
@@ -87,13 +89,17 @@ final class MetalMaterialBinder: @unchecked Sendable {
     ///   forward pipelines, which read the whole material binding set, so they ignore it (`.all`); a
     ///   ``ShaderMaterial`` passes its pipeline's reflected usage and gets only the slots its host
     ///   functions consume.
+    ///   - lightingChannels: The drawn item's ``LightingChannels``, carried in the material payload so
+    ///     the forward shader skips lights the item does not receive.
     func bind(
         _ material: RasterMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,
+        lightingChannels: LightingChannels = .all,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
+        drawLightingChannels = lightingChannels
         switch material {
         case .basic(let material):
             bindBasicMaterial(material, state: state, encoder: encoder)
@@ -108,6 +114,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
         case .fallback:
             bindDefaultMaterial(state: state, encoder: encoder)
         }
+    }
+
+    /// Binds a draw's material payload with the draw's lighting channels in `attenuation.w`.
+    private func setMaterialUniforms(_ uniforms: inout MaterialUniforms, encoder: MTLRenderCommandEncoder) {
+        uniforms.attenuation.w = drawLightingChannels.shaderValue
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 
     static func metalCullMode(for mode: MaterialCullMode) -> MTLCullMode {
@@ -154,7 +166,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         if !alphaCutoutEnabled {
             uniforms.alphaMask = .zero
         }
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+        setMaterialUniforms(&uniforms, encoder: encoder)
     }
 
     /// Builds the decoded fragment ``MaterialUniforms`` for a basic-material surface. A pure function
@@ -228,7 +240,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             subsurfaceRadius: material.surface.subsurfaceRadius,
             grid: material.grid
         )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+        setMaterialUniforms(&uniforms, encoder: encoder)
     }
 
     private func bindTextureMaterial(
@@ -364,7 +376,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasOpacityTexture: opacityTexture != nil,
             hasSubsurfaceTexture: subsurfaceTexture != nil
         )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+        setMaterialUniforms(&uniforms, encoder: encoder)
     }
 
     private func bindPortalBackdropMaterial(
@@ -391,7 +403,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
             hasLayer0Texture: layer0Texture != nil,
             hasLayer1Texture: layer1Texture != nil
         )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+        setMaterialUniforms(&uniforms, encoder: encoder)
     }
 
     /// Binds a host shader material for the slots its pipeline reads (``RenderPipelineBindingUsage``,
@@ -457,6 +469,6 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private func bindDefaultMaterial(state: MetalEncoderStateCache, encoder: MTLRenderCommandEncoder) {
         sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
         var uniforms = MaterialUniforms.surface()
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
+        setMaterialUniforms(&uniforms, encoder: encoder)
     }
 }

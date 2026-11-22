@@ -163,6 +163,12 @@ public class MeshComponent: Component {
         didSet { Node.bumpContentRevision(for: node) }
     }
 
+    /// The lighting channels this mesh receives: a light lights it only when they share a channel
+    /// (``LightingChannels``). Default ``LightingChannels/all``. Realtime raster only.
+    public var lightingChannels: LightingChannels = .all {
+        didSet { Node.bumpContentRevision(for: node) }
+    }
+
     /// Rasterizer depth offset for this mesh (see ``MeshDepthBias``). Set it on a flat mesh that lies
     /// on or just above another — a decal, a rug — so it wins the depth test instead of fighting the
     /// surface under it. Applies to the camera's depth (forward, depth prepass, motion vectors), never

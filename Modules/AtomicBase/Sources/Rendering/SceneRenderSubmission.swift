@@ -86,6 +86,8 @@ public struct RenderItem {
     public var ignoresClipPlane: Bool
     /// Rasterizer depth offset for the camera's depth passes (see ``MeshComponent/depthBias``).
     public var depthBias: MeshDepthBias
+    /// The lights this mesh receives (see ``MeshComponent/lightingChannels``).
+    public var lightingChannels: LightingChannels = .all
     /// Dense identity of the resolved material within this collector invocation (0 means no
     /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
     /// compatibility keys without retaining the live material object.
@@ -226,6 +228,8 @@ public struct RenderLight: Sendable, Equatable {
     public var areaTangent: Vector3
     /// Whether an `.area` rect emits from both faces (mirrors ``LightComponent/isTwoSided``).
     public var isTwoSided: Bool
+    /// The meshes this light reaches (mirrors ``LightComponent/lightingChannels``).
+    public var lightingChannels: LightingChannels = .all
     /// Stable identity of the light's source node, used as a key for per-light shadow-map caching.
     /// `nil` for lights with no backing node (such lights are never shadow-cached).
     public var nodeID: ObjectIdentifier?
@@ -948,6 +952,7 @@ public final class SceneRenderCollector {
                 ignoresClipPlane: entry.ignoresClipPlane,
                 depthBias: entry.depthBias
             )
+            item.lightingChannels = entry.lightingChannels
             item.instances = entry.instances
             item.instanceRange = entry.instanceRange
             item.instanceCluster = entry.instanceCluster
@@ -1208,6 +1213,7 @@ public final class SceneRenderCollector {
             renderLayer: meshComponent.renderLayer,
             ignoresClipPlane: meshComponent.ignoresClipPlane,
             depthBias: meshComponent.depthBias,
+            lightingChannels: meshComponent.lightingChannels,
             isShadowOnly: meshComponent.isShadowOnly,
             frustum: frustum,
             submission: &submission
@@ -1280,6 +1286,7 @@ public final class SceneRenderCollector {
             // reflects the current flag because the entry holds the live component).
             ignoresClipPlane: entry.ignoresClipPlane,
             depthBias: entry.depthBias,
+            lightingChannels: entry.lightingChannels,
             isShadowOnly: entry.isShadowOnly,
             instances: entry.instances,
             instanceCluster: entry.instanceCluster,
@@ -1352,6 +1359,7 @@ public final class SceneRenderCollector {
         renderLayer: MeshRenderLayer,
         ignoresClipPlane: Bool,
         depthBias: MeshDepthBias,
+        lightingChannels: LightingChannels = .all,
         isShadowOnly: Bool = false,
         instances: RenderInstanceBlock? = nil,
         instanceCluster: Int = 0,
@@ -1381,6 +1389,7 @@ public final class SceneRenderCollector {
             ignoresClipPlane: ignoresClipPlane,
             depthBias: depthBias
         )
+        renderItem.lightingChannels = lightingChannels
         renderItem.instances = instances
         renderItem.instanceRange = instanceRange
         renderItem.instanceCluster = instanceCluster
@@ -1574,7 +1583,7 @@ public final class SceneRenderCollector {
                 )
                 guard frustum.intersects(bounds) else { return }
             }
-            let light = RenderLight(
+            var light = RenderLight(
                 type: lightComponent.type,
                 position: position,
                 direction: node.forward,
@@ -1598,6 +1607,7 @@ public final class SceneRenderCollector {
                 isTwoSided: lightComponent.isTwoSided,
                 nodeID: ObjectIdentifier(node)
             )
+            light.lightingChannels = lightComponent.lightingChannels
             let priority = lightPriority(light, cameraPosition: cameraPosition)
             collectedLightCandidates.append(LightCandidate(
                 light: light,

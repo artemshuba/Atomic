@@ -53,6 +53,8 @@ final class SceneRenderIndex {
         @MainActor var ignoresClipPlane: Bool { meshComponent?.ignoresClipPlane ?? instanceSet?.ignoresClipPlane ?? false }
         /// Read live, like ``ignoresClipPlane``.
         @MainActor var depthBias: MeshDepthBias { meshComponent?.depthBias ?? instanceSet?.depthBias ?? .none }
+        /// Read live, like ``ignoresClipPlane``. Instance sets receive every channel.
+        @MainActor var lightingChannels: LightingChannels { meshComponent?.lightingChannels ?? .all }
         /// The cluster's instance range in ``instances``.
         var instanceRange: Range<Int> { instances?.clusterRanges[instanceCluster] ?? 0..<1 }
     }

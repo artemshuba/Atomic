@@ -43,7 +43,7 @@ struct SceneLight {
     float4 shadowData;          // x=point cube slice (-1=none), y=spot map slice (-1=none),
                                 // z=cos(inner cone), w=cos(outer cone)
     float4 volumetricData;      // x=participates in volumetrics (0/1), y=volumetric multiplier,
-                                // z=distance falloff mode (0=smooth window, 1=linear), w=reserved
+                                // z=distance falloff mode (0=smooth window, 1=linear), w=lighting channels (0=all)
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none, uses shadow map), yzw=reserved
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width
     float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1), zw=reserved

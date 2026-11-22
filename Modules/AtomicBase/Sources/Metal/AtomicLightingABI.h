@@ -54,7 +54,7 @@ struct MaterialUniforms {
     float4 anisotropy; // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     float4 subsurface; // rgb=linear scattering color, w=amount
     float4 transmissionOptions; // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
-    float4 attenuation; // rgb=linear attenuation color, w=reserved
+    float4 attenuation; // rgb=linear attenuation color, w=the draw's lighting channels (0 = every channel; see atomic_lighting_channels_meet)
     float4 textureOptions; // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     float4 uvTransform; // xy=offset, zw=scale
     float4 textureFactors; // x=roughness, y=metallic, z=aoStrength, w=displacementScale
@@ -74,6 +74,19 @@ struct MaterialUniforms {
     float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
     float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), z=has subsurface mask (texture 31, read .r), w=blended, alpha or additive (1: output alpha is the resolved opacity)
 };
+
+/// Decodes a lighting-channel mask (`LightingChannels.shaderValue`): 0 encodes every channel, so a
+/// zero-filled light or material payload lights as before channels existed.
+static inline uint atomic_lighting_channels(float encoded) {
+    uint bits = uint(max(encoded, 0.0));
+    return bits == 0u ? 0xFFFFFFu : bits;
+}
+
+/// Whether a light with `lightChannels` (`SceneLight.volumetricData.w`) reaches a surface with
+/// `surfaceChannels` (`MaterialUniforms.attenuation.w`): they share at least one of the 24 channels.
+static inline bool atomic_lighting_channels_meet(float lightChannels, float surfaceChannels) {
+    return (atomic_lighting_channels(lightChannels) & atomic_lighting_channels(surfaceChannels) & 0xFFFFFFu) != 0u;
+}
 
 /// Alpha-cutout (opacity threshold) test shared by the forward pass and the depth/shadow/velocity
 /// cutout prepasses. `threshold <= 0` disables the test, so a material without the channel keeps its

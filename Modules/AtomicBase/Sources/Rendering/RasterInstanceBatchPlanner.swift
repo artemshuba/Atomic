@@ -32,6 +32,8 @@ struct RasterInstanceBatchKey: Sendable, Equatable {
     let geometryKind: RasterGeometryKind
     /// One draw carries one rasterizer depth offset, so only equally biased items share it.
     let depthBias: MeshDepthBias
+    /// One draw binds one material payload, which carries the item's lighting channels.
+    let lightingChannels: LightingChannels
 
     init(item: RasterRenderItemHot) {
         self.mesh = item.mesh
@@ -42,6 +44,7 @@ struct RasterInstanceBatchKey: Sendable, Equatable {
         self.clipPolicy = item.ignoresClipPlane ? .exempt : .participates
         self.geometryKind = item.geometryKind
         self.depthBias = item.depthBias
+        self.lightingChannels = item.lightingChannels
     }
 }
 

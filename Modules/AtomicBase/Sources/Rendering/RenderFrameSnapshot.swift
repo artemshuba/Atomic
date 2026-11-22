@@ -378,6 +378,8 @@ public struct RasterRenderItemHot: Sendable {
     public let ignoresClipPlane: Bool
     /// Rasterizer depth offset for the camera's depth passes (see ``MeshComponent/depthBias``).
     public let depthBias: MeshDepthBias
+    /// The lights this item receives (see ``MeshComponent/lightingChannels``).
+    public let lightingChannels: LightingChannels
     /// Cull mode the raster pipeline should use for this item's material.
     public let cullMode: MaterialCullMode
     /// Transmission value used by realtime transparent sorting and raster shading.
@@ -445,6 +447,7 @@ public struct RasterRenderItemHot: Sendable {
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
         self.depthBias = item.depthBias
+        self.lightingChannels = item.lightingChannels
         let transmission = material.transmission
         let kind = material.kind
         self.cullMode = material.cullMode

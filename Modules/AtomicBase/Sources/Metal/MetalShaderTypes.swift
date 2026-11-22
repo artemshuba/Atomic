@@ -668,7 +668,8 @@ struct GPULight {
     /// meaningful for spot lights.
     var shadowData: SIMD4<Float>
     /// x = participates in renderer volumetrics (0/1), y = volumetric multiplier, z = distance
-    /// falloff mode for point/spot (0 = smooth quadratic window, 1 = linear), w = reserved.
+    /// falloff mode for point/spot (0 = smooth quadratic window, 1 = linear), w = lighting channels
+    /// (``LightingChannels/shaderValue``; 0 = every channel).
     var volumetricData: SIMD4<Float>
     /// Ray-traced shadows: x = RT shadow-mask layer index (-1 = this light has no RT mask; it uses its
     /// shadow map, unchanged), yzw = reserved. Appended field, default -1 so a non-RT light is

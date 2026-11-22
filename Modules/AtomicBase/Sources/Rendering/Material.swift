@@ -2058,7 +2058,7 @@ struct MaterialUniforms {
     var anisotropy: SIMD4<Float> // x=amount, y=rotation radians, z=sheen roughness, w=reserved
     var subsurface: SIMD4<Float> // rgb=linear scattering color, w=amount
     var transmissionOptions: SIMD4<Float> // x=ior, y=thickness, z=attenuation distance, w=subsurface radius (m)
-    var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=reserved
+    var attenuation: SIMD4<Float> // rgb=linear attenuation color, w=the draw's lighting channels (LightingChannels.shaderValue; 0 = every channel)
     var textureOptions: SIMD4<Float> // x=hasAmbientOcclusion, y=hasORM, z=hasDisplacement, w=transmission
     var uvTransform: SIMD4<Float> // xy=offset, zw=scale
     var textureFactors: SIMD4<Float> // x=roughness, y=metallic, z=aoStrength, w=displacementScale

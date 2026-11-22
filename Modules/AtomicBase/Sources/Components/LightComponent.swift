@@ -232,6 +232,9 @@ public class LightComponent: Component {
     /// along the node's forward axis (the studio-softbox look); surfaces behind the rect receive
     /// nothing. Ignored by other light types.
     public var isTwoSided: Bool
+    /// The lighting channels this light reaches: it lights a mesh only when they share a channel
+    /// (``LightingChannels``). Default ``LightingChannels/all``. Realtime raster only.
+    public var lightingChannels: LightingChannels = .all
 
     /// Sensible default spot cone (≈25° inner / ≈35° outer half-angles). `nonisolated` so they can
     /// be referenced as default argument values from nonisolated initializers (`RenderLight`, etc.).

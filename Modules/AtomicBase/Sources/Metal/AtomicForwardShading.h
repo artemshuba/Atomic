@@ -679,6 +679,7 @@ static float3 additive_light_overlay(float3 albedo,
                                      texture2d_array<float> rtShadowMask,
                                      sampler textureSampler,
                                      sampler shadowSampler,
+                                     float surfaceChannels,
                                      thread float3& overlayLighting) {
     uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
     bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
@@ -710,6 +711,9 @@ static float3 additive_light_overlay(float3 albedo,
         }
 
         SceneLight light = lights[lightIndex];
+        if (!atomic_lighting_channels_meet(light.volumetricData.w, surfaceChannels)) {
+            continue;
+        }
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
         bool isPoint = lightType < 0.5;
         bool isSpot = lightType > 1.5 && lightType < 2.5;
@@ -1107,7 +1111,8 @@ static float4 shade_surface(ForwardSurface surface,
                                              material.clearcoat.w, frame, lights,
                                              lightTileHeaders, lightTileIndices,
                                              pointShadowTexture, spotShadowTexture, rtShadowMask,
-                                             textureSampler, shadowSampler, overlayLighting);
+                                             textureSampler, shadowSampler, material.attenuation.w,
+                                             overlayLighting);
         }
         if (debugViewMode == debugViewLightingOnly) {
             return float4(max(overlayLighting, float3(0.0)), baseColor.a);
@@ -1301,6 +1306,10 @@ static float4 shade_surface(ForwardSurface surface,
         }
 
         SceneLight light = lights[lightIndex];
+        // Lighting channels: a light lights only the surfaces it shares a channel with.
+        if (!atomic_lighting_channels_meet(light.volumetricData.w, material.attenuation.w)) {
+            continue;
+        }
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
         bool isSpot = lightType > 1.5 && lightType < 2.5;
