@@ -998,8 +998,8 @@ static float sky_occlusion_top_height(float3 position,
 }
 
 // How much of the sky a surface sees, 0...1, from the top-down height map of the shadow casters: one
-// ray straight up and eight rays at 45 degrees, each blocked where the map rises above it within
-// `reach`, weighted by how much the ray faces the surface. A room under a ceiling sees none; a wall
+// ray straight up and eight rays at 45 degrees, each probed four times and blocked where the map rises
+// above it within `reach`, weighted by how much the ray faces the surface. A room under a ceiling sees none; a wall
 // outside sees the half of the sky in front of it; the ground at a wall's foot loses the half the wall
 // hides. Deterministic and smooth (no sampling noise): the blocking is a soft step of `softness` metres.
 // A surface facing down sees the sky only when nothing is above it.
@@ -1029,8 +1029,11 @@ static float sky_occlusion_visibility(float3 worldPos,
             continue;
         }
         float blocked = 0.0;
-        for (uint probe = 1; probe <= 3; ++probe) {
-            float travelled = reach * float(probe) / 3.0;
+        // Probes crowd near the surface (quadratic spacing): a ray from just under a thin ceiling must
+        // meet it before it climbs past the ceiling's top.
+        for (uint probe = 1; probe <= 4; ++probe) {
+            float fraction = float(probe) / 4.0;
+            float travelled = reach * fraction * fraction;
             float3 position = origin + float3(across.x, 0.0, across.y) * travelled;
             // The 45-degree ray has climbed as far as it has travelled.
             float rayHeight = origin.y + travelled;

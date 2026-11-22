@@ -45,7 +45,57 @@ final class SkyOcclusionTests: XCTestCase {
         XCTAssertEqual(renderer.skyOcclusionDrawCountForTesting, 1, "an unchanged scene reuses it")
     }
 
+    /// The top of a wall just under a thin ceiling sees no sky. With probes spread evenly along the
+    /// slanted rays, the first probe was already above the ceiling's top and the band under the
+    /// ceiling lit up.
+    func testTheTopOfAWallUnderAThinCeilingStaysDark() async throws {
+        let covered = try await renderWall(withCeiling: true)
+        let open = try await renderWall(withCeiling: false)
+
+        // The top quarter of the wall, found in the open render (the wall is the lit band of rows).
+        let litRows = (0..<open.height).filter { rowBrightness(open, row: $0) > 10 }
+        let top = try XCTUnwrap(litRows.first)
+        let bottom = try XCTUnwrap(litRows.last)
+        let band = top...(top + (bottom - top) / 4)
+        let coveredTop = band.map { rowBrightness(covered, row: $0) }.reduce(0, +) / Float(band.count)
+        let openTop = band.map { rowBrightness(open, row: $0) }.reduce(0, +) / Float(band.count)
+
+        XCTAssertLessThan(coveredTop, openTop * 0.3)
+    }
+
     // MARK: - Fixture
+
+    /// A 6 × 2.5 m wall facing +x, seen from +x, lit by ambient light alone under sky occlusion; with a
+    /// thin ceiling from the wall to 2 m in front of it, just above the wall's top.
+    private func renderWall(withCeiling: Bool) async throws -> RenderedImage {
+        let renderer = try MetalRenderer()
+        var settings = renderer.shadowSettings
+        settings.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
+        renderer.shadowSettings = settings
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)),
+                                                        ambientLight: .color(Vector3(1, 1, 1))))
+        let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear,
+                                  specularStrength: 0, roughness: 1)
+        // The plane's +y normal turned onto +x; its width becomes the wall's height.
+        scene.addMesh(name: "Wall", mesh: Primitives.plane(width: 2.5, depth: 6), material: white,
+                      position: Vector3(0, 1.25, 0), rotation: Vector3(0, 0, -.pi / 2))
+        if withCeiling {
+            scene.addMesh(name: "Ceiling", mesh: Primitives.cube(size: 1), material: white,
+                          position: Vector3(1, 2.6, 0), scale: Vector3(2, 0.1, 6))
+        }
+        let camera = scene.addCamera(position: Vector3(4, 1.25, 0), lookAt: Vector3(0, 1.25, 0), fov: 60)
+
+        let rendered = await renderer.renderImage(scene: scene, camera: camera,
+                                                  size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+        return try XCTUnwrap(rendered)
+    }
+
+    /// Mean green value (0–255) of the middle third of `row`.
+    private func rowBrightness(_ image: RenderedImage, row: Int) -> Float {
+        let columns = (image.width / 3)..<(image.width * 2 / 3)
+        let total = columns.reduce(Float(0)) { $0 + Float(image.rgba8Pixels[(row * image.width + $1) * 4 + 1]) }
+        return total / Float(columns.count)
+    }
 
     private func makeScene() -> (Scene, Node) {
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)),
