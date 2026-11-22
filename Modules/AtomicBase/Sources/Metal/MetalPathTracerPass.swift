@@ -200,6 +200,7 @@ final class MetalPathTracerPass {
     private var rootNodeIndex = UInt32.max
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
+    private var portalsBufferKey: [RendererSkyPortal] = []
     private var emissiveLightsBuffer: MTLBuffer?
     private var emissiveLightsCount = 0
     /// Sum of `luminance(radiance) * area` over all emitters (the emitter-selection CDF's normalizer).
@@ -589,7 +590,7 @@ final class MetalPathTracerPass {
         }
         if transportHistoryDidReset { reservoirHistoryValid = false }
         if historyDidReset { denoiseHistoryValid = false }
-        updateLights(snapshot.lights)
+        updateLights(snapshot.lights, portals: qualitySettings.skyPortals)
         let emissiveListRebuilt = updateEmissiveLights(snapshot)
         stats.pathTracerEmissiveRebuildCount = emissiveListRebuilt ? 1 : 0
         stats.pathTracerEmissiveTriangleCount = emissiveLightsCount
@@ -1321,11 +1322,18 @@ final class MetalPathTracerPass {
         metalRTPrimitiveMapCount = count
     }
 
-    private func updateLights(_ lights: [RenderLight]) {
-        guard lights != lightsBufferKey || lightsBuffer == nil else { return }
-        let gpuLights = Self.packLights(lights)
+    private func updateLights(_ lights: [RenderLight], portals: [RendererSkyPortal]) {
+        guard lights != lightsBufferKey || portals != portalsBufferKey || lightsBuffer == nil else { return }
+        let gpuLights = Self.packLights(lights, portals: portals)
         lightsBufferKey = lights
+        portalsBufferKey = portals
         lightsBuffer = makeBuffer(from: gpuLights)
+    }
+
+    /// How many of `portals` fit after `lights` in the analytic-light buffer.
+    static func packedPortalCount(lights: [RenderLight], portals: [RendererSkyPortal]) -> Int {
+        let lightCount = min(lights.count, MetalRenderer.maxPathTracerAnalyticLights)
+        return min(portals.count, MetalRenderer.maxPathTracerAnalyticLights - lightCount)
     }
 
     /// Rebuilds the emissive triangle light list + Walker alias table for next-event estimation, but only
@@ -1569,7 +1577,8 @@ final class MetalPathTracerPass {
                     && qualitySettings.restirSpatialReuse) ? 1 : 0,
                 Float(Self.restirSpatialTapCount),
                 Float(Self.restirSpatialRadius),
-                0
+                // w: sky portals packed after the analytic lights (the denoise pass reuses it as a reset flag).
+                Float(Self.packedPortalCount(lights: snapshot.lights, portals: qualitySettings.skyPortals))
             ),
             // Thin-lens depth of field. `aperture == 0` (default) leaves the primary-ray generator on its
             // pinhole path (byte-identical). The snapshot camera already sanitizes both values.
@@ -2280,7 +2289,9 @@ final class MetalPathTracerPass {
         index.map { UInt32(clamping: $0) } ?? UInt32.max
     }
 
-    static func packLights(_ lights: [RenderLight]) -> [GPULight] {
+    /// The analytic lights, then the sky portals that fit (type 5: a rect the environment shines
+    /// through, sampled by the environment estimator and never lit by the light loop).
+    static func packLights(_ lights: [RenderLight], portals: [RendererSkyPortal] = []) -> [GPULight] {
         var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxPathTracerAnalyticLights)
         for (index, light) in lights.prefix(MetalRenderer.maxPathTracerAnalyticLights).enumerated() {
             result[index] = GPULight(
@@ -2322,6 +2333,18 @@ final class MetalPathTracerPass {
                     ? SIMD4<Float>(max(light.areaHeight * 0.5, 0.0001), light.isTwoSided ? 1 : 0, 0, 0)
                     : .zero
             )
+        }
+        let firstPortal = min(lights.count, MetalRenderer.maxPathTracerAnalyticLights)
+        for (offset, portal) in portals.prefix(packedPortalCount(lights: lights, portals: portals)).enumerated() {
+            let normal = portal.normal.normalized()
+            let widthAxis = portal.widthAxis.normalized()
+            var packed = GPULight.empty
+            packed.positionAndType = SIMD4<Float>(portal.center.x, portal.center.y, portal.center.z, 5)
+            packed.directionAndRange = SIMD4<Float>(normal.x, normal.y, normal.z, 0)
+            packed.areaTangentAndHalfWidth = SIMD4<Float>(widthAxis.x, widthAxis.y, widthAxis.z,
+                                                          max(portal.width * 0.5, 0.0001))
+            packed.areaData = SIMD4<Float>(max(portal.height * 0.5, 0.0001), 1, 0, 0)
+            result[firstPortal + offset] = packed
         }
         return result
     }

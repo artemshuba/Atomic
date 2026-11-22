@@ -15,6 +15,85 @@
 // here the lobe weights are approximate. `maxBounces` comes from uniforms.accumulation.z (0 -> a
 // small default). Reports the primary hit's shading normal + distance for the resolve/denoise pass.
 
+// --- Sky portals --------------------------------------------------------------------------------
+// Openings the sky shines through (`RendererSkyPortal`), packed after the analytic lights as type-5
+// rects; their count rides in `uniforms.restirReuse.w`. With portals the environment estimator is a
+// one-sample mixture: half its samples aim through a portal, half are cosine-distributed as before, and
+// every weight uses the mixture's density, so the result is unchanged where the sky is open and far less
+// noisy where it shows only through windows.
+
+/// Share of environment samples aimed through a portal when there are portals.
+constant float ptPortalSampleShare = 0.5;
+
+static inline uint pt_portal_count(constant PathTracerUniforms& uniforms) {
+    return uint(max(uniforms.restirReuse.w, 0.0) + 0.5);
+}
+
+static inline uint pt_first_portal(constant PathTracerUniforms& uniforms) {
+    return uint(max(uniforms.principalPointAndCounts.w, 0.0) + 0.5);
+}
+
+/// Solid-angle density of choosing `direction` from `origin` by aiming at a uniformly chosen portal:
+/// the area-to-solid-angle factor of every portal the ray crosses, over the portal count.
+static inline float pt_portal_pdf(float3 origin, float3 direction, constant PathTracerLight* lights,
+                                  constant PathTracerUniforms& uniforms) {
+    uint count = pt_portal_count(uniforms);
+    uint first = pt_first_portal(uniforms);
+    float pdf = 0.0;
+    for (uint i = first; i < first + count; ++i) {
+        PathTracerLight portal = lights[i];
+        float3 normal = normalize(portal.directionAndRange.xyz);
+        float facing = dot(normal, direction);
+        if (abs(facing) < 1.0e-5) {
+            continue;
+        }
+        float distance = dot(portal.positionAndType.xyz - origin, normal) / facing;
+        if (distance <= 0.0) {
+            continue;
+        }
+        float3 offset = origin + direction * distance - portal.positionAndType.xyz;
+        float3 widthAxis = portal.areaTangentAndHalfWidth.xyz;
+        float3 heightAxis = cross(normal, widthAxis);
+        float halfWidth = portal.areaTangentAndHalfWidth.w;
+        float halfHeight = portal.areaData.x;
+        if (abs(dot(offset, widthAxis)) > halfWidth || abs(dot(offset, heightAxis)) > halfHeight) {
+            continue;
+        }
+        float area = 4.0 * halfWidth * halfHeight;
+        pdf += distance * distance / (area * abs(facing));
+    }
+    return count > 0u ? pdf / float(count) : 0.0;
+}
+
+/// A direction from `origin` to a uniform point on a uniformly chosen portal.
+static inline float3 pt_sample_portal_direction(float3 origin, constant PathTracerLight* lights,
+                                                constant PathTracerUniforms& uniforms, float3 xi) {
+    uint count = pt_portal_count(uniforms);
+    uint index = pt_first_portal(uniforms) + min(uint(xi.x * float(count)), count - 1u);
+    PathTracerLight portal = lights[index];
+    float3 normal = normalize(portal.directionAndRange.xyz);
+    float3 widthAxis = portal.areaTangentAndHalfWidth.xyz;
+    float3 heightAxis = cross(normal, widthAxis);
+    float3 target = portal.positionAndType.xyz
+        + widthAxis * ((xi.y * 2.0 - 1.0) * portal.areaTangentAndHalfWidth.w)
+        + heightAxis * ((xi.z * 2.0 - 1.0) * portal.areaData.x);
+    float3 toTarget = target - origin;
+    float length2 = dot(toTarget, toTarget);
+    return length2 > 1.0e-10 ? toTarget * rsqrt(length2) : normalize(normal);
+}
+
+/// The environment estimator's solid-angle density for `direction` at a surface with `normal`: the
+/// cosine density alone without portals, the portal mixture with them.
+static inline float pt_environment_pdf(float3 origin, float3 normal, float3 direction,
+                                       constant PathTracerLight* lights, constant PathTracerUniforms& uniforms) {
+    float cosine = max(dot(normal, direction), 0.0) * (1.0 / 3.14159265);
+    if (pt_portal_count(uniforms) == 0u) {
+        return cosine;
+    }
+    return (1.0 - ptPortalSampleShare) * cosine
+        + ptPortalSampleShare * pt_portal_pdf(origin, direction, lights, uniforms);
+}
+
 template<typename Scene>
 static inline float3 pt_trace_path(float3 origin,
                             float3 direction,
@@ -84,8 +163,13 @@ static inline float3 pt_trace_path(float3 origin,
             float envMisWeight = 1.0;
             if (envImportanceSampling && prevBounceWasDiffuse && prevDiffuseCosinePdf > 0.0) {
                 if (uniforms.samplingParams.x > 0.5) {
-                    // Balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_env), both solid-angle.
-                    float denom = prevDiffuseBsdfPdf + prevDiffuseCosinePdf;
+                    // Balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_env), both solid-angle. With
+                    // portals p_env is the mixture's density for this escape from the last vertex.
+                    float pEnv = pt_portal_count(uniforms) == 0u
+                        ? prevDiffuseCosinePdf
+                        : (1.0 - ptPortalSampleShare) * prevDiffuseCosinePdf
+                            + ptPortalSampleShare * pt_portal_pdf(rayOrigin, rayDir, lights, uniforms);
+                    float denom = prevDiffuseBsdfPdf + pEnv;
                     envMisWeight = denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
                 } else {
                     // Binary lobe-split: environment NEE owns the diffuse env term; suppress the BSDF miss.
@@ -478,18 +562,30 @@ static inline float3 pt_trace_path(float3 origin,
         // pt_sample_environment_direction). MIS-combined with the background-miss BSDF partner above so the
         // two are not double counted. Skipped for the BSDF-only diagnostic (no NEE).
         if (envImportanceSampling && !bsdfOnly) {
+            float3 envOrigin = hit.frontFacing ? hit.shadingPosition : hit.position;
             float pdfEnv = 0.0;
             float3 wiEnv = pt_sample_environment_direction(normal, sampleIndex, vertexSeed * 6151u + 71u, pdfEnv);
+            if (pt_portal_count(uniforms) > 0u) {
+                // One-sample mixture: aim through a portal or keep the cosine direction, then weigh by
+                // the mixture's density either way.
+                if (preview_hash_unit(vertexSeed * 7919u + 13u) < ptPortalSampleShare) {
+                    float3 xi = float3(preview_hash_unit(vertexSeed * 104729u + 7u),
+                                       preview_hash_unit(vertexSeed * 1299709u + 11u),
+                                       preview_hash_unit(vertexSeed * 15485863u + 17u));
+                    wiEnv = pt_sample_portal_direction(envOrigin, lights, uniforms, xi);
+                }
+                pdfEnv = pt_environment_pdf(envOrigin, normal, wiEnv, lights, uniforms);
+            }
             float cosEnv = dot(normal, wiEnv);
             if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
-                scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, wiEnv, 1e16) > 0.5) {
+                scene.visibility(envOrigin, normal, wiEnv, 1e16) > 0.5) {
                 float3 envRadiance = preview_environment_radiance(wiEnv, uniforms);
                 // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
                 // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
                 // and the background-miss partner is suppressed (envImportanceSampling gates that path too).
                 float envNeeMisWeight = 1.0;
                 if (balanceMisEnabled) {
-                    float pBsdfEnv = pDiffuseSelect * pdfEnv;
+                    float pBsdfEnv = pDiffuseSelect * cosEnv * (1.0 / 3.14159265);
                     float denom = pdfEnv + pBsdfEnv;
                     envNeeMisWeight = denom > 1e-8 ? (pdfEnv / denom) : 1.0;
                 }

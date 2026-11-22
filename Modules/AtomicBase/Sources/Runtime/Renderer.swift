@@ -1629,6 +1629,11 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// path tracer as a lighting reference set ``RendererPathTracerAmbientLighting/sky``. Changing it
     /// restarts accumulation.
     public var ambientLighting: RendererPathTracerAmbientLighting = .fill
+    /// Openings the sky shines through (``RendererSkyPortal``): half of the environment samples aim
+    /// at them, which takes most of the noise out of rooms lit through their windows. Empty by
+    /// default. They share the analytic-light budget (`MetalRenderer.maxPathTracerAnalyticLights`); the
+    /// ones past it are left out. Changing them restarts accumulation.
+    public var skyPortals: [RendererSkyPortal] = []
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
@@ -1720,6 +1725,7 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         sanitizedCopy.ambientLighting = ambientLighting
+        sanitizedCopy.skyPortals = skyPortals.filter { $0.width > 0 && $0.height > 0 }
         return sanitizedCopy
     }
 
