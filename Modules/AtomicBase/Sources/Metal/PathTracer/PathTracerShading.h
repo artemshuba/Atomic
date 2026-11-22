@@ -29,6 +29,11 @@ static inline float3 preview_apply_view_transform(float3 linearColor, constant P
     return preview_apply_view_transform(linearColor, uniforms.viewOptions.x, (uint)round(uniforms.viewOptions.y));
 }
 
+// A point or spot light's body, in source radii: geometry this close to the light is the source itself,
+// so its shadow rays stop there. A bit over one radius, so a bulb mesh modelled at the light's radius
+// is inside it.
+constant float ptLightBodyScale = 1.5;
+
 static inline float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms) {
     if (uniforms.backgroundZenith.w < 0.5) {
         return uniforms.backgroundZenith.rgb;
@@ -357,7 +362,10 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
             float3 toLight = sampledPosition - hit.position;
             float distanceToLight = length(toLight);
             L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
-            shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
+            // The shadow ray stops at the light's body: geometry within it is the source itself (a
+            // bulb around its light), which must not shadow its own light.
+            float bodyRadius = max(light.shadowData.y, 0.0) * ptLightBodyScale;
+            shadowMaxDistance = max(distanceToLight - bodyRadius - 0.002, 0.001);
             attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                            light.volumetricData.z);
             if (isSpot) {
