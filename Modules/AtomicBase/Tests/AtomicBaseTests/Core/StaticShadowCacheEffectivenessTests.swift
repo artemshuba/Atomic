@@ -13,9 +13,8 @@ import XCTest
 /// second pass), plus invalidation when a caster moves (caster generation bumps) or the light moves.
 ///
 ///
-/// The spot pass is intentionally not covered here: it has no static-shadow cache (it re-renders every
-/// active slice every frame), so a cache-hit assertion would be hollow. `spotShadowRerenderCount`
-/// surfaces that cost so a future spot cache can be validated the same way.
+/// The spot pass (spot and area lights) has the same cache, keyed on the light's pose,
+/// range, cone and the caster generation; the spot tests at the end cover it through the snapshot path.
 final class StaticShadowCacheEffectivenessTests: XCTestCase {
     @MainActor
     private func makeCasterSubmission() throws -> (submission: SceneRenderSubmission, camera: CameraComponent) {
@@ -152,5 +151,83 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
             }
         }
         throw XCTSkip("AtomicBase Metal library unavailable")
+    }
+
+    // MARK: - Spot slices
+
+    @MainActor
+    private func runSpotPass(
+        _ pass: MetalSpotShadowPass,
+        snapshot: RenderFrameSnapshot,
+        light: MetalSpotShadowPass.Light,
+        casterGeneration: UInt64,
+        queue: MTLCommandQueue,
+        resourceCache: MetalResourceCache
+    ) throws -> Int {
+        var stats = RendererStats()
+        let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
+        pass.render(snapshot: snapshot, lights: [light], casterGeneration: casterGeneration,
+                    commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        return stats.spotShadowRerenderCount
+    }
+
+    @MainActor
+    private func makeSpotFixture() throws -> (MetalSpotShadowPass, RenderFrameSnapshot, MTLCommandQueue, MetalResourceCache) {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let resourceCache = MetalResourceCache(device: device)
+        let pass = MetalSpotShadowPass(device: device, mapSize: 64, maxLights: 4)
+        try pass.configure(library: try makeAtomicBaseLibrary(device: device))
+        pass.cacheStaticShadows = true
+        let (submission, camera) = try makeCasterSubmission()
+        let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
+        var stats = RendererStats()
+        for item in submission.shadowItems {
+            _ = resourceCache.buffers(for: item.mesh, stats: &stats)
+        }
+        return (pass, snapshot, queue, resourceCache)
+    }
+
+    /// A static spot or area light redraws its slice once, then reuses it; moving it or a caster redraws
+    /// it once more.
+    @MainActor
+    func testStaticSpotShadowRerendersOnceAndFollowsChanges() throws {
+        let (pass, snapshot, queue, resourceCache) = try makeSpotFixture()
+        let light = MetalSpotShadowPass.Light(position: Vector3(0, 3, 0), direction: Vector3(0, -1, 0),
+                                              range: 10, outerConeAngle: 1.2, slice: 0)
+
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: light, casterGeneration: 1,
+                                       queue: queue, resourceCache: resourceCache), 1)
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: light, casterGeneration: 1,
+                                       queue: queue, resourceCache: resourceCache), 0,
+                       "an unchanged spot light reuses its slice")
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: light, casterGeneration: 2,
+                                       queue: queue, resourceCache: resourceCache), 1,
+                       "a caster change redraws the slice once")
+        var moved = light
+        moved.position = Vector3(1, 3, 0)
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: moved, casterGeneration: 2,
+                                       queue: queue, resourceCache: resourceCache), 1,
+                       "a moved light redraws its slice once")
+        pass.invalidateCachedContents()
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: moved, casterGeneration: 2,
+                                       queue: queue, resourceCache: resourceCache), 1,
+                       "after a failed frame the slice is redrawn")
+    }
+
+    /// With the cache off every active slice redraws every frame, as before the cache existed.
+    @MainActor
+    func testSpotCacheOffRedrawsEveryFrame() throws {
+        let (pass, snapshot, queue, resourceCache) = try makeSpotFixture()
+        pass.cacheStaticShadows = false
+        let light = MetalSpotShadowPass.Light(position: Vector3(0, 3, 0), direction: Vector3(0, -1, 0),
+                                              range: 10, outerConeAngle: 1.2, slice: 0)
+
+        _ = try runSpotPass(pass, snapshot: snapshot, light: light, casterGeneration: 1,
+                            queue: queue, resourceCache: resourceCache)
+        XCTAssertEqual(try runSpotPass(pass, snapshot: snapshot, light: light, casterGeneration: 1,
+                                       queue: queue, resourceCache: resourceCache), 1)
     }
 }

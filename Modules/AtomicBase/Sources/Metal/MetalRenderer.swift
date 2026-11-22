@@ -2550,6 +2550,8 @@ public final class MetalRenderer: @MainActor Renderer {
         clearResourceCache()
         invalidateTemporalAAHistory()
         pointShadowPass.invalidateCachedContents()
+        spotShadowPass.invalidateCachedContents()
+        skyOcclusionPass.invalidateCachedContents()
         lastRenderFailure = failure
     }
 
@@ -3543,7 +3545,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 supportsRayTracing: device.supportsRaytracing, environment: forwardEnvironmentBindings())
             let contentPasses = rasterPasses
             let savedPointShadowCache = pointShadowPass.cacheStaticShadows
-            defer { pointShadowPass.cacheStaticShadows = savedPointShadowCache }
+            let savedSpotShadowCache = spotShadowPass.cacheStaticShadows
+            defer {
+                pointShadowPass.cacheStaticShadows = savedPointShadowCache
+                spotShadowPass.cacheStaticShadows = savedSpotShadowCache
+            }
             var forwardShadows = contentPasses.encodeShadows(plan: contentPlan,
                 frameSlot: frameSlot, commandBuffer: commandBuffer, stats: &stats)
 

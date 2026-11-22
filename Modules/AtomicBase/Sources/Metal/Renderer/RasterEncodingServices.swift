@@ -241,12 +241,17 @@ extension RasterPassBundle {
         stats: inout RendererStats
     ) {
         let shadowSettings = shadowStage.settings
+        let cachesShadows = shadowStage.cacheStaticShadows
+        let needsCasterGeneration = (cachesShadows && !shadowStage.spotLights.isEmpty)
+            || shadowSettings.skyOcclusion.isEnabled
+        let casterGeneration = needsCasterGeneration ? shadowCasterGeneration(snapshot) : 0
+        spotShadowPass.cacheStaticShadows = cachesShadows
         spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights,
+                              casterGeneration: casterGeneration,
                               commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
         skyOcclusionPass.render(snapshot: snapshot,
                                 settings: shadowSettings.skyOcclusion,
-                                casterGeneration: shadowSettings.skyOcclusion.isEnabled
-                                    ? shadowCasterGeneration(snapshot) : 0,
+                                casterGeneration: casterGeneration,
                                 commandBuffer: commandBuffer, resourceCache: resourceCache, stats: &stats)
 
         if shadowFrame.isEnabled && shadowSettings.isEnabled {

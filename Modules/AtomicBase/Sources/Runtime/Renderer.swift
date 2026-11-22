@@ -3011,10 +3011,9 @@ public struct RendererStats: Equatable, Sendable {
     /// its retained cube slice, so a settled frame stays at `0`. Counts slices actually re-rendered,
     /// not slices present.
     public var pointShadowRerenderCount: Int = 0
-    /// Spot-light shadow-map slices re-rendered this frame. The spot pass has **no** static-shadow
-    /// cache yet (unlike the point pass), so every active spot slice re-renders every frame; this
-    /// counter surfaces that cost rather than hiding it. Kept as a real counter so a future spot
-    /// static-shadow cache is validated the same counter-based way as the point pass.
+    /// Spot- and area-light shadow-map slices re-rendered this frame. With `Renderer.cacheStaticShadows`
+    /// on, an unchanged light over an unchanged caster set reuses its slice, so a settled frame stays at
+    /// `0` (the same contract as ``pointShadowRerenderCount``).
     public var spotShadowRerenderCount: Int = 0
     /// Times this frame redrew the sky-occlusion height map (``RendererSkyOcclusionSettings``): 1 when
     /// the casters, the region or the size changed, 0 while the cached map is reused.

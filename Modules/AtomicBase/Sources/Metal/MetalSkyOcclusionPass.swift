@@ -49,6 +49,11 @@ final class MetalSkyOcclusionPass: @unchecked Sendable {
         self.device = device
     }
 
+    /// A failed command cannot leave a map the next frame would reuse.
+    func invalidateCachedContents() {
+        drawnKey = nil
+    }
+
     @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)

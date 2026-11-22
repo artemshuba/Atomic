@@ -34,6 +34,22 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     private var depthState: MTLDepthStencilState?
     private(set) var depthArray: MTLTexture?
 
+    /// When true, a slice is redrawn only when its light's pose, range, cone or the shadow-caster set
+    /// changed since it was drawn, so static spot and area lights cost nothing per frame.
+    var cacheStaticShadows = false
+    /// What each slice currently holds, for the static-shadow cache.
+    private var sliceContent: [SliceContent?]
+
+    /// The inputs a slice's depth was drawn from. Two lights with equal inputs draw equal maps, so the
+    /// light's identity is not needed.
+    private struct SliceContent: Equatable {
+        var position: Vector3
+        var direction: Vector3
+        var range: Float
+        var outerConeAngle: Float
+        var generation: UInt64
+    }
+
     /// The per-slice perspective view-projections produced by the most recent `render`, indexed by
     /// slice (identity for unused slots). The renderer copies these into `FrameUniforms` so the
     /// forward pass can project fragments into each spot's map.
@@ -49,6 +65,12 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         self.device = device
         self.mapSize = mapSize
         self.maxLights = max(1, min(RendererShadowSettings.maxSpotShadowLights, maxLights))
+        self.sliceContent = [SliceContent?](repeating: nil, count: self.maxLights)
+    }
+
+    /// A failed command cannot seed static-shadow reuse on the next successful frame.
+    func invalidateCachedContents() {
+        for index in sliceContent.indices { sliceContent[index] = nil }
     }
 
     @MainActor
@@ -66,6 +88,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         guard mapSize != self.mapSize else { return }
         self.mapSize = mapSize
         depthArray = nil
+        invalidateCachedContents()
     }
 
     /// Allocates the depth array on first use, so scenes with no shadow-casting spot light cost no
@@ -149,6 +172,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
     func render(
         snapshot: RenderFrameSnapshot,
         lights: [Light],
+        casterGeneration: UInt64 = 0,
         commandBuffer: MTLCommandBuffer,
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
@@ -165,9 +189,13 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         for light in lights where light.slice >= 0 && light.slice < maxLights {
             let viewProjection = viewProjection(for: light)
             viewProjections[light.slice] = viewProjection
-            // The spot pass has no static-shadow cache (unlike the point pass), so every active slice
-            // re-renders every frame; the counter surfaces that cost instead of hiding it. If a spot
-            // static-shadow cache is added later, guard this the same way the point pass does.
+            let content = SliceContent(position: light.position, direction: light.direction, range: light.range,
+                                       outerConeAngle: light.outerConeAngle, generation: casterGeneration)
+            if cacheStaticShadows, sliceContent[light.slice] == content {
+                continue
+            }
+            sliceContent[light.slice] = content
+            // Counts real redraws: with the cache on, a static scene reaches here only on its first frame.
             stats.spotShadowRerenderCount += 1
 
             let descriptor = MTLRenderPassDescriptor()
