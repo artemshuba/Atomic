@@ -53,6 +53,22 @@ final class ProbeVolumeTests: XCTestCase {
         XCTAssertGreaterThan(renderer.probeVolumeCycleCountForTesting, settled, "a new sun restarts the updates")
     }
 
+    /// An editor hover gives one object its own brightened material. That moves the object in the
+    /// render-state order of the shadow casters, which must not read as new geometry.
+    func testGivingOneWallItsOwnMaterialDoesNotRestartTheUpdates() async throws {
+        let renderer = try makeRenderer(probes: true)
+        let (scene, camera, _) = makeRoom(window: true)
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, supersampleFactor: 1)
+        let settled = renderer.probeVolumeCycleCountForTesting
+
+        let wall = try XCTUnwrap(scene.root.children.first { $0.name == "North" }?.getComponent(MeshComponent.self))
+        wall.material = BasicMaterial(color: Vector3(0.95, 0.95, 0.95), colorEncoding: .linear,
+                                      specularStrength: 0.12, roughness: 0.9)
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, supersampleFactor: 1)
+
+        XCTAssertEqual(renderer.probeVolumeCycleCountForTesting, settled, "a material swap alone costs no cycles")
+    }
+
     func testTheCoveredIntensityBrightensTheRoomButNotTheWallsOutside() async throws {
         let roomPlain = try await renderCeiling(probes: true, window: true)
         let roomBright = try await renderCeiling(probes: true, window: true, shelteredIntensity: 4)
