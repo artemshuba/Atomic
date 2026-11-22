@@ -1104,6 +1104,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     /// Internal per-frame A/B capture for automatic opaque mesh instancing. Kept out of the public
     /// renderer contract; tests and emergency fallback toggle it on `MetalRenderer` before capture.
     var usesInstancedMeshDrawing = true
+    /// The surface channel group host surfaces write instead of their lighting this frame, if any.
+    var surfaceChannelView: SurfaceChannelView?
 
     /// Creates a sanitized settings snapshot for one frame.
     public init(

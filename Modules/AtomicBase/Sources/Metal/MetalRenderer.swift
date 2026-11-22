@@ -120,6 +120,9 @@ public final class MetalRenderer: @MainActor Renderer {
     }
     /// Active debug visualization mode.
     public var debugViewMode: RendererDebugViewMode
+    /// A group of channels host surface shaders write instead of their lighting, for baking them into
+    /// textures (see ``SurfaceChannelView``); nil draws them normally.
+    public var surfaceChannelView: SurfaceChannelView?
     /// Optional quality preset applied to path-tracer and shadow settings when assigned.
     public var qualityPreset: RendererQualityPreset? {
         didSet {
@@ -1512,6 +1515,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         settings.usesInstancedMeshDrawing = usesInstancedMeshDrawing
         settings.probeVolume = probeVolumeStorage
+        settings.surfaceChannelView = surfaceChannelView
         return settings
     }
 

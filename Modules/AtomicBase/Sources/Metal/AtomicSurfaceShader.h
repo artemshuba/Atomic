@@ -25,6 +25,16 @@ constant uint debugViewRoughness = 6;
 constant uint debugViewMetallic = 7;
 constant uint debugViewSpecular = 8;
 constant uint debugViewAmbientOcclusion = 9;
+// Surface channel views (`SurfaceChannelView`): a host surface writes one group of its own channels,
+// unlit, instead of its lighting. Their codes in `rendererOptions.x` start past every debug view.
+constant uint surfaceChannelViewBase = 100;
+constant uint surfaceChannelBaseColor = 1;
+constant uint surfaceChannelNormal = 2;
+constant uint surfaceChannelOcclusionRoughnessMetallic = 3;
+constant uint surfaceChannelSpecularClearcoat = 4;
+constant uint surfaceChannelEmission = 5;
+constant uint surfaceChannelSheenTint = 6;
+constant uint surfaceChannelSheenParameters = 7;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant uint toneMappingACESApproximationNormalized = 3;
@@ -697,7 +707,32 @@ static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& 
     return s;
 }
 
-/// Lights a prepared `ForwardSurface`, or shows one of its channels in the albedo and normal debug views.
+/// One group of a prepared surface's own channels, unlit and linear, for `SurfaceChannelView`. Every group
+/// fits in RGB, values in 0…1: specular strength (0…2) is halved, emission (unbounded) goes through
+/// e / (1 + e), which a reader inverts.
+static inline float4 atomic_surface_channel(thread const ForwardSurface& s, uint channel) {
+    switch (channel) {
+    case surfaceChannelBaseColor:
+        return float4(s.baseColor.rgb, 1.0);
+    case surfaceChannelNormal:
+        return float4(normalize(s.N) * 0.5 + 0.5, 1.0);
+    case surfaceChannelOcclusionRoughnessMetallic:
+        return float4(s.ambientOcclusion, s.roughness, s.metallic, 1.0);
+    case surfaceChannelSpecularClearcoat:
+        return float4(saturate(s.specularStrength * 0.5), s.clearcoatAmount, s.clearcoatSpecularRoughness, 1.0);
+    case surfaceChannelEmission:
+        return float4(s.explicitEmission / (1.0 + s.explicitEmission), 1.0);
+    case surfaceChannelSheenTint:
+        return float4(saturate(s.sheenTint), 1.0);
+    case surfaceChannelSheenParameters:
+        return float4(s.sheenAmount, s.sheenRoughness, 0.0, 1.0);
+    default:
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+}
+
+/// Lights a prepared `ForwardSurface`, or shows one of its channels: in the albedo and normal debug views,
+/// or a group of them for `SurfaceChannelView`.
 static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s,
                                                   ShaderMaterialVertex in
                                                   ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_PARAM)
@@ -709,8 +744,11 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                                                   , constant SceneLight* lights
                                                   , constant uint4* lightTileHeaders
                                                   , constant uint* lightTileIndices) {
+    if (s.debugViewMode > surfaceChannelViewBase) {
+        return atomic_surface_channel(s, s.debugViewMode - surfaceChannelViewBase);
+    }
     // The albedo and normal debug views show the surface's own channels, as `f_main` does for built-in
-    // materials; a host can read them back to bake the surface into textures.
+    // materials.
     if (s.debugViewMode == debugViewAlbedo) {
         return s.baseColor;
     }

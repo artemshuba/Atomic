@@ -85,6 +85,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var viewportGrid: RendererViewportGridSettings?
         var isWireframeModeEnabled: Bool
         var usesInstancedMeshDrawing: Bool = true
+        /// The surface channel group host surfaces write instead of their lighting, if any.
+        var surfaceChannelView: SurfaceChannelView? = nil
     }
 
     enum LayerMode {
@@ -421,7 +423,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 Float(snapshot.lights.count)
             ),
             rendererOptions: SIMD4<Float>(
-                Float(options.debugViewMode.rawValue),
+                options.surfaceChannelView?.shaderCode ?? Float(options.debugViewMode.rawValue),
                 options.exposure,
                 Float(options.toneMappingMode.rawValue),
                 Float(shadowFrame.lightIndex)

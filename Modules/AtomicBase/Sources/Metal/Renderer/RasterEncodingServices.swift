@@ -57,7 +57,8 @@ extension RasterPassBundle {
             shadowSettings: settings.shadowSettings,
             viewportGrid: settings.viewportGrid,
             isWireframeModeEnabled: settings.isWireframeModeEnabled,
-            usesInstancedMeshDrawing: settings.usesInstancedMeshDrawing
+            usesInstancedMeshDrawing: settings.usesInstancedMeshDrawing,
+            surfaceChannelView: settings.surfaceChannelView
         )
     }
 
