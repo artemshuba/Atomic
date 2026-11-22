@@ -394,6 +394,32 @@ final class RenderLoopTests: XCTestCase {
         withExtendedLifetime(subscription) {}
     }
 
+    /// An on-demand host draws only when asked. A tick coalesced behind a frame still encoding used to
+    /// be lost, so a change made meanwhile waited for the next camera move; it is replayed once the
+    /// frame in flight completes.
+    @MainActor
+    func testACoalescedTickIsReplayedWhenTheFrameInFlightCompletes() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        renderer.defersRenderCompletion = true
+        let renderLoop = RenderLoop(renderer: renderer)
+        renderLoop.setScene(Scene())
+        var renderRequestCount = 0
+        renderLoop.renderRequestHandler = { renderRequestCount += 1 }
+
+        renderLoop.tick(1.0 / 60.0)
+        renderer.defersRenderCompletion = false
+        renderer.nextFrameOutcome = .coalesced
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(renderRequestCount, 0, "nothing to replay while the first frame is in flight")
+
+        renderer.completePendingRender()
+        XCTAssertEqual(renderRequestCount, 1, "the coalesced tick is asked for again")
+
+        renderer.nextFrameOutcome = .presented
+        renderLoop.tick(1.0 / 60.0)
+        XCTAssertEqual(renderRequestCount, 1, "and only once")
+    }
+
     @MainActor
     func testRenderCameraOverrideRendersAndUpdatesOutsideSceneGraph() throws {
         let renderer = try RenderLoopSpyRenderer()

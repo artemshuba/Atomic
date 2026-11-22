@@ -320,6 +320,9 @@ public final class MetalRenderer: @MainActor Renderer {
     private var taaPreviousCameraPosition: Vector3?
     /// Scene identity of the last TAA frame; a different scene object invalidates history.
     private var taaSceneIdentity: ObjectIdentifier?
+    /// What the last TAA frame was lit by; a change restarts or re-settles the history
+    /// (``TemporalLightingKey``).
+    private var taaLightingKey: TemporalLightingKey?
     /// Whether TAA actually encoded last frame (used to invalidate history when TAA is
     /// temporarily bypassed, e.g. by a debug view, so stale history never reprojects).
     private var taaWasActiveLastFrame = false
@@ -2290,6 +2293,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // TAA-off frames and stills. Wrapped so the shader-side fract() stays well-conditioned in
         // float precision.
         var temporalDitherFrame: Float = 0
+        var lightingSettles = false
         if taaRequested {
             /// Restarts accumulation and re-arms the bounded settle window. SSGI and the SSR
             /// stabilizer share the TAA invalidation triggers (same discontinuities invalidate
@@ -2331,13 +2335,24 @@ public final class MetalRenderer: @MainActor Renderer {
                 restartTemporalHistory()
             }
             taaPreviousCameraPosition = cameraPosition
+            // Lighting discontinuities: new render settings or environment show at once; moved or
+            // changed lights settle in over the window below.
+            let lightingKey = TemporalLightingKey(snapshot: rasterFrameSnapshot)
+            if let previousKey = taaLightingKey, previousKey != lightingKey {
+                if previousKey.restartsHistory(toward: lightingKey) {
+                    restartTemporalHistory()
+                } else {
+                    lightingSettles = true
+                }
+            }
+            taaLightingKey = lightingKey
         }
         if taaActive {
             // Settle window: re-arm while history is converging (camera or object motion, or a
             // restart above), decrement once per rendered static frame. Compared on the
             // *unjittered* matrix so jitter itself never re-arms the window.
             let cameraMoved = taaPreviousViewProjection.map { $0.simdMatrix != viewProjectionMatrix.simdMatrix } ?? true
-            if cameraMoved || velocityPass.hadObjectMotionLastEncode {
+            if cameraMoved || velocityPass.hadObjectMotionLastEncode || lightingSettles {
                 taaSettleFramesRemaining = Self.taaSettleFrameCount
             } else if taaSettleFramesRemaining > 0 {
                 taaSettleFramesRemaining -= 1

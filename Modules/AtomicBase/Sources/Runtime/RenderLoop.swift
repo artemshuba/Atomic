@@ -100,6 +100,10 @@ public final class RenderLoop {
         }
     }
     private var didLogMissingRenderCamera = false
+    /// A tick the renderer coalesced because the previous frame was still encoding. An on-demand host
+    /// draws only when asked, so the request is replayed once a frame completes; otherwise a change
+    /// made during that frame (a settings switch) would wait for the next camera move.
+    private var hasCoalescedRenderRequest = false
     
     private var currentDrawableSize: CGSize = .zero
     var renderRequestHandler: (@MainActor () -> Void)?
@@ -252,6 +256,12 @@ public final class RenderLoop {
         
         renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] outcome in
             guard let self else { return }
+            if outcome == .coalesced {
+                hasCoalescedRenderRequest = true
+            } else if hasCoalescedRenderRequest {
+                hasCoalescedRenderRequest = false
+                requestRender()
+            }
             // Keep on-demand hosts awake while the renderer is loading resources or while a progressive
             // preview is still converging (sample accumulation, denoise, upscale). Each still-unconverged
             // frame re-arms the window; once converged the window lapses and the view idles.

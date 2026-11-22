@@ -372,6 +372,48 @@ final class TemporalAntiAliasingTests: XCTestCase {
     /// window — true while history converges after a wake, **zero once converged** (the viewport
     /// idles), and re-armed by real motion (camera move), converging back to zero. Never armed by
     /// the mere existence of an in-flight frame (which would keep the viewport awake forever).
+    /// A frame that changes only the lighting blends a tenth of the change into the history, so a
+    /// settings switch looked unchanged until the camera moved. New render settings, environment or
+    /// lights must re-arm the settle window, so the on-demand viewport keeps drawing until it shows.
+    func testLightingChangesReArmTheSettleWindow() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let (scene, _) = makeStaticScene()
+        func settle() {
+            for _ in 0..<20 where renderer.wantsContinuousRendering {
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            }
+        }
+
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        settle()
+        XCTAssertFalse(renderer.wantsContinuousRendering)
+
+        var ambientOcclusion = renderer.ambientOcclusion
+        ambientOcclusion.isEnabled.toggle()
+        renderer.ambientOcclusion = ambientOcclusion
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(renderer.wantsContinuousRendering, "a settings switch must keep the viewport drawing")
+        settle()
+
+        scene.environment.ambientLight = .color(Vector3(0.2, 0.2, 0.2))
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(renderer.wantsContinuousRendering, "a new ambient must keep the viewport drawing")
+        settle()
+
+        let light = try XCTUnwrap(scene.root.children.compactMap { $0.getComponent(LightComponent.self) }.first)
+        light.intensity = 2
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertTrue(renderer.wantsContinuousRendering, "a brighter light must keep the viewport drawing")
+        settle()
+        XCTAssertFalse(renderer.wantsContinuousRendering, "and it idles again once settled")
+    }
+
     func testOnDemandIdleSettlesAndReArmsWithTemporalAAOn() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()
