@@ -563,11 +563,14 @@ static float sample_point_shadow(float3 worldPos,
     X(texture3d<float>,         atmosphereAerialTransmittanceLUT, 28) \
     X(texture2d_array<float>,   rtShadowMask,                     23)
 
-// Textures a surface shader receives beyond the shared list above, in `atomic_shade_surface`'s order after
-// it. They live in their own list because the one above mirrors `shade_surface`'s texture order exactly,
-// and in that signature these come later (after the LTC tables, which this ABI does not carry yet).
+// Textures a surface shader receives beyond the shared list above, in `shade_surface`'s order after it.
+// They live in their own list because the one above mirrors `shade_surface`'s texture order exactly, and
+// in that signature these come later, around the `ltcTablesBound` flag.
+// ltcMatrixLUT (24), ltcMagnitudeLUT (25): the baked LTC fit tables of rect area lights.
 // ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
 #define ATOMIC_SURFACE_EXTRA_TEXTURE_LIST(X) \
+    X(texture2d<float>,         ltcMatrixLUT,                     24) \
+    X(texture2d<float>,         ltcMagnitudeLUT,                  25) \
     X(texture2d<float>,         ssgiTexture,                      26)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
@@ -700,13 +703,6 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                                                   , constant SceneLight* lights
                                                   , constant uint4* lightTileHeaders
                                                   , constant uint* lightTileIndices) {
-    // LTC area-light tables are not part of this ABI revision: hosts keep the pre-area-light
-    // signature, so null textures are passed and `shade_surface` skips analytic area lights on
-    // this path (they are never sampled). Host surface shaders therefore receive no direct
-    // rect-area-light term until a table-carrying overload is introduced; every other light type
-    // is unchanged.
-    texture2d<float> nullLTCMatrixLUT;
-    texture2d<float> nullLTCMagnitudeLUT;
     // The albedo and normal debug views show the surface's own channels, as `f_main` does for built-in
     // materials; a host can read them back to bake the surface into textures.
     if (s.debugViewMode == debugViewAlbedo) {
@@ -717,7 +713,9 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
     }
     return shade_surface(s, in.worldPos, in.position
                          ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST(ATOMIC_FWD_TEX_ARG)
-                         , nullLTCMatrixLUT, nullLTCMagnitudeLUT, /*ltcTablesBound=*/false
+                         // The engine binds the LTC tables for every draw that declares them, so rect
+                         // area lights reach host surfaces exactly as they reach `f_main`.
+                         , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices);
@@ -732,6 +730,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
 ///   texture(1) specular  texture(3) directional-shadow  texture(8) irradiance  texture(9) prefiltered
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
+///   texture(24)/(25) LTC area-light matrix/magnitude tables
 ///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
 ///   sampler(0) texture  sampler(1) shadow

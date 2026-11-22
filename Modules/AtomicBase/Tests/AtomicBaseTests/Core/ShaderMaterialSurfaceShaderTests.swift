@@ -175,6 +175,56 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             "surface shader must be lit within 25% of the equivalent BasicMaterial, not diverge")
     }
 
+    /// A rect area light reaches a surface shader as it reaches a `BasicMaterial`. Before the surface ABI
+    /// carried the LTC tables (texture 24/25), `shade_surface` skipped area lights on the host path, so the
+    /// host floor under a softbox stayed black.
+    func testSurfaceShaderIsLitByAnAreaLightLikeABasicMaterial() async throws {
+        let renderer = try MetalRenderer()
+        let source = try surfaceShaderSource(fragmentBody: Self.surfaceFragment)
+        let library = try await renderer.device.makeLibrary(source: source, options: nil)
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: "atomic.test.surface.area",
+            fragmentFunctionName: "f_surface_test",
+            library: library))
+
+        let albedo = Vector3(0.6, 0.6, 0.6)
+        let roughness: Float = 0.6
+
+        // A floor quad seen from above, lit only by a 1 m softbox 0.8 m over it, facing down.
+        func totalBrightness(_ material: any Material) async throws -> Int {
+            let scene = Scene(environment: SceneEnvironment(
+                background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+            let camera = scene.addCamera(position: Vector3(0, 4, 0.01), lookAt: .zero, fov: 50)
+            let light = scene.addLight(type: .area, intensity: 2, range: 10, position: Vector3(0, 0.8, 0))
+            // Straight down: the default world-up would be parallel to the view axis.
+            light.lookAt(target: Vector3(0, -1, 0), up: Vector3(0, 0, 1))
+            scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 3, depth: 3), material: material)
+            let rendered = await renderer.renderImage(
+                scene: scene, camera: camera, size: CGSize(width: 64, height: 64), supersampleFactor: 1)
+            let image = try XCTUnwrap(rendered)
+            return stride(from: 0, to: image.rgba8Pixels.count, by: 4).reduce(0) {
+                $0 + Int(image.rgba8Pixels[$1]) + Int(image.rgba8Pixels[$1 + 1]) + Int(image.rgba8Pixels[$1 + 2])
+            }
+        }
+
+        let surfaceMaterial = ShaderMaterial(
+            shaderID: "atomic.test.surface.area",
+            parameters: ShaderMaterialParameters([
+                SIMD4<Float>(albedo.x, albedo.y, albedo.z, 1),
+                SIMD4<Float>(roughness, 0, 0, 0)
+            ]),
+            fallbackSurface: SurfaceProperties(baseColor: albedo, roughness: roughness),
+            rasterBlendMode: .opaque)
+        let basic = BasicMaterial(color: albedo, colorEncoding: .linear,
+                                  specularStrength: 1.0, roughness: roughness, metallic: 0)
+
+        let surface = try await totalBrightness(surfaceMaterial)
+        let reference = try await totalBrightness(basic)
+        XCTAssertGreaterThan(reference, 0, "the reference BasicMaterial floor must catch the softbox")
+        XCTAssertEqual(Double(surface) / Double(reference), 1.0, accuracy: 0.1,
+            "a surface shader must catch a rect area light like the equivalent BasicMaterial")
+    }
+
     /// A surface fragment with a fibre highlight (`AtomicFibre`) whose amount is `params.vector2.x`, fibres
     /// running up the sphere.
     private static let fibreFragment = """

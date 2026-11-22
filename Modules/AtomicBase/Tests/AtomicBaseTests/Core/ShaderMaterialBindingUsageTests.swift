@@ -165,8 +165,9 @@ final class ShaderMaterialBindingUsageTests: XCTestCase {
         }
         XCTAssertTrue(usage.readsFragmentSampler(0))
         XCTAssertTrue(usage.readsFragmentSampler(1))
-        // 26 is the screen-space GI injection, which opaque surface shaders receive like `f_main`.
-        for texture in [3, 8, 9, 10, 11, 12, 26] {
+        // 24/25 are the LTC area-light tables and 26 the screen-space GI injection, which surface shaders
+        // receive like `f_main`.
+        for texture in [3, 8, 9, 10, 11, 12, 24, 25, 26] {
             XCTAssertTrue(usage.readsFragmentTexture(texture), "surface shading reads texture slot \(texture)")
         }
     }
