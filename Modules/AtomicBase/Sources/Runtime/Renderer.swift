@@ -3667,8 +3667,13 @@ public protocol Renderer: AnyObject {
     ///
     /// - Performance: A supersampled still render — potentially expensive for large sizes or factors.
     ///   Call it off the live render path (e.g. for export/thumbnails), not every frame.
-    /// - Note: `async` since the render-actor migration — the path-tracer still runs off the main
-    ///   thread. Raster stills complete in one hop. Migration: add `await` at the call site.
+    /// The main actor is free while the GPU renders: live frames go on, and the scene and the renderer may
+    /// change. The scene and the renderer's settings are read when the still encodes, which is before
+    /// this call suspends unless another still of this renderer is under way; stills take turns. So change
+    /// a setting for one still and put it back only after the call returns, on a renderer that presents
+    /// no view meanwhile.
+    ///
+    /// - Note: `async` since the render-actor migration; migration: add `await` at the call site.
     func renderImage(scene: Scene, camera: Node, size: CGSize, supersampleFactor: Int) async -> RenderedImage?
     /// Renders `scene` from `camera` to an offscreen RGBA8 image with explicit still-render options.
     ///

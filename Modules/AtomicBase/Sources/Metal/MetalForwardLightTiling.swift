@@ -48,7 +48,7 @@ final class MetalForwardLightTiling: @unchecked Sendable {
 
     /// - Parameter frameSlotCount: How many independent per-frame buffer slots to keep. Must cover
     ///   every frame that can be encoding or executing concurrently (the renderer's frames-in-flight
-    ///   count, plus one extra slot for synchronous offscreen renders that can overlap in-flight live
+    ///   count, plus one extra slot for offscreen renders that can overlap in-flight live
     ///   frames). Callers pass their acquired `MetalFramesInFlight` slot to `updateTiles` /
     ///   `computeTilesGPU` / `uploadLights` so a slot is only rewritten after the GPU work that reads
     ///   it has completed.

@@ -12,6 +12,18 @@ final class MetalOffscreenImageRenderer {
         var depthTexture: MTLTexture
     }
 
+    /// A still whose commands are encoded and not yet committed, and where its pixels land. Sendable
+    /// because the main actor lets go of both objects when it commits, and the pixels are read after the
+    /// GPU is done.
+    struct EncodedStill: @unchecked Sendable {
+        fileprivate let commandBuffer: MTLCommandBuffer
+        fileprivate let targetTexture: MTLTexture
+        fileprivate let width: Int
+        fileprivate let height: Int
+        fileprivate let colorPixelFormat: MTLPixelFormat
+        fileprivate let measuresGPUTime: Bool
+    }
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
 
@@ -20,8 +32,56 @@ final class MetalOffscreenImageRenderer {
         self.queue = queue
     }
 
-    /// Renders a still: content pass into a supersampled colour texture, optional raster post into a
-    /// second texture of the same size, then a box downsample into the readback target.
+    /// Renders a still and waits for it: ``encodeImage``, then a blocking wait and the readback. Holds the
+    /// caller for the GPU's time, so only test seams use it.
+    func renderImage(
+        size: CGSize,
+        options: RenderImageOptions,
+        colorPixelFormat: MTLPixelFormat,
+        downsamplePipeline: MTLRenderPipelineState,
+        encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool
+    ) -> RenderedImage? {
+        guard let still = encodeImage(
+            size: size,
+            options: options,
+            colorPixelFormat: colorPixelFormat,
+            downsamplePipeline: downsamplePipeline,
+            encodeContent: encodeContent
+        ) else {
+            return nil
+        }
+
+        still.commandBuffer.commit()
+        still.commandBuffer.waitUntilCompleted()
+        guard MetalCommandCompletionPolicy().failure(for: still.commandBuffer, stage: "raster still") == nil else {
+            return nil
+        }
+
+        return Self.readImage(of: still)
+    }
+
+    /// Commits `still` and returns once the GPU is done with it, without holding the main actor. The
+    /// commit happens before the first suspension, so whatever the caller encodes next runs after it.
+    ///
+    /// - Returns: what failed on the GPU, nil when nothing did.
+    func execute(_ still: EncodedStill, completionPolicy: MetalCommandCompletionPolicy) async -> RenderFailure? {
+        await withCheckedContinuation { continuation in
+            still.commandBuffer.addCompletedHandler { completed in
+                continuation.resume(returning: completionPolicy.failure(for: completed, stage: "raster still"))
+            }
+            still.commandBuffer.commit()
+        }
+    }
+
+    /// The pixels of `still`, which ``execute(_:completionPolicy:)`` completed, copied off the main actor:
+    /// a large export's pixels are a hundred megabytes.
+    func image(of still: EncodedStill) async -> RenderedImage {
+        await Task.detached(priority: .userInitiated) { Self.readImage(of: still) }.value
+    }
+
+    /// Encodes a still: content pass into a supersampled colour texture, optional raster post into a
+    /// second texture of the same size, then a box downsample into the readback target. A render view
+    /// (`renderViewSurface`) is committed here and returns nil.
     ///
     /// - Parameters:
     ///   - colorPixelFormat: the **readback target's** format. Also the intermediates' format unless
@@ -34,7 +94,7 @@ final class MetalOffscreenImageRenderer {
     ///   - downsampleDitherAmplitude: forwarded to the downsample pass as
     ///     `GPUDownsampleUniforms.ditherAmplitude`. Non-zero only when the downsample performs the
     ///     path's last quantisation (i.e. with an HDR `contentPixelFormat`); `0` is byte-identical.
-    func renderImage(
+    func encodeImage(
         size: CGSize,
         options: RenderImageOptions,
         colorPixelFormat: MTLPixelFormat,
@@ -43,11 +103,10 @@ final class MetalOffscreenImageRenderer {
         contentPixelFormat: MTLPixelFormat? = nil,
         downsampleDitherAmplitude: Float = 0,
         willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil,
-        completionPolicy: MetalCommandCompletionPolicy = .init(),
         onFailure: (RenderFailure) -> Void = { _ in },
         encodeContent: (_ commandBuffer: MTLCommandBuffer, _ target: RenderTarget) -> Bool,
         encodePostProcessing: ((_ commandBuffer: MTLCommandBuffer, _ sourceTexture: MTLTexture, _ targetTexture: MTLTexture, _ depthTexture: MTLTexture) -> Bool)? = nil
-    ) -> RenderedImage? {
+    ) -> EncodedStill? {
         guard !Task.isCancelled else {
             onFailure(RenderFailure(stage: "raster still cancellation", message: "Render task was cancelled."))
             return nil
@@ -157,31 +216,13 @@ final class MetalOffscreenImageRenderer {
             return nil
         }
 
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        if let failure = completionPolicy.failure(for: commandBuffer, stage: "raster still") {
-            onFailure(failure)
-            return nil
-        }
-        guard !Task.isCancelled else {
-            onFailure(RenderFailure(stage: "raster still cancellation", message: "Render task was cancelled."))
-            return nil
-        }
-
-        // The whole still render — content pass, optional raster post, and downsample — is encoded on
-        // this single command buffer; readback below is a CPU `getBytes` on a `.shared` texture, not a
-        // separate GPU buffer. So `gpuEndTime - gpuStartTime` is the render GPU time, comparable to the
-        // live path's per-frame GPU time, and excludes readback noise. Only measured when requested.
-        let gpuTimeSeconds: Double? = options.collectStats
-            ? max(0, commandBuffer.gpuEndTime - commandBuffer.gpuStartTime)
-            : nil
-
-        return readImage(
-            from: targetTexture,
+        return EncodedStill(
+            commandBuffer: commandBuffer,
+            targetTexture: targetTexture,
             width: targetWidth,
             height: targetHeight,
-            format: colorPixelFormat,
-            gpuTimeSeconds: gpuTimeSeconds
+            colorPixelFormat: colorPixelFormat,
+            measuresGPUTime: options.collectStats
         )
     }
 
@@ -274,30 +315,33 @@ final class MetalOffscreenImageRenderer {
         return true
     }
 
-    private func readImage(
-        from texture: MTLTexture,
-        width: Int,
-        height: Int,
-        format: MTLPixelFormat,
-        gpuTimeSeconds: Double?
-    ) -> RenderedImage {
-        let bytesPerRow = width * 4
-        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+    /// The pixels of a completed still.
+    nonisolated private static func readImage(of still: EncodedStill) -> RenderedImage {
+        // The whole still render — content pass, optional raster post, and downsample — is encoded on
+        // this single command buffer; readback below is a CPU `getBytes` on a `.shared` texture, not a
+        // separate GPU buffer. So `gpuEndTime - gpuStartTime` is the render GPU time, comparable to the
+        // live path's per-frame GPU time, and excludes readback noise. Only measured when requested.
+        let gpuTimeSeconds: Double? = still.measuresGPUTime
+            ? max(0, still.commandBuffer.gpuEndTime - still.commandBuffer.gpuStartTime)
+            : nil
+
+        let bytesPerRow = still.width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * still.height)
         pixels.withUnsafeMutableBytes { buffer in
             guard let baseAddress = buffer.baseAddress else { return }
-            texture.getBytes(
+            still.targetTexture.getBytes(
                 baseAddress,
                 bytesPerRow: bytesPerRow,
-                from: MTLRegionMake2D(0, 0, width, height),
+                from: MTLRegionMake2D(0, 0, still.width, still.height),
                 mipmapLevel: 0
             )
         }
 
         // The render target is BGRA; swizzle to RGBA so hosts get a canonical layout.
-        if format == .bgra8Unorm || format == .bgra8Unorm_srgb {
-            BGRAReadback.swapRedAndBlue(&pixels, width: width, height: height)
+        if still.colorPixelFormat == .bgra8Unorm || still.colorPixelFormat == .bgra8Unorm_srgb {
+            BGRAReadback.swapRedAndBlue(&pixels, width: still.width, height: still.height)
         }
 
-        return RenderedImage(width: width, height: height, rgba8Pixels: pixels, gpuTimeSeconds: gpuTimeSeconds)
+        return RenderedImage(width: still.width, height: still.height, rgba8Pixels: pixels, gpuTimeSeconds: gpuTimeSeconds)
     }
 }

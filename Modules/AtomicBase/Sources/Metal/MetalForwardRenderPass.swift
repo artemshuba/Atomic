@@ -128,7 +128,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     /// - Parameter frameSlotCount: Independent per-frame slot count for the CPU-written light/tiling
     ///   buffers (see `MetalForwardLightTiling`): the renderer's frames-in-flight count plus one extra
-    ///   slot for synchronous offscreen renders that can overlap in-flight live frames.
+    ///   slot for offscreen renders that can overlap in-flight live frames.
     init(device: MTLDevice, materialBinder: MetalMaterialBinder, resourceCache: MetalResourceCache, frameSlotCount: Int = 1) {
         self.device = device
         self.lightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)

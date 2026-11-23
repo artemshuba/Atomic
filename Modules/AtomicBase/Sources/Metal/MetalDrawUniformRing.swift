@@ -3,8 +3,8 @@ import Metal
 
 /// Reusable CPU-written draw-uniform buffers, isolated by the renderer's caller-owned frame slot.
 ///
-/// Slots `0...2` are the live frames-in-flight and slot `3` is reserved for synchronous offscreen
-/// rendering. The ring does not advance itself: callers must pass the slot whose GPU work has
+/// Slots `0...2` are the live frames-in-flight and slot `3` is reserved for offscreen
+/// stills, which render one at a time. The ring does not advance itself: callers must pass the slot whose GPU work has
 /// completed before rewriting it. Extra or negative slot values wrap deterministically, matching
 /// the other frame-slot Metal resources.
 ///

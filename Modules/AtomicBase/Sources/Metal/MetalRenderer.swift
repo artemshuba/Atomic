@@ -514,7 +514,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Internal deterministic A/B and emergency fallback switch. Captured into each immutable raster
     /// frame snapshot before worker encoding; production defaults to the instanced path.
     var usesInstancedMeshDrawing = true
-    /// Counters from the most recent synchronous raster still or render-view encode.
+    /// Counters from the most recent raster still or render-view encode.
     /// Read immediately after a successful raster `renderImage` call; failed/other render paths do
     /// not supply a successful observation. This is separate from live `stats` and its frame index.
     /// Cache byte/count fields require `collectsDetailedStats`; allocation counters cover only their
@@ -766,17 +766,17 @@ public final class MetalRenderer: @MainActor Renderer {
         set { rasterTargets.hiZForwardDepthTexture = newValue }
     }
     private static let maxFramesInFlight = 3
-    /// Per-frame buffer slot reserved for synchronous offscreen renders (`renderImage`). Those encode
-    /// on the main actor while previously committed live frames may still be executing on the GPU, so
-    /// they must not rewrite a live frame's slot; they wait for completion before returning, so a
-    /// single extra slot is never rewritten while its own GPU work is in flight.
+    /// Per-frame buffer slot reserved for offscreen stills (`renderImage`). Those encode on the main
+    /// actor while live frames may be executing on the GPU, and live frames encode while a still
+    /// executes, so neither may write the other's slot. `stillQueue` lets one still encode only when the
+    /// GPU is done with the one before it, so a single extra slot is never rewritten while in flight.
     private static let offscreenFrameSlot = maxFramesInFlight
     private static let renderViewSlotCount = 3
     private static let renderViewSlotOffset = offscreenFrameSlot + 1
     private static let rasterFrameSlotCount = renderViewSlotOffset + renderViewSlotCount
     private let renderViewSlots = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.renderViewSlotCount)
     /// Owns the frames-in-flight throttle, drawable-acquisition timing, and the live-frame submission
-    /// policy. The synchronous offscreen path bypasses it.
+    /// policy. The offscreen path bypasses it.
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
     private weak var view: MTKView?
@@ -829,6 +829,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let hiZCullingCoordinator = MetalHiZCullingCoordinator(
         maxFramesInFlight: MetalRenderer.maxFramesInFlight)
     private let offscreenImageRenderer: MetalOffscreenImageRenderer
+    /// One still at a time on ``offscreenFrameSlot``.
+    private let stillQueue = MetalStillQueue()
     let pathTracerCoordinator: MetalPathTracerCoordinator
     private let spatialUpscaler: MetalSpatialUpscaler
     private let temporalUpscaler: MetalTemporalUpscaler
@@ -3176,7 +3178,48 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        return renderRasterOutput(scene: scene, camera: cameraNode, size: size, options: options)
+        return await renderRasterStill(scene: scene, camera: cameraNode, size: size, options: options)
+    }
+
+    /// A raster still. The scene and the renderer's settings are read when its turn comes, before the first
+    /// suspension when no other still is under way; then the main actor is free until the GPU is done.
+    private func renderRasterStill(scene: Scene, camera cameraNode: Node, size: CGSize, options: RenderImageOptions) async -> RenderedImage? {
+        await stillQueue.enter()
+        defer { stillQueue.leave() }
+        let cancellation = RenderFailure(stage: "raster still cancellation", message: "Render task was cancelled.")
+        guard !Task.isCancelled else {
+            lastRenderFailure = cancellation
+            return nil
+        }
+        guard let still = encodeRasterOutput(scene: scene, camera: cameraNode, size: size, options: options) else {
+            return nil
+        }
+
+        // Render views may encode, and the caches may be reset, while the GPU works.
+        var stillStats = lastOffscreenRasterStats
+        let encodedEpoch = resourceEpoch
+        if let failure = await offscreenImageRenderer.execute(still, completionPolicy: commandCompletionPolicy) {
+            if resourceEpoch == encodedEpoch {
+                invalidateFailedRender(failure)
+            } else {
+                lastRenderFailure = failure
+            }
+            stillStats.frameStatus = .failedRenderEncoding
+            lastOffscreenRasterStats = stillStats
+            return nil
+        }
+
+        let image = await offscreenImageRenderer.image(of: still)
+        guard !Task.isCancelled else {
+            lastRenderFailure = cancellation
+            return nil
+        }
+
+        stillStats.didRenderFrame = true
+        stillStats.frameStatus = .rendered
+        lastOffscreenRasterStats = stillStats
+        lastRenderFailure = nil
+        return image
     }
 
     /// Renders a raster still by running the full **live** frame pipeline `frames` times into an
@@ -3349,7 +3392,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var submitted = false
         defer { if !submitted { renderViewSlots.signalFrameCompleted(slot: slot) } }
         let previousRevision = surface.revision
-        _ = renderRasterOutput(
+        _ = encodeRasterOutput(
             scene: scene,
             camera: cameraNode,
             size: CGSize(width: surface.width, height: surface.height),
@@ -3364,7 +3407,9 @@ public final class MetalRenderer: @MainActor Renderer {
         return surface.revision != previousRevision
     }
 
-    private func renderRasterOutput(
+    /// Encodes the raster path offscreen: a still, returned for its caller to commit, or a render view,
+    /// committed here. Nil when nothing is left to commit.
+    private func encodeRasterOutput(
         scene: Scene,
         camera cameraNode: Node,
         size: CGSize,
@@ -3372,18 +3417,18 @@ public final class MetalRenderer: @MainActor Renderer {
         renderViewSurface: RenderViewSurface? = nil,
         frameSlot: Int = MetalDrawUniformRing.offscreenFrameSlot,
         willSubmitRenderView: ((MTLCommandBuffer) -> Void)? = nil
-    ) -> RenderedImage? {
+    ) -> MetalOffscreenImageRenderer.EncodedStill? {
 
         lastRenderFailure = nil
-        var producedImage = false
+        var encodedStill = false
         defer {
-            if renderViewSurface == nil, !producedImage, lastRenderFailure == nil {
+            if renderViewSurface == nil, !encodedStill, lastRenderFailure == nil {
                 lastRenderFailure = RenderFailure(stage: "raster preparation", message: "Required camera, pipeline, encoder or render target was unavailable.")
             }
         }
         guard accumulatedStillTarget == nil else { return nil }
 
-        // Finish admitted live CPU encoding before the synchronous offscreen path uses shared
+        // Finish admitted live CPU encoding before the offscreen path, which encodes here, uses shared
         // preparation state or prunes generations. GPU work may overlap: its buffers are immutable.
         renderWorker.waitUntilIdleEncoding()
         lastOffscreenRasterStats = RendererStats()
@@ -3447,7 +3492,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let stillDownsampleDither = stillHDROrdering ? stillTargetDitherAmplitude : 0
         let stillCompositeDither = stillHDROrdering ? 0 : stillTargetDitherAmplitude
 
-        let image = offscreenImageRenderer.renderImage(
+        let still = offscreenImageRenderer.encodeImage(
             size: size,
             options: options,
             colorPixelFormat: colorFormat,
@@ -3456,7 +3501,6 @@ public final class MetalRenderer: @MainActor Renderer {
             contentPixelFormat: stillHDROrdering ? stillContentFormat : nil,
             downsampleDitherAmplitude: stillDownsampleDither,
             willSubmitRenderView: willSubmitRenderView,
-            completionPolicy: commandCompletionPolicy,
             onFailure: { self.invalidateFailedRender($0) }
         ) { [self] commandBuffer, target in
             // Match the projection aspect to the output image, then restore so the
@@ -3916,10 +3960,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 commandBuffer: commandBuffer
             )
         }
-        producedImage = image != nil
-        lastOffscreenRasterStats.didRenderFrame = producedImage
-        lastOffscreenRasterStats.frameStatus = producedImage ? .rendered : .failedRenderEncoding
-        return image
+        encodedStill = still != nil
+        if !encodedStill {
+            lastOffscreenRasterStats.didRenderFrame = false
+            lastOffscreenRasterStats.frameStatus = .failedRenderEncoding
+        }
+        return still
     }
 
     /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer
