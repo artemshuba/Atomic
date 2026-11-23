@@ -522,6 +522,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             uniforms.shadowCascadeWrapU[index] = offset.x
             uniforms.shadowCascadeWrapV[index] = offset.y
         }
+
+        uniforms.setCascadeCasterReach(shadowFrame.cascadeCasterRects)
         return uniforms
     }
 

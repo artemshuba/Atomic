@@ -1278,18 +1278,8 @@ struct MetalFrameGraphBuilder {
                         context.pipelineFailure = .failedRenderEncoding
                         return
                     }
-                    // The drawable is cleared then composited source-over; the reduced output is opaque
-                    // (alpha 1 from the post pass), so a bilinear magnify fully covers the drawable.
-                    let upscaleDescriptor = MTLRenderPassDescriptor()
-                    upscaleDescriptor.colorAttachments[0].texture = drawableTexture
-                    upscaleDescriptor.colorAttachments[0].loadAction = .clear
-                    upscaleDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                    upscaleDescriptor.colorAttachments[0].storeAction = .store
-                    guard let clearEncoder = cmd.makeRenderCommandEncoder(descriptor: upscaleDescriptor) else {
-                        context.pipelineFailure = .failedRenderEncoding
-                        return
-                    }
-                    clearEncoder.endEncoding()
+                    // The reduced output is opaque (alpha 1 from the post pass), so a bilinear magnify
+                    // covers the whole drawable: it composites over a clear, in one pass.
                     // `.bilinear`: a plain magnify of the fully-covered reduced image (no depth edges to
                     // preserve — the whole frame is the "shell"). Depth textures are unread for bilinear.
                     reducedResolutionCompositePass?.encode(
@@ -1299,6 +1289,7 @@ struct MetalFrameGraphBuilder {
                         target: drawableTexture,
                         filter: .bilinear,
                         depthSigma: 0.01,
+                        clearsTarget: true,
                         commandBuffer: cmd
                     )
                 }
@@ -1379,8 +1370,14 @@ struct MetalFrameGraphBuilder {
         // resolution over the upscaled scene (mirrors the path-tracer preview's chrome-depth prelude —
         // the reduced scene depth would be the wrong size for the full-res chrome attachments). Runs
         // after the upscale (reads worldColorComplete for ordering) and before editor chrome.
+        //
+        // It redraws the scene's geometry at the full size, so it does only what this frame's chrome
+        // depth-tests: nothing for no chrome, a cleared attachment for chrome that draws on top.
+        let chromeDepthUse = usesRasterRenderScale
+            ? passes.editorChromeDepthUse(settings: rasterFrameSnapshot.settings)
+            : .none
         var chromeDepthResource: RenderGraph.ResourceHandle?
-        if usesRasterRenderScale, let chromeDepthTexture, let forwardDepthOnlyPipeline {
+        if chromeDepthUse != .none, let chromeDepthTexture, let forwardDepthOnlyPipeline {
             let resource = graph.declareTransient("chromeDepthPrepass")
             chromeDepthResource = resource
             graph.addPass("chromeDepthPrepass", reads: [worldColorCompleteResource], writes: [resource]) {
@@ -1394,17 +1391,19 @@ struct MetalFrameGraphBuilder {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
-                var depthPrepassFrameU = context.frameUniforms!
-                forwardPass.encodeDepthPrepass(
-                    snapshot: rasterFrameSnapshot,
-                    frameUniforms: &depthPrepassFrameU,
-                    pipeline: forwardDepthOnlyPipeline,
-                    cutoutPipeline: forwardDepthOnlyCutoutPipeline,
-                    viewportSize: drawableSize,
-                    encoder: depthEncoder,
-                    stats: &statsBox.stats,
-                    frameSlot: frameSlot
-                )
+                if chromeDepthUse == .depthTested {
+                    var depthPrepassFrameU = context.frameUniforms!
+                    forwardPass.encodeDepthPrepass(
+                        snapshot: rasterFrameSnapshot,
+                        frameUniforms: &depthPrepassFrameU,
+                        pipeline: forwardDepthOnlyPipeline,
+                        cutoutPipeline: forwardDepthOnlyCutoutPipeline,
+                        viewportSize: drawableSize,
+                        encoder: depthEncoder,
+                        stats: &statsBox.stats,
+                        frameSlot: frameSlot
+                    )
+                }
                 depthEncoder.endEncoding()
             }
         }

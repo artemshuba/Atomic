@@ -168,6 +168,8 @@ struct FrameUniforms {
     float4 probeVolumeSpacing;       // xyz = metres between probes per axis, w = distance cap of the probes' depth maps (m)
     float4 probeVolumeCounts;        // xyz = probes per axis, w = probe tiles per atlas row
     float4 probeVolumeParams;        // x = intensity open to the sky, y = intensity under cover, z = normal bias (m), w = view bias (m)
+    // --- Directional casters (append-only) ---
+    float4 shadowCascadeCasterReach[4]; // per cascade: where in its clip xy a lookup can meet a caster, xy = min, zw = max
 };
 
 // =============================================================================

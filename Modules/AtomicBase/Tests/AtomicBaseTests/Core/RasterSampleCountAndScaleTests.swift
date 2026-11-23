@@ -227,6 +227,33 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
         }
     }
 
+    /// The full-size depth under the chrome redraws the scene; a frame does it only for chrome the scene
+    /// can hide, and not for chrome drawn on top.
+    func testRasterResolutionScaleRedrawsTheSceneOnlyForDepthTestedChrome() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.bloom.isEnabled = true
+        renderer.rasterResolutionScale = 0.5
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+        let mesh = try XCTUnwrap(scene.root.children.first { $0.name == "Mesh0" })
+        func drawCalls(_ mode: RendererObjectOcclusionMode) -> Int {
+            renderer.objectOutlines = RendererObjectOutlineSettings(
+                targetIDs: [RendererObjectID(node: mesh)], occlusionMode: mode)
+            // The first frame with new chrome prepares its resources.
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            return renderFrame(renderer: renderer, scene: scene, view: view, driver: driver).drawCallCount
+        }
+
+        let onTop = drawCalls(.visibleThroughScene)
+        let hidden = drawCalls(.depthTested)
+
+        XCTAssertGreaterThan(hidden, onTop, "a depth-tested outline needs the scene's depth")
+    }
+
     // MARK: - render scale composes with MSAA
 
     func testRasterResolutionScaleWithMSAARendersFrame() throws {

@@ -524,8 +524,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1280 → 1296: the section cut's bound appended after them.
         // 1296 → 1392: the sky-occlusion matrix and two parameter slots appended after it.
         // 1392 → 1456: the probe volume's four grid slots.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1456)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1456)
+        // 1456 → 1520: where each cascade's lookups can meet a caster.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1520)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1520)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -590,6 +591,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // Probe volume, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.probeVolumeOrigin), 1392)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.probeVolumeParams), 1440)
+        // Directional casters, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeCasterReach0), 1456)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeCasterReach3), 1504)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1040,6 +1044,10 @@ private struct RasterFrameUniformsLayout {
     var probeVolumeSpacing: SIMD4<Float>
     var probeVolumeCounts: SIMD4<Float>
     var probeVolumeParams: SIMD4<Float>
+    var shadowCascadeCasterReach0: SIMD4<Float>
+    var shadowCascadeCasterReach1: SIMD4<Float>
+    var shadowCascadeCasterReach2: SIMD4<Float>
+    var shadowCascadeCasterReach3: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1088,6 +1096,10 @@ private struct ShaderMaterialFrameLayout {
     var probeVolumeSpacing: SIMD4<Float>
     var probeVolumeCounts: SIMD4<Float>
     var probeVolumeParams: SIMD4<Float>
+    var shadowCascadeCasterReach0: SIMD4<Float>
+    var shadowCascadeCasterReach1: SIMD4<Float>
+    var shadowCascadeCasterReach2: SIMD4<Float>
+    var shadowCascadeCasterReach3: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

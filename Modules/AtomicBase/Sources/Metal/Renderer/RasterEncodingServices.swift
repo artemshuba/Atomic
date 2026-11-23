@@ -318,6 +318,18 @@ extension RasterPassBundle {
             items: snapshot.shadowItems.hot, clipPlane: snapshot.clipPlane))
     }
 
+    /// What ``encodeEditorChrome`` needs from its depth texture this frame.
+    func editorChromeDepthUse(settings: RenderFrameSettingsSnapshot) -> EditorChromeDepthUse {
+        EditorChromeDepthUse(
+            outlines: settings.objectOutlines,
+            overlays: settings.viewportOverlays,
+            overlaysHaveWork: viewportOverlayPass.hasWork(
+                settings: settings.viewportOverlays,
+                handles: settings.handles
+            )
+        )
+    }
+
     /// Draws selection and overlays over resolved color/depth from captured settings. Wire resources
     /// were prepared before worker handoff; this stage never walks live selection or scene state.
     func encodeEditorChrome(

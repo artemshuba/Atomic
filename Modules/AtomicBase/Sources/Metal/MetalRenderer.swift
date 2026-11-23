@@ -599,6 +599,12 @@ public final class MetalRenderer: @MainActor Renderer {
         get { shadowPass.cullsCastersPerCascade }
         set { shadowPass.cullsCastersPerCascade = newValue }
     }
+    /// Test/diagnostic switch (see ``MetalShadowPass/limitsLookupsToCasters``). Production leaves it
+    /// `true`.
+    var limitsShadowLookupsToCasters: Bool {
+        get { shadowPass.limitsLookupsToCasters }
+        set { shadowPass.limitsLookupsToCasters = newValue }
+    }
     /// Build the GPU Hi-Z depth pyramid each frame, for ``usesHiZVisibilityCulling``. Default `false`.
     ///
     /// - Performance: costs a compute pass over the whole depth buffer plus, under MSAA, storing it
@@ -2260,7 +2266,9 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZDepthSource = nil
         }
         if useMSAA {
-            rpd.depthAttachment.storeAction = .storeAndMultisampleResolve
+            // Only the Hi-Z builder reads the samples themselves; everything after the forward pass reads
+            // the resolved depth. Storing them anyway writes sample-count times the depth to memory.
+            rpd.depthAttachment.storeAction = hiZDepthSource == nil ? .multisampleResolve : .storeAndMultisampleResolve
             rpd.depthAttachment.resolveTexture = forwardResolvedDepth
             rpd.depthAttachment.depthResolveFilter = .sample0
         } else {

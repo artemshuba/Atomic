@@ -80,6 +80,10 @@ final class MetalShadowPass: @unchecked Sendable {
     /// When `false`, every cascade draws every caster (the behavior before per-cascade culling). A
     /// test/diagnostic switch for parity and A/B checks; default `true`.
     var cullsCastersPerCascade = true
+    /// When `false`, the shader looks up the map even where no caster can be (the behavior before
+    /// ``MetalShadowFrame/cascadeCasterRects``). A test/diagnostic switch for parity and A/B checks;
+    /// default `true`.
+    var limitsLookupsToCasters = true
 
     /// Logarithmic/uniform split blend for cascade distances (1 = fully logarithmic). A moderate
     /// blend packs some resolution near the camera while keeping the cascades close enough in size
@@ -184,11 +188,16 @@ final class MetalShadowPass: @unchecked Sendable {
             count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
             history: &cascadeHistory)
 
+        let casterRects = Self.cascadeCasterRects(
+            casterBounds: lookupBounds(sceneBounds, items: submission.shadowItems),
+            cascadeViewProjections: layout.viewProjections)
+
         return MetalShadowFrame(
             cascadeViewProjections: layout.viewProjections,
             cascadeSplitDepths: layout.splitDepths,
             cascadeTexelWorldSizes: layout.texelWorldSizes,
             cascadeWindows: layout.windows,
+            cascadeCasterRects: casterRects,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
@@ -227,15 +236,32 @@ final class MetalShadowPass: @unchecked Sendable {
             count: max(1, min(RendererShadowSettings.maxCascades, cascadeCount)), lambda: Self.splitLambda,
             wraps: wraps, history: &cascadeHistory)
 
+        let casterRects = Self.cascadeCasterRects(
+            casterBounds: lookupBounds(sceneBounds, items: snapshot.shadowItems.hot),
+            cascadeViewProjections: layout.viewProjections)
+
         return MetalShadowFrame(
             cascadeViewProjections: layout.viewProjections,
             cascadeSplitDepths: layout.splitDepths,
             cascadeTexelWorldSizes: layout.texelWorldSizes,
             cascadeWindows: layout.windows,
+            cascadeCasterRects: casterRects,
             cameraForward: cameraForward,
             isEnabled: true,
             lightIndex: lightIndex
         )
+    }
+
+    /// The rectangle of each cascade's clip space that `casterBounds` covers
+    /// (``MetalShadowFrame/cascadeCasterRects``); empty without bounds, which leaves every lookup in.
+    static func cascadeCasterRects(casterBounds: AxisAlignedBoundingBox?,
+                                   cascadeViewProjections: [Matrix4x4]) -> [SIMD4<Float>] {
+        guard let casterBounds else { return [] }
+        return cascadeViewProjections.map { viewProjection in
+            // Orthographic, so the box's corners bound everything in it.
+            let box = casterBounds.transformed(by: viewProjection)
+            return SIMD4<Float>(box.min.x, box.min.y, box.max.x, box.max.y)
+        }
     }
 
     /// How far along the view the cascades must reach: the farthest shadow the casters throw onto the
@@ -758,6 +784,20 @@ final class MetalShadowPass: @unchecked Sendable {
             bounds = bounds?.union(itemBounds) ?? itemBounds
         }
         return bounds
+    }
+
+    /// `casterBounds` where every caster has bounds, so that it holds all the map can show; else `nil`.
+    @MainActor
+    private func lookupBounds(_ casterBounds: AxisAlignedBoundingBox,
+                              items: [RenderItem]) -> AxisAlignedBoundingBox? {
+        guard limitsLookupsToCasters else { return nil }
+        return items.allSatisfy { !castsShadow($0) || $0.worldBounds != nil } ? casterBounds : nil
+    }
+
+    private func lookupBounds(_ casterBounds: AxisAlignedBoundingBox,
+                              items: [RasterRenderItemHot]) -> AxisAlignedBoundingBox? {
+        guard limitsLookupsToCasters else { return nil }
+        return items.allSatisfy { !$0.castsShadow || $0.worldBounds != nil } ? casterBounds : nil
     }
 
     /// Bounds of the opaque main-layer items the camera sees: where shadows can land. Background and

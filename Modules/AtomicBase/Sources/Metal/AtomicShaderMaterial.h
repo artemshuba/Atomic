@@ -93,6 +93,7 @@ struct ShaderMaterialFrame {
     float4 probeVolumeSpacing;        // engine probe-volume grid (appended, inert for hosts)
     float4 probeVolumeCounts;         // engine probe-volume grid (appended, inert for hosts)
     float4 probeVolumeParams;         // engine probe-volume parameters (appended, inert for hosts)
+    float4 shadowCascadeCasterReach[4]; // engine directional-caster extents (appended, inert for hosts)
 };
 
 struct SceneLight {

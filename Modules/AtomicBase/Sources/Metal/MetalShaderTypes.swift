@@ -134,6 +134,12 @@ struct GPUFrameUniforms {
     var probeVolumeCounts: SIMD4<Float> = .zero
     /// x = intensity open to the sky, y = intensity under cover, z = normal bias (m), w = view bias (m).
     var probeVolumeParams: SIMD4<Float> = .zero
+    /// Per cascade: the part of its clip xy where a shadow lookup can meet a caster, xy = minimum,
+    /// zw = maximum (``setCascadeCasterReach(_:)``). Appended slot.
+    var shadowCascadeCasterReach0: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
+    var shadowCascadeCasterReach1: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
+    var shadowCascadeCasterReach2: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
+    var shadowCascadeCasterReach3: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -765,10 +771,17 @@ struct MetalShadowFrame {
     /// takes each one's ``DirectionalShadowWindow/wrapOffset``. May be shorter than the matrices when a
     /// cascade could not be fitted; such a cascade is drawn unwrapped.
     var cascadeWindows: [DirectionalShadowWindow] = []
+    /// The rectangle of each cascade's clip space that the casters can draw into, xy = minimum,
+    /// zw = maximum. The map outside holds no caster, so the shader skips its taps there. Empty means
+    /// anywhere (``wholeCascadeRect``).
+    var cascadeCasterRects: [SIMD4<Float>] = []
     /// Camera forward (world space), used to compute a fragment's view depth for cascade selection.
     var cameraForward: Vector3
     var isEnabled: Bool
     var lightIndex: Int
+
+    /// All of a cascade's clip space.
+    static let wholeCascadeRect = SIMD4<Float>(-1, -1, 1, 1)
 
     static let disabled = MetalShadowFrame(
         cascadeViewProjections: [.identity()],
@@ -783,5 +796,34 @@ struct MetalShadowFrame {
 extension Matrix4x4 {
     var metalSIMD: simd_float4x4 {
         simdMatrix
+    }
+}
+
+extension GPUFrameUniforms {
+    /// The shader's Poisson disk reaches this many kernel radii (its outermost tap lies 1.22 out).
+    private static let shadowDiskReach: Float = 1.25
+    /// Texels past the disk that a tap's bilinear footprint and rounding may still read.
+    private static let shadowTapFootprint: Float = 2
+
+    /// Widens each cascade's caster rectangle by the disk the shader looks up around a point, with the
+    /// kernel it takes from ``shadowParameters``, and keeps it within the map. Cascades past `rects` stay
+    /// ``MetalShadowFrame/wholeCascadeRect``.
+    mutating func setCascadeCasterReach(_ rects: [SIMD4<Float>]) {
+        let slots: [WritableKeyPath<GPUFrameUniforms, SIMD4<Float>>] = [
+            \.shadowCascadeCasterReach0, \.shadowCascadeCasterReach1,
+            \.shadowCascadeCasterReach2, \.shadowCascadeCasterReach3
+        ]
+        let whole = MetalShadowFrame.wholeCascadeRect
+
+        for (index, (slot, rect)) in zip(slots, rects).enumerated() {
+            let texelRatio = max(shadowCascadeTexelSizes[0], 1e-6) / max(shadowCascadeTexelSizes[index], 1e-6)
+            let kernelTexels = max(max(shadowParameters.y, 0) * texelRatio, 1)
+            // A clip-space unit is half the map.
+            let margin = (kernelTexels * Self.shadowDiskReach + Self.shadowTapFootprint)
+                * max(shadowOptions.y, 0.000001) * 2
+            self[keyPath: slot] = SIMD4<Float>(
+                max(rect.x - margin, whole.x), max(rect.y - margin, whole.y),
+                min(rect.z + margin, whole.z), min(rect.w + margin, whole.w))
+        }
     }
 }

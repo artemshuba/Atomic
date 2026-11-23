@@ -207,8 +207,11 @@ static float sample_shadow_cascade(int cascade,
     float3 biasedPos = worldPos + surfaceNormal * (frame.shadowParameters.w * worldPerTexel) + toLight * depthBias;
     float4 shadowPosition = frame.shadowCascadeViewProj[cascade] * float4(biasedPos, 1.0);
     float3 projected = shadowPosition.xyz / max(shadowPosition.w, 0.00001);
-    if (projected.x < -1.0 || projected.x > 1.0 ||
-        projected.y < -1.0 || projected.y > 1.0 ||
+    // Past the part of the window a tap can meet a caster in, the map holds its clear depth and every
+    // tap would read "lit": the open ground around a model is spared them.
+    float4 reach = frame.shadowCascadeCasterReach[cascade];
+    if (projected.x < reach.x || projected.x > reach.z ||
+        projected.y < reach.y || projected.y > reach.w ||
         projected.z < 0.0 || projected.z > 1.0) {
         return 1.0;
     }
