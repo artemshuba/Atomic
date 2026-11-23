@@ -3568,6 +3568,8 @@ public protocol Renderer: AnyObject {
     var handles: HandleSet? { get set }
     /// Optional object outline settings.
     var objectOutlines: RendererObjectOutlineSettings? { get set }
+    /// Optional object highlight settings (see ``RendererObjectHighlightSettings``).
+    var objectHighlights: RendererObjectHighlightSettings? { get set }
     /// Active file-backed environment reference, if one was supplied through the portable API.
     var environmentReference: RendererEnvironmentReference? { get }
     /// Preparation state for environment IBL resources.
@@ -4111,6 +4113,12 @@ public extension Renderer {
 
     /// Default object outline settings for simple/stub renderers.
     var objectOutlines: RendererObjectOutlineSettings? {
+        get { nil }
+        set {}
+    }
+
+    /// Default object highlight settings for simple/stub renderers.
+    var objectHighlights: RendererObjectHighlightSettings? {
         get { nil }
         set {}
     }

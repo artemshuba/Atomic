@@ -321,6 +321,7 @@ extension RasterPassBundle {
     /// What ``encodeEditorChrome`` needs from its depth texture this frame.
     func editorChromeDepthUse(settings: RenderFrameSettingsSnapshot) -> EditorChromeDepthUse {
         EditorChromeDepthUse(
+            highlights: settings.objectHighlights,
             outlines: settings.objectOutlines,
             overlays: settings.viewportOverlays,
             overlaysHaveWork: viewportOverlayPass.hasWork(
@@ -343,6 +344,19 @@ extension RasterPassBundle {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) {
+        // Under the outline, so the outline of a highlighted object keeps its colour.
+        selectionOutlinePass.renderHighlight(
+            settings: snapshot.settings.objectHighlights,
+            snapshot: snapshot,
+            frameUniforms: frameUniforms,
+            drawableTexture: drawableTexture,
+            depthTexture: depthTexture,
+            drawableSize: drawableSize,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+
         selectionOutlinePass.render(
             settings: snapshot.settings.objectOutlines,
             snapshot: snapshot,

@@ -2,14 +2,21 @@ import CoreGraphics
 import Metal
 import MetalKit
 
-/// Snapshot-backed selection outline compositing pass.
+/// Snapshot-backed marks on chosen objects, each a mask of the objects composited over the finished
+/// image: the selection outline and the object highlight.
 ///
 /// Rendering is nonisolated for the render worker migration. The pass owns a reusable mask texture,
 /// so renderer code must serialize access and resize calls with rendering.
 final class MetalSelectionOutlinePass: @unchecked Sendable {
+    /// Nudges a highlight's mask towards the camera: the objects are tested against the depth they drew
+    /// themselves, which a multisampled resolve may have taken from elsewhere in the pixel.
+    private static let highlightDepthBias: Float = -4
+    private static let highlightDepthSlopeScale: Float = -2
+
     private let device: MTLDevice
     private var maskPipeline: MTLRenderPipelineState?
     private var outlinePipeline: MTLRenderPipelineState?
+    private var highlightPipeline: MTLRenderPipelineState?
     private var depthReadOnlyState: MTLDepthStencilState?
     private var depthAlwaysReadOnlyState: MTLDepthStencilState?
     private var maskTexture: MTLTexture?
@@ -31,6 +38,11 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             depthPixelFormat: view.depthStencilPixelFormat
         )
         outlinePipeline = try MetalPipelineFactory.makeSelectionOutlineCompositePipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: view.colorPixelFormat
+        )
+        highlightPipeline = try MetalPipelineFactory.makeObjectHighlightPipelineState(
             device: device,
             library: library,
             colorPixelFormat: view.colorPixelFormat
@@ -88,13 +100,7 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         updateDrawableSize(to: drawableSize)
         guard let maskTexture else { return }
 
-        // Scan the hot POD array to find selected items by ID, materializing the full snapshot façade
-        // only for the (few) matches the mask actually draws.
-        let store = snapshot.visibleItems
-        var outlineItems: [RasterRenderItemSnapshot] = []
-        for (index, item) in store.hot.enumerated() where settings.targetIDs.contains(item.objectID) {
-            outlineItems.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
-        }
+        let outlineItems = Self.items(settings.targetIDs, in: snapshot)
         guard !outlineItems.isEmpty else { return }
 
         // Fill-cost optimization: the mask draws only the target meshes, so every outline pixel lies
@@ -136,6 +142,77 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             scissorRect: scissorRect,
             commandBuffer: commandBuffer
         )
+    }
+
+    /// Encodes the mask of the highlighted objects' visible pixels and the wash of colour over them.
+    func renderHighlight(
+        settings: RendererObjectHighlightSettings?,
+        snapshot: RenderFrameSnapshot,
+        frameUniforms: GPUFrameUniforms,
+        drawableTexture: MTLTexture,
+        depthTexture: MTLTexture?,
+        drawableSize: CGSize,
+        commandBuffer: MTLCommandBuffer,
+        resourceCache: MetalResourceCache,
+        stats: inout RendererStats
+    ) {
+        guard let settings,
+              settings.isVisible,
+              let depthTexture,
+              let maskPipeline,
+              let highlightPipeline,
+              let depthReadOnlyState else {
+            return
+        }
+
+        updateDrawableSize(to: drawableSize)
+        guard let maskTexture else { return }
+        let items = Self.items(settings.targetIDs, in: snapshot)
+        guard !items.isEmpty else { return }
+
+        let scissorRect = outlineScissorRect(
+            items: items,
+            frameUniforms: frameUniforms,
+            drawableSize: drawableSize,
+            thicknessInPixels: 0
+        )
+        renderMask(
+            items: items,
+            maskTexture: maskTexture,
+            depthTexture: depthTexture,
+            pipeline: maskPipeline,
+            depthState: depthReadOnlyState,
+            depthBias: (Self.highlightDepthBias, Self.highlightDepthSlopeScale),
+            frameUniforms: frameUniforms,
+            scissorRect: scissorRect,
+            commandBuffer: commandBuffer,
+            resourceCache: resourceCache,
+            stats: &stats
+        )
+
+        var uniforms = GPUObjectHighlightUniforms(
+            color: SIMD4<Float>(settings.color.x, settings.color.y, settings.color.z, settings.opacity))
+        compositeMask(
+            maskTexture: maskTexture,
+            drawableTexture: drawableTexture,
+            pipeline: highlightPipeline,
+            drawableSize: drawableSize,
+            scissorRect: scissorRect,
+            commandBuffer: commandBuffer
+        ) { encoder in
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUObjectHighlightUniforms>.stride, index: 0)
+        }
+    }
+
+    /// The visible items of `targetIDs`. Scans the hot POD array, materializing the full snapshot façade
+    /// only for the (few) matches the mask actually draws.
+    private static func items(_ targetIDs: Set<RendererObjectID>, in snapshot: RenderFrameSnapshot) -> [RasterRenderItemSnapshot] {
+        let store = snapshot.visibleItems
+        var items: [RasterRenderItemSnapshot] = []
+        for (index, item) in store.hot.enumerated() where targetIDs.contains(item.objectID) {
+            items.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
+        }
+        return items
     }
 
     /// The inflated, clamped scissor rect covering the selection's projected screen footprint, or
@@ -186,6 +263,7 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         depthTexture: MTLTexture,
         pipeline: MTLRenderPipelineState,
         depthState: MTLDepthStencilState,
+        depthBias: (constant: Float, slopeScale: Float)? = nil,
         frameUniforms: GPUFrameUniforms,
         scissorRect: MTLScissorRect?,
         commandBuffer: MTLCommandBuffer,
@@ -204,6 +282,9 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depthState)
+        if let depthBias {
+            encoder.setDepthBias(depthBias.constant, slopeScale: depthBias.slopeScale, clamp: 0)
+        }
         encoder.setFrontFacing(.counterClockwise)
         encoder.setCullMode(.back)
         encoder.setViewport(MTLViewport(
@@ -267,6 +348,42 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
         scissorRect: MTLScissorRect?,
         commandBuffer: MTLCommandBuffer
     ) {
+        var uniforms = GPUSelectionOutlineUniforms(
+            color: SIMD4<Float>(
+                settings.color.x,
+                settings.color.y,
+                settings.color.z,
+                settings.alpha
+            ),
+            options: SIMD4<Float>(
+                1.0 / max(Float(maskTexture.width), 1),
+                1.0 / max(Float(maskTexture.height), 1),
+                settings.thicknessInPixels,
+                0
+            )
+        )
+        compositeMask(
+            maskTexture: maskTexture,
+            drawableTexture: drawableTexture,
+            pipeline: pipeline,
+            drawableSize: drawableSize,
+            scissorRect: scissorRect,
+            commandBuffer: commandBuffer
+        ) { encoder in
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSelectionOutlineUniforms>.stride, index: 0)
+        }
+    }
+
+    /// Draws `pipeline` over the drawable with the mask bound, within the mask's rect.
+    private func compositeMask(
+        maskTexture: MTLTexture,
+        drawableTexture: MTLTexture,
+        pipeline: MTLRenderPipelineState,
+        drawableSize: CGSize,
+        scissorRect: MTLScissorRect?,
+        commandBuffer: MTLCommandBuffer,
+        bindUniforms: (MTLRenderCommandEncoder) -> Void
+    ) {
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = drawableTexture
         descriptor.colorAttachments[0].loadAction = .load
@@ -283,29 +400,14 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             znear: 0,
             zfar: 1
         ))
-        // The full-screen triangle rasterizes only inside the scissor rect: the outline can only
-        // appear within the selection's inflated screen footprint, so the skipped region would sample
-        // an empty mask and emit nothing. A `nil` rect keeps the default full-drawable scissor.
+        // The full-screen triangle rasterizes only inside the scissor rect: a mark can only appear within
+        // its objects' inflated screen footprint, so the skipped region would sample an empty mask and
+        // emit nothing. A `nil` rect keeps the default full-drawable scissor.
         if let scissorRect {
             encoder.setScissorRect(scissorRect)
         }
         encoder.setFragmentTexture(maskTexture, index: 0)
-
-        var uniforms = GPUSelectionOutlineUniforms(
-            color: SIMD4<Float>(
-                settings.color.x,
-                settings.color.y,
-                settings.color.z,
-                settings.alpha
-            ),
-            options: SIMD4<Float>(
-                1.0 / max(Float(maskTexture.width), 1),
-                1.0 / max(Float(maskTexture.height), 1),
-                settings.thicknessInPixels,
-                0
-            )
-        )
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUSelectionOutlineUniforms>.stride, index: 0)
+        bindUniforms(encoder)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
     }

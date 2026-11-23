@@ -283,6 +283,48 @@ fragment float4 f_selection_outline_fullscreen(
     return float4(uniforms.color.rgb, uniforms.color.a * edge);
 }
 
+struct ObjectHighlightUniforms {
+    float4 color; // rgb = linear colour, a = opacity
+};
+
+// IEC 61966-2-1 transfer pair: the highlight blends in encoded values, where a step looks as large on a
+// dark surface as on a light one.
+static float3 highlight_encoded(float3 linearColor) {
+    float3 low = linearColor * 12.92;
+    float3 high = 1.055 * pow(max(linearColor, float3(1e-8)), float3(1.0 / 2.4)) - 0.055;
+    return select(high, low, linearColor <= float3(0.0031308));
+}
+
+static float3 highlight_linear(float3 encoded) {
+    float3 low = encoded / 12.92;
+    float3 high = pow((max(encoded, float3(0.0)) + 0.055) / 1.055, float3(2.4));
+    return select(high, low, encoded <= float3(0.04045));
+}
+
+// Reads the finished image from the tile, so it needs no copy of the drawable.
+fragment float4 f_object_highlight_fullscreen(
+    SelectionOutlineOut in [[stage_in]],
+    float4 scene [[color(0)]],
+    texture2d<float> maskTexture [[texture(0)]],
+    constant ObjectHighlightUniforms& uniforms [[buffer(0)]]
+) {
+    constexpr sampler maskSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    if (maskTexture.sample(maskSampler, in.uv).r < 0.5) {
+        // A crease's resolved depth may come from a sample in front of the pixel's centre, which leaves a
+        // pinhole: a pixel the mask surrounds on three sides or more counts as in it.
+        float2 texel = 1.0 / float2(maskTexture.get_width(), maskTexture.get_height());
+        float sides = maskTexture.sample(maskSampler, in.uv + float2(texel.x, 0.0)).r
+            + maskTexture.sample(maskSampler, in.uv - float2(texel.x, 0.0)).r
+            + maskTexture.sample(maskSampler, in.uv + float2(0.0, texel.y)).r
+            + maskTexture.sample(maskSampler, in.uv - float2(0.0, texel.y)).r;
+        if (sides < 2.5) {
+            discard_fragment();
+        }
+    }
+    float3 encoded = mix(highlight_encoded(scene.rgb), highlight_encoded(uniforms.color.rgb), uniforms.color.a);
+    return float4(highlight_linear(encoded), scene.a);
+}
+
 struct DownsampleUniforms {
     float2 sourceTexelSize; // 1 / source dimensions
     uint factor;            // supersample factor (NxN box)

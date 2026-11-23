@@ -405,6 +405,8 @@ public final class MetalRenderer: @MainActor Renderer {
     public var handles: HandleSet?
     /// Optional selected-object outline settings.
     public var objectOutlines: RendererObjectOutlineSettings?
+    /// Optional wash of colour over chosen objects, such as the one under the pointer.
+    public var objectHighlights: RendererObjectHighlightSettings?
     /// Optional HDR environment texture. When set, it replaces the procedural sky as the background
     /// and drives environment IBL.
     ///
@@ -929,6 +931,7 @@ public final class MetalRenderer: @MainActor Renderer {
         self.viewportOverlays = nil
         self.handles = nil
         self.objectOutlines = nil
+        self.objectHighlights = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
         self.resourceCache = MetalResourceCache(device: device, meshBufferAllocator: meshBufferAllocator)
@@ -1530,6 +1533,7 @@ public final class MetalRenderer: @MainActor Renderer {
             objectOutlines: objectOutlines,
             isWireframeModeEnabled: isWireframeModeEnabled
         )
+        settings.objectHighlights = objectHighlights
         settings.usesInstancedMeshDrawing = usesInstancedMeshDrawing
         settings.probeVolume = probeVolumeStorage
         settings.surfaceChannelView = surfaceChannelView
@@ -2947,18 +2951,18 @@ public final class MetalRenderer: @MainActor Renderer {
         // so when particle batches are present *all* visible meshes need raster buffers resident — in a
         // PT-only session they were never uploaded (the PT image path has its own resource pipeline)
         // and the depth prepass would silently rasterize nothing, leaving particles un-occluded.
-        // Without particles the prelude only needs the outline targets (the grid tolerates missing
+        // Without particles the prelude only needs the outlined and highlighted objects (the grid tolerates missing
         // depth), preserving the previous upload behavior. Uploads are cached, so the steady-state
         // per-frame cost is a cache sweep.
-        let outlineTargetIDs = objectOutlines?.targetIDs
+        let markedTargetIDs = (objectOutlines?.targetIDs ?? []).union(objectHighlights?.targetIDs ?? [])
         let particleCompositeNeedsSceneDepth = !rasterChromeSnapshot.particleBatches.isEmpty
-        if particleCompositeNeedsSceneDepth || !(outlineTargetIDs?.isEmpty ?? true) {
+        if particleCompositeNeedsSceneDepth || !markedTargetIDs.isEmpty {
             var chromeUploadRequestKeys = Set<RenderMeshResourceKey>()
             let chromeUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
                 submission: submission,
                 snapshot: rasterChromeSnapshot,
                 culledObjectIDs: nil,
-                targetIDs: particleCompositeNeedsSceneDepth ? nil : outlineTargetIDs,
+                targetIDs: particleCompositeNeedsSceneDepth ? nil : markedTargetIDs,
                 requestedKeys: &chromeUploadRequestKeys,
                 stats: &stats
             )

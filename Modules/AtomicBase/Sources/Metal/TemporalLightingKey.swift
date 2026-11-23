@@ -20,6 +20,7 @@ struct TemporalLightingKey: Equatable {
         settings.viewportOverlays = nil
         settings.handles = nil
         settings.objectOutlines = nil
+        settings.objectHighlights = nil
         self.settings = settings
         self.environment = snapshot.environment
         self.lights = snapshot.lights

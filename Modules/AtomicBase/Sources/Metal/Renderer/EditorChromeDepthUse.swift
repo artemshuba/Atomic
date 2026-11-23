@@ -1,4 +1,4 @@
-/// What a frame's editor chrome (selection outline, selection wire, viewport overlays, handles) needs
+/// What a frame's editor chrome (object highlight, selection outline, selection wire, viewport overlays, handles) needs
 /// from its depth attachment. Under render scale that depth costs a full-size redraw of the scene, so
 /// the frame draws only what the chrome reads.
 enum EditorChromeDepthUse: Equatable {
@@ -11,18 +11,21 @@ enum EditorChromeDepthUse: Equatable {
 
     /// - Parameter overlaysHaveWork: whether the overlay pass draws anything, handles included.
     init(
+        highlights: RendererObjectHighlightSettings? = nil,
         outlines: RendererObjectOutlineSettings?,
         overlays: RendererViewportOverlaySettings?,
         overlaysHaveWork: Bool
     ) {
         let activeOutlines = outlines.flatMap { $0.isEnabled && !$0.targetIDs.isEmpty ? $0 : nil }
-        guard activeOutlines != nil || overlaysHaveWork else {
+        let highlights = highlights?.isVisible == true
+        guard highlights || activeOutlines != nil || overlaysHaveWork else {
             self = .none
             return
         }
 
         let activeOverlays = overlays.flatMap { $0.isEnabled ? $0 : nil }
-        let testsDepth = activeOutlines?.occlusionMode == .depthTested
+        let testsDepth = highlights
+            || activeOutlines?.occlusionMode == .depthTested
             || activeOverlays?.lines3D.contains { $0.depthMode == .depthTested } == true
             || activeOverlays?.billboardBatches.contains { $0.depthMode != .alwaysVisible } == true
         self = testsDepth ? .depthTested : .attachmentOnly

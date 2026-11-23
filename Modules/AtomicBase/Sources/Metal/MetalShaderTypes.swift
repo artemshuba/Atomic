@@ -374,6 +374,10 @@ struct GPUSelectionOutlineUniforms {
     var options: SIMD4<Float> // x=texel width, y=texel height, z=thickness pixels
 }
 
+struct GPUObjectHighlightUniforms {
+    var color: SIMD4<Float> // rgb = linear colour, a = opacity
+}
+
 struct GPUSelectionWireUniforms {
     var color: SIMD4<Float>
 }

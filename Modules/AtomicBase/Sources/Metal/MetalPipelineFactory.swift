@@ -843,6 +843,18 @@ enum MetalPipelineFactory {
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
+    static func makeObjectHighlightPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_selection_outline_fullscreen")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_object_highlight_fullscreen")
+        descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
     static func makeSelectionWirePipelineState(
         device: MTLDevice,
         library: MTLLibrary,

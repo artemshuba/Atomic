@@ -1103,6 +1103,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var handles: HandleSet?
     /// Optional object outline settings for selection rendering.
     public var objectOutlines: RendererObjectOutlineSettings?
+    /// Optional object highlight settings for hover feedback.
+    public var objectHighlights: RendererObjectHighlightSettings?
     /// Whether the raster path should force wireframe rendering.
     public var isWireframeModeEnabled: Bool
     /// Probe-volume settings captured for this frame. Off by default.

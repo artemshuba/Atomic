@@ -54,12 +54,18 @@ final class EditorChromeDepthUseTests: XCTestCase {
         XCTAssertEqual(use(overlays: settings, overlaysHaveWork: true), .attachmentOnly)
     }
 
+    func testHighlightsAreHiddenByTheScene() {
+        XCTAssertEqual(use(highlights: RendererObjectHighlightSettings(targetIDs: target)), .depthTested)
+        XCTAssertEqual(use(highlights: RendererObjectHighlightSettings()), .none)
+    }
+
     private func use(
+        highlights: RendererObjectHighlightSettings? = nil,
         outlines: RendererObjectOutlineSettings? = nil,
         overlays: RendererViewportOverlaySettings? = nil,
         overlaysHaveWork: Bool = false
     ) -> EditorChromeDepthUse {
-        EditorChromeDepthUse(outlines: outlines, overlays: overlays, overlaysHaveWork: overlaysHaveWork)
+        EditorChromeDepthUse(highlights: highlights, outlines: outlines, overlays: overlays, overlaysHaveWork: overlaysHaveWork)
     }
 
     private func overlays(
