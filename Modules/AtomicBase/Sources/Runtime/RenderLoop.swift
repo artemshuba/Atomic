@@ -191,6 +191,9 @@ public final class RenderLoop {
     ///
     /// To switch to an unrelated scene, use ``setScene(_:)``.
     public func replaceScene(_ scene: Scene) {
+        if let replaced = self.scene {
+            scene.continuityID = replaced.continuityID
+        }
         install(scene)
     }
 

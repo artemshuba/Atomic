@@ -326,6 +326,10 @@ public final class MetalRenderer: @MainActor Renderer {
     private var taaPreviousCameraPosition: Vector3?
     /// Scene identity of the last TAA frame; a different scene object invalidates history.
     private var taaSceneIdentity: ObjectIdentifier?
+    /// The ``Scene/continuityID`` of the last temporal frame's scene.
+    private var taaContinuityID: UUID?
+    /// How often temporal accumulation started over because the scene became another one.
+    private(set) var sceneCutCountForTesting = 0
     /// What the last TAA frame was lit by; a change restarts or re-settles the history
     /// (``TemporalLightingKey``).
     private var taaLightingKey: TemporalLightingKey?
@@ -2445,7 +2449,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // TAA-off frames and stills. Wrapped so the shader-side fract() stays well-conditioned in
         // float precision.
         var temporalDitherFrame: Float = 0
-        var lightingSettles = false
+        /// Something changed that settles into the history over the window below.
+        var contentSettles = false
         if taaRequested {
             /// Restarts accumulation and re-arms the bounded settle window. SSGI and the SSR
             /// stabilizer share the TAA invalidation triggers (same discontinuities invalidate
@@ -2474,14 +2479,22 @@ public final class MetalRenderer: @MainActor Renderer {
                 ssrHistoryInvalidationPending = false
                 screenSpaceReflectionPass.invalidateHistory()
             }
-            // Content discontinuities: a different scene object or a camera teleport restarts
-            // accumulation instead of reprojecting across the cut (per-pixel off-screen rejection
-            // and the neighborhood clamp cover anything below the teleport threshold).
+            // Content discontinuities: another scene or a camera teleport restarts accumulation
+            // instead of reprojecting across the cut (per-pixel off-screen rejection and the
+            // neighborhood clamp cover anything below the teleport threshold). A scene put in place of
+            // the last one shows the same model: accumulation carries on, and the settle window below
+            // lets in what changed.
             let sceneIdentity = ObjectIdentifier(scene)
-            if taaSceneIdentity != sceneIdentity {
-                if taaSceneIdentity != nil { restartTemporalHistory() }
-                taaSceneIdentity = sceneIdentity
+            if taaContinuityID != scene.continuityID {
+                if taaContinuityID != nil {
+                    sceneCutCountForTesting += 1
+                    restartTemporalHistory()
+                }
+                taaContinuityID = scene.continuityID
+            } else if taaSceneIdentity != sceneIdentity {
+                contentSettles = true
             }
+            taaSceneIdentity = sceneIdentity
             if let previousPosition = taaPreviousCameraPosition,
                (cameraPosition - previousPosition).length() > antiAliasingStorage.temporalCameraTeleportDistance {
                 restartTemporalHistory()
@@ -2494,7 +2507,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 if previousKey.restartsHistory(toward: lightingKey) {
                     restartTemporalHistory()
                 } else {
-                    lightingSettles = true
+                    contentSettles = true
                 }
             }
             taaLightingKey = lightingKey
@@ -2504,7 +2517,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // restart above), decrement once per rendered static frame. Compared on the
             // *unjittered* matrix so jitter itself never re-arms the window.
             let cameraMoved = taaPreviousViewProjection.map { $0.simdMatrix != viewProjectionMatrix.simdMatrix } ?? true
-            if cameraMoved || velocityPass.hadObjectMotionLastEncode || lightingSettles {
+            if cameraMoved || velocityPass.hadObjectMotionLastEncode || contentSettles {
                 taaSettleFramesRemaining = Self.taaSettleFrameCount
             } else if taaSettleFramesRemaining > 0 {
                 taaSettleFramesRemaining -= 1

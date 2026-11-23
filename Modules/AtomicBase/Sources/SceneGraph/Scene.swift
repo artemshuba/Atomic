@@ -65,6 +65,11 @@ public class Scene {
     /// invalidate another scene's caches (multi-document editor, inspector previews).
     public let revisions = SceneRevisionClock()
 
+    /// Which run of scenes this one belongs to: a scene put in place of another
+    /// (``RenderLoop/replaceScene(_:)``) takes its place in time too, so what frames accumulate carries on
+    /// from one to the other.
+    var continuityID = UUID()
+
     /// The root of the node hierarchy. Everything rendered descends from here.
     public var root: Node {
         didSet {

@@ -375,6 +375,43 @@ final class TemporalAntiAliasingTests: XCTestCase {
     /// A frame that changes only the lighting blends a tenth of the change into the history, so a
     /// settings switch looked unchanged until the camera moved. New render settings, environment or
     /// lights must re-arm the settle window, so the on-demand viewport keeps drawing until it shows.
+    /// A host that rebuilds its model as a new scene gives the viewport the next frame of the same picture:
+    /// accumulation carries on, or the whole viewport blinks with every edit. An unrelated scene cuts.
+    func testAReplacedSceneCarriesAccumulationOn() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let loop = RenderLoop(renderer: renderer)
+        func settle(_ scene: Scene) {
+            for _ in 0..<20 where renderer.wantsContinuousRendering {
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+            }
+        }
+
+        let (scene, _) = makeStaticScene()
+        loop.setScene(scene)
+        renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        settle(scene)
+        XCTAssertFalse(renderer.wantsContinuousRendering)
+
+        let (rebuilt, _) = makeStaticScene()
+        loop.replaceScene(rebuilt)
+        renderFrame(renderer: renderer, scene: rebuilt, view: view, driver: driver)
+        XCTAssertEqual(renderer.sceneCutCountForTesting, 0, "the history is kept")
+        XCTAssertTrue(renderer.wantsContinuousRendering, "what changed settles in")
+        settle(rebuilt)
+        XCTAssertFalse(renderer.wantsContinuousRendering)
+
+        let (other, _) = makeStaticScene()
+        loop.setScene(other)
+        renderFrame(renderer: renderer, scene: other, view: view, driver: driver)
+        XCTAssertEqual(renderer.sceneCutCountForTesting, 1, "an unrelated scene starts over")
+    }
+
     func testLightingChangesReArmTheSettleWindow() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()
