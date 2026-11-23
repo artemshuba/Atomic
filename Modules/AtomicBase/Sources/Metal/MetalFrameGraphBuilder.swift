@@ -373,6 +373,7 @@ struct MetalFrameGraphBuilder {
             // (first frame, post-invalidation) leaves the flag zero — ambient/IBL only.
             if inputs.ssgiActive, let injection = ssgiPass.injectionTexture {
                 context.forwardEnvironment.ssgiTexture = injection
+                context.forwardEnvironment.ssgiDirectionTexture = ssgiPass.directionTexture
                 context.frameUniforms.ssgiOptions = SIMD4<Float>(
                     1,
                     rasterFrameSnapshot.settings.globalIllumination.screenSpaceGI.intensity,

@@ -487,6 +487,7 @@ static float4 shade_forward_main(VSOut in,
                                  depth2d<float> skyOcclusionTexture,
                                  texture2d<float> probeIrradianceTexture,
                                  texture2d<float> probeDepthTexture,
+                                 texture2d<float> ssgiDirectionTexture,
                                  texture2d<float> opacityTexture,
                                  texture2d<float> subsurfaceTexture,
                                  sampler textureSampler,
@@ -544,6 +545,7 @@ static float4 shade_forward_main(VSOut in,
     if (!frontFacing) {
         N = -N;
     }
+    float3 geometricNormal = N;
     // `MaterialTextureMapping` in `anisotropy.w`: 1 maps the material's textures triplanar in world space,
     // 2 through the UVs shifted per part by the seed in `uv1.x`'s fraction.
     uint textureMapping = (uint)round(material.anisotropy.w);
@@ -758,6 +760,7 @@ static float4 shade_forward_main(VSOut in,
     surface.baseColor = baseColor;
     surface.overlayAlbedo = overlayAlbedo;
     surface.N = N;
+    surface.geometricNormal = geometricNormal;
     surface.viewDir = viewDir;
     surface.NdotV = NdotV;
     surface.roughness = roughness;
@@ -817,6 +820,7 @@ static float4 shade_forward_main(VSOut in,
                          skyOcclusionTexture,
                          probeIrradianceTexture,
                          probeDepthTexture,
+                         ssgiDirectionTexture,
                          textureSampler,
                          shadowSampler,
                          material,
@@ -886,6 +890,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
                        depth2d<float> skyOcclusionTexture [[texture(33)]],
                        texture2d<float> probeIrradianceTexture [[texture(34)]],
                        texture2d<float> probeDepthTexture [[texture(35)]],
+                       texture2d<float> ssgiDirectionTexture [[texture(36)]],
                        texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
                        texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                        texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
@@ -940,6 +945,7 @@ fragment float4 f_main(VSOut in [[stage_in]],
         skyOcclusionTexture,
         probeIrradianceTexture,
         probeDepthTexture,
+        ssgiDirectionTexture,
         opacityTexture,
         subsurfaceTexture,
         textureSampler,
@@ -991,6 +997,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
                                    depth2d<float> skyOcclusionTexture [[texture(33)]],
                                    texture2d<float> probeIrradianceTexture [[texture(34)]],
                                    texture2d<float> probeDepthTexture [[texture(35)]],
+                                   texture2d<float> ssgiDirectionTexture [[texture(36)]],
                                    texture3d<float> atmosphereAerialRadianceLUT [[texture(27)]],
                                    texture3d<float> atmosphereAerialTransmittanceLUT [[texture(28)]],
                                    texture2d<float> atmosphereMultipleScatteringLUT [[texture(29)]],
@@ -1041,6 +1048,7 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         skyOcclusionTexture,
         probeIrradianceTexture,
         probeDepthTexture,
+        ssgiDirectionTexture,
         opacityTexture,
         subsurfaceTexture,
         textureSampler,

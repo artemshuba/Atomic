@@ -343,6 +343,73 @@ final class RasterScreenSpaceGITests: XCTestCase {
                           "no pixel of an unoccluded plane may read as a confident self-hit (peak \(peakConfidence))")
     }
 
+    /// Relief shades in the bounce: the gather takes light around the geometric normal, so the forward pass
+    /// shares it out by the direction it comes from. A wall lit by nothing but a glowing floor is brighter
+    /// where its normal map leans toward the floor and darker where it leans away, and a map that leans
+    /// nowhere changes nothing.
+    func testReliefShadesInTheBounce() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        renderer.globalIllumination = RendererGlobalIlluminationSettings(
+            screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, intensity: 1, radius: 2, quality: .high)
+        )
+
+        /// The wall's mean brightness just over the floor, with its normal leaning by `lean` up its texture.
+        func wallBrightness(lean: Float?) async throws -> Float {
+            let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)),
+                                                            ambientLight: .color(Vector3(0, 0, 0))))
+            let camera = scene.addCamera(position: Vector3(0, 0.6, 2.2), lookAt: Vector3(0, 0.35, 0), fov: 50)
+            scene.activeCamera = camera
+            var material: any Material = BasicMaterial(color: Vector3(0.7, 0.7, 0.7), specularStrength: 0)
+            if let lean {
+                let up = UInt8((0.5 + lean * 0.5) * 255)
+                let out = UInt8((0.5 + (1 - lean * lean).squareRoot() * 0.5) * 255)
+                let texel: [UInt8] = [128, up, out, 255]
+                material = TextureMaterial(
+                    color: Vector3(0.7, 0.7, 0.7),
+                    normal: .generated(.rgba8Unorm(width: 1, height: 1, bytes: texel), colorEncoding: .linear),
+                    specularStrength: 0)
+            }
+            // World-planar UVs: along +x and up +y, so the map's green leans the normal up.
+            let corners = [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(1, 1.2, 0), Vector3(-1, 1.2, 0)]
+            let vertices = corners.map { corner in
+                Vertex(position: corner, color: Vector3(1, 1, 1), normal: Vector3(0, 0, 1),
+                       uv: Vector2(corner.x, corner.y), uv1: .zero,
+                       tangent: VertexTangent(Vector3(1, 0, 0)))
+            }
+            scene.addMesh(name: "Wall", mesh: Mesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3]),
+                          material: material, castsShadows: false)
+            scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 2, depth: 2),
+                          material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false),
+                          position: Vector3(0, 0, 1), castsShadows: false)
+
+            let rendered = await renderer.renderAccumulatedImage(
+                scene: scene, camera: camera, size: CGSize(width: 160, height: 160), frames: 48)
+            let image = try XCTUnwrap(rendered)
+            var sum: Float = 0
+            var count: Float = 0
+            // The wall's lower middle, above the floor's edge in the frame.
+            for y in 62..<84 {
+                for x in 60..<100 {
+                    sum += Float(image.rgba8Pixels[(y * image.width + x) * 4])
+                    count += 1
+                }
+            }
+            return sum / count
+        }
+
+        let plain = try await wallBrightness(lean: nil)
+        let flat = try await wallBrightness(lean: 0)
+        let down = try await wallBrightness(lean: -0.5)
+        let up = try await wallBrightness(lean: 0.5)
+
+        XCTAssertGreaterThan(plain, 8, "the floor lights the wall (\(plain))")
+        XCTAssertEqual(flat, plain, accuracy: 3, "a map that leans nowhere changes nothing")
+        XCTAssertGreaterThan(down, flat * 1.08, "relief facing the floor catches its light (\(down) vs \(flat))")
+        XCTAssertLessThan(up, flat * 0.92, "relief facing away loses it (\(up) vs \(flat))")
+    }
+
     // MARK: - Golden helpers (the GoldenImageRegressionTests protocol: same directory + record env var)
 
     private func goldenDirectoryURL() -> URL {

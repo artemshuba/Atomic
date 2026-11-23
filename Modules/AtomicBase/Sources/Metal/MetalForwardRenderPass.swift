@@ -42,6 +42,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         /// (SSGI off / no history yet) binds a transparent placeholder — with `ssgiOptions.x == 0`
         /// the shader never samples it.
         var ssgiTexture: MTLTexture? = nil
+        /// The direction the screen-space GI injection comes from (texture 36).
+        var ssgiDirectionTexture: MTLTexture? = nil
     }
 
     struct ShadowBindings {
@@ -866,6 +868,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(shadows.spotShadowDepthArray ?? pipelines.placeholderSpotShadowArray(), index: 12)
             bindTexture(shadows.rtShadowMaskTexture ?? pipelines.placeholderRTShadowMaskArray(), index: 23)
             bindTexture(environment.ssgiTexture ?? pipelines.placeholderSSGITexture(), index: 26)
+            bindTexture(environment.ssgiDirectionTexture ?? pipelines.placeholderSSGITexture(), index: 36)
             bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
             bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
             bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)

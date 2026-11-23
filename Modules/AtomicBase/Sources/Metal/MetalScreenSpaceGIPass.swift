@@ -7,7 +7,8 @@ import simd
 /// Screen-space diffuse GI pass (see `SSGI.metal` for the
 /// algorithm).
 ///
-/// Owns the half-resolution gather target, the half-resolution temporal-history ping-pong, the
+/// Owns the half-resolution gather target and the half-resolution temporal-history ping-pong (each the
+/// bounce and the direction it comes from), the
 /// full-resolution injection ping-pong (the texture the *next* frame's forward pass samples at
 /// texture 24 — double-buffered so the frame in flight never reads the texture being written), and
 /// the three render pipelines. All targets are renderer-owned **render targets**, never uploads —
@@ -24,6 +25,8 @@ import simd
 final class MetalScreenSpaceGIPass: @unchecked Sendable {
     /// Gather/history/injection format: HDR irradiance (rgb) + hit confidence (a).
     static let pixelFormat: MTLPixelFormat = .rgba16Float
+    /// The bounce's direction, `direction * 0.5 + 0.5`: ten bits a component is finer than the gather's noise.
+    static let directionPixelFormat: MTLPixelFormat = .rgb10a2Unorm
 
     private let device: MTLDevice
     private var gatherPipeline: MTLRenderPipelineState?
@@ -31,7 +34,9 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
     private var upsamplePipeline: MTLRenderPipelineState?
 
     private var gatherTexture: MTLTexture?
+    private var gatherDirectionTexture: MTLTexture?
     private var historyTextures: [MTLTexture?] = [nil, nil]
+    private var directionHistoryTextures: [MTLTexture?] = [nil, nil]
     private var historyIndex = 0
     private var historyValid = false
     private var outputTextures: [MTLTexture?] = [nil, nil]
@@ -49,9 +54,9 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
 
     func configure(library: MTLLibrary) throws {
         gatherPipeline = try MetalPipelineFactory.makeSSGIPipelineState(
-            device: device, library: library, fragmentFunctionName: "f_ssgi_gather")
+            device: device, library: library, fragmentFunctionName: "f_ssgi_gather", writesDirection: true)
         temporalPipeline = try MetalPipelineFactory.makeSSGIPipelineState(
-            device: device, library: library, fragmentFunctionName: "f_ssgi_temporal")
+            device: device, library: library, fragmentFunctionName: "f_ssgi_temporal", writesDirection: true)
         upsamplePipeline = try MetalPipelineFactory.makeSSGIPipelineState(
             device: device, library: library, fragmentFunctionName: "f_ssgi_upsample")
     }
@@ -63,10 +68,17 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
         outputValid ? outputTextures[outputIndex] : nil
     }
 
+    /// The half-resolution direction ``injectionTexture`` comes from, accumulated with it.
+    var directionTexture: MTLTexture? {
+        outputValid ? directionHistoryTextures[historyIndex] : nil
+    }
+
     /// Releases every target and invalidates accumulation.
     func reset() {
         gatherTexture = nil
+        gatherDirectionTexture = nil
         historyTextures = [nil, nil]
+        directionHistoryTextures = [nil, nil]
         outputTextures = [nil, nil]
         invalidateHistory()
     }
@@ -116,13 +128,15 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
               width > 1, height > 1 else { return false }
         let halfWidth = max(1, width / 2)
         let halfHeight = max(1, height / 2)
-        guard let gather = gatherTarget(width: halfWidth, height: halfHeight),
+        guard let (gather, gatherDirection) = gatherTargets(width: halfWidth, height: halfHeight),
               let history = historyTargets(width: halfWidth, height: halfHeight),
               let outputs = outputTargets(width: width, height: height) else { return false }
 
         let readIndex = historyIndex
         let writeIndex = 1 - historyIndex
-        guard let readHistory = history[readIndex], let writeHistory = history[writeIndex] else { return false }
+        guard let readHistory = history[readIndex], let writeHistory = history[writeIndex],
+              let readDirection = directionHistoryTextures[readIndex],
+              let writeDirection = directionHistoryTextures[writeIndex] else { return false }
         let outputWriteIndex = 1 - outputIndex
         guard let outputWrite = outputs[outputWriteIndex] else { return false }
 
@@ -153,12 +167,18 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
             label: String,
             pipeline: MTLRenderPipelineState,
             target: MTLTexture,
+            directionTarget: MTLTexture? = nil,
             textures: [MTLTexture]
         ) -> Bool {
             let descriptor = MTLRenderPassDescriptor()
             descriptor.colorAttachments[0].texture = target
             descriptor.colorAttachments[0].loadAction = .dontCare
             descriptor.colorAttachments[0].storeAction = .store
+            if let directionTarget {
+                descriptor.colorAttachments[1].texture = directionTarget
+                descriptor.colorAttachments[1].loadAction = .dontCare
+                descriptor.colorAttachments[1].storeAction = .store
+            }
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
                 return false
             }
@@ -177,13 +197,15 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
             label: "SSGI Gather",
             pipeline: gatherPipeline,
             target: gather,
+            directionTarget: gatherDirection,
             // Without normals the scene color fills slot 2 as well; the gather does not read it then.
             textures: [resolvedSceneColor, sceneDepth, sceneNormals ?? resolvedSceneColor]
         ), encodeFullscreen(
             label: "SSGI Temporal",
             pipeline: temporalPipeline,
             target: writeHistory,
-            textures: [gather, readHistory, motion]
+            directionTarget: writeDirection,
+            textures: [gather, readHistory, motion, gatherDirection, readDirection]
         ), encodeFullscreen(
             label: "SSGI Upsample",
             pipeline: upsamplePipeline,
@@ -202,12 +224,16 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
 
     // MARK: - Targets
 
-    private func gatherTarget(width: Int, height: Int) -> MTLTexture? {
-        if let existing = gatherTexture, existing.width == width, existing.height == height {
-            return existing
+    private func gatherTargets(width: Int, height: Int) -> (radiance: MTLTexture, direction: MTLTexture)? {
+        if let radiance = gatherTexture, let direction = gatherDirectionTexture,
+           radiance.width == width, radiance.height == height {
+            return (radiance, direction)
         }
         gatherTexture = makeTarget(width: width, height: height, label: "SSGI Gather")
-        return gatherTexture
+        gatherDirectionTexture = makeTarget(width: width, height: height, label: "SSGI Gather Direction",
+                                            format: Self.directionPixelFormat)
+        guard let gatherTexture, let gatherDirectionTexture else { return nil }
+        return (gatherTexture, gatherDirectionTexture)
     }
 
     private func historyTargets(width: Int, height: Int) -> [MTLTexture?]? {
@@ -215,11 +241,17 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
             return historyTextures
         }
         guard let a = makeTarget(width: width, height: height, label: "SSGI History A"),
-              let b = makeTarget(width: width, height: height, label: "SSGI History B") else {
+              let b = makeTarget(width: width, height: height, label: "SSGI History B"),
+              let directionA = makeTarget(width: width, height: height, label: "SSGI Direction History A",
+                                          format: Self.directionPixelFormat),
+              let directionB = makeTarget(width: width, height: height, label: "SSGI Direction History B",
+                                          format: Self.directionPixelFormat) else {
             historyTextures = [nil, nil]
+            directionHistoryTextures = [nil, nil]
             return nil
         }
         historyTextures = [a, b]
+        directionHistoryTextures = [directionA, directionB]
         historyIndex = 0
         historyValid = false
         return historyTextures
@@ -240,9 +272,10 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
         return outputTextures
     }
 
-    private func makeTarget(width: Int, height: Int, label: String) -> MTLTexture? {
+    private func makeTarget(width: Int, height: Int, label: String,
+                            format: MTLPixelFormat = MetalScreenSpaceGIPass.pixelFormat) -> MTLTexture? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: Self.pixelFormat, width: width, height: height, mipmapped: false)
+            pixelFormat: format, width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
         let texture = device.makeTexture(descriptor: descriptor)

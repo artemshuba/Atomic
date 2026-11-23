@@ -863,6 +863,12 @@ constant uint forwardFeatureDebugViews = 1u << 12;
 constant uint forwardFeatureUnlitOverlay = 1u << 13;
 constant uint forwardFeaturesAll = 0xFFFFFFFFu;
 
+// Screen-space GI relief: how squarely the stored direction must face the geometric normal to be trusted, and
+// the least and most a shading normal may take of the bounce the geometric normal got.
+constant float ssgiMinGeometricShare = 0.15;
+constant float ssgiMinRelief = 0.1;
+constant float ssgiMaxRelief = 3.0;
+
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
 // direct lights, shadows, IBL, atmosphere, fog and tone mapping. Splitting the two lets a host "surface
@@ -878,6 +884,9 @@ struct ForwardSurface {
     // baked layers, which keeps every non-baked path byte-identical.
     float3 overlayAlbedo;
     float3 N;
+    // The surface's own normal, without what a normal map or a host shader adds to it, turned to N's side:
+    // what the screen-space GI gather took its light around.
+    float3 geometricNormal;
     float3 viewDir;
     float NdotV;
     float roughness;
@@ -1110,6 +1119,7 @@ static float4 shade_surface(ForwardSurface surface,
                             depth2d<float> skyOcclusionTexture,
                             texture2d<float> probeIrradianceTexture,
                             texture2d<float> probeDepthTexture,
+                            texture2d<float> ssgiDirectionTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1313,7 +1323,16 @@ static float4 shade_surface(ForwardSurface surface,
         float4 ssgi = ssgiTexture.sample(ssgiSampler, fragCoord.xy * frame.ssgiOptions.zw);
         ssgiBounce = max(ssgi.rgb, float3(0.0)) * max(frame.ssgiOptions.y, 0.0);
         ssgiConfidence = saturate(ssgi.a);
-        diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce, ssgiConfidence);
+        // Relief in the bounce: the gather took it around the geometric normal, and stored the vector it
+        // comes from (irradiance is linear in the normal, `E(n) = dot(n, V)`), so the shading normal gets its
+        // own share. Exactly 1 where the two normals agree; a lone direction mixed over a crease says nothing.
+        float3 bounceDirection = ssgiDirectionTexture.sample(ssgiSampler, fragCoord.xy * frame.ssgiOptions.zw).xyz
+            * 2.0 - 1.0;
+        float geometricShare = dot(surface.geometricNormal, bounceDirection);
+        float relief = geometricShare > ssgiMinGeometricShare
+            ? clamp(dot(N, bounceDirection) / geometricShare, ssgiMinRelief, ssgiMaxRelief)
+            : 1.0;
+        diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce * relief, ssgiConfidence);
     }
 
     // Outgoing specular: prefiltered-environment split-sum when specular IBL is active, else

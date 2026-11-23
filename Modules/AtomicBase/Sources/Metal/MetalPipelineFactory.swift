@@ -245,16 +245,21 @@ enum MetalPipelineFactory {
     }
 
     /// Screen-space GI pipelines: one fullscreen pass per stage (`f_ssgi_gather` /
-    /// `f_ssgi_temporal` / `f_ssgi_upsample`), all targeting the SSGI HDR irradiance format.
+    /// `f_ssgi_temporal` / `f_ssgi_upsample`), all targeting the SSGI HDR irradiance format; the first two
+    /// also write the direction the bounce comes from.
     static func makeSSGIPipelineState(
         device: MTLDevice,
         library: MTLLibrary,
-        fragmentFunctionName: String
+        fragmentFunctionName: String,
+        writesDirection: Bool = false
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_ssgi_fullscreen")
         descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
         descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceGIPass.pixelFormat
+        if writesDirection {
+            descriptor.colorAttachments[1].pixelFormat = MetalScreenSpaceGIPass.directionPixelFormat
+        }
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 

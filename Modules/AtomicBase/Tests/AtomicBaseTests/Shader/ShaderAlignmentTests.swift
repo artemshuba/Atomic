@@ -761,8 +761,8 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
         XCTAssertTrue(source.contains("struct SSGIUniforms"))
-        XCTAssertTrue(source.contains("fragment float4 f_ssgi_gather"))
-        XCTAssertTrue(source.contains("fragment float4 f_ssgi_temporal"))
+        XCTAssertTrue(source.contains("fragment SSGITargets f_ssgi_gather"))
+        XCTAssertTrue(source.contains("fragment SSGITargets f_ssgi_temporal"))
         XCTAssertTrue(source.contains("fragment float4 f_ssgi_upsample"))
         XCTAssertTrue(source.contains("float sinTheta = sqrt(xi.y);"), "cosine-weighted hemisphere sampling")
         XCTAssertTrue(source.contains("float2 xi = fract(float2(0.7548776662, 0.5698402910)"),
@@ -789,7 +789,8 @@ final class ShaderAlignmentTests: XCTestCase {
             .standardizedFileURL
         let forward = try String(contentsOf: forwardURL, encoding: .utf8)
         XCTAssertTrue(forward.contains("frame.ssgiOptions.x > 0.5"))
-        XCTAssertTrue(forward.contains("diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce, ssgiConfidence)"))
+        XCTAssertTrue(forward.contains("diffuseIrradiance = mix(diffuseIrradiance, ssgiBounce * relief, ssgiConfidence)"),
+                      "the bounce replaces the ambient, shaded by the relief")
         XCTAssertTrue(forward.contains("specular_occlusion_from_visibility(NdotV, 1.0 - ssgiConfidence, specularRoughness)"))
 
         // The post composite hands AO's occlusion over to SSGI where the gather hit.

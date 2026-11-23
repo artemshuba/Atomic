@@ -581,6 +581,7 @@ static float sample_point_shadow(float3 worldPos,
 // in that signature these come later, around the `ltcTablesBound` flag.
 // ltcMatrixLUT (24), ltcMagnitudeLUT (25): the baked LTC fit tables of rect area lights.
 // ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
+//   ssgiDirectionTexture (36): where that injection comes from, so relief shades in it.
 //   skyOcclusionTexture (33): the top-down sky-occlusion height map (`RendererSkyOcclusionSettings`).
 //   probeIrradianceTexture (34), probeDepthTexture (35): the probe volume's irradiance and distance
 //   atlases (`RendererProbeVolumeSettings`).
@@ -590,7 +591,8 @@ static float sample_point_shadow(float3 worldPos,
     X(texture2d<float>,         ssgiTexture,                      26) \
     X(depth2d<float>,           skyOcclusionTexture,              33) \
     X(texture2d<float>,         probeIrradianceTexture,           34) \
-    X(texture2d<float>,         probeDepthTexture,                35)
+    X(texture2d<float>,         probeDepthTexture,                35) \
+    X(texture2d<float>,         ssgiDirectionTexture,             36)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
@@ -670,6 +672,10 @@ static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& 
     // itself — behavior is unchanged for every custom-material path.
     s.overlayAlbedo = s.baseColor.rgb;
     s.N = normalize(surface.normal);
+    s.geometricNormal = normalize(in.normal);
+    if (dot(s.geometricNormal, s.N) < 0.0) {
+        s.geometricNormal = -s.geometricNormal;
+    }
     s.viewDir = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
     s.NdotV = max(dot(s.N, s.viewDir), 0.0001);
     s.roughness = clamp(surface.roughness, 0.04, 1.0);
@@ -764,6 +770,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          // area lights reach host surfaces exactly as they reach `f_main`.
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture, skyOcclusionTexture, probeIrradianceTexture, probeDepthTexture
+                         , ssgiDirectionTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices, forwardFeaturesAll);
 }
@@ -778,7 +785,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
 ///   texture(10) BRDF LUT  texture(11) point-shadow cube  texture(12) spot-shadow  texture(16) refraction
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
 ///   texture(24)/(25) LTC area-light matrix/magnitude tables  texture(33) sky-occlusion height map
-///   texture(34)/(35) probe-volume irradiance/distance atlases
+///   texture(34)/(35) probe-volume irradiance/distance atlases  texture(36) screen-space GI direction
 ///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
 ///   sampler(0) texture  sampler(1) shadow

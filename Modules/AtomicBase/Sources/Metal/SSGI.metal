@@ -14,13 +14,19 @@ using namespace metal;
 //    samples the **TAA-resolved scene-referred HDR scene color** — the lit image of the frame the
 //    velocity/depth targets describe — as the bounce radiance. Output: rgb = mean radiance over
 //    the *hits* (the units of the forward shader's `diffuseIrradiance` term — see the injection
-//    note below), a = hit fraction (confidence).
+//    note below), a = hit fraction (confidence). A second target holds the direction the bounce comes
+//    from: the light is gathered around the geometric normal, at half resolution, so relief (a normal
+//    map, a surface shader's own normal) is not in it and has to be shaded where it is, in the
+//    forward pass. For a cosine-weighted gather the irradiance on a nearby normal n is
+//    `dot(n, V)`, V the sum of `L d / dot(N, d)` over the rays: the target stores V's direction (of its
+//    luminance), as `V * 0.5 + 0.5`.
 //
 // 2. `f_ssgi_temporal` (half resolution): TAA-style accumulation into a history ping-pong —
 //    reproject through the velocity target (full-resolution pixel deltas current→previous),
 //    rectify against the current gather's 3x3 min-max box, blend with the Karis luminance-weighted
-// feedback (HDR firefly control, same scheme as the TAA resolve). History invalidation
-//    shares the TAA triggers (resize, scene swap, camera teleport, mode toggle).
+// feedback (HDR firefly control, same scheme as the TAA resolve). The direction accumulates
+//    with it; the forward pass reads it at half resolution. History invalidation shares the TAA
+//    triggers (resize, scene swap, camera teleport, mode toggle).
 //
 // 3. `f_ssgi_upsample` (full resolution): depth-aware bilateral upsample of the accumulated
 //    half-resolution result (the reduced-AO upsample pattern) into the full-resolution injection
@@ -104,6 +110,16 @@ static float ssgi_luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+/// What the gather and the temporal pass write: the bounce, and the direction it comes from.
+struct SSGITargets {
+    float4 radiance [[color(0)]];
+    float4 direction [[color(1)]];
+};
+
+/// The least cosine a ray's share of the direction is divided by: a ray along the surface says little about
+/// the light a tilted facet gets, and would drown the others.
+constant float ssgiMinDirectionCosine = 0.2;
+
 // World normal from min-side depth differences (the GTAO reconstruction): for each screen axis,
 // take the neighbor whose depth is closer to the center (avoids crossing silhouettes), build the
 // two tangent vectors from the reconstructed world positions, and cross them.
@@ -160,7 +176,7 @@ static float3 ssgi_octahedral_decode(float2 e) {
     return normalize(n);
 }
 
-fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
+fragment SSGITargets f_ssgi_gather(SSGIVertexOut in [[stage_in]],
                               texture2d<float> sceneColor [[texture(0)]],
                               depth2d<float> sceneDepth [[texture(1)]],
                               texture2d<float> sceneNormals [[texture(2)]],
@@ -182,7 +198,7 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
 
     float depth = sceneDepth.sample(pointSampler, uv);
     if (depth >= 1.0 || depth <= 0.0) {
-        return float4(0.0); // sky / no geometry: nothing to bounce onto
+        return { float4(0.0), float4(0.5, 0.5, 0.5, 1.0) }; // sky / no geometry: nothing to bounce onto
     }
 
     float3 P = ssgi_world_position(uv, depth, U.invViewProj);
@@ -224,6 +240,9 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
 
     float3 radianceSum = float3(0.0);
     float hitCount = 0.0;
+    // The tangential part of the irradiance vector, and the luminance it is relative to.
+    float3 tangentialSum = float3(0.0);
+    float luminanceSum = 0.0;
 
     // Ray origin and self-hit guard scale with the pixel footprint: a fixed 2 cm offset is far too
     // small close to the camera (where one texel is centimetres across), so a grazing ray spent its
@@ -294,8 +313,12 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
                 // radiance toward the camera stands in for radiance toward P). A mild fade toward
                 // the radius end avoids popping when a hit crosses the march boundary.
                 float fade = 1.0 - saturate((travelled / radius) * (travelled / radius));
-                radianceSum += max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0)) * fade;
+                float3 radiance = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0)) * fade;
+                radianceSum += radiance;
                 hitCount += fade;
+                float luminance = ssgi_luminance(radiance);
+                luminanceSum += luminance;
+                tangentialSum += (dir - N * cosTheta) * (luminance / max(cosTheta, ssgiMinDirectionCosine));
                 break;
             }
         }
@@ -303,32 +326,41 @@ fragment float4 f_ssgi_gather(SSGIVertexOut in [[stage_in]],
 
     float3 meanRadiance = hitCount > 0.0 ? radianceSum / hitCount : float3(0.0);
     float confidence = hitCount / float(rayCount);
-    return float4(meanRadiance, confidence);
+    float3 direction = normalize(N + tangentialSum / max(luminanceSum, 1e-5));
+    return { float4(meanRadiance, confidence), float4(direction * 0.5 + 0.5, 1.0) };
 }
 
-fragment float4 f_ssgi_temporal(SSGIVertexOut in [[stage_in]],
-                                texture2d<float> currentGather [[texture(0)]],
-                                texture2d<float> history [[texture(1)]],
-                                texture2d<float> motionTexture [[texture(2)]],
-                                constant SSGIUniforms& U [[buffer(0)]]) {
+fragment SSGITargets f_ssgi_temporal(SSGIVertexOut in [[stage_in]],
+                                     texture2d<float> currentGather [[texture(0)]],
+                                     texture2d<float> history [[texture(1)]],
+                                     texture2d<float> motionTexture [[texture(2)]],
+                                     texture2d<float> currentDirection [[texture(3)]],
+                                     texture2d<float> directionHistory [[texture(4)]],
+                                     constant SSGIUniforms& U [[buffer(0)]]) {
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 
     float4 current = currentGather.sample(pointSampler, in.uv);
+    float4 direction = currentDirection.sample(pointSampler, in.uv);
     if (U.params1.z < 0.5) {
-        return current; // history invalid: restart accumulation from this frame's gather
+        return { current, direction }; // history invalid: restart accumulation from this frame's gather
     }
 
     // 3x3 min-max rectification box over the current gather (rgb + confidence).
     float2 texel = 1.0 / float2(currentGather.get_width(), currentGather.get_height());
     float4 minBox = current;
     float4 maxBox = current;
+    float4 minDirection = direction;
+    float4 maxDirection = direction;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) { continue; }
             float4 neighbor = currentGather.sample(pointSampler, in.uv + float2(dx, dy) * texel);
             minBox = min(minBox, neighbor);
             maxBox = max(maxBox, neighbor);
+            float4 neighborDirection = currentDirection.sample(pointSampler, in.uv + float2(dx, dy) * texel);
+            minDirection = min(minDirection, neighborDirection);
+            maxDirection = max(maxDirection, neighborDirection);
         }
     }
 
@@ -337,7 +369,7 @@ fragment float4 f_ssgi_temporal(SSGIVertexOut in [[stage_in]],
     float2 motion = motionTexture.sample(pointSampler, in.uv).xy;
     float2 historyUV = in.uv + motion / float2(motionTexture.get_width(), motionTexture.get_height());
     if (any(historyUV < float2(0.0)) || any(historyUV > float2(1.0))) {
-        return current;
+        return { current, direction };
     }
 
     float4 reprojected = history.sample(linearSampler, historyUV);
@@ -350,7 +382,8 @@ fragment float4 f_ssgi_temporal(SSGIVertexOut in [[stage_in]],
     float3 rgb = (current.rgb * currentWeight + clamped.rgb * historyWeight)
         / max(currentWeight + historyWeight, 1e-5);
     float confidence = mix(current.a, clamped.a, feedback);
-    return float4(rgb, confidence);
+    float4 reprojectedDirection = clamp(directionHistory.sample(linearSampler, historyUV), minDirection, maxDirection);
+    return { float4(rgb, confidence), mix(direction, reprojectedDirection, feedback) };
 }
 
 // Depth-aware bilateral upsample of the accumulated half-resolution SSGI into the full-resolution
