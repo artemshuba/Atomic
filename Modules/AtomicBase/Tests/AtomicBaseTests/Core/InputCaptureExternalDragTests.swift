@@ -54,6 +54,32 @@ final class InputCaptureExternalDragTests: XCTestCase {
         XCTAssertEqual(view.draggingUpdated(drag), [])
         XCTAssertEqual(drag.enumerations, 0)
     }
+
+    /// Undo and the keys go to the viewport after a drop, and stay where they are after a refused one.
+    func testDropTakesTheKeyboard() {
+        for accepts in [true, false] {
+            let view = makeView()
+            view.externalDrags = ExternalDragHandlers(types: [itemType], onUpdate: { _ in accepts },
+                                                      onExit: {}, onDrop: { _ in accepts })
+            let window = KeyNotingWindow(contentRect: view.frame, styleMask: [.titled],
+                                         backing: .buffered, defer: true)
+            window.contentView = view
+            window.makeFirstResponder(nil)
+            let drag = FakeDraggingInfo(location: NSPoint(x: 10, y: 10))
+
+            XCTAssertEqual(view.performDragOperation(drag), accepts)
+
+            XCTAssertEqual(window.keyRequests, accepts ? 1 : 0)
+            XCTAssertEqual(window.firstResponder === view, accepts)
+        }
+    }
+}
+
+/// Notes being asked to become the key window.
+private final class KeyNotingWindow: NSWindow {
+    var keyRequests = 0
+
+    override func makeKey() { keyRequests += 1 }
 }
 
 private final class FakeDraggingInfo: NSObject, NSDraggingInfo {

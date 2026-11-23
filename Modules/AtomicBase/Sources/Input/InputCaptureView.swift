@@ -915,8 +915,12 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let externalDrags else { return false }
-        return externalDrags.onDrop(externalDragEvent(for: sender))
+        guard let externalDrags, externalDrags.onDrop(externalDragEvent(for: sender)) else { return false }
+
+        // What the item was dragged from may stay open (a popover): undo and the keys are for the viewport now.
+        window?.makeKey()
+        window?.makeFirstResponder(self)
+        return true
     }
 
     private func updateExternalDrag(_ sender: NSDraggingInfo) -> NSDragOperation {
