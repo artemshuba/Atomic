@@ -116,6 +116,14 @@ struct TerrainSelectorTests {
         return abs(area - extent.size * extent.size) < 1e-6 && !overlaps
     }
 
+    /// Distance over the ground from a point to the nearest point of a tile.
+    private func groundDistance(to tile: TerrainTileAddress, fromX x: Double, z: Double) -> Double {
+        let region = tile.region(in: extent)
+        let dx = max(region.origin.x - x, 0, x - (region.origin.x + region.size))
+        let dz = max(region.origin.y - z, 0, z - (region.origin.y + region.size))
+        return (dx * dx + dz * dz).squareRoot()
+    }
+
     @Test func farViewsKeepTheRootAndNearViewsRefineAroundTheViewpoint() {
         let pages = Pages(extent: extent, source: source)
         let selector = TerrainSelector(extent: extent, maxLevel: 5)
@@ -123,9 +131,10 @@ struct TerrainSelectorTests {
         #expect(far.tiles == [.root] && far.missingPages.isEmpty)
         let near = selector.select(viewpoint: viewpoint(100, 80, 100), previous: [], page: pages.page)
         #expect(partitionsTheExtent(near.tiles))
-        let deepest = near.tiles.max { $0.level < $1.level }!
-        #expect(deepest.level == 5)
-        #expect(deepest.region(in: extent).origin.x < 300, "the finest tiles are near the viewpoint")
+        #expect(near.tiles.map(\.level).max() == 5)
+        let finestDistances = near.tiles.filter { $0.level == 5 }.map { groundDistance(to: $0, fromX: 100, z: 100) }
+        #expect(finestDistances.contains(0), "the ground under the viewpoint is the finest")
+        #expect(finestDistances.allSatisfy { $0 < 300 }, "the finest tiles are near the viewpoint")
         let again = selector.select(viewpoint: viewpoint(100, 80, 100), previous: [], page: pages.page)
         #expect(again == near, "selection is deterministic")
     }
