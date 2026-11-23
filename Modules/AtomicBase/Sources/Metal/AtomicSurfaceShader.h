@@ -762,7 +762,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture, skyOcclusionTexture, probeIrradianceTexture, probeDepthTexture
                          , textureSampler, shadowSampler
-                         , material, frame, lights, lightTileHeaders, lightTileIndices);
+                         , material, frame, lights, lightTileHeaders, lightTileIndices, forwardFeaturesAll);
 }
 
 /// Applies Atomic's standard forward PBR lighting to a host-authored `AtomicSurface` and returns the final

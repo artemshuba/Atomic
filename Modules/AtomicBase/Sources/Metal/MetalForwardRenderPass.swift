@@ -148,6 +148,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     // MARK: - Pipeline store delegates (call sites and source guards unchanged)
 
     var isReady: Bool { pipelines.isReady }
+    /// Specialized pipelines built so far, for tests that wait for one.
+    var specializedPipelineCount: Int { pipelines.specializedPipelineCount }
     var hasMultisamplePipeline: Bool { pipelines.hasMultisamplePipeline }
     var singleSamplePipeline: MTLRenderPipelineState? { pipelines.pipeline }
     var depthReadOnlyState: MTLDepthStencilState? { pipelines.depthReadOnlyState }
@@ -699,6 +701,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     /// Snapshot-backed forward pass used as the migration boundary for future off-main encoding.
     ///
+    /// - Parameter specializesOpaqueShading: Whether opaque stock draws may use a pipeline specialized to
+    ///   the features the frame needs (``MetalForwardPipelineStore/specializedTwin(of:features:)``). Live
+    ///   frames only: a build lands in the background, so an offscreen still keeps the general pipeline
+    ///   and stays deterministic.
     /// - Parameter frameSlot: Frames-in-flight slot whose per-frame light/tiling buffers this call
     ///   may rewrite. Live frames pass the slot acquired from `MetalFramesInFlight`; synchronous
     ///   offscreen renders pass a dedicated slot that no live frame uses.
@@ -724,7 +730,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         sampleCount: Int = 1,
         usesWeightedOIT: Bool = false,
         targetColorFormat: MTLPixelFormat? = nil,
-        bindsFragmentResources: Bool = true
+        bindsFragmentResources: Bool = true,
+        specializesOpaqueShading: Bool = false
     ) {
         // In the reduced-resolution pass the color attachment is the HDR side target, whose
         // pixel format differs from the drawable-format `pipeline`/`transparentPipeline` the caller
@@ -743,9 +750,21 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // Opaque draws bind the twin of `pipeline` that cannot discard, unless a section cut needs the
         // discard everywhere; draws with an alpha cutout switch back to `pipeline` (see
         // `MetalForwardDrawEncoder.opaquePipelines`).
-        let opaquePipeline = snapshot.clipPlane == nil ? (pipelines.nonDiscardingTwin(of: pipeline) ?? pipeline) : pipeline
+        let opaquePipeline: MTLRenderPipelineState
+        var opaqueUsage = RenderPipelineBindingUsage.all
+        if snapshot.clipPlane != nil {
+            opaquePipeline = pipeline
+        } else if specializesOpaqueShading {
+            let features = ForwardFeatures(frame: frameUniforms, snapshot: snapshot)
+            let specialized = pipelines.specializedTwin(of: pipeline, features: features)
+            opaquePipeline = specialized?.state ?? pipeline
+            opaqueUsage = specialized?.bindingUsage ?? .all
+        } else {
+            opaquePipeline = pipelines.nonDiscardingTwin(of: pipeline) ?? pipeline
+        }
         drawEncoder.opaquePipelines = opaquePipeline === pipeline ? nil
-            : MetalForwardDrawEncoder.OpaquePipelines(nonDiscarding: opaquePipeline, discarding: pipeline)
+            : MetalForwardDrawEncoder.OpaquePipelines(nonDiscarding: opaquePipeline, discarding: pipeline,
+                                                      nonDiscardingUsage: opaqueUsage)
         defer { drawEncoder.opaquePipelines = nil }
         drawEncoder.encoderState.begin(encoder)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources

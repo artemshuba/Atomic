@@ -843,6 +843,26 @@ static float3 additive_light_overlay(float3 albedo,
     return overlay;
 }
 
+// Feature groups a forward shade can do without. A pipeline built for a frame that needs only some of
+// them compiles the rest out (`kForwardFeatures` in Shaders.metal); every other caller passes
+// `forwardFeaturesAll`. A bit may be dropped only when the code it guards cannot change any pixel of
+// the draws that pipeline covers.
+constant uint forwardFeaturePointSpotLights = 1u << 0;
+constant uint forwardFeatureAreaLights = 1u << 1;
+constant uint forwardFeatureRayTracedShadows = 1u << 2;
+constant uint forwardFeatureSkyOcclusion = 1u << 3;
+constant uint forwardFeatureProbeVolume = 1u << 4;
+constant uint forwardFeatureScreenSpaceGI = 1u << 5;
+constant uint forwardFeatureVolumetrics = 1u << 6;
+constant uint forwardFeatureAtmosphere = 1u << 7;
+constant uint forwardFeatureSurfaceLobes = 1u << 8;   // clearcoat, sheen, fibre, anisotropy
+constant uint forwardFeatureSubsurface = 1u << 9;
+constant uint forwardFeatureTransmission = 1u << 10;
+constant uint forwardFeatureImageBasedLighting = 1u << 11;
+constant uint forwardFeatureDebugViews = 1u << 12;
+constant uint forwardFeatureUnlitOverlay = 1u << 13;
+constant uint forwardFeaturesAll = 0xFFFFFFFFu;
+
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
 // direct lights, shadows, IBL, atmosphere, fog and tone mapping. Splitting the two lets a host "surface
@@ -1096,9 +1116,10 @@ static float4 shade_surface(ForwardSurface surface,
                             constant FrameUniforms& frame,
                             constant SceneLight* lights,
                             constant uint4* lightTileHeaders,
-                            constant uint* lightTileIndices) {
+                            constant uint* lightTileIndices,
+                            uint features) {
     float4 baseColor = surface.baseColor;
-    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
+    bool rtShadowsActive = (features & forwardFeatureRayTracedShadows) != 0 && frame.rtShadowOptions.x > 0.5;
     float3 N = surface.N;
     float3 viewDir = surface.viewDir;
     float NdotV = surface.NdotV;
@@ -1109,25 +1130,26 @@ static float4 shade_surface(ForwardSurface surface,
     float clearcoatSpecularRoughness = surface.clearcoatSpecularRoughness;
     float ambientOcclusion = surface.ambientOcclusion;
     float3 explicitEmission = surface.explicitEmission;
-    float clearcoatAmount = surface.clearcoatAmount;
-    float sheenAmount = surface.sheenAmount;
+    bool allowsLobes = (features & forwardFeatureSurfaceLobes) != 0;
+    float clearcoatAmount = allowsLobes ? surface.clearcoatAmount : 0.0;
+    float sheenAmount = allowsLobes ? surface.sheenAmount : 0.0;
     float3 sheenTint = surface.sheenTint;
     float sheenRoughness = surface.sheenRoughness;
-    float anisotropyAmount = surface.anisotropyAmount;
+    float anisotropyAmount = allowsLobes ? surface.anisotropyAmount : 0.0;
     float anisotropyRotation = surface.anisotropyRotation;
-    float fibreAmount = surface.fibreAmount;
-    float transmission = surface.transmission;
+    float fibreAmount = allowsLobes ? surface.fibreAmount : 0.0;
+    float transmission = (features & forwardFeatureTransmission) != 0 ? surface.transmission : 0.0;
     float3 transmissionTint = surface.transmissionTint;
     float ior = surface.ior;
     float thickness = surface.thickness;
     float3 subsurfaceColor = surface.subsurfaceColor;
-    float subsurfaceAmount = surface.subsurfaceAmount;
+    float subsurfaceAmount = (features & forwardFeatureSubsurface) != 0 ? surface.subsurfaceAmount : 0.0;
     // Radius-aware scattering replaces part of the diffuse; radius zero keeps the legacy added term.
     bool scattersByRadius = subsurfaceAmount > 0.0 && surface.subsurfaceRadius > 0.0;
     float3 scatterWidth = scattersByRadius
         ? subsurface_scatter_width(N, worldPos, surface.subsurfaceRadius, subsurfaceColor) : float3(0.0);
     float2 materialUV = surface.materialUV;
-    uint debugViewMode = surface.debugViewMode;
+    uint debugViewMode = (features & forwardFeatureDebugViews) != 0 ? surface.debugViewMode : 0u;
     bool isEmissive = surface.isEmissive;
     bool lightingEnabled = surface.lightingEnabled;
     bool hasSpecular = surface.hasSpecular;
@@ -1192,7 +1214,7 @@ static float4 shade_surface(ForwardSurface surface,
     if (isEmissive || !lightingEnabled) {
         float3 overlay = float3(0.0);
         float3 overlayLighting = float3(0.0);
-        if (material.clearcoat.z > 0.5) {
+        if ((features & forwardFeatureUnlitOverlay) != 0 && material.clearcoat.z > 0.5) {
             // The overlay modulates by the pre-bake albedo: composed with the unlit base
             // (albedo × bake) this yields exactly `albedo × (bake + Σ lights)` — the light adds to
             // the bake instead of being multiplied by it.
@@ -1206,7 +1228,9 @@ static float4 shade_surface(ForwardSurface surface,
         if (debugViewMode == debugViewLightingOnly) {
             return float4(max(overlayLighting, float3(0.0)), baseColor.a);
         }
-        float3 emissiveShaded = apply_volumetric_medium(baseColor.rgb + explicitEmission + overlay,
+        float3 emissiveBase = baseColor.rgb + explicitEmission + overlay;
+        float3 emissiveShaded = (features & forwardFeatureVolumetrics) == 0 ? emissiveBase
+            : apply_volumetric_medium(emissiveBase,
                                                         worldPos,
                                                         volumetric_step_offset(fragCoord.xy, frame),
                                                         fragCoord.xy,
@@ -1242,13 +1266,13 @@ static float4 shade_surface(ForwardSurface surface,
     // Incoming diffuse irradiance (pre-albedo): constant ambient + scalar env, plus the HDR
     // irradiance cube sampled along N when diffuse IBL is active.
     float3 diffuseIrradiance = frame.ambientColorAndLightCount.rgb + max(frame.environmentLighting.rgb, float3(0.0));
-    if (frame.iblParameters.x > 0.5) {
+    if ((features & forwardFeatureImageBasedLighting) != 0 && frame.iblParameters.x > 0.5) {
         diffuseIrradiance += max(irradianceTexture.sample(iblSampler, N).rgb, float3(0.0)) * frame.iblParameters.w;
     }
 
     // Sky occlusion: the ambient and environment terms stand for the sky, so only the share of it the
     // surface sees reaches it — a room under its ceiling keeps none. Off: visibility is exactly 1.
-    bool skyOcclusionActive = frame.skyOcclusionParams.x > 0.5;
+    bool skyOcclusionActive = (features & forwardFeatureSkyOcclusion) != 0 && frame.skyOcclusionParams.x > 0.5;
     float skyVisibility = skyOcclusionActive
         ? sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, frame)
         : 1.0;
@@ -1260,7 +1284,7 @@ static float4 shade_surface(ForwardSurface surface,
     // the sun's bounce, emissive surfaces — replaces the ambient and environment terms, scaled by the
     // host's intensity for open surfaces and for surfaces under a roof (sky occlusion's height map).
     // Off: nothing here runs.
-    bool probeVolumeActive = frame.probeVolumeOrigin.w > 0.5;
+    bool probeVolumeActive = (features & forwardFeatureProbeVolume) != 0 && frame.probeVolumeOrigin.w > 0.5;
     float3 probeIrradiance = float3(0.0);
     float probeCoverage = 0.0;
     if (probeVolumeActive) {
@@ -1280,7 +1304,8 @@ static float4 shade_surface(ForwardSurface surface,
     // injected value is last frame's temporally accumulated, depth-aware-upsampled gather (one
     // frame of latency — absorbed by the temporal accumulation; see SSGI.metal). Skipped entirely
     // (byte-identical) while `ssgiOptions.x == 0`.
-    bool screenSpaceGIActive = frame.ssgiOptions.x > 0.5 && surface.allowsScreenSpaceGI;
+    bool screenSpaceGIActive = (features & forwardFeatureScreenSpaceGI) != 0 && frame.ssgiOptions.x > 0.5
+        && surface.allowsScreenSpaceGI;
     float3 ssgiBounce = float3(0.0);
     float ssgiConfidence = 0.0;
     if (screenSpaceGIActive) {
@@ -1298,7 +1323,7 @@ static float4 shade_surface(ForwardSurface surface,
     float3 indirectSpecular;
     float3 specularReflectance;
     float3 specularLobeWeight;
-    if (frame.iblParameters.y > 0.5) {
+    if ((features & forwardFeatureImageBasedLighting) != 0 && frame.iblParameters.y > 0.5) {
         float3 reflection = reflect(-viewDir, N);
         float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(specularRoughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
         float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, specularRoughness)).rg;
@@ -1441,8 +1466,11 @@ static float4 shade_surface(ForwardSurface surface,
         }
         float lightType = light.positionAndType.w; // 0 point, 1 directional, 2 spot, 3 area rect
         bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isSpot = lightType > 1.5 && lightType < 2.5;
-        bool isArea = lightType > 2.5;
+        bool isSpot = (features & forwardFeaturePointSpotLights) != 0 && lightType > 1.5 && lightType < 2.5;
+        bool isArea = (features & forwardFeatureAreaLights) != 0 && lightType > 2.5;
+        // Dropped light kinds cannot be in the frame; skipping by kind lets their code compile out.
+        if ((features & forwardFeaturePointSpotLights) == 0 && !isDirectional && lightType < 2.5) { continue; }
+        if ((features & forwardFeatureAreaLights) == 0 && lightType > 2.5) { continue; }
 
         if (isArea) {
             // Analytic LTC rect area light: soft wrap diffuse + shape-correct stretched specular.
@@ -1665,7 +1693,8 @@ static float4 shade_surface(ForwardSurface surface,
     }
     // Fog the surface's own lit radiance in linear HDR before tone mapping; the refracted scene
     // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.
-    float3 shaded = apply_volumetric_medium(litColor + explicitEmission,
+    float3 shaded = (features & forwardFeatureVolumetrics) == 0 ? litColor + explicitEmission
+        : apply_volumetric_medium(litColor + explicitEmission,
                                             worldPos,
                                             volumetric_step_offset(fragCoord.xy, frame),
                                             fragCoord.xy,
@@ -1677,7 +1706,7 @@ static float4 shade_surface(ForwardSurface surface,
                                             textureSampler,
                                             shadowSampler);
     shaded = apply_fog(shaded, worldPos, frame);
-    if (frame.atmosphereEnabledRadii.x > 0.5) {
+    if ((features & forwardFeatureAtmosphere) != 0 && frame.atmosphereEnabledRadii.x > 0.5) {
         float3 apSunDir;
         float3 apSunRadiance;
         primary_directional_light(lights, submittedLightCount, apSunDir, apSunRadiance);

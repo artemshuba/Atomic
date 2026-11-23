@@ -344,6 +344,9 @@ public final class MetalRenderer: @MainActor Renderer {
     /// drawable acquisition, binds this texture into the drawable slots, and commits without
     /// presenting. Only ever set around synchronous frames (no worker frame in flight).
     private var accumulatedStillTarget: MTLTexture?
+    /// Lets tests draw accumulated stills with specialized opaque pipelines (see
+    /// ``MetalFrameGraphBuilder/FrameGraphInputs/specializesOpaqueShading``).
+    var specializesAccumulatedStills = false
     /// One-shot latch for the "multiple directional lights request shadows" diagnostics warning;
     /// re-arms when the scene drops back to a single casting directional.
     private var warnedDirectionalShadowOversubscription = false
@@ -596,13 +599,17 @@ public final class MetalRenderer: @MainActor Renderer {
         get { shadowPass.cullsCastersPerCascade }
         set { shadowPass.cullsCastersPerCascade = newValue }
     }
-    /// Build the GPU Hi-Z depth pyramid each frame. Requires the render-graph backend and supports
-    /// conservative previous-frame visibility culling.
-    public var buildsHiZPyramid = true
-    /// Previous-frame GPU Hi-Z visibility culling. Enabled by default: the renderer skips opaque
-    /// main-layer draws only when the conservative safety gate proves the view, scene content,
-    /// transforms, mesh revisions, and material depth policy are unchanged.
-    public var usesHiZVisibilityCulling = true
+    /// Build the GPU Hi-Z depth pyramid each frame, for ``usesHiZVisibilityCulling``. Default `false`.
+    ///
+    /// - Performance: costs a compute pass over the whole depth buffer plus, under MSAA, storing it
+    ///   (1.7 ms of a 4064×2504 frame on an M2 Pro). Nothing else reads the pyramid.
+    public var buildsHiZPyramid = false
+    /// Previous-frame GPU Hi-Z visibility culling. Default `false`: the renderer skips opaque main-layer
+    /// draws only when the conservative safety gate proves the view, scene content, transforms, mesh
+    /// revisions, and material depth policy are unchanged — so it saves nothing while the camera moves,
+    /// and an on-demand viewport draws almost no frames while it does not. Turn it on for a scene with
+    /// many occluded objects that keeps drawing from a still camera.
+    public var usesHiZVisibilityCulling = false
     /// Reuse shadow maps across frames (static-shadow caching) — the default — instead of re-rendering
     /// them every frame; set false to disable. A point light's cube map is kept while the light and
     /// the shadow casters are unchanged (validated visually identical with a large CPU saving on static
@@ -2440,7 +2447,8 @@ public final class MetalRenderer: @MainActor Renderer {
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
             hdrOrderingActive: hdrOrderingActive,
             outputDithering: outputDithering,
-            ssgiActive: ssgiActive
+            ssgiActive: ssgiActive,
+            specializesOpaqueShading: accumulatedStillTarget == nil || specializesAccumulatedStills
         )
         let graphBuilder = MetalFrameGraphBuilder(passes: rasterPasses, inputs: graphInputs)
         let graphBuildStart = collectsDetailedStats ? CACurrentMediaTime() : nil

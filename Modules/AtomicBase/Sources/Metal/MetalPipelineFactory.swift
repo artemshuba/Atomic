@@ -74,6 +74,43 @@ enum MetalPipelineFactory {
         isAdditive: Bool = false,
         mayDiscard: Bool = true
     ) throws -> MTLRenderPipelineState {
+        let descriptor = try makeForwardPipelineDescriptor(
+            library: library, colorPixelFormat: colorPixelFormat, depthPixelFormat: depthPixelFormat,
+            sampleCount: sampleCount, isBlendingEnabled: isBlendingEnabled, isAdditive: isAdditive,
+            mayDiscard: mayDiscard)
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// An opaque forward pipeline that cannot discard and shades only `features`, with the slots its
+    /// functions still read: a slot whose code was compiled out must not be bound.
+    nonisolated static func makeSpecializedForwardPipeline(
+        device: MTLDevice,
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int,
+        features: ForwardFeatures
+    ) throws -> SpecializedForwardPipeline {
+        let descriptor = try makeForwardPipelineDescriptor(
+            library: library, colorPixelFormat: colorPixelFormat, depthPixelFormat: depthPixelFormat,
+            sampleCount: sampleCount, mayDiscard: false, features: features)
+        var reflection: MTLRenderPipelineReflection?
+        let state = try device.makeRenderPipelineState(
+            descriptor: descriptor, options: [.bindingInfo], reflection: &reflection)
+        return SpecializedForwardPipeline(
+            state: state, bindingUsage: reflection.map(RenderPipelineBindingUsage.init(reflection:)) ?? .all)
+    }
+
+    nonisolated private static func makeForwardPipelineDescriptor(
+        library: MTLLibrary,
+        colorPixelFormat: MTLPixelFormat,
+        depthPixelFormat: MTLPixelFormat,
+        sampleCount: Int = 1,
+        isBlendingEnabled: Bool = false,
+        isAdditive: Bool = false,
+        mayDiscard: Bool = true,
+        features: ForwardFeatures = .all
+    ) throws -> MTLRenderPipelineDescriptor {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_main")
@@ -82,6 +119,9 @@ enum MetalPipelineFactory {
         let constants = MTLFunctionConstantValues()
         var noDiscard = !mayDiscard
         constants.setConstantValue(&noDiscard, type: .bool, index: 2)
+        // `kForwardFeatures` compiles out the shading this pipeline's draws cannot need.
+        var featureMask = features.rawValue
+        constants.setConstantValue(&featureMask, type: .uint, index: 3)
         descriptor.fragmentFunction = try library.makeFunction(name: "f_main", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
@@ -104,7 +144,7 @@ enum MetalPipelineFactory {
         }
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return descriptor
     }
 
     /// G-buffer prepass pipeline for screen-space reflections: the standard forward vertex `v_main`

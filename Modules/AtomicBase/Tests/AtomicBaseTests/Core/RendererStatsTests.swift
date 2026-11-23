@@ -980,8 +980,9 @@ final class RendererStatsTests: XCTestCase {
 
         XCTAssertTrue(renderer.usesAsyncRenderWorker)
         XCTAssertTrue(renderer.useSpatialIndex)
-        XCTAssertTrue(renderer.buildsHiZPyramid)
-        XCTAssertTrue(renderer.usesHiZVisibilityCulling)
+        // Off by default: they cost every frame and save only with a still camera.
+        XCTAssertFalse(renderer.buildsHiZPyramid)
+        XCTAssertFalse(renderer.usesHiZVisibilityCulling)
         // Late + worker-side drawable acquisition are the production defaults.
         XCTAssertTrue(renderer.usesLateDrawableAcquisition)
         XCTAssertTrue(renderer.usesWorkerDrawableAcquisition)

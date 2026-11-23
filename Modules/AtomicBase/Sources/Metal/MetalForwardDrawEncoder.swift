@@ -790,6 +790,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     struct OpaquePipelines {
         let nonDiscarding: MTLRenderPipelineState
         let discarding: MTLRenderPipelineState
+        /// The slots `nonDiscarding` reads; fewer than `.all` when it is specialized.
+        let nonDiscardingUsage: RenderPipelineBindingUsage
     }
     var opaquePipelines: OpaquePipelines?
 
@@ -816,6 +818,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         guard item.isAlphaCutout, let pair = opaquePipelines, let basePipeline,
               basePipeline === pair.nonDiscarding else { return basePipeline }
         return pair.discarding
+    }
+
+    /// The slots a stock draw's `pipeline` reads: the specialized opaque pipeline's own set, else all.
+    private func stockUsage(of pipeline: MTLRenderPipelineState?) -> RenderPipelineBindingUsage {
+        guard let pair = opaquePipelines, let pipeline, pipeline === pair.nonDiscarding else { return .all }
+        return pair.nonDiscardingUsage
     }
 
     private func resolveAlphaCutout(
@@ -905,8 +913,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Exactly one pipeline bind per draw: a registered shader material binds its own pipeline
         // directly, never the base pipeline it would replace before any draw consumed it ("previous
         // setRenderPipelineState was unused" — once per shader-material draw).
-        if let pipeline = shaderPipeline?.state
-            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
+        let stock = shaderPipeline == nil && cutout == nil ? stockPipeline(for: item, basePipeline: basePipeline) : nil
+        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : stock) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {
@@ -917,7 +925,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            let usage = shaderPipeline?.bindingUsage ?? .all
+            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
                                 state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
@@ -993,8 +1001,8 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             alphaCutoutPipeline: alphaCutoutPipeline,
             stats: &stats
         )
-        if let pipeline = shaderPipeline?.state
-            ?? (cutout != nil ? alphaCutoutPipeline : stockPipeline(for: item, basePipeline: basePipeline)) {
+        let stock = shaderPipeline == nil && cutout == nil ? stockPipeline(for: item, basePipeline: basePipeline) : nil
+        if let pipeline = shaderPipeline?.state ?? (cutout != nil ? alphaCutoutPipeline : stock) {
             encoderState.setRenderPipelineState(pipeline, on: encoder)
         }
         if let cutout {
@@ -1005,7 +1013,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            let usage = shaderPipeline?.bindingUsage ?? .all
+            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
                                 state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
@@ -1136,6 +1144,11 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
                 sampleCount: sampleCount,
                 colorFormat: colorFormat
             ) else {
+                // Stock draws: the specialized opaque pipeline where it draws them, else everything.
+                if mode == .opaque, let pair = opaquePipelines, !item.isAlphaCutout {
+                    usage.formUnion(pair.nonDiscardingUsage)
+                    continue
+                }
                 return .all
             }
             usage.formUnion(pipeline.bindingUsage)

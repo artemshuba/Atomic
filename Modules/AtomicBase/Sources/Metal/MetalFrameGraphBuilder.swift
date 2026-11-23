@@ -80,6 +80,9 @@ struct MetalFrameGraphBuilder {
         /// pass injects *last* frame's accumulated output (texture 26 + `ssgiOptions`). Implies
         /// `taaActive && hdrOrderingActive`; `false` adds no passes/bindings — byte-identical.
         let ssgiActive: Bool
+        /// Whether opaque draws may use pipelines specialized to the frame's features. `false` for
+        /// accumulated stills, which must not depend on when a background build lands.
+        let specializesOpaqueShading: Bool
     }
 
     /// The compiled, ready-to-execute frame graph plus its execution wiring.
@@ -491,7 +494,8 @@ struct MetalFrameGraphBuilder {
                 precomputedTileBindings: context.lightTiles,
                 hiZCulledObjectIDs: hiZCulledObjectIDs,
                 sampleCount: forwardSampleCount,
-                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil
+                targetColorFormat: hdrOrderingActive ? sceneColorFormat : nil,
+                specializesOpaqueShading: inputs.specializesOpaqueShading
             )
             forwardFrameU.volumetricParams = context.frameUniforms.volumetricParams
             context.frameUniforms = forwardFrameU

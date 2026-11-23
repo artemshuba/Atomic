@@ -37,6 +37,8 @@ final class MetalEncoderStateCache {
     /// Bound vertex-buffer identity + offset per tracked slot (`nil` = slot untouched this encoder).
     private var vertexBuffers = [(id: ObjectIdentifier, offset: Int)?](repeating: nil, count: trackedVertexSlots)
     private var hasSanitizedStandardMaterialSlots = false
+    /// Material texture slots a partial sanitize has already laid on this encoder, one bit a slot.
+    private var sanitizedMaterialSlots: UInt64 = 0
     /// When set (by a pass whose fragment shader consumes no material textures — the SSR G-buffer
     /// prepass), `setFragmentTexture` becomes a no-op: the pipeline would never sample the slot,
     /// and every bind would be an unused-binding validation warning. Reset by `begin(_:)`.
@@ -68,6 +70,7 @@ final class MetalEncoderStateCache {
             vertexBuffers[index] = nil
         }
         hasSanitizedStandardMaterialSlots = false
+        sanitizedMaterialSlots = 0
         suppressFragmentTextures = false
         lastBasicMaterial = nil
         lastBasicMaterialUniforms = nil
@@ -101,6 +104,16 @@ final class MetalEncoderStateCache {
         if hasSanitizedStandardMaterialSlots { return false }
         hasSanitizedStandardMaterialSlots = true
         return true
+    }
+
+    /// The slots of `wanted` (one bit a slot) no stock draw has laid placeholders over on `encoder` yet;
+    /// claims them. The once-per-encoder claim of a pipeline that reads only some slots.
+    func claimMaterialSlots(_ wanted: UInt64, on encoder: MTLRenderCommandEncoder) -> UInt64 {
+        reuseOrBegin(encoder)
+        if hasSanitizedStandardMaterialSlots { return 0 }
+        let pending = wanted & ~sanitizedMaterialSlots
+        sanitizedMaterialSlots |= pending
+        return pending
     }
 
     /// Whether the once-per-encoder standard-slot sanitize has already run on `encoder` — every

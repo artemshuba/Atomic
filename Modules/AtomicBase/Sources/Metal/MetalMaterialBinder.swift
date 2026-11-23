@@ -49,14 +49,27 @@ final class MetalMaterialBinder: @unchecked Sendable {
     /// fragment reads get the placeholder (a slot it never reads would be a bound-but-unread binding,
     /// which the debug layer reports). That partial pass does not take the encoder-wide claim — a
     /// later `f_main` draw must still be able to cover the rest — and is skipped entirely once the
-    /// claim has run, because every standard slot then already holds a 2D texture.
+    /// claim has run, because every standard slot then already holds a 2D texture. A specialized stock
+    /// pipeline passes its `usage` with `claimsSlots`: it claims just those slots, once an encoder.
     private func sanitizeStandardMaterialTextureSlots(
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         usage: RenderPipelineBindingUsage = .all,
+        claimsSlots: Bool = false,
         populatedSlots: UInt32 = 0
     ) {
-        if usage == .all {
+        if usage != .all, claimsSlots {
+            // A specialized stock pipeline: the same once-per-encoder rule, for the slots it reads.
+            var wanted: UInt64 = 0
+            for index in Self.standardMaterialTextureSlots where usage.readsFragmentTexture(index) {
+                wanted |= 1 << UInt64(index)
+            }
+            let pending = state.claimMaterialSlots(wanted, on: encoder)
+            for index in Self.standardMaterialTextureSlots
+            where pending & (1 << UInt64(index)) != 0 && populatedSlots & (1 << index) == 0 {
+                state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
+            }
+        } else if usage == .all {
             guard state.claimStandardMaterialSanitize(on: encoder) else { return }
             for index in Self.standardMaterialTextureSlots where populatedSlots & (1 << index) == 0 {
                 state.setFragmentTexture(placeholderTexture2D, index: index, on: encoder)
@@ -102,17 +115,17 @@ final class MetalMaterialBinder: @unchecked Sendable {
         drawLightingChannels = lightingChannels
         switch material {
         case .basic(let material):
-            bindBasicMaterial(material, state: state, encoder: encoder)
+            bindBasicMaterial(material, usage: usage, claimsSlots: true, state: state, encoder: encoder)
         case .grid(let material):
-            bindGridMaterial(material, state: state, encoder: encoder)
+            bindGridMaterial(material, usage: usage, state: state, encoder: encoder)
         case .texture(let material):
-            bindTextureMaterial(material, state: state, encoder: encoder, stats: &stats)
+            bindTextureMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .portalBackdrop(let material):
-            bindPortalBackdropMaterial(material, state: state, encoder: encoder, stats: &stats)
+            bindPortalBackdropMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .shader(let material):
             bindShaderMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .fallback:
-            bindDefaultMaterial(state: state, encoder: encoder)
+            bindDefaultMaterial(usage: usage, state: state, encoder: encoder)
         }
     }
 
@@ -146,11 +159,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private func bindBasicMaterial(
         _ material: RenderBasicMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,
+        claimsSlots: Bool = false,
         alphaCutoutEnabled: Bool = true,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder
     ) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage, claimsSlots: claimsSlots)
         // A shader-material fragment that never reads `MaterialUniforms` (buffer 0) gets no copy.
         guard usage.readsFragmentBuffer(0) else { return }
         // Decode the material's sRGB->linear colours once per encoder, not per draw. The render-item
@@ -208,10 +222,11 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     private func bindGridMaterial(
         _ material: RenderGridMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder
     ) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage, claimsSlots: true)
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
@@ -245,6 +260,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     private func bindTextureMaterial(
         _ material: RenderTextureMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
@@ -277,6 +293,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         // overwritten before the first draw is an unused binding under strict Metal validation.
         var populatedSlots: UInt32 = 0
         func bindTexture(_ texture: MTLTexture, index: Int) {
+            // A slot the pipeline's code was compiled out of is never bound.
+            guard usage.readsFragmentTexture(index) else { return }
             state.setFragmentTexture(texture, index: index, on: encoder)
             populatedSlots |= 1 << index
         }
@@ -329,7 +347,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
             }
         }
 
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, populatedSlots: populatedSlots)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage, claimsSlots: true,
+                                             populatedSlots: populatedSlots)
         var uniforms = MaterialUniforms.surface(
             color: material.surface.baseColor,
             colorEncoding: material.surface.colorEncoding,
@@ -383,11 +402,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
 
     private func bindPortalBackdropMaterial(
         _ material: RasterPortalBackdropMaterialSnapshot,
+        usage: RenderPipelineBindingUsage,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage, claimsSlots: true)
         let layer0Reference = material.layers.indices.contains(0) ? material.layers[0].texture : nil
         let layer1Reference = material.layers.indices.contains(1) ? material.layers[1].texture : nil
         let layer0Texture = resourceCache.resolveTexture(layer0Reference, stats: &stats)
@@ -468,8 +488,12 @@ final class MetalMaterialBinder: @unchecked Sendable {
         }
     }
 
-    private func bindDefaultMaterial(state: MetalEncoderStateCache, encoder: MTLRenderCommandEncoder) {
-        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder)
+    private func bindDefaultMaterial(
+        usage: RenderPipelineBindingUsage,
+        state: MetalEncoderStateCache,
+        encoder: MTLRenderCommandEncoder
+    ) {
+        sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage, claimsSlots: true)
         var uniforms = MaterialUniforms.surface()
         setMaterialUniforms(&uniforms, encoder: encoder)
     }

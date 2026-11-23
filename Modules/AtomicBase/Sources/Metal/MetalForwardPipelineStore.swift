@@ -1,4 +1,5 @@
 import MetalKit
+import os
 import simd
 
 /// Owns the forward pass's pipeline/depth/sampler state objects and the shader-material pipeline
@@ -149,6 +150,62 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         else { return nil }
         nonDiscardingTwins[target] = twin
         return twin
+    }
+
+    /// The most specialized pipelines kept. A frame's feature set comes from its lights, settings and
+    /// materials, so a session sees a handful; past the limit the general twin draws.
+    private static let maximumSpecializedPipelines = 24
+    /// What a specialized pipeline was built for.
+    private struct SpecializedKey: Hashable {
+        var target: ForwardTarget
+        var features: ForwardFeatures
+    }
+    private struct SpecializedPipelines: Sendable {
+        var ready: [SpecializedKey: SpecializedForwardPipeline] = [:]
+        var building: Set<SpecializedKey> = []
+        var failed: Set<SpecializedKey> = []
+    }
+    /// Written by the background builds, read on the encoding path.
+    private let specialized = OSAllocatedUnfairLock(initialState: SpecializedPipelines())
+
+    /// Specialized pipelines ready to draw.
+    var specializedPipelineCount: Int { specialized.withLock { $0.ready.count } }
+
+    /// The twin of an opaque forward pipeline that cannot discard and shades only `features` (see
+    /// ``ForwardFeatures``). It is built in the background on first use: until it lands, and for feature
+    /// sets past the limit, the general twin draws, which shades a superset, so the picture never waits
+    /// or changes. `nil` where ``nonDiscardingTwin(of:)`` is.
+    func specializedTwin(of pipeline: MTLRenderPipelineState,
+                         features: ForwardFeatures) -> SpecializedForwardPipeline? {
+        guard let target = opaqueTargets[ObjectIdentifier(pipeline)] else { return nil }
+        guard let twin = nonDiscardingTwin(of: pipeline) else { return nil }
+
+        let general = SpecializedForwardPipeline(state: twin, bindingUsage: .all)
+        guard features != .all, let library = defaultLibrary else { return general }
+
+        let key = SpecializedKey(target: target, features: features)
+        let (ready, startsBuild) = specialized.withLock { state -> (SpecializedForwardPipeline?, Bool) in
+            if let ready = state.ready[key] { return (ready, false) }
+            let starts = state.ready.count + state.building.count < Self.maximumSpecializedPipelines
+                && !state.failed.contains(key) && state.building.insert(key).inserted
+            return (nil, starts)
+        }
+        if let ready { return ready }
+
+        if startsBuild {
+            let device = device
+            let specialized = specialized
+            DispatchQueue.global(qos: .userInitiated).async {
+                let built = try? MetalPipelineFactory.makeSpecializedForwardPipeline(
+                    device: device, library: library, colorPixelFormat: target.colorFormat,
+                    depthPixelFormat: target.depthFormat, sampleCount: target.sampleCount, features: features)
+                specialized.withLock { state in
+                    state.building.remove(key)
+                    if let built { state.ready[key] = built } else { state.failed.insert(key) }
+                }
+            }
+        }
+        return general
     }
 
     /// Remembers what an alpha-blend forward pipeline was built for.

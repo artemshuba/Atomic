@@ -497,7 +497,8 @@ static float4 shade_forward_main(VSOut in,
                                  constant uint4* lightTileHeaders,
                                  constant uint* lightTileIndices,
                                  bool clipped,
-                                 thread bool& rejected) {
+                                 thread bool& rejected,
+                                 uint features) {
     rejected = clipped;
     if (clipped) {
         return float4(0.0);
@@ -822,7 +823,8 @@ static float4 shade_forward_main(VSOut in,
                          frame,
                          lights,
                          lightTileHeaders,
-                         lightTileIndices);
+                         lightTileIndices,
+                         features);
 }
 
 
@@ -847,6 +849,8 @@ static OITFragmentOut encode_weighted_oit(float4 color, float depth) {
 // cut) keeps every fragment of its triangle in submission order, so a surface drawn first is shaded and
 // then covered. Opaque draws without a cutout, in frames without a section cut, bind this twin; cutout
 // materials and section cuts keep the discarding function (`MetalPipelineFactory.makeForwardPipelineState`).
+constant uint kForwardFeatures [[function_constant(3)]];
+constant uint forwardFeatures = is_function_constant_defined(kForwardFeatures) ? kForwardFeatures : forwardFeaturesAll;
 constant bool kForwardOpaqueNoDiscard [[function_constant(2)]];
 constant bool forwardMayDiscard = !kForwardOpaqueNoDiscard;
 
@@ -946,7 +950,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
         lightTileHeaders,
         lightTileIndices,
         clip_plane_signed_distance(in.worldPos, frame) < 0.0,
-        rejected
+        rejected,
+        forwardFeatures
     );
     if (forwardMayDiscard && rejected) {
         discard_fragment();
@@ -1046,7 +1051,8 @@ fragment OITFragmentOut f_main_oit(VSOut in [[stage_in]],
         lightTileHeaders,
         lightTileIndices,
         clip_plane_signed_distance(in.worldPos, frame) < 0.0,
-        rejected
+        rejected,
+        forwardFeaturesAll
     );
     if (rejected) {
         discard_fragment();
