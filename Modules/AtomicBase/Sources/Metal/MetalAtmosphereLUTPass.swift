@@ -6,6 +6,25 @@ import simd
 /// intensity. All radiance LUTs are normalized for a unit white Sun and are tinted at composition time.
 @MainActor
 final class MetalAtmosphereLUTPass {
+    /// The pass's pipelines, made on any thread.
+    nonisolated struct Pipelines: Sendable {
+        let transmittance: MTLComputePipelineState
+        let multipleScattering: MTLComputePipelineState
+        let skyView: MTLComputePipelineState
+        let aerialPerspective: MTLComputePipelineState
+
+        init(device: MTLDevice, library: MTLLibrary) throws {
+            transmittance = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "atmosphere_transmittance_lut")
+            multipleScattering = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "atmosphere_multiple_scattering_lut")
+            skyView = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "atmosphere_sky_view_lut")
+            aerialPerspective = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "atmosphere_aerial_perspective_lut")
+        }
+    }
+
     /// Mirror of `AtmosphereLUTParams` in `Environment.metal` (`float4 × 4`).
     struct AtmosphereLUTParams {
         var radiiAndScaleHeights: SIMD4<Float>
@@ -70,14 +89,15 @@ final class MetalAtmosphereLUTPass {
     }
 
     func configure(library: MTLLibrary) throws {
-        transmittancePipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "atmosphere_transmittance_lut")
-        multipleScatteringPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "atmosphere_multiple_scattering_lut")
-        skyViewPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "atmosphere_sky_view_lut")
-        aerialPerspectivePipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "atmosphere_aerial_perspective_lut")
+        adopt(try Pipelines(device: device, library: library))
+    }
+
+    /// Takes over pipelines made away from the main actor.
+    func adopt(_ pipelines: Pipelines) {
+        transmittancePipeline = pipelines.transmittance
+        multipleScatteringPipeline = pipelines.multipleScattering
+        skyViewPipeline = pipelines.skyView
+        aerialPerspectivePipeline = pipelines.aerialPerspective
     }
 
     /// Builds the view-independent transmittance and multiple-scattering LUTs.

@@ -66,7 +66,6 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// Whether the prepass + ray-march pipelines are ready (set once the shader library is configured).
     var isReady: Bool { gBufferPipeline != nil && ssrPipeline != nil }
 
-    @MainActor
     func configure(library: MTLLibrary, sceneColorPixelFormat: MTLPixelFormat) throws {
         self.library = library
         gBufferPipeline = try MetalPipelineFactory.makeGBufferPipelineState(

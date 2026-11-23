@@ -61,7 +61,6 @@ final class MetalPointShadowPass: @unchecked Sendable {
         for index in sliceContent.indices { sliceContent[index] = nil }
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makePointShadowPipelineState(device: device, library: library)
         cutoutPipeline = try MetalPipelineFactory.makePointShadowCutoutPipelineState(device: device, library: library)

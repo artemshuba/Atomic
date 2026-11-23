@@ -54,7 +54,6 @@ final class MetalVelocityPass: @unchecked Sendable {
         let cutout: MTLRenderPipelineState
         let instancedCutout: MTLRenderPipelineState
 
-        @MainActor
         static func make(device: MTLDevice, library: MTLLibrary, clipped: Bool, normals: Bool) throws -> PipelineSet {
             try PipelineSet(
                 opaque: MetalPipelineFactory.makeVelocityPipelineState(
@@ -102,6 +101,8 @@ final class MetalVelocityPass: @unchecked Sendable {
 
     init(device: MTLDevice) {
         self.device = device
+        // Made here: the main actor may reset it while `configure` runs on another thread.
+        uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
     }
 
     /// Whether the pipeline is ready (set once the shader library is configured).
@@ -111,13 +112,11 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// ``normalPixelFormat``, same size and depth as ``motionTexture``.
     var normalTexture: MTLTexture? { lastEncodeWroteNormals ? normalTargetStorage : nil }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: false)
         clippedPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: false)
         normalPipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: true)
         clippedNormalPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: true)
-        uniformRing = MetalVelocityUniformRing(device: device, frameSlotCount: MetalDrawUniformRing.liveFrameSlotCount)
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
         depthDescriptor.isDepthWriteEnabled = true

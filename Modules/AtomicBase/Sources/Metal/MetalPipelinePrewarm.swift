@@ -41,9 +41,9 @@ extension MetalRenderer {
 /// `MetalForwardPipelineStore` builds in `configureCore`, in `configureView`, and on demand in a first
 /// frame (the non-discarding twins and the HDR scene-colour variants), with the same descriptors.
 ///
-/// The other core passes are left out: together they compile for about half a second cold, and their
-/// builders are main-actor methods. A pipeline missing here is only built cold later, so keep
-/// this list beside the store's when a forward pipeline changes.
+/// ``MetalRenderer/prepare(forView:)`` builds these side by side ahead of the forward pass's own step. A
+/// pipeline missing here is only built later, so keep this list beside the store's when a forward
+/// pipeline changes.
 nonisolated enum MetalPipelinePrewarm {
     /// The forward pass's depth format.
     private static let depthPixelFormat = MTLPixelFormat.depth32Float
@@ -101,7 +101,8 @@ nonisolated enum MetalPipelinePrewarm {
         return outcome.withLock { $0 }
     }
 
-    private static func forwardBuilds(device: MTLDevice, library: MTLLibrary, colorPixelFormat: MTLPixelFormat,
+    /// The forward pass's pipelines, each to be built and thrown away: Metal keeps their compiled code.
+    static func forwardBuilds(device: MTLDevice, library: MTLLibrary, colorPixelFormat: MTLPixelFormat,
                                       viewSampleCount: Int) -> [@Sendable () throws -> MTLRenderPipelineState] {
         let depth = depthPixelFormat
         let scene = sceneColorPixelFormat
@@ -130,21 +131,23 @@ nonisolated enum MetalPipelinePrewarm {
                                                                          mayDiscard: false) },
                 ]
             }
-            builds += [
-                // The view's sky, light visuals and grid.
-                { try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library,
-                                                                    colorPixelFormat: colorPixelFormat,
-                                                                    depthPixelFormat: depth,
-                                                                    sampleCount: sampleCount) },
-                { try MetalPipelineFactory.makeLightVisualPipelineState(device: device, library: library,
-                                                                         colorPixelFormat: colorPixelFormat,
-                                                                         depthPixelFormat: depth,
-                                                                         sampleCount: sampleCount) },
-                { try MetalPipelineFactory.makeViewportGridPlanePipelineState(device: device, library: library,
-                                                                               colorPixelFormat: colorPixelFormat,
-                                                                               depthPixelFormat: depth,
-                                                                               sampleCount: sampleCount) },
-            ]
+            // The sky, light visuals and grid, in the view's own format and in the HDR scene colour's.
+            for format in [colorPixelFormat, scene] {
+                builds += [
+                    { try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library,
+                                                                        colorPixelFormat: format,
+                                                                        depthPixelFormat: depth,
+                                                                        sampleCount: sampleCount) },
+                    { try MetalPipelineFactory.makeLightVisualPipelineState(device: device, library: library,
+                                                                             colorPixelFormat: format,
+                                                                             depthPixelFormat: depth,
+                                                                             sampleCount: sampleCount) },
+                    { try MetalPipelineFactory.makeViewportGridPlanePipelineState(device: device, library: library,
+                                                                                   colorPixelFormat: format,
+                                                                                   depthPixelFormat: depth,
+                                                                                   sampleCount: sampleCount) },
+                ]
+            }
         }
         return builds
     }

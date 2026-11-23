@@ -11,6 +11,28 @@ import Metal
 /// Plan↔Design switch or a new frame never re-runs it.
 @MainActor
 final class MetalEnvironmentIBLPass {
+    /// The pass's pipelines, made on any thread.
+    nonisolated struct Pipelines: Sendable {
+        let equirectToCube: MTLComputePipelineState
+        let cubeToEnv: MTLComputePipelineState
+        let irradiance: MTLComputePipelineState
+        let prefilter: MTLComputePipelineState
+        let brdfLUT: MTLComputePipelineState
+
+        init(device: MTLDevice, library: MTLLibrary) throws {
+            equirectToCube = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "ibl_equirect_to_cube")
+            cubeToEnv = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "ibl_cube_to_env")
+            irradiance = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "ibl_irradiance")
+            prefilter = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "ibl_prefilter")
+            brdfLUT = try MetalPipelineFactory.makeComputePipelineState(
+                device: device, library: library, function: "ibl_brdf_lut")
+        }
+    }
+
     private nonisolated static let cacheWriteQueue = DispatchQueue(
         label: "Atomic.MetalEnvironmentIBLDiskCache",
         qos: .utility
@@ -51,16 +73,16 @@ final class MetalEnvironmentIBLPass {
     }
 
     func configure(library: MTLLibrary) throws {
-        equirectToCubePipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "ibl_equirect_to_cube")
-        cubeToEnvPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "ibl_cube_to_env")
-        irradiancePipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "ibl_irradiance")
-        prefilterPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "ibl_prefilter")
-        brdfLUTPipeline = try MetalPipelineFactory.makeComputePipelineState(
-            device: device, library: library, function: "ibl_brdf_lut")
+        adopt(try Pipelines(device: device, library: library))
+    }
+
+    /// Takes over pipelines made away from the main actor.
+    func adopt(_ pipelines: Pipelines) {
+        equirectToCubePipeline = pipelines.equirectToCube
+        cubeToEnvPipeline = pipelines.cubeToEnv
+        irradiancePipeline = pipelines.irradiance
+        prefilterPipeline = pipelines.prefilter
+        brdfLUTPipeline = pipelines.brdfLUT
     }
 
     /// Whether a diffuse irradiance map is ready for the forward shader to sample.

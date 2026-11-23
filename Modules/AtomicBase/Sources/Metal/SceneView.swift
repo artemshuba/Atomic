@@ -73,6 +73,7 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
         } catch {
             assertionFailure("Failed to attach renderer to MTKView: \(error)")
         }
+        context.coordinator.drawWhenPrepared()
 
         return mtkView
     }
@@ -145,6 +146,16 @@ private extension SceneMetalContainerView {
                 self?.requestContinuousRendering(for: duration)
             }
             requestRender()
+        }
+
+        /// Draws a frame once the renderer, still building its pipelines, has them.
+        func drawWhenPrepared() {
+            guard let renderer = runtime.renderer as? MetalRenderer, !renderer.isPrepared else { return }
+
+            Task { [weak self] in
+                try? await renderer.prepare(forView: true)
+                self?.requestRender()
+            }
         }
 
         func updateRenderingMode(_ renderingMode: SceneViewRenderingMode, view: MTKView) {

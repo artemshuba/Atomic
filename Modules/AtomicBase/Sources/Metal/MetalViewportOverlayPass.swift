@@ -80,33 +80,37 @@ final class MetalViewportOverlayPass: @unchecked Sendable {
 
     @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
+        try configure(library: library, formats: MetalViewFormats(view: view))
+    }
+
+    func configure(library: MTLLibrary, formats: MetalViewFormats) throws {
         // Overlay lines render into the resolved single-sample drawable, not the MSAA pass.
         linePipeline = try MetalPipelineFactory.makeViewportGridPipelineState(
             device: device,
             library: library,
-            view: view,
+            formats: formats,
             sampleCount: 1
         )
         iconPipeline = try MetalPipelineFactory.makeViewportIconPipelineState(
             device: device,
             library: library,
-            view: view
+            formats: formats
         )
         instancedIconPipeline = try MetalPipelineFactory.makeViewportIconInstancedPipelineState(
             device: device,
             library: library,
-            view: view
+            formats: formats
         )
         billboardAlphaPipeline = try MetalPipelineFactory.makeViewportBillboardPipelineState(
             device: device,
             library: library,
-            view: view,
+            formats: formats,
             blendMode: .alpha
         )
         billboardAdditivePipeline = try MetalPipelineFactory.makeViewportBillboardPipelineState(
             device: device,
             library: library,
-            view: view,
+            formats: formats,
             blendMode: .additive
         )
     }

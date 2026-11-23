@@ -88,6 +88,12 @@ final class MetalEnvironmentCoordinator {
         try atmosphere.configure(library: library)
     }
 
+    /// Takes over the IBL and atmosphere pipelines made away from the main actor.
+    func adopt(ibl: MetalEnvironmentIBLPass.Pipelines, atmosphere: MetalAtmosphereLUTPass.Pipelines) {
+        self.ibl.adopt(ibl)
+        self.atmosphere.adopt(atmosphere)
+    }
+
     /// Sets the environment texture and its IBL cache identity. Mirrors the historical renderer
     /// behavior: clears IBL state when the texture is removed, and marks it preparing (invalidating
     /// the prepared environment when the underlying texture changed) when a new source arrives.

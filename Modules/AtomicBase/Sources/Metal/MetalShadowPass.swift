@@ -101,7 +101,6 @@ final class MetalShadowPass: @unchecked Sendable {
         self.drawUniformRing = MetalDrawUniformRing(device: device, frameSlotCount: frameSlotCount)
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
         cutoutPipeline = try MetalPipelineFactory.makeShadowCutoutPipelineState(device: device, library: library)

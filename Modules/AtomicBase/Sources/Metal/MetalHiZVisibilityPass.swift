@@ -63,7 +63,6 @@ final class MetalHiZVisibilityPass: @unchecked Sendable {
         self.counterBuffers = Array(repeating: nil, count: self.frameSlotCount)
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "hiz_visibility")

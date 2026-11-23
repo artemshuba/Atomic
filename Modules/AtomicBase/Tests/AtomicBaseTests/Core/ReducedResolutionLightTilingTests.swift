@@ -146,7 +146,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
             frameSlotCount: 3
         )
         if configuresPipelines {
-            try pass.configureCore(library: makeAtomicBaseLibrary(device: device), configuration: RenderConfiguration())
+            try pass.configureCore(library: makeAtomicBaseLibrary(device: device), colorPixelFormat: RenderConfiguration().metalColorPixelFormat)
         }
 
         // Two local point lights that cover only part of the viewport, so per-tile light lists vary
@@ -431,7 +431,7 @@ final class ReducedResolutionLightTilingTests: XCTestCase {
         let reducedFormat: MTLPixelFormat = .rgba16Float
         try pass.configureCore(
             library: makeAtomicBaseLibrary(device: device),
-            configuration: RenderConfiguration(colorFormat: .sdr)
+            colorPixelFormat: RenderConfiguration(colorFormat: .sdr).metalColorPixelFormat
         )
 
         let shaderID = "atomic.test.reduced.shell"

@@ -426,27 +426,26 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         return pipeline
     }
 
-    @MainActor
-    func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
+    func configureCore(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         defaultLibrary = library
-        colorPixelFormat = configuration.metalColorPixelFormat
+        self.colorPixelFormat = colorPixelFormat
         depthPixelFormat = .depth32Float
         pipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.metalColorPixelFormat,
+            colorPixelFormat: colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
-        registerOpaque(pipeline, colorFormat: configuration.metalColorPixelFormat, depthFormat: .depth32Float,
+        registerOpaque(pipeline, colorFormat: colorPixelFormat, depthFormat: .depth32Float,
                        sampleCount: 1)
         transparentPipeline = try MetalPipelineFactory.makeForwardPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.metalColorPixelFormat,
+            colorPixelFormat: colorPixelFormat,
             depthPixelFormat: .depth32Float,
             isBlendingEnabled: true
         )
-        registerTransparent(transparentPipeline, colorFormat: configuration.metalColorPixelFormat,
+        registerTransparent(transparentPipeline, colorFormat: colorPixelFormat,
                             depthFormat: .depth32Float, sampleCount: 1)
         transparentWeightedOITPipeline = try MetalPipelineFactory.makeForwardWeightedOITPipelineState(
             device: device,
@@ -456,13 +455,13 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.metalColorPixelFormat,
+            colorPixelFormat: colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: configuration.metalColorPixelFormat,
+            colorPixelFormat: colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
         // Core (headless) config is already single-sample, so the single-sample variant is the same
@@ -477,45 +476,45 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         shadowSamplerState = MetalPipelineFactory.makeShadowSamplerState(device: device)
     }
 
-    @MainActor
-    func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
+    func configureView(library: MTLLibrary, formats: MetalViewFormats) throws {
+        let sampleCount = formats.sampleCount
         defaultLibrary = library
-        colorPixelFormat = view.colorPixelFormat
-        depthPixelFormat = view.depthStencilPixelFormat
+        colorPixelFormat = formats.colorPixelFormat
+        depthPixelFormat = formats.depthStencilPixelFormat
         multisamplePipeline = sampleCount > 1
-            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, view: view)
+            ? try MetalPipelineFactory.makeForwardPipelineState(device: device, library: library, formats: formats)
             : nil
-        registerOpaque(multisamplePipeline, colorFormat: view.colorPixelFormat,
-                       depthFormat: view.depthStencilPixelFormat, sampleCount: view.sampleCount)
+        registerOpaque(multisamplePipeline, colorFormat: formats.colorPixelFormat,
+                       depthFormat: formats.depthStencilPixelFormat, sampleCount: formats.sampleCount)
         transparentMultisamplePipeline = sampleCount > 1
             ? try MetalPipelineFactory.makeForwardPipelineState(
                 device: device,
                 library: library,
-                colorPixelFormat: view.colorPixelFormat,
-                depthPixelFormat: view.depthStencilPixelFormat,
+                colorPixelFormat: formats.colorPixelFormat,
+                depthPixelFormat: formats.depthStencilPixelFormat,
                 sampleCount: sampleCount,
                 isBlendingEnabled: true
             )
             : nil
-        registerTransparent(transparentMultisamplePipeline, colorFormat: view.colorPixelFormat,
-                            depthFormat: view.depthStencilPixelFormat, sampleCount: sampleCount)
+        registerTransparent(transparentMultisamplePipeline, colorFormat: formats.colorPixelFormat,
+                            depthFormat: formats.depthStencilPixelFormat, sampleCount: sampleCount)
         viewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
             device: device,
             library: library,
-            view: view
+            formats: formats
         )
         singleSampleViewportGridPlanePipeline = try MetalPipelineFactory.makeViewportGridPlanePipelineState(
             device: device,
             library: library,
-            view: view,
+            formats: formats,
             sampleCount: 1
         )
-        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, view: view)
+        skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, formats: formats)
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: view.colorPixelFormat,
-            depthPixelFormat: view.depthStencilPixelFormat,
+            colorPixelFormat: formats.colorPixelFormat,
+            depthPixelFormat: formats.depthStencilPixelFormat,
             sampleCount: sampleCount
         )
         // Always keep a single-sample variant so the offscreen still path (which never uses MSAA) has
@@ -523,8 +522,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         singleSampleLightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: view.colorPixelFormat,
-            depthPixelFormat: view.depthStencilPixelFormat,
+            colorPixelFormat: formats.colorPixelFormat,
+            depthPixelFormat: formats.depthStencilPixelFormat,
             sampleCount: 1
         )
     }

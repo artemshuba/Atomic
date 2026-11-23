@@ -47,7 +47,6 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
     /// Whether all three pipelines are ready (set once the shader library is configured).
     var isReady: Bool { gatherPipeline != nil && temporalPipeline != nil && upsamplePipeline != nil }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         gatherPipeline = try MetalPipelineFactory.makeSSGIPipelineState(
             device: device, library: library, fragmentFunctionName: "f_ssgi_gather")

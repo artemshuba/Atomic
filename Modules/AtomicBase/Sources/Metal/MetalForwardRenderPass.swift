@@ -237,16 +237,14 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         pipelines.unregisterShaderMaterial(shaderID: shaderID)
     }
 
-    @MainActor
-    func configureCore(library: MTLLibrary, configuration: RenderConfiguration) throws {
-        try pipelines.configureCore(library: library, configuration: configuration)
+    func configureCore(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
+        try pipelines.configureCore(library: library, colorPixelFormat: colorPixelFormat)
         try lightTiling.configure(library: library)
         try reducedResolutionLightTiling.configure(library: library)
     }
 
-    @MainActor
-    func configureView(library: MTLLibrary, view: MTKView, sampleCount: Int) throws {
-        try pipelines.configureView(library: library, view: view, sampleCount: sampleCount)
+    func configureView(library: MTLLibrary, formats: MetalViewFormats) throws {
+        try pipelines.configureView(library: library, formats: formats)
     }
 
     // MARK: - Snapshot layer queries (delegating to the draw encoder)

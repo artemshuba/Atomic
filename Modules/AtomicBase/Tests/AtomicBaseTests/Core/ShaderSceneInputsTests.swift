@@ -55,6 +55,7 @@ final class ShaderSceneInputsTests: XCTestCase {
     /// whose transparent surfaces draw in the opaque pass (blue).
     func testTransparentShaderMaterialReadsTheDepthBehindIt() async throws {
         let renderer = try MetalRenderer()
+        try await renderer.prepare()
         try register(renderer, shaderID: "atomic.test.scene-depth", fragment: "f_scene_depth_probe")
         let (scene, camera) = Self.scene(shaderID: "atomic.test.scene-depth")
         XCTAssertTrue(renderer.forwardPass.transparentShaderMaterialsReadSceneDepth(

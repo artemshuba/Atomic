@@ -73,7 +73,6 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         for index in sliceContent.indices { sliceContent[index] = nil }
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         // The spot map is depth-only from a single perspective frustum — the directional shadow's
         // depth pipeline (`v_shadow`, depth32Float, no fragment shader) is exactly what it needs.

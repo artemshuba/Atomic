@@ -782,7 +782,12 @@ public final class MetalRenderer: @MainActor Renderer {
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
     private weak var view: MTKView?
+    /// The shader library, once the core pipelines built from it are the renderer's.
     private var library: MTLLibrary?
+    /// The core pipelines being built, until they are taken over.
+    private var coreBuild: MetalCoreBuild?
+    /// What the view-dependent pipelines are built for.
+    private var configuredViewFormats: MetalViewFormats?
     // Accumulated in `Double`: `Float` accumulation
     // jitters after hours and freezes after days. Converted to `Float` at snapshot boundaries.
     private var time: Double = 0.0
@@ -1049,8 +1054,7 @@ public final class MetalRenderer: @MainActor Renderer {
     ///   exist, or ``MetalRendererError/invalidShaderMaterialDefinition(_:)`` for malformed IDs.
     public func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition) throws {
         renderWorker.waitUntilIdleEncoding()
-        let lib = try loadCoreResourcesIfNeeded()
-        try forwardPass.registerShaderMaterial(definition, defaultLibrary: lib)
+        try forwardPass.registerShaderMaterial(definition, defaultLibrary: shaderLibrary())
     }
 
     /// Removes a registered shader-material definition and cached pipelines for ``shaderID``.
@@ -1073,71 +1077,189 @@ public final class MetalRenderer: @MainActor Renderer {
         self.view = view
 
         configure(view: view)
-        let lib = try loadCoreResourcesIfNeeded()
-        try forwardPass.configureView(library: lib, view: view, sampleCount: sampleCount)
-        try selectionOutlinePass.configure(library: lib, view: view)
-        try selectionWirePass.configure(library: lib, view: view)
-        try viewportOverlayPass.configure(library: lib, view: view)
+        // `prepare` is building the pipelines: it finishes the attachment when they are there.
+        if let coreBuild, !coreBuild.pipelines.isFinished { return }
+
+        try configureViewPipelines(for: view, library: loadCoreResourcesIfNeeded())
     }
 
-    /// Builds the view-independent GPU resources needed by both the live view
-    /// path and the offscreen still render. Idempotent: safe to call from
-    /// `attachTo` and from `renderImage` without an attached view.
+    /// Builds the renderer's pipelines in the background and returns once it can draw. The main actor is
+    /// held only to start and to take the result over.
+    ///
+    /// A host calls this ahead of its first scene. Meanwhile the renderer can be attached to a view and its
+    /// frames are skipped (``SceneView`` draws one once it is ready); whatever needs the pipelines at once, such
+    /// as a still, waits for them. Building compiles for a second or more on a cold Metal cache (an
+    /// app's first launch, or its first after an update changed the engine's shaders).
+    ///
+    /// - Parameter forView: also builds the pipelines a view draws with, at the current ``rasterSampleCount``.
+    public func prepare(forView: Bool = false) async throws {
+        guard library == nil else { return }
+
+        let build = try coreBuild ?? startCoreBuild(forView: forView)
+        await build.pipelines.wait()
+        try adoptCoreBuild(build)
+    }
+
+    /// Whether the renderer has its pipelines: until then ``prepare(forView:)`` is building them, or the
+    /// first thing that needs them will.
+    public var isPrepared: Bool { library != nil }
+
+    /// Builds the view-independent GPU resources needed by both the live view path and the offscreen
+    /// still render, now, unless they are built. Idempotent: safe to call from `attachTo` and from
+    /// `renderImage` without an attached view.
     @discardableResult
-    /// Builds the core pipelines on first use. `MetalPipelinePrewarm` mirrors this list off the main
-    /// thread; keep the two together.
     private func loadCoreResourcesIfNeeded() throws -> MTLLibrary {
         guard !isTornDown else { throw MetalRendererError.rendererTornDown }
         if let library {
             return library
         }
 
-        let lib = try device.makeDefaultLibrary(bundle: .module)
-        library = lib
-        try forwardPass.configureCore(library: lib, configuration: configuration)
-        downsamplePipeline = try MetalPipelineFactory.makeDownsamplePipelineState(
-            device: device,
-            library: lib,
-            colorPixelFormat: configuration.metalColorPixelFormat
-        )
-        try pathTracerPreviewDriver.configureDisplay(library: lib, colorPixelFormat: configuration.metalColorPixelFormat)
-        reducedResolutionCompositePass = try MetalReducedResolutionCompositePass(
-            device: device,
-            library: lib,
-            colorPixelFormat: .rgba16Float
-        )
-        volumetricPass = try MetalVolumetricPass(device: device, library: lib)
-        ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: lib)
-        // Ray-traced shadows require hardware ray tracing; skip the pass entirely on unsupported
-        // devices so the feature silently falls back to shadow maps.
+        let build = try coreBuild ?? startCoreBuild(forView: false)
+        build.pipelines.finishNow()
+        try adoptCoreBuild(build)
+        return build.library
+    }
+
+    /// The engine's shader library, before the core pipelines are there too.
+    private func shaderLibrary() throws -> MTLLibrary {
+        if let library = library ?? coreBuild?.library { return library }
+        return try device.makeDefaultLibrary(bundle: .module)
+    }
+
+    private func startCoreBuild(forView: Bool) throws -> MetalCoreBuild {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
+
+        let library = try device.makeDefaultLibrary(bundle: .module)
+        let viewFormats = forView
+            ? MetalViewFormats(colorPixelFormat: configuration.metalColorPixelFormat,
+                               depthStencilPixelFormat: .depth32Float, sampleCount: sampleCount)
+            : nil
+        let products = MetalCoreBuild.Products()
+        let build = MetalCoreBuild(
+            library: library, viewFormats: viewFormats, products: products,
+            pipelines: MetalPipelineBuild(steps: coreSteps(library: library, viewFormats: viewFormats, products: products),
+                                          lastStep: forwardStep(library: library, viewFormats: viewFormats)))
+        coreBuild = build
+        build.pipelines.start(qos: .userInitiated)
+        return build
+    }
+
+    /// The core pipelines but the forward pass's own, the first frame's first. Each step works on a pass of
+    /// its own, which nothing else touches until the build is taken over.
+    private func coreSteps(library: MTLLibrary, viewFormats: MetalViewFormats?,
+                           products: MetalCoreBuild.Products) -> [MetalPipelineBuild.Step] {
+        let device = device
+        let colorFormat = configuration.metalColorPixelFormat
+        let (shadow, pointShadow, spotShadow) = (shadowPass, pointShadowPass, spotShadowPass)
+        let (post, sky, probes, particles) = (rasterPostProcessPass, skyOcclusionPass, probeVolumePass, particlePass)
+        let (reflections, velocity, temporalAA, gi) = (screenSpaceReflectionPass, velocityPass, temporalAAPass, ssgiPass)
+        let (hiZPyramid, hiZVisibility) = (hiZPyramidPass, hiZVisibilityPass)
+        nonisolated(unsafe) let previewDriver = pathTracerPreviewDriver
+
+        // The forward pipelines compile side by side here; the forward pass then makes its own from
+        // Metal's cache (`forwardStep`).
+        var steps = MetalPipelinePrewarm.forwardBuilds(device: device, library: library, colorPixelFormat: colorFormat,
+                                                       viewSampleCount: viewFormats?.sampleCount ?? 1)
+            .map { build in { _ = try build() } as MetalPipelineBuild.Step }
+        steps += [
+            { try shadow.configure(library: library) },
+            { try post.configure(library: library, colorPixelFormat: colorFormat) },
+            { try sky.configure(library: library) },
+            { products.forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
+                device: device, library: library) },
+            { products.forwardDepthOnlyCutoutPipeline = try MetalPipelineFactory.makeForwardDepthOnlyCutoutPipelineState(
+                device: device, library: library) },
+            { try velocity.configure(library: library) },
+            { try temporalAA.configure(library: library) },
+            { try gi.configure(library: library) },
+            { products.ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: library) },
+            { try probes.configure(library: library) },
+            { try pointShadow.configure(library: library) },
+            { try spotShadow.configure(library: library) },
+            { products.iblPipelines = try MetalEnvironmentIBLPass.Pipelines(device: device, library: library) },
+            { products.atmospherePipelines = try MetalAtmosphereLUTPass.Pipelines(device: device, library: library) },
+            { particles.configure(library: library) },
+            { products.downsamplePipeline = try MetalPipelineFactory.makeDownsamplePipelineState(
+                device: device, library: library, colorPixelFormat: colorFormat) },
+            { products.reducedResolutionCompositePass = try MetalReducedResolutionCompositePass(
+                device: device, library: library, colorPixelFormat: .rgba16Float) },
+            { products.volumetricPass = try MetalVolumetricPass(device: device, library: library) },
+            { try reflections.configure(library: library, sceneColorPixelFormat: colorFormat) },
+            { try hiZPyramid.configure(library: library) },
+            { try hiZVisibility.configure(library: library) },
+            { try previewDriver.configureDisplay(library: library, colorPixelFormat: colorFormat) },
+        ]
+        // Ray-traced shadows require hardware ray tracing; skip the pass entirely on unsupported devices so
+        // the feature silently falls back to shadow maps.
         if device.supportsRaytracing {
-            rtShadowPass = try MetalRTShadowPass(device: device, library: lib)
+            steps.append { products.rtShadowPass = try MetalRTShadowPass(device: device, library: library) }
         }
-        forwardDepthOnlyPipeline = try MetalPipelineFactory.makeForwardDepthOnlyPipelineState(
-            device: device,
-            library: lib
-        )
-        forwardDepthOnlyCutoutPipeline = try MetalPipelineFactory.makeForwardDepthOnlyCutoutPipelineState(
-            device: device,
-            library: lib
-        )
-        try rasterPostProcessPass.configure(library: lib, colorPixelFormat: configuration.metalColorPixelFormat)
-        try shadowPass.configure(library: lib)
-        try pointShadowPass.configure(library: lib)
-        try spotShadowPass.configure(library: lib)
-        try skyOcclusionPass.configure(library: lib)
-        try probeVolumePass.configure(library: lib)
-        try environmentCoordinator.configure(library: lib)
-        particlePass.configure(library: lib)
-        try screenSpaceReflectionPass.configure(library: lib, sceneColorPixelFormat: configuration.metalColorPixelFormat)
-        try velocityPass.configure(library: lib)
-        try temporalAAPass.configure(library: lib)
-        try ssgiPass.configure(library: lib)
-        try hiZPyramidPass.configure(library: lib)
-        try hiZVisibilityPass.configure(library: lib)
-        try pathTracerCoordinator.configure(library: lib)
+        if let viewFormats {
+            let (outline, wire, overlay) = (selectionOutlinePass, selectionWirePass, viewportOverlayPass)
+            steps += [
+                { try outline.configure(library: library, formats: viewFormats) },
+                { try wire.configure(library: library, formats: viewFormats) },
+                { try overlay.configure(library: library, formats: viewFormats) },
+            ]
+        }
+        return steps
+    }
+
+    /// The forward pass's own pipelines, once the steps before have compiled them.
+    private func forwardStep(library: MTLLibrary, viewFormats: MetalViewFormats?) -> MetalPipelineBuild.Step {
+        let forward = forwardPass
+        let colorFormat = configuration.metalColorPixelFormat
+        return {
+            try forward.configureCore(library: library, colorPixelFormat: colorFormat)
+            if let viewFormats {
+                try forward.configureView(library: library, formats: viewFormats)
+            }
+        }
+    }
+
+    /// Takes over what `build` made, once; with a view attached meanwhile, makes what it still needs.
+    private func adoptCoreBuild(_ build: MetalCoreBuild) throws {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
+        guard library == nil else { return }
+        if let error = build.pipelines.error {
+            coreBuild = nil
+            throw error
+        }
+
+        let products = build.products
+        downsamplePipeline = products.downsamplePipeline
+        reducedResolutionCompositePass = products.reducedResolutionCompositePass
+        volumetricPass = products.volumetricPass
+        ambientOcclusionPass = products.ambientOcclusionPass
+        rtShadowPass = products.rtShadowPass
+        forwardDepthOnlyPipeline = products.forwardDepthOnlyPipeline
+        forwardDepthOnlyCutoutPipeline = products.forwardDepthOnlyCutoutPipeline
+        if let ibl = products.iblPipelines, let atmosphere = products.atmospherePipelines {
+            environmentCoordinator.adopt(ibl: ibl, atmosphere: atmosphere)
+        }
+        try pathTracerCoordinator.configure(library: build.library)
         shadowPass.updateMapSize(shadowSettings.mapSize, cascadeCount: shadowSettings.cascadeCount)
-        return lib
+        configuredViewFormats = build.viewFormats
+        library = build.library
+        coreBuild = nil
+
+        if let view {
+            try configureViewPipelines(for: view, library: build.library)
+        }
+    }
+
+    /// The pipelines that depend on the view's formats, unless they are built for them already.
+    private func configureViewPipelines(for view: MTKView, library: MTLLibrary) throws {
+        let formats = MetalViewFormats(colorPixelFormat: view.colorPixelFormat,
+                                       depthStencilPixelFormat: view.depthStencilPixelFormat, sampleCount: sampleCount)
+        if configuredViewFormats != formats {
+            try forwardPass.configureView(library: library, formats: formats)
+            try selectionOutlinePass.configure(library: library, formats: formats)
+            try selectionWirePass.configure(library: library, formats: formats)
+            try viewportOverlayPass.configure(library: library, formats: formats)
+            configuredViewFormats = formats
+        }
+        selectionOutlinePass.updateDrawableSize(to: view.drawableSize)
     }
 
     private func configure(view: MTKView) {
@@ -1172,7 +1294,7 @@ public final class MetalRenderer: @MainActor Renderer {
         // library + an attached view; if either is missing, `attachTo` applies the current sampleCount.
         if let library, let view {
             view.sampleCount = clamped
-            try? forwardPass.configureView(library: library, view: view, sampleCount: clamped)
+            try? configureViewPipelines(for: view, library: library)
             // Resolved depth is only allocated under MSAA; re-allocate at the current drawable size so
             // the post-resolve passes have a matching single-sample depth (or drop it at 1×).
             resolvedDepthTexture = nil
@@ -1752,7 +1874,7 @@ public final class MetalRenderer: @MainActor Renderer {
         var aheadCapture: LiveFrameCapture?
         var pipelineWaitSeconds: CFTimeInterval = 0
         if usesAsyncWorkerSubmission, overlapsFrameCaptureWithEncoding, renderWorker.hasAsyncFrameInFlight {
-            if forwardPass.isReady,
+            if library != nil, forwardPass.isReady,
                let cameraNode = cameraOverride ?? scene.activeCamera,
                let camera = cameraNode.getComponent(CameraComponent.self) {
                 aheadCapture = captureLiveFrame(scene: scene, cameraNode: cameraNode, camera: camera,
@@ -1800,7 +1922,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return
         }
 
-        guard forwardPass.isReady else {
+        guard library != nil, forwardPass.isReady else {
             frameStats.frameStatus = .skippedRendererNotReady
             frameOutcome = .skipped
             return

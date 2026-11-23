@@ -32,24 +32,28 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
 
     @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
+        try configure(library: library, formats: MetalViewFormats(view: view))
+        updateDrawableSize(to: view.drawableSize)
+    }
+
+    func configure(library: MTLLibrary, formats: MetalViewFormats) throws {
         maskPipeline = try MetalPipelineFactory.makeSelectionOutlineMaskPipelineState(
             device: device,
             library: library,
-            depthPixelFormat: view.depthStencilPixelFormat
+            depthPixelFormat: formats.depthStencilPixelFormat
         )
         outlinePipeline = try MetalPipelineFactory.makeSelectionOutlineCompositePipelineState(
             device: device,
             library: library,
-            colorPixelFormat: view.colorPixelFormat
+            colorPixelFormat: formats.colorPixelFormat
         )
         highlightPipeline = try MetalPipelineFactory.makeObjectHighlightPipelineState(
             device: device,
             library: library,
-            colorPixelFormat: view.colorPixelFormat
+            colorPixelFormat: formats.colorPixelFormat
         )
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)
-        updateDrawableSize(to: view.drawableSize)
     }
 
     func updateDrawableSize(to size: CGSize) {

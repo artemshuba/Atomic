@@ -50,7 +50,6 @@ final class MetalParticlePass: @unchecked Sendable {
         self.device = device
     }
 
-    @MainActor
     func configure(library: MTLLibrary) {
         self.library = library
 

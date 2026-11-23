@@ -82,7 +82,6 @@ final class MetalRasterPostProcessPass: @unchecked Sendable {
         return variant
     }
 
-    @MainActor
     func configure(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         self.library = library
         configuredColorPixelFormat = colorPixelFormat

@@ -34,7 +34,6 @@ final class MetalHiZPyramidPass: @unchecked Sendable {
         self.storageMode = storageMode
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         initDepthPipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "hiz_init_depth")

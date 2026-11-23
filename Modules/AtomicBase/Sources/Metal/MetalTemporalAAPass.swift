@@ -45,7 +45,6 @@ final class MetalTemporalAAPass: @unchecked Sendable {
     /// Whether the resolve pipeline is ready (set once the shader library is configured).
     var isReady: Bool { pipeline != nil }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeTemporalAAPipelineState(device: device, library: library)
     }

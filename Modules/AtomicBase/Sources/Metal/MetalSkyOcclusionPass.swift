@@ -52,7 +52,6 @@ final class MetalSkyOcclusionPass: @unchecked Sendable {
         drawnKey = nil
     }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         pipeline = try MetalPipelineFactory.makeShadowPipelineState(device: device, library: library)
         depthState = MetalPipelineFactory.makeDepthState(device: device)

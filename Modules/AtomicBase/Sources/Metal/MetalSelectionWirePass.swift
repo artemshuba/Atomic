@@ -94,11 +94,15 @@ final class MetalSelectionWirePass: @unchecked Sendable {
 
     @MainActor
     func configure(library: MTLLibrary, view: MTKView) throws {
+        try configure(library: library, formats: MetalViewFormats(view: view))
+    }
+
+    func configure(library: MTLLibrary, formats: MetalViewFormats) throws {
         pipeline = try MetalPipelineFactory.makeSelectionWirePipelineState(
             device: device,
             library: library,
-            colorPixelFormat: view.colorPixelFormat,
-            depthPixelFormat: view.depthStencilPixelFormat
+            colorPixelFormat: formats.colorPixelFormat,
+            depthPixelFormat: formats.depthStencilPixelFormat
         )
         depthReadOnlyState = MetalPipelineFactory.makeDepthReadOnlyState(device: device)
         depthAlwaysReadOnlyState = MetalPipelineFactory.makeDepthAlwaysReadOnlyState(device: device)

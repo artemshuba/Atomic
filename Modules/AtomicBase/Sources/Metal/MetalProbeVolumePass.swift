@@ -97,7 +97,6 @@ final class MetalProbeVolumePass: @unchecked Sendable {
     /// Whether cycles remain before the probes settle.
     var isUpdatePending: Bool { output != nil && cycle < targetCycles }
 
-    @MainActor
     func configure(library: MTLLibrary) throws {
         guard device.supportsRaytracing else { return }
         tracePipeline = try MetalPipelineFactory.makeComputePipelineState(

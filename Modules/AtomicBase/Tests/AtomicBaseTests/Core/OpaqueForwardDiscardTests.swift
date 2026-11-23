@@ -26,7 +26,7 @@ final class OpaqueForwardDiscardTests: XCTestCase {
     func testOpaquePipelinesHaveACachedTwinThatCannotDiscard() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let store = MetalForwardPipelineStore(device: device)
-        try store.configureCore(library: makeAtomicBaseLibrary(device: device), configuration: RenderConfiguration())
+        try store.configureCore(library: makeAtomicBaseLibrary(device: device), colorPixelFormat: RenderConfiguration().metalColorPixelFormat)
         let opaque = try XCTUnwrap(store.pipeline)
         let twin = try XCTUnwrap(store.nonDiscardingTwin(of: opaque))
         XCTAssertFalse(twin === opaque, "the twin is its own pipeline")
