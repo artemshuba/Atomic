@@ -46,6 +46,18 @@ final class InputCaptureExternalDragTests: XCTestCase {
         XCTAssertTrue(view.registeredDraggedTypes.isEmpty)
     }
 
+    /// With ⌘ held AppKit leaves the source no copy, and would refuse one.
+    func testADropDoesWhatTheSourceAllows() {
+        let view = makeView()
+        view.externalDrags = ExternalDragHandlers(types: [itemType], onUpdate: { _ in true },
+                                                  onExit: {}, onDrop: { _ in true })
+        let drag = FakeDraggingInfo(location: NSPoint(x: 10, y: 10))
+        drag.draggingSourceOperationMask = .generic
+        XCTAssertEqual(view.draggingUpdated(drag), .generic)
+        drag.draggingSourceOperationMask = [.copy, .move]
+        XCTAssertEqual(view.draggingUpdated(drag), .copy)
+    }
+
     func testRefusedDragKeepsItsImage() {
         let view = makeView()
         view.externalDrags = ExternalDragHandlers(types: [itemType], onUpdate: { _ in false },
@@ -67,7 +79,7 @@ private final class FakeDraggingInfo: NSObject, NSDraggingInfo {
     init(location: NSPoint) { draggingLocation = location }
 
     var draggingDestinationWindow: NSWindow? { nil }
-    var draggingSourceOperationMask: NSDragOperation { .copy }
+    var draggingSourceOperationMask: NSDragOperation = .copy
     var draggedImageLocation: NSPoint { draggingLocation }
     var draggedImage: NSImage? { nil }
     var draggingSource: Any? { nil }

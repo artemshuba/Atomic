@@ -435,6 +435,20 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
         claimInput()
         notifyInputEvent()
         updateModifierKeys(with: event)
+        replayPrimaryDrag()
+    }
+
+    /// Reports a captured drag again where it is, so what a held key changes shows at once and not with the next move.
+    private func replayPrimaryDrag() {
+        guard primaryDragIsCaptured, didDragLeftMouse, let point = lastLeftDragPoint else { return }
+
+        let pointer = pointerPosition(from: point)
+        _ = onPrimaryDrag?(PointerDrag(
+            position: pointer.position,
+            viewportSize: pointer.viewportSize,
+            delta: .zero,
+            phase: .changed
+        ))
     }
 
     func shouldForwardUnhandledKeyDown(_ event: NSEvent) -> Bool {
@@ -929,7 +943,14 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
             let frame = NSRect(origin: item.draggingFrame.origin, size: NSSize(width: 1, height: 1))
             item.setDraggingFrame(frame, contents: Self.clearDragImage)
         }
-        return .copy
+        return Self.operation(allowedBy: sender)
+    }
+
+    /// What a drop this view takes does: a copy, or where a held modifier leaves the source no copy (⌘), what it leaves.
+    /// AppKit refuses a drop whose operation the source doesn't allow.
+    private static func operation(allowedBy sender: NSDraggingInfo) -> NSDragOperation {
+        let allowed = sender.draggingSourceOperationMask
+        return [.copy, .move, .generic].first { allowed.contains($0) } ?? .copy
     }
 
     private static let clearDragImage = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
