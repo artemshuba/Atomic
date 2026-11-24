@@ -236,9 +236,9 @@ enum HandleOverlayGeometry {
 
     /// How long a turn arrow's arc is either side of its middle, its shaft's half width, its heads' length and half
     /// width, and the ring's it opens from, of the ring's outer radius.
-    private static let turnArcReach: Float = 1.7
-    private static let turnShaftHalfWidth: Float = 0.3
-    private static let turnHeadLength: Float = 1.05
+    private static let turnArcReach: Float = 1.25
+    private static let turnShaftHalfWidth: Float = 0.36
+    private static let turnHeadLength: Float = 0.95
     private static let turnHeadHalfWidth: Float = 0.85
     private static let turnRingRadius: Float = 0.8
     private static let turnRingHalfWidth: Float = 0.2

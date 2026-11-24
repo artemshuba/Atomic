@@ -423,10 +423,15 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
     /// A host that wires neither leaves the commands to whoever is next in the responder chain.
     override func responds(to selector: Selector!) -> Bool {
         switch selector {
-        case #selector(copy(_:)): onCopyCommand != nil
-        case #selector(paste(_:)): onPasteCommand != nil
+        case #selector(copy(_:)): isWired { onCopyCommand != nil }
+        case #selector(paste(_:)): isWired { onPasteCommand != nil }
         default: super.responds(to: selector)
         }
+    }
+
+    /// Whether the host wired a command. Asked off the main thread, where no command is sent, it says no.
+    private nonisolated func isWired(_ isWired: @MainActor () -> Bool) -> Bool {
+        Thread.isMainThread && MainActor.assumeIsolated(isWired)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

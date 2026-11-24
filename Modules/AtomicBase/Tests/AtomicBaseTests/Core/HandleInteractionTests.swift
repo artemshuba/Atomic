@@ -399,7 +399,7 @@ final class HandleInteractionTests: XCTestCase {
 
         XCTAssertEqual(extent(0).x, 20, accuracy: 0.1)
         XCTAssertEqual(extent(0).y, 20, accuracy: 0.2)
-        XCTAssertGreaterThan(extent(1).x, 45)
+        XCTAssertGreaterThan(extent(1).x, 32)
         XCTAssertLessThan(extent(1).y, 20)
     }
 
