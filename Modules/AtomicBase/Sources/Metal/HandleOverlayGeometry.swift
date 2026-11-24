@@ -79,6 +79,18 @@ enum HandleOverlayGeometry {
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
+        case .stretchArrow(let axis, let amount):
+            appendStretchArrow(
+                center: center,
+                sizeInPixels: half * 2,
+                axis: axis,
+                amount: amount,
+                color: color,
+                projector: projector,
+                anchor: anchor,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
         case .planeQuad(let normal):
             appendPlaneQuad(
                 center: center,
@@ -177,6 +189,55 @@ enum HandleOverlayGeometry {
             drawableSize: drawableSize,
             vertices: &vertices
         )
+    }
+
+    /// How much of an axis must lie across the view, not along it, for an arrow along it to show, and to show whole.
+    private static let leastAcross: Float = 0.12
+    private static let wholeAcross: Float = 0.4
+
+    /// A disc stretched into a double-headed arrow along the on-screen projection of `axis`.
+    private static func appendStretchArrow(
+        center: SIMD2<Float>,
+        sizeInPixels: Float,
+        axis: Vector3,
+        amount: Float,
+        color: SIMD4<Float>,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let across = share(of: axis, acrossViewAt: anchor, center: center, projector: projector)
+        let shown = min(max((across - leastAcross) / (wholeAcross - leastAcross), 0), 1)
+        let direction = screenDirection(of: axis, at: anchor, center: center, projector: projector)
+        let perpendicular = SIMD2<Float>(-direction.y, direction.x)
+        let edge = StretchArrowOutline(amount: amount * shown).upperEdge
+        for (first, second) in zip(edge, edge.dropFirst()) {
+            let along0 = center + direction * (first.x * sizeInPixels)
+            let along1 = center + direction * (second.x * sizeInPixels)
+            let off0 = perpendicular * (first.y * sizeInPixels), off1 = perpendicular * (second.y * sizeInPixels)
+            appendQuad(along0 - off0, along0 + off0, along1 + off1, along1 - off1,
+                       color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// How much of a step along `axis` is seen across the view, 0 to 1: how long it is on screen beside the longest of
+    /// three steps at right angles.
+    private static func share(
+        of axis: Vector3,
+        acrossViewAt anchor: Vector3,
+        center: SIMD2<Float>,
+        projector: ScreenSpaceProjector
+    ) -> Float {
+        func length(of step: Vector3) -> Float {
+            guard let end = projector.project(anchor + step) else { return 0 }
+            return simd_length(SIMD2<Float>(end.x, end.y) - center)
+        }
+
+        let step: Float = 0.05
+        let longest = [Vector3(step, 0, 0), Vector3(0, step, 0), Vector3(0, 0, step)].map(length).max() ?? 0
+        guard longest > 1e-4 else { return 0 }
+        return min(length(of: axis.normalized() * step) / longest, 1)
     }
 
     /// A small filled square on the plane `normal`, oriented by the plane's on-screen basis, sized in

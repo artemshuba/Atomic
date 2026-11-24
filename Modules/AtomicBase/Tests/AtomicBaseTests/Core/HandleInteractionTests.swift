@@ -348,7 +348,8 @@ final class HandleInteractionTests: XCTestCase {
     func testOverlayGeometryEmitsTrianglesForEachShape() throws {
         let camera = try makeCamera()
         let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 256, height: 128)
-        for shape in [HandleShape.dot, .ring, .axisArrow(Vector3(1, 0, 0)), .planeQuad(Vector3(0, 0, 1))] {
+        for shape in [HandleShape.dot, .ring, .axisArrow(Vector3(1, 0, 0)), .planeQuad(Vector3(0, 0, 1)),
+                      .stretchArrow(axis: Vector3(1, 0, 0), amount: 0.5)] {
             let set = HandleSet(handles: [Handle(id: 1, worldPosition: .zero, shape: shape, screenSize: 24)])
             let vertices = HandleOverlayGeometry.makeVertices(
                 handles: set,
@@ -358,6 +359,28 @@ final class HandleInteractionTests: XCTestCase {
             XCTAssertFalse(vertices.isEmpty, "shape \(shape) must emit geometry")
             XCTAssertEqual(vertices.count % 3, 0, "geometry is whole triangles")
         }
+    }
+
+    /// A dot stretches along its axis as seen on screen; one seen end on stays a dot.
+    func testAStretchedDotIsLongerAlongItsAxis() throws {
+        let camera = try makeCamera()
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 400, height: 400)
+        func extent(_ axis: Vector3, _ amount: Float) -> SIMD2<Float> {
+            let handle = Handle(id: 1, worldPosition: .zero, shape: .stretchArrow(axis: axis, amount: amount),
+                                screenSize: 20)
+            let points = HandleOverlayGeometry.makeVertices(handles: HandleSet(handles: [handle]), projector: projector,
+                                                            drawableSize: SIMD2<Float>(400, 400)).map(\.position)
+            let xs = points.map(\.x), ys = points.map(\.y)
+            return SIMD2(xs.max()! - xs.min()!, ys.max()! - ys.min()!) * 200
+        }
+
+        XCTAssertEqual(extent(Vector3(1, 0, 0), 0).x, 20, accuracy: 0.1)
+        XCTAssertEqual(extent(Vector3(1, 0, 0), 0).y, 20, accuracy: 0.1)
+        let across = extent(Vector3(1, 0, 0), 1), up = extent(Vector3(0, 1, 0), 1), away = extent(Vector3(0, 0, 1), 1)
+        XCTAssertEqual(across.x, 38, accuracy: 0.1)
+        XCTAssertLessThan(across.y, 20)
+        XCTAssertEqual(up.y, 38, accuracy: 0.1)
+        XCTAssertEqual(away.x, 20, accuracy: 0.1)
     }
 
     // MARK: - Coordinator (input-callback layer: capture, hover callback, drag lifecycle)
