@@ -14,9 +14,12 @@ public enum HandleShape: Sendable, Equatable {
     case ring
     /// A stem-plus-arrowhead pointing along a world-space axis, projected to the screen.
     case axisArrow(Vector3)
-    /// A disc stretched, by `amount` from 0 to 1, into a double-headed arrow along a world-space axis, projected to the
-    /// screen: a grab dot that says which way it is pulled as it is hovered. An axis seen end on stays a disc.
+    /// A disc stretched, by `amount` from 0 to 1, into an arrow along a world-space axis, projected to the screen: a grab
+    /// dot that says which way it is pulled as it is hovered. An axis seen end on stays a disc.
     case stretchArrow(axis: Vector3, amount: Float)
+    /// A ring opened, by `amount` from 0 to 1, into an arc with an arrowhead at each end, along the way the handle goes
+    /// round the world-space `axis` through `pivot`: a rotation grip that says so as it is hovered.
+    case turnArrow(pivot: Vector3, axis: Vector3, amount: Float)
     /// A small square drawn on the plane with the given world-space normal, projected to the screen.
     case planeQuad(Vector3)
 }

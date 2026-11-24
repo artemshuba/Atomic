@@ -91,6 +91,19 @@ enum HandleOverlayGeometry {
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
+        case .turnArrow(let pivot, let axis, let amount):
+            appendTurnArrow(
+                center: center,
+                radius: half,
+                pivot: pivot,
+                axis: axis,
+                amount: amount,
+                color: color,
+                projector: projector,
+                anchor: anchor,
+                drawableSize: drawableSize,
+                vertices: &vertices
+            )
         case .planeQuad(let normal):
             appendPlaneQuad(
                 center: center,
@@ -195,7 +208,7 @@ enum HandleOverlayGeometry {
     private static let leastAcross: Float = 0.12
     private static let wholeAcross: Float = 0.4
 
-    /// A disc stretched into a double-headed arrow along the on-screen projection of `axis`.
+    /// A disc stretched into an arrow along the on-screen projection of `axis`.
     private static func appendStretchArrow(
         center: SIMD2<Float>,
         sizeInPixels: Float,
@@ -217,6 +230,112 @@ enum HandleOverlayGeometry {
             let along1 = center + direction * (second.x * sizeInPixels)
             let off0 = perpendicular * (first.y * sizeInPixels), off1 = perpendicular * (second.y * sizeInPixels)
             appendQuad(along0 - off0, along0 + off0, along1 + off1, along1 - off1,
+                       color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// How long a turn arrow's arc is either side of its middle, its shaft's half width, its heads' length and half
+    /// width, and the ring's it opens from, of the ring's outer radius.
+    private static let turnArcReach: Float = 1.7
+    private static let turnShaftHalfWidth: Float = 0.3
+    private static let turnHeadLength: Float = 1.05
+    private static let turnHeadHalfWidth: Float = 0.85
+    private static let turnRingRadius: Float = 0.8
+    private static let turnRingHalfWidth: Float = 0.2
+    /// How far round a turn arrow's arc goes either way, radians: bent enough to be seen as one however wide the circle
+    /// the handle goes round. And how many pieces it is drawn in.
+    private static let turnAngle: Float = 0.9
+    private static let turnPieceCount = 32
+
+    /// A ring opened into an arc, with a head at each end, along the circle the handle goes round.
+    private static func appendTurnArrow(
+        center: SIMD2<Float>,
+        radius: Float,
+        pivot: Vector3,
+        axis: Vector3,
+        amount: Float,
+        color: SIMD4<Float>,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let amount = min(max(amount, 0), 1)
+        let arc = turnArc(reach: radius * turnArcReach, pivot: pivot, axis: axis, anchor: anchor, projector: projector)
+        guard amount > 0, let arc else {
+            appendRing(center: center, outerRadius: radius, innerRadius: max(1, radius * 0.6), color: color,
+                       drawableSize: drawableSize, vertices: &vertices)
+            return
+        }
+
+        // The ring is cut across from where it bulges, so that each half swings out to its own end of the arc.
+        let chord = simd_normalize(arc[arc.count - 1] - arc[0])
+        let bulge = arc[arc.count / 2] - (arc[0] + arc[arc.count - 1]) / 2
+        let normal = SIMD2<Float>(-chord.y, chord.x)
+        let outward = simd_dot(bulge, normal) >= 0 ? normal : -normal
+        let line = arc.enumerated().map { index, point in
+            let angle = (Float(index) / Float(arc.count - 1) * 2 - 1) * .pi
+            let ring = center + (outward * cos(angle) + chord * sin(angle)) * (radius * turnRingRadius)
+            return ring + (point - ring) * amount
+        }
+        let halfWidth = radius * (turnRingHalfWidth + (turnShaftHalfWidth - turnRingHalfWidth) * amount)
+        appendLine(line, halfWidth: halfWidth, color: color, drawableSize: drawableSize, vertices: &vertices)
+        for (end, before) in [(line[0], line[1]), (line[line.count - 1], line[line.count - 2])] {
+            let direction = simd_normalize(end - before)
+            let side = SIMD2<Float>(-direction.y, direction.x) * (radius * turnHeadHalfWidth * amount)
+            appendTriangle(end + direction * (radius * turnHeadLength * amount), end + side, end - side,
+                           color: color, drawableSize: drawableSize, vertices: &vertices)
+        }
+    }
+
+    /// The arc, on screen, of a circle that touches the one through `anchor` round `axis` through `pivot` there, `reach`
+    /// pixels either way; nil for one that can't be seen.
+    private static func turnArc(
+        reach: Float,
+        pivot: Vector3,
+        axis: Vector3,
+        anchor: Vector3,
+        projector: ScreenSpaceProjector
+    ) -> [SIMD2<Float>]? {
+        let axis = axis.normalized()
+        let arm = anchor - pivot
+        let along = axis * Vector3.dot(arm, axis)
+        let across = arm - along
+        guard across.length() > 1e-4 else { return nil }
+
+        let outward = across.normalized(), aside = Vector3.cross(axis, outward)
+        func point(_ offset: Vector3) -> SIMD2<Float>? {
+            projector.project(anchor + offset).map { SIMD2($0.x, $0.y) }
+        }
+
+        let step: Float = 0.01
+        guard let before = point(aside * -step), let after = point(aside * step) else { return nil }
+        let pixelsPerUnit = simd_length(after - before) / (2 * step)
+        guard pixelsPerUnit > 1e-3 else { return nil }
+        let circleRadius = min(reach / (turnAngle * pixelsPerUnit), across.length())
+        let points = (0...turnPieceCount).compactMap { piece in
+            let angle = (Float(piece) / Float(turnPieceCount) * 2 - 1) * turnAngle
+            return point((outward * (cos(angle) - 1) + aside * sin(angle)) * circleRadius)
+        }
+        guard points.count == turnPieceCount + 1, simd_distance(points[0], points[turnPieceCount]) > 1 else { return nil }
+        return points
+    }
+
+    /// A line of `halfWidth` through `points`, its corners mitred.
+    private static func appendLine(
+        _ points: [SIMD2<Float>],
+        halfWidth: Float,
+        color: SIMD4<Float>,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        let sides = points.indices.map { index in
+            let direction = simd_normalize(points[min(index + 1, points.count - 1)] - points[max(index - 1, 0)])
+            return SIMD2<Float>(-direction.y, direction.x) * halfWidth
+        }
+        for index in points.indices.dropLast() {
+            appendQuad(points[index] - sides[index], points[index] + sides[index],
+                       points[index + 1] + sides[index + 1], points[index + 1] - sides[index + 1],
                        color: color, drawableSize: drawableSize, vertices: &vertices)
         }
     }
