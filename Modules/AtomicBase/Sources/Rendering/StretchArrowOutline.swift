@@ -1,16 +1,17 @@
 import Foundation
 
-/// A grab dot on its way to the arrow that says which way it is pulled: a disc at `amount` 0, an arrow at 1, and what
-/// lies between on the way. ``HandleShape/stretchArrow(axis:amount:)`` draws it, and so may hosts that draw handles of
+/// A grab dot on its way to the arrow that says which way it is pulled: a disc at `amount` 0, at 1 an arrow that grows
+/// out of where the disc was, and what lies between on the way. ``HandleShape/stretchArrow(axis:amount:)`` draws it, and so may hosts that draw handles of
 /// their own.
 public struct StretchArrowOutline: Sendable, Equatable {
-    /// Where the arrow's tail and tip are along the axis, its shaft's and its head's half widths, of the dot's diameter.
-    private static let tail: Float = -0.6
-    private static let tip: Float = 1.15
-    private static let shaftHalfWidth: Float = 0.17
-    private static let headHalfWidth: Float = 0.46
+    /// The arrow's shaft's and its head's half widths, and where its tail and tip are along the axis, of the dot's
+    /// diameter. The tail's rounding is about the dot's middle.
+    private static let shaftHalfWidth: Float = 0.24
+    private static let headHalfWidth: Float = 0.62
+    private static let tail: Float = -shaftHalfWidth
+    private static let tip: Float = 1.3
     /// Where the head begins, of the way from the tail to the tip.
-    private static let headStart: Float = 0.62
+    private static let headStart: Float = 0.5
     /// How many slices the disc is cut into, and the arrow's rounded tail.
     private static let sliceCount = 40
     private static let tailSliceCount = 8

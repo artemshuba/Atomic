@@ -378,9 +378,9 @@ final class HandleInteractionTests: XCTestCase {
         XCTAssertEqual(extent(Vector3(1, 0, 0), 0).x, 20, accuracy: 0.1)
         XCTAssertEqual(extent(Vector3(1, 0, 0), 0).y, 20, accuracy: 0.1)
         let across = extent(Vector3(1, 0, 0), 1), up = extent(Vector3(0, 1, 0), 1), away = extent(Vector3(0, 0, 1), 1)
-        XCTAssertEqual(across.x, 35, accuracy: 0.1)
-        XCTAssertLessThan(across.y, 20)
-        XCTAssertEqual(up.y, 35, accuracy: 0.1)
+        XCTAssertEqual(across.x, 30.8, accuracy: 0.1)
+        XCTAssertEqual(across.y, 24.8, accuracy: 0.1)
+        XCTAssertEqual(up.y, 30.8, accuracy: 0.1)
         XCTAssertEqual(away.x, 20, accuracy: 0.1)
     }
 
