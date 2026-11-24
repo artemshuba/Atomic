@@ -420,6 +420,15 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
         onPasteCommand?()
     }
 
+    /// A host that wires neither leaves the commands to whoever is next in the responder chain.
+    override func responds(to selector: Selector!) -> Bool {
+        switch selector {
+        case #selector(copy(_:)): onCopyCommand != nil
+        case #selector(paste(_:)): onPasteCommand != nil
+        default: super.responds(to: selector)
+        }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(copy(_:)):

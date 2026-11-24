@@ -58,6 +58,14 @@ final class InputCaptureExternalDragTests: XCTestCase {
         XCTAssertEqual(view.draggingUpdated(drag), .copy)
     }
 
+    /// Copy and Paste go on along the responder chain where the host wires neither.
+    func testUnwiredClipboardCommandsAreLeftToOthers() {
+        let view = makeView()
+        XCTAssertFalse(view.responds(to: #selector(InputCaptureNSView.copy(_:))))
+        XCTAssertFalse(view.responds(to: #selector(InputCaptureNSView.paste(_:))))
+        XCTAssertTrue(view.responds(to: #selector(NSResponder.keyDown(with:))))
+    }
+
     func testRefusedDragKeepsItsImage() {
         let view = makeView()
         view.externalDrags = ExternalDragHandlers(types: [itemType], onUpdate: { _ in false },
