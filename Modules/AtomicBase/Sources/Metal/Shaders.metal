@@ -418,6 +418,21 @@ static float2 part_texture_offset(float packedSeed) {
     return fract(float2(sin(seed * 127.1 + 0.3) * 43758.5453, sin(seed * 311.7 + 1.7) * 24634.6345));
 }
 
+/// Parts store their depth in `uv1.y` offset by 8 m (`BoxMeshBuilder.partDepthOffset`); below half of it, a
+/// mesh has no part frame and `uv1` holds something else.
+constant float partDepthOffset = 8.0;
+
+/// What a point's depth adds to its place across the maps, metres: the maps lie across a part's width, so
+/// on its edges, where the width does not change, they go on through the thickness. An end, which looks
+/// down the grain, keeps the width alone.
+static float part_edge_wrap(float packedDepth, float3 normal, float3 grain) {
+    if (packedDepth < partDepthOffset * 0.5) {
+        return 0.0;
+    }
+    float endGrain = smoothstep(0.6, 0.9, abs(dot(normal, grain)) / max(length(grain), 1e-5));
+    return (packedDepth - partDepthOffset) * (1.0 - endGrain);
+}
+
 /// A material map at `uv`, or blended over the three planes when `triplanar`.
 static float4 sample_material_map(texture2d<float> map, sampler textureSampler, float2 uv,
                                   bool triplanar, TriplanarMapping mapping) {
@@ -551,6 +566,7 @@ static float4 shade_forward_main(VSOut in,
     uint textureMapping = (uint)round(material.anisotropy.w);
     bool triplanar = textureMapping == 1;
     if (textureMapping == 2) {
+        materialUV.y += part_edge_wrap(in.uv1.y, N, in.tangent.xyz) * material.uvTransform.w;
         materialUV += part_texture_offset(in.uv1.x);
     }
     TriplanarMapping triplanarMapping = triplanar_mapping(in.worldPos, N, material.uvTransform);

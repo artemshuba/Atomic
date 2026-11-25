@@ -9,7 +9,8 @@ public enum MaterialTextureMapping: Int, Sendable, Equatable, CaseIterable {
     case worldTriplanar = 1
     /// Through the mesh's UVs, each part shifted across the (tiling) maps by a hash of the seed in the
     /// fraction of its `uv1.x`: parts that carry their own frame and seed (furniture boards, laid on along
-    /// their grain) each show their own stretch of the texture instead of the same one. The path tracer
-    /// reads the UVs without the shift.
+    /// their grain) each show their own stretch of the texture instead of the same one. Across a part's
+    /// edges the maps go on through its thickness (`uv1.y`), so a board's edge is not smeared from one row
+    /// of texels. The path tracer reads the UVs without either.
     case partUV = 2
 }
