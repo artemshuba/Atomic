@@ -81,8 +81,9 @@ final class ProbeVolumeTests: XCTestCase {
     }
 
     /// A host may take a wall out of the camera's sight and leave it in the light: the back of a cupboard that stood
-    /// against it comes into view, next to the probes outside.
-    func testTheBackOfACupboardAgainstAnUnseenWallIsNotLitFromOutside() async throws {
+    /// against it comes into view, next to the probes outside. It stands where that wall did, so it is lit as the wall
+    /// was, not scaled up as the room is.
+    func testTheBackOfACupboardAgainstAnUnseenWallIsLitLikeTheWall() async throws {
         let renderer = try makeRenderer(probes: true, shelteredIntensity: 4)
         let (scene, _, sun) = makeRoom(window: true)
         sun.getComponent(LightComponent.self)?.intensity = 0
@@ -99,8 +100,32 @@ final class ProbeVolumeTests: XCTestCase {
                                                   supersampleFactor: 1)
         let image = try XCTUnwrap(rendered)
         let middle = (image.height / 2 * image.width + image.width / 2) * 4
+        let outside = try await renderOutsideWall(shelteredIntensity: 4)
 
-        XCTAssertLessThan(image.rgba8Pixels[middle + 1], 40, "the wall keeps the sky from it")
+        XCTAssertLessThan(Float(image.rgba8Pixels[middle + 1]), outside * 1.15)
+    }
+
+    /// An eave stands over the wall under it: in the height map that looks like a roof.
+    func testTheCoveredIntensityDoesNotReachAWallUnderAnEave() async throws {
+        func brightness(shelteredIntensity: Float) async throws -> Float {
+            let renderer = try makeRenderer(probes: true, shelteredIntensity: shelteredIntensity)
+            let (scene, _, sun) = makeRoom(window: true)
+            sun.getComponent(LightComponent.self)?.intensity = 0
+            let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear,
+                                      specularStrength: 0, roughness: 1)
+            scene.addMesh(name: "Eave", mesh: Primitives.cube(size: 1), material: white,
+                          position: Vector3(-2.35, 1.6, 0), scale: Vector3(0.3, 0.04, 2))
+            let camera = scene.addCamera(position: Vector3(-2.8, 1, 0), lookAt: Vector3(-2.2, 1, 0), fov: 30)
+            let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
+                                                      supersampleFactor: 1)
+            let image = try XCTUnwrap(rendered)
+            return Float(image.rgba8Pixels[(image.height / 2 * image.width + image.width / 2) * 4 + 1])
+        }
+        let plain = try await brightness(shelteredIntensity: 1)
+        let bright = try await brightness(shelteredIntensity: 4)
+
+        XCTAssertGreaterThan(plain, 60, "the sky lights it")
+        XCTAssertEqual(bright, plain, accuracy: max(plain * 0.05, 1))
     }
 
     func testTheLayoutWidensItsSpacingToStayWithinTheBudget() {

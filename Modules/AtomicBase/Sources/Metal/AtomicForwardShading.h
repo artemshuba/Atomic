@@ -1010,6 +1010,13 @@ static inline float directional_shadow_thickness(float3 worldPos, depth2d_array<
     return max(projected.z - occluderDepth, 0.0) / max(depthPerMetre, 1e-6);
 }
 
+// How far out along the way a surface faces it must be covered to count as covered, metres: past a sill or an eave.
+constant float skyOcclusionFacingReach = 0.4;
+// How far from a roof's edge a surface counts as covered, metres: the outer part of a window's reveal does not.
+constant float skyOcclusionEdge = 0.09;
+// How far above a surface what covers it must be, metres.
+constant float skyOcclusionCoverStep = 0.03;
+
 // Sky occlusion (top-down height map, texture 33): the world height of the highest shadow caster
 // above `position`'s ground point, or a very low value where the map holds nothing or does not reach.
 static float sky_occlusion_top_height(float3 position,
@@ -1024,6 +1031,14 @@ static float sky_occlusion_top_height(float3 position,
     }
     float depth = skyOcclusionTexture.sample(heightSampler, uv);
     return frame.skyOcclusionParams.w - depth * frame.skyOcclusionDepth.x;
+}
+
+// Whether something stands above `origin`, 0...1 with the map's soft step.
+static float sky_occlusion_blocked(float3 origin,
+                                   depth2d<float> skyOcclusionTexture,
+                                   constant FrameUniforms& frame) {
+    float softness = max(frame.skyOcclusionDepth.w, 0.001);
+    return smoothstep(-softness, softness, sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
 }
 
 // How much of the sky a surface sees, 0...1, from the top-down height map of the shadow casters: one
@@ -1043,8 +1058,22 @@ static float sky_occlusion_visibility(float3 worldPos,
     float reach = max(frame.skyOcclusionParams.z, 0.05);
     float3 origin = worldPos + N * frame.skyOcclusionDepth.z;
 
-    float upBlocked = smoothstep(-softness, softness,
-                                 sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
+    // Out of every ray's reach of the map nothing is known to stand: the ground round a house, most of the picture.
+    float4x4 toMap = frame.skyOcclusionViewProj;
+    float2 reachInMap = reach * float2(length(float3(toMap[0][0], toMap[1][0], toMap[2][0])),
+                                       length(float3(toMap[0][1], toMap[1][1], toMap[2][1])));
+    if (any(abs((toMap * float4(origin, 1.0)).xy) > 1.0 + reachInMap)) {
+        return 1.0;
+    }
+
+    float upBlocked = sky_occlusion_blocked(origin, skyOcclusionTexture, frame);
+    // Under cover on the side it faces too: every ray is blocked at its first probe. A wall under a sill or an eave is
+    // not.
+    if (upBlocked >= 1.0
+        && (abs(N.y) > 0.7 || sky_occlusion_blocked(origin + float3(N.x, 0.0, N.z) * skyOcclusionFacingReach,
+                                                    skyOcclusionTexture, frame) >= 1.0)) {
+        return 1.0 - saturate(frame.skyOcclusionParams.y);
+    }
     float upWeight = max(N.y, 0.0);
     float visibility = upWeight * (1.0 - upBlocked);
     float weight = upWeight;
@@ -1069,10 +1098,13 @@ static float sky_occlusion_visibility(float3 worldPos,
             // The 45-degree ray has climbed as far as it has travelled.
             float rayHeight = origin.y + travelled;
             float height = sky_occlusion_top_height(position, skyOcclusionTexture, frame);
-            blocked = max(blocked, smoothstep(-softness, softness, height - rayHeight));
+            // What blocks farther away counts less, down to nothing at the reach: the rays are eight, and the step of
+            // each would show on the ground as another outline of the house.
+            float fade = 1.0 - travelled / reach;
+            blocked = max(blocked, smoothstep(-softness, softness, height - rayHeight) * fade);
             // A fully blocked ray stays blocked: indoors the first probe meets the ceiling, so a room
             // costs one probe per ray instead of four.
-            if (blocked >= 1.0) {
+            if (blocked >= 0.9) {
                 break;
             }
         }
@@ -1084,16 +1116,45 @@ static float sky_occlusion_visibility(float3 worldPos,
     return mix(1.0, seen, saturate(frame.skyOcclusionParams.y));
 }
 
-// Whether something stands above a surface in the sky-occlusion height map — a roof or a ceiling —
-// 0...1 with the map's soft step. Unlike `sky_occlusion_visibility` it ignores the slanted rays, so a
-// wall outside counts as open although it sees only half the sky.
+// Whether something stands over `origin`, 0...1. The step is all above it, so that a wall's top is in the open and the
+// wall just under it is not.
+static float sky_occlusion_stands_over(float3 origin,
+                                       depth2d<float> skyOcclusionTexture,
+                                       constant FrameUniforms& frame) {
+    return smoothstep(0.0, skyOcclusionCoverStep, sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
+}
+
+// Whether a surface is indoors as far as the sky-occlusion height map tells, 0...1: something stands above it, a step
+// out on the side it faces and round it. Unlike `sky_occlusion_visibility` it ignores the slanted rays, so a wall
+// outside counts as open although it sees only half the sky, under a sill or an eave too.
 static float sky_occlusion_covered(float3 worldPos,
                                    float3 N,
                                    depth2d<float> skyOcclusionTexture,
                                    constant FrameUniforms& frame) {
-    float softness = max(frame.skyOcclusionDepth.w, 0.001);
     float3 origin = worldPos + N * frame.skyOcclusionDepth.z;
-    return smoothstep(-softness, softness, sky_occlusion_top_height(origin, skyOcclusionTexture, frame) - origin.y);
+    float covered = sky_occlusion_stands_over(origin, skyOcclusionTexture, frame);
+    if (covered <= 0.0) {
+        return 0.0;
+    }
+
+    float2 facing = N.xz;
+    float upright = length(facing);
+    if (upright > 0.7) {
+        // Along the surface only: behind a thin outer wall's inner face is the outside.
+        facing /= upright;
+        float3 along = float3(-facing.y, 0.0, facing.x) * skyOcclusionEdge;
+        covered = min(covered, sky_occlusion_stands_over(origin + float3(facing.x, 0.0, facing.y) * skyOcclusionFacingReach,
+                                                     skyOcclusionTexture, frame));
+        covered = min(covered, sky_occlusion_stands_over(origin + along, skyOcclusionTexture, frame));
+        covered = min(covered, sky_occlusion_stands_over(origin - along, skyOcclusionTexture, frame));
+    } else {
+        for (uint side = 0; side < 4; ++side) {
+            float2 offset = side < 2 ? float2(side == 0 ? 1.0 : -1.0, 0.0) : float2(0.0, side == 2 ? 1.0 : -1.0);
+            covered = min(covered, sky_occlusion_stands_over(origin + float3(offset.x, 0.0, offset.y) * skyOcclusionEdge,
+                                                         skyOcclusionTexture, frame));
+        }
+    }
+    return covered;
 }
 
 static float4 shade_surface(ForwardSurface surface,

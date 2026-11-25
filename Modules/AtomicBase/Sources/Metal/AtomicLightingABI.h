@@ -184,6 +184,9 @@ constant float atomicProbeInactive = 0.0;
 constant float atomicProbeOpen = 1.0;
 constant float atomicProbeSheltered = 2.0;
 
+/// Weight of the probes a point sees from which on it takes light from no other.
+constant float atomicProbeSeenWeight = 0.05;
+
 /// For a point that takes light from any probe (``atomic_probe_volume_irradiance``'s `covered`).
 constant float atomicProbeAnyCover = -1.0;
 
@@ -296,6 +299,9 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
 
     float3 sum = float3(0.0);
     float weightSum = 0.0;
+    // The same without visibility, for a point none of its probes sees.
+    float3 unseenSum = float3(0.0);
+    float unseenWeightSum = 0.0;
     for (uint corner = 0; corner < 8; ++corner) {
         int3 offset = int3(corner & 1u, (corner >> 1) & 1u, (corner >> 2) & 1u);
         int3 c = min(base + offset, grid.counts - 1);
@@ -311,6 +317,7 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         float3 toProbe = normalize(probePosition - position);
         float facing = (dot(toProbe, N) + 1.0) * 0.5;
         float weight = facing * facing + 0.2;
+        float unseenWeight = weight;
 
         // Chebyshev visibility: is the biased point nearer the probe than the surfaces it saw that way?
         float3 probeToPoint = biased - probePosition;
@@ -332,21 +339,29 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         }
         if (covered >= 0.0) {
             float sheltered = state > 1.5 ? 1.0 : 0.0;
-            weight *= saturate(1.0 - abs(covered - sheltered));
+            float match = saturate(1.0 - abs(covered - sheltered));
+            weight *= match;
+            unseenWeight *= match;
         }
         float3 trilinear = mix(1.0 - alpha, alpha, float3(offset));
         weight *= trilinear.x * trilinear.y * trilinear.z;
+        unseenWeight *= trilinear.x * trilinear.y * trilinear.z;
 
         float3 irradiance = irradianceAtlas.sample(atlasSampler,
             atomic_probe_atlas_uv(index, N, grid.columns, atomicProbeIrradianceTile, irradianceSize)).rgb;
         // Blend in square-root space: smoother gradients between a lit and a dark probe.
-        sum += weight * sqrt(max(irradiance, float3(0.0)));
+        float3 root = sqrt(max(irradiance, float3(0.0)));
+        sum += weight * root;
         weightSum += weight;
+        unseenSum += unseenWeight * root;
+        unseenWeightSum += unseenWeight;
     }
-    if (weightSum <= 1.0e-6) {
+    if (unseenWeightSum <= 1.0e-6) {
         coverage = 0.0;
         return float3(0.0);
     }
-    float3 blended = sum / weightSum;
+    // A point hidden from all of them, behind furniture or in a narrow gap, takes the light round it.
+    float seen = smoothstep(0.0, atomicProbeSeenWeight, weightSum);
+    float3 blended = mix(unseenSum / unseenWeightSum, sum / max(weightSum, 1.0e-6), seen);
     return blended * blended;
 }
