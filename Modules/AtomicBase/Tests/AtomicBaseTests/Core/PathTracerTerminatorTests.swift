@@ -67,6 +67,109 @@ final class PathTracerTerminatorTests: XCTestCase {
         // facet itself.
         XCTAssertLessThanOrEqual(maxJump, 4, "the terminator must follow the smooth surface, not the facets (max jump \(maxJump) px)")
     }
+
+    /// The hollow of a closed, coarse, smooth-shaded bowl under an even sky, from straight above. There the smooth
+    /// surface lies below the facets, and a ray that started from it met the bowl's own facet from inside: the hollow
+    /// came out with black dots and lines. Every point of it sees the sky, so none may be dark.
+    func testCoarseSmoothHollowHasNoBlackPixelsUnderAnEvenSky() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let scene = Scene(environment: .init(background: .color(Vector3(1, 1, 1)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0.6, 0.001), lookAt: Vector3(0, -0.06, 0), fov: 24)
+        camera.getComponent(CameraComponent.self)?.aspect = 1
+        scene.addMesh(name: "Bowl", mesh: Self.closedBowl(radius: 0.12, thickness: 0.06, spacing: 0.026),
+                      material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), roughness: 1), position: Vector3(0, 0, 0))
+
+        let backends: [RayTracingBackend] = device.supportsRaytracing ? [.compute, .hardware] : [.compute]
+        for backend in backends {
+            let image = try pathTracedStill(of: scene, from: camera, backend: backend)
+            let luminances = hollowLuminances(of: image, radius: 0.4)
+            let median = luminances[luminances.count / 2]
+            let darkest = luminances[0]
+            // Measured: a median of 0.66 and a darkest of 0.59; both were 0 with rays leaving from under the facets.
+            XCTAssertGreaterThan(darkest, 0.75 * median, "\(backend): the hollow has a dark pixel (median \(median))")
+        }
+    }
+
+    /// A 240 px still of 64 samples, linear and without denoising.
+    private func pathTracedStill(of scene: Scene, from camera: Node, backend: RayTracingBackend) throws -> RenderedImage {
+        let configuration = RenderConfiguration(
+            renderMode: .pathTracer, pathTracerBackend: backend, pathTracerMaximumDimension: 240,
+            pathTracerSettings: RendererPathTracerSettings(
+                maxBounces: 4, denoiseStrength: 0, upscalerMode: .native,
+                samplingBudget: .convergeTo(samples: 64), pathTracerDisplayTransform: RendererToneMappingMode.none))
+        let renderer = try MetalRenderer(configuration: configuration)
+        defer { renderer.teardown() }
+
+        var image: RenderedImage?
+        for _ in 0..<80 {
+            image = renderer.renderPathTracerPreviewImageForTesting(
+                scene: scene, camera: camera, size: CGSize(width: 240, height: 240))
+        }
+
+        return try XCTUnwrap(image)
+    }
+
+    /// The luminances of the pixels within `radius` (a share of the image's width) of its middle, darkest first.
+    private func hollowLuminances(of image: RenderedImage, radius: Float) -> [Float] {
+        let pixels = image.rgba8Pixels
+        let middle = Float(image.width - 1) / 2
+        let reach = radius * Float(image.width)
+        var luminances: [Float] = []
+
+        for y in 0..<image.height {
+            for x in 0..<image.width where hypot(Float(x) - middle, Float(y) - middle) < reach {
+                let i = (y * image.width + x) * 4
+                let sum = Float(pixels[i]) * 0.2126 + Float(pixels[i + 1]) * 0.7152 + Float(pixels[i + 2]) * 0.0722
+                luminances.append(sum / 255)
+            }
+        }
+
+        return luminances.sorted()
+    }
+
+    /// Half a hollow sphere, open upwards, as one closed mesh with smooth normals: its profile (the hollow from its
+    /// bottom up, a rounded rim, the outside down to its bottom) turned about the y axis.
+    private static func closedBowl(radius: Float, thickness: Float, spacing: Float) -> Mesh {
+        var profile: [(position: SIMD2<Float>, normal: SIMD2<Float>)] = []
+        func addArc(center: SIMD2<Float>, radius: Float, from start: Float, to end: Float, facing: Float) {
+            let steps = max(Int((abs(end - start) * radius / spacing).rounded()), 1)
+            // An arc's first point is the one before's last.
+            for step in (profile.isEmpty ? 0 : 1)...steps {
+                let angle = start + (end - start) * Float(step) / Float(steps)
+                let outward = SIMD2<Float>(cos(angle), sin(angle))
+                profile.append((center + radius * outward, facing * outward))
+            }
+        }
+        addArc(center: .zero, radius: radius, from: -.pi / 2, to: 0, facing: -1)
+        addArc(center: [radius + thickness / 2, 0], radius: thickness / 2, from: .pi, to: 0, facing: 1)
+        addArc(center: .zero, radius: radius + thickness, from: 0, to: -.pi / 2, facing: 1)
+
+        let columns = Int((2 * .pi * radius / spacing).rounded())
+        var vertices: [Vertex] = []
+        for (position, normal) in profile {
+            for column in 0..<columns {
+                let turn = 2 * Float.pi * Float(column) / Float(columns)
+                let around = Vector3(cos(turn), 0, sin(turn))
+                vertices.append(Vertex(
+                    position: around * position.x + Vector3(0, position.y, 0), color: Vector3(1, 1, 1),
+                    normal: around * normal.x + Vector3(0, normal.y, 0)))
+            }
+        }
+
+        var indices: [UInt32] = []
+        for row in 0..<(profile.count - 1) {
+            for column in 0..<columns {
+                let next = (column + 1) % columns
+                let (a, b) = (UInt32(row * columns + column), UInt32(row * columns + next))
+                let (c, d) = (a + UInt32(columns), b + UInt32(columns))
+                // The first and the last row stand on the axis: half of their triangles are empty.
+                if row < profile.count - 2 { indices += [a, d, c] }
+                if row > 0 { indices += [a, b, d] }
+            }
+        }
+
+        return Mesh(vertices: vertices, indices: indices)
+    }
 }
 
 /// The same terminator on the raster path's ray-traced shadows: the mask pass re-traces the camera ray

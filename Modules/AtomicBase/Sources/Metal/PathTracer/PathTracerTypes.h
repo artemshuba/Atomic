@@ -293,7 +293,8 @@ struct PreviewHit {
     // tessellation estimate (each vertex's tangent plane, weighted by the barycentrics). Coincides
     // with `position` on a flat-shaded or finely tessellated mesh; on a coarse smooth-shaded one it
     // bulges outward, and secondary rays leave from here so a direction the shading normal admits is
-    // not immediately swallowed by the neighbouring facet (the shadow terminator).
+    // not immediately swallowed by the neighbouring facet (the shadow terminator). Where that surface
+    // is concave it lies below the facet, and this stays on the facet. Means nothing on a back face.
     float3 shadingPosition;
     // Interpolated vertex normal, facing the incoming ray's side (the shading normal before normal maps).
     float3 normal;

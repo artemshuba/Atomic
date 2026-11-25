@@ -94,6 +94,41 @@ static inline float4 pt_unpack_vertex_tangent(uint packed) {
     return float4(max(float3(components) / 511.0, float3(-1.0)), max(float(int(packed) >> 30), -1.0));
 }
 
+// Where the smooth surface the vertex normals describe passes at `position` on `triangle`, never below the
+// facet: the Phong-tessellation estimate, which projects the point onto each vertex's tangent plane and blends
+// by the barycentrics. A vertex whose plane lies below the point — a concave surface — contributes nothing
+// (Hanika, "Hacking the Shadow Terminator", Ray Tracing Gems II): the smooth surface is under the facet
+// there, and a ray that left from it would meet the facet from inside. A vertex packed with the face normal
+// contributes no displacement, so flat-shaded and fine meshes are untouched. The displacement is clamped
+// to a fraction of the triangle's size so a bad normal cannot throw the origin away.
+// `geometricNormal` faces the side the ray arrives from.
+static inline float3 pt_smooth_surface_position(float3 position,
+                                                float2 barycentricUV,
+                                                PathTracerTriangle triangle,
+                                                float3 geometricNormal) {
+    float3 v0 = triangle.v0.xyz, v1 = triangle.v1.xyz, v2 = triangle.v2.xyz;
+    float3 n0 = triangle.vertexNormal0.xyz, n1 = triangle.vertexNormal1.xyz, n2 = triangle.vertexNormal2.xyz;
+    if (dot(n0, n0) <= 0.5 || dot(n1, n1) <= 0.5 || dot(n2, n2) <= 0.5) {
+        return position;
+    }
+
+    float w = 1.0 - barycentricUV.x - barycentricUV.y;
+    float3 displacement = -(w * min(dot(position - v0, n0), 0.0) * n0
+                            + barycentricUV.x * min(dot(position - v1, n1), 0.0) * n1
+                            + barycentricUV.y * min(dot(position - v2, n2), 0.0) * n2);
+    // A vertex normal that leans past the face plane still points below the facet.
+    displacement -= min(dot(displacement, geometricNormal), 0.0) * geometricNormal;
+
+    float extent = max(length(v1 - v0), max(length(v2 - v1), length(v0 - v2)));
+    float magnitude = length(displacement);
+    float limit = 0.25 * extent;
+    if (magnitude > limit) {
+        displacement *= limit / magnitude;
+    }
+
+    return position + displacement;
+}
+
 static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float3 origin,
                                         float3 direction,
@@ -125,28 +160,7 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
     hit.position = origin + direction * distance;
     hit.normal = shadingNormal;
     hit.geometricNormal = geometricNormal;
-    // Phong-tessellation estimate of the smooth surface at this hit: project the point onto each
-    // vertex's tangent plane and blend by the barycentrics. A vertex packed with the face normal
-    // contributes no displacement, so flat-shaded and fine meshes are untouched. The displacement is
-    // clamped to a fraction of the triangle's size so a bad normal cannot throw the origin away.
-    {
-        float3 P = hit.position;
-        float3 v0 = triangle.v0.xyz, v1 = triangle.v1.xyz, v2 = triangle.v2.xyz;
-        float3 n0 = triangle.vertexNormal0.xyz, n1 = triangle.vertexNormal1.xyz, n2 = triangle.vertexNormal2.xyz;
-        float3 displacement = float3(0.0);
-        if (dot(n0, n0) > 0.5 && dot(n1, n1) > 0.5 && dot(n2, n2) > 0.5) {
-            displacement = -(w * dot(P - v0, n0) * n0
-                             + barycentricUV.x * dot(P - v1, n1) * n1
-                             + barycentricUV.y * dot(P - v2, n2) * n2);
-            float extent = max(length(v1 - v0), max(length(v2 - v1), length(v0 - v2)));
-            float magnitude = length(displacement);
-            float limit = 0.25 * extent;
-            if (magnitude > limit) {
-                displacement *= limit / magnitude;
-            }
-        }
-        hit.shadingPosition = P + displacement;
-    }
+    hit.shadingPosition = pt_smooth_surface_position(hit.position, barycentricUV, triangle, geometricNormal);
     float2 uv0 = triangle.uv0uv1.xy;
     float2 uv1 = triangle.uv0uv1.zw;
     float2 uv2 = triangle.uv2AndTexture.xy;
