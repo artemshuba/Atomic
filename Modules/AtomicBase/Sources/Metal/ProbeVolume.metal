@@ -27,6 +27,10 @@ constant float probeRayMaxDistance = 200.0;
 constant uint probeRayMaxPassThrough = 4;
 /// Share of a probe's rays that may hit back faces before it counts as inside geometry.
 constant float probeBackfaceLimit = 0.25;
+/// The cone of rays that tells whether something stands over a probe, as the cosine of its half angle, and the share
+/// of them that must meet it.
+constant float probeShelterCone = 0.70710678;
+constant float probeShelterShare = 0.6;
 /// Sharpness of the cosine lobe that folds rays into the distance tiles.
 constant float probeDepthSharpness = 50.0;
 /// Largest ray count a blend dispatch keeps in threadgroup memory.
@@ -168,7 +172,7 @@ kernel void probe_volume_trace(constant ProbeVolumeUpdateUniforms& U [[buffer(0)
     float coverage = 0.0;
     float3 bounced = float3(0.0);
     if (U.options.w > 0.5) {
-        bounced = atomic_probe_volume_irradiance(position, normal, -direction, grid,
+        bounced = atomic_probe_volume_irradiance(position, normal, -direction, atomicProbeAnyCover, grid,
                                                  irradianceAtlas, depthAtlas, coverage);
     } else {
         coverage = atomic_probe_volume_coverage(position, grid);
@@ -225,8 +229,14 @@ kernel void probe_volume_blend_irradiance(constant ProbeVolumeUpdateUniforms& U 
     float3 sum = float3(0.0);
     float weightSum = 0.0;
     uint backfaces = 0;
+    uint upward = 0;
+    uint upwardHits = 0;
     for (uint ray = 0; ray < rayCount; ++ray) {
         float4 traced = sharedRays[ray];
+        if (sharedDirections[ray].y > probeShelterCone) {
+            upward += 1;
+            upwardHits += traced.w < probeRayMaxDistance ? 1 : 0;
+        }
         if (traced.w < 0.0) {
             backfaces += 1;
             continue;
@@ -237,12 +247,14 @@ kernel void probe_volume_blend_irradiance(constant ProbeVolumeUpdateUniforms& U 
     }
     float3 irradiance = weightSum > 1.0e-5 ? sum / weightSum : float3(0.0);
     bool active = float(backfaces) < probeBackfaceLimit * float(rayCount);
+    bool sheltered = float(upwardHits) > probeShelterShare * float(upward);
+    float state = active ? (sheltered ? atomicProbeSheltered : atomicProbeOpen) : atomicProbeInactive;
 
     uint2 texel = atomic_probe_tile_origin(probe, uint(U.counts.w), atomicProbeIrradianceTile) + local;
     float3 previous = atlas.read(texel).rgb;
     // The first cycle into a fresh atlas replaces whatever the texture held.
     float3 blended = U.options.y >= 1.0 ? irradiance : mix(previous, irradiance, saturate(U.options.y));
-    atlas.write(float4(blended, active ? 1.0 : 0.0), texel);
+    atlas.write(float4(blended, state), texel);
 }
 
 kernel void probe_volume_blend_depth(constant ProbeVolumeUpdateUniforms& U [[buffer(0)]],

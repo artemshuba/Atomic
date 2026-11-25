@@ -104,6 +104,11 @@ final class MetalRTAccelerationStructureBuilder {
         var scratchBuffers: [MTLBuffer]
     }
 
+    /// Masks of instances the camera sees and of those hidden from it (`ptSeenInstanceMask`): only the path tracer's
+    /// camera rays tell them apart, every other ray meets both.
+    private static let seenInstanceMask: UInt32 = 1
+    private static let hiddenInstanceMask: UInt32 = 2
+
     private let device: MTLDevice
     /// Immutable experiment seam; changing a cached generation's build policy requires a new builder.
     private let bottomLevelUsage: MTLAccelerationStructureUsage
@@ -200,7 +205,7 @@ final class MetalRTAccelerationStructureBuilder {
 
         var scratchBuffers: [MTLBuffer] = []
         var bottomLevelAccelerationStructures: [any MTLAccelerationStructure] = []
-        var instanceWorldMatrices: [Matrix4x4] = []
+        var instances: [RenderGeometrySnapshot] = []
         var instancePrimitiveOffsets: [UInt32] = []
         var instanceGeometryIndices: [Int] = []
         buildGeneration &+= 1
@@ -267,7 +272,7 @@ final class MetalRTAccelerationStructureBuilder {
             }
 
             bottomLevelAccelerationStructures.append(blas)
-            instanceWorldMatrices.append(item.worldMatrix)
+            instances.append(item)
             instancePrimitiveOffsets.append(UInt32(clamping: primitiveStart))
             instanceGeometryIndices.append(geometryIndex)
             primitiveCount += triangleCount
@@ -280,7 +285,7 @@ final class MetalRTAccelerationStructureBuilder {
             return result(frame: nil)
         }
 
-        guard let instanceBuffer = makeInstanceBuffer(worldMatrices: instanceWorldMatrices),
+        guard let instanceBuffer = makeInstanceBuffer(items: instances),
               let instancePrimitiveOffsetBuffer = makeBuffer(from: instancePrimitiveOffsets),
               let topLevel = encodeTopLevelAccelerationStructure(
                 bottomLevelAccelerationStructures: bottomLevelAccelerationStructures,
@@ -488,14 +493,14 @@ final class MetalRTAccelerationStructureBuilder {
         return accelerationStructure
     }
 
-    private func makeInstanceBuffer(worldMatrices: [Matrix4x4]) -> MTLBuffer? {
+    private func makeInstanceBuffer(items: [RenderGeometrySnapshot]) -> MTLBuffer? {
         var instances: [MTLAccelerationStructureInstanceDescriptor] = []
-        instances.reserveCapacity(worldMatrices.count)
-        for (index, worldMatrix) in worldMatrices.enumerated() {
+        instances.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
             var descriptor = MTLAccelerationStructureInstanceDescriptor()
-            descriptor.transformationMatrix = packedTransform(worldMatrix)
+            descriptor.transformationMatrix = packedTransform(item.worldMatrix)
             descriptor.options = [.opaque]
-            descriptor.mask = 0xFF
+            descriptor.mask = item.isHiddenFromCamera ? Self.hiddenInstanceMask : Self.seenInstanceMask
             descriptor.intersectionFunctionTableOffset = 0
             descriptor.accelerationStructureIndex = UInt32(clamping: index)
             instances.append(descriptor)

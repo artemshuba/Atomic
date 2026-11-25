@@ -80,6 +80,29 @@ final class ProbeVolumeTests: XCTestCase {
                        "a wall outside counts as open")
     }
 
+    /// A host may take a wall out of the camera's sight and leave it in the light: the back of a cupboard that stood
+    /// against it comes into view, next to the probes outside.
+    func testTheBackOfACupboardAgainstAnUnseenWallIsNotLitFromOutside() async throws {
+        let renderer = try makeRenderer(probes: true, shelteredIntensity: 4)
+        let (scene, _, sun) = makeRoom(window: true)
+        sun.getComponent(LightComponent.self)?.intensity = 0
+        let wall = scene.root.children.first { $0.name == "West" }
+        wall?.getComponent(MeshComponent.self)?.isShadowOnly = true
+        let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear,
+                                  specularStrength: 0, roughness: 1)
+        // Its back is 2 cm off the wall's inner face.
+        scene.addMesh(name: "Cupboard", mesh: Primitives.cube(size: 1), material: white,
+                      position: Vector3(-1.7, 0.6, 0), scale: Vector3(0.56, 1.2, 1.2))
+        let camera = scene.addCamera(position: Vector3(-4, 0.6, 0), lookAt: Vector3(-1.98, 0.6, 0), fov: 20)
+
+        let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
+                                                  supersampleFactor: 1)
+        let image = try XCTUnwrap(rendered)
+        let middle = (image.height / 2 * image.width + image.width / 2) * 4
+
+        XCTAssertLessThan(image.rgba8Pixels[middle + 1], 40, "the wall keeps the sky from it")
+    }
+
     func testTheLayoutWidensItsSpacingToStayWithinTheBudget() {
         let settings = RendererProbeVolumeSettings(
             isEnabled: true,

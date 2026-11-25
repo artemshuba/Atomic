@@ -173,7 +173,8 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
                                                      constant PathTracerTriangle* triangles,
                                                      uint triangleCount,
                                                      float maxDistance,
-                                                     float minDistance = 0.0001) {
+                                                     float minDistance,
+                                                     bool skipsHidden) {
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
@@ -191,6 +192,9 @@ static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,
         float candidateDistance = hit.distance;
         float2 barycentricUV = float2(0.0);
         PathTracerTriangle triangle = triangles[i];
+        if (skipsHidden && (triangle.vertexTangents.w & ptCameraHidden) != 0u) {
+            continue;
+        }
         if (preview_intersect_triangle(origin, direction, triangle, candidateDistance, barycentricUV, minDistance)) {
             preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
         }
@@ -207,10 +211,11 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
                                           uint nodeCount,
                                           uint rootNodeIndex,
                                           float maxDistance,
-                                          float minDistance = 0.0001) {
+                                          float minDistance,
+                                          bool skipsHidden) {
     if (nodeCount == 0 || rootNodeIndex >= nodeCount) {
         return preview_intersect_scene_bruteforce(
-            origin, direction, triangles, triangleCount, maxDistance, minDistance);
+            origin, direction, triangles, triangleCount, maxDistance, minDistance, skipsHidden);
     }
 
     PreviewHit hit;
@@ -249,6 +254,9 @@ static inline PreviewHit preview_intersect_scene(float3 origin,
                 float candidateDistance = hit.distance;
                 float2 barycentricUV = float2(0.0);
                 PathTracerTriangle triangle = triangles[triangleIndex];
+                if (skipsHidden && (triangle.vertexTangents.w & ptCameraHidden) != 0u) {
+                    continue;
+                }
                 if (preview_intersect_triangle(
                         origin, direction, triangle, candidateDistance, barycentricUV, minDistance)) {
                     preview_accept_triangle_hit(hit, origin, direction, candidateDistance, barycentricUV, triangle);
@@ -278,7 +286,8 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
                                                    constant uint* primitiveTriangleIndices,
                                                    instance_acceleration_structure accelerationStructure,
                                                    float maxDistance,
-                                                   float minDistance = 0.0001) {
+                                                   float minDistance,
+                                                   uint instanceMask) {
     PreviewHit hit;
     hit.distance = maxDistance;
     hit.position = float3(0.0);
@@ -300,7 +309,7 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 
     intersector<triangle_data, instancing> intersector;
     intersector.assume_geometry_type(geometry_type::triangle);
-    auto result = intersector.intersect(rtRay, accelerationStructure);
+    auto result = intersector.intersect(rtRay, accelerationStructure, instanceMask);
     if (result.type != intersection_type::triangle) {
         return hit;
     }
@@ -330,14 +339,12 @@ static inline PreviewHit preview_intersect_scene_metal_rt(float3 origin,
 // constructed locally inside the intersect helpers — only the acceleration-structure handle and
 // the geometry buffers are stored here.
 
-// Whether a camera ray passes through `hit`: its item is hidden from the camera, or its material culls
-// the face the ray met. The raster camera draws neither, so the camera sees the same scene in both
-// renderers; shadow, bounce and environment rays never pass, so the light still meets it.
+// Whether a camera ray passes through `hit`: its material culls the face the ray met. The raster camera
+// does not draw it, so the camera sees the same scene in both renderers; shadow, bounce and environment
+// rays never pass, so the light still meets it. A camera ray does not meet a hidden item at all: skipped
+// after the hit, it would take along whatever visible surface lies at the same distance.
 static inline bool pt_camera_ray_skips(thread const PreviewHit& hit) {
     uint visibility = hit.triangle.vertexTangents.w;
-    if ((visibility & ptCameraHidden) != 0u) {
-        return true;
-    }
     uint culledFace = hit.frontFacing ? ptCameraCullsFrontFaces : ptCameraCullsBackFaces;
     return (visibility & culledFace) != 0u;
 }
@@ -454,7 +461,7 @@ struct BVHSceneQuery {
 
     PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene(
         origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex,
-        maxDistance, minDistance))
+        maxDistance, minDistance, cameraRay))
 
     PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };
@@ -470,7 +477,7 @@ struct RTSceneQuery {
     PT_DEFINE_CUTOUT_CLOSEST_HIT(preview_intersect_scene_metal_rt(
         origin, direction, triangles, triangleCount,
         instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure,
-        maxDistance, minDistance))
+        maxDistance, minDistance, cameraRay ? ptSeenInstanceMask : ptAllInstancesMask))
 
     PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };

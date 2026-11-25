@@ -174,10 +174,18 @@ struct FrameUniforms {
 
 // =============================================================================
 // Probe volume: a grid of irradiance probes, each with two octahedral tiles in two
-// atlases — irradiance (rgb, alpha = probe active) in 8×8 texels and distance moments (mean, mean²) in
+// atlases — irradiance (rgb, alpha = the probe's state, below) in 8×8 texels and distance moments (mean, mean²) in
 // 16×16 texels, a one-texel border around each tile so bilinear filtering wraps across the octahedron's
 // seams. Shared by the forward shader and the probes' own update (bounces read the previous cycle).
 // =============================================================================
+
+/// A probe's state: inside geometry, under the open sky, or under a roof.
+constant float atomicProbeInactive = 0.0;
+constant float atomicProbeOpen = 1.0;
+constant float atomicProbeSheltered = 2.0;
+
+/// For a point that takes light from any probe (``atomic_probe_volume_irradiance``'s `covered`).
+constant float atomicProbeAnyCover = -1.0;
 
 /// Texels per side of a probe's irradiance tile, border included.
 constant uint atomicProbeIrradianceTile = 8;
@@ -261,11 +269,14 @@ static inline float atomic_probe_volume_coverage(float3 position, AtomicProbeVol
 /// receives from the probes, seen from `V` (toward the viewer). The eight probes of the surrounding
 /// cell are blended trilinearly, weighted toward the probes in front of the surface and by Chebyshev
 /// visibility from their distance maps, so light does not pass through walls. Inactive probes (inside
-/// geometry) are skipped. `coverage` returns how much of the result to use (0 outside the volume or
+/// geometry) are skipped. `covered` is how much of a roof the point has over it (0...1): a wall thinner
+/// than the probes' spacing lets probes of the other side through, so a point takes its light from probes
+/// covered like itself, or from any with `atomicProbeAnyCover`. `coverage` returns how much of the result to use (0 outside the volume or
 /// with no usable probe).
 static inline float3 atomic_probe_volume_irradiance(float3 position,
                                              float3 N,
                                              float3 V,
+                                             float covered,
                                              AtomicProbeVolumeGrid grid,
                                              texture2d<float> irradianceAtlas,
                                              texture2d<float> depthAtlas,
@@ -290,7 +301,8 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         int3 c = min(base + offset, grid.counts - 1);
         uint index = atomic_probe_index(c, grid.counts);
         uint2 tile = atomic_probe_tile_origin(index, grid.columns, atomicProbeIrradianceTile);
-        if (irradianceAtlas.read(tile + 1u).a < 0.5) {
+        float state = irradianceAtlas.read(tile + 1u).a;
+        if (state < 0.5) {
             continue;
         }
         float3 probePosition = grid.origin + float3(c) * grid.spacing;
@@ -317,6 +329,10 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         const float crush = 0.2;
         if (weight < crush) {
             weight *= weight * weight / (crush * crush);
+        }
+        if (covered >= 0.0) {
+            float sheltered = state > 1.5 ? 1.0 : 0.0;
+            weight *= saturate(1.0 - abs(covered - sheltered));
         }
         float3 trilinear = mix(1.0 - alpha, alpha, float3(offset));
         weight *= trilinear.x * trilinear.y * trilinear.z;

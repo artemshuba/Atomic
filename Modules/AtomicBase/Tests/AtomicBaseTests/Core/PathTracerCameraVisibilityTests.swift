@@ -31,6 +31,22 @@ final class PathTracerCameraVisibilityTests: XCTestCase {
         }
     }
 
+    /// A host may light a room with unseen copies of the walls it draws.
+    func testAMeshIsSeenThroughAShadowOnlyCopyInTheSamePlace() async throws {
+        for backend in backends() {
+            let (scene, camera) = makeFloorScene { scene, material in
+                for name in ["Slab", "Copy"] {
+                    let slab = scene.addMesh(name: name, mesh: Primitives.cube(size: 1), material: material,
+                                             position: Vector3(0, 2, 0), scale: Vector3(3, 0.2, 3))
+                    slab.getComponent(MeshComponent.self)?.isShadowOnly = name == "Copy"
+                }
+            }
+            let image = try await render(scene: scene, camera: camera, backend: backend)
+
+            XCTAssertGreaterThan(centre(image), 150, "\(backend): the camera sees the slab's sunlit top")
+        }
+    }
+
     func testTheCulledFaceOfAOneSidedMaterialIsSeenThroughButStillShadows() async throws {
         for backend in backends() {
             let (scene, camera) = makeFloorScene { scene, material in

@@ -1300,9 +1300,10 @@ static float4 shade_surface(ForwardSurface surface,
     if (probeVolumeActive) {
         AtomicProbeVolumeGrid probeGrid = atomic_probe_volume_grid(frame.probeVolumeOrigin, frame.probeVolumeSpacing,
                                                                    frame.probeVolumeCounts, frame.probeVolumeParams);
-        probeIrradiance = atomic_probe_volume_irradiance(worldPos, N, viewDir, probeGrid,
-                                                         probeIrradianceTexture, probeDepthTexture, probeCoverage);
         float covered = skyOcclusionActive ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame) : 0.0;
+        probeIrradiance = atomic_probe_volume_irradiance(worldPos, N, viewDir,
+                                                         skyOcclusionActive ? covered : atomicProbeAnyCover, probeGrid,
+                                                         probeIrradianceTexture, probeDepthTexture, probeCoverage);
         probeIrradiance *= mix(frame.probeVolumeParams.x, frame.probeVolumeParams.y, covered);
         diffuseIrradiance = mix(diffuseIrradiance, probeIrradiance, probeCoverage);
     }

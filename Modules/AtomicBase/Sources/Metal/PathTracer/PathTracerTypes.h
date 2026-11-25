@@ -70,6 +70,10 @@ constant uint ptCameraHidden = 1u;
 constant uint ptCameraCullsBackFaces = 2u;
 constant uint ptCameraCullsFrontFaces = 4u;
 
+// Instances a ray meets in the hardware structure: those the camera sees, or all.
+constant uint ptSeenInstanceMask = 1u;
+constant uint ptAllInstancesMask = 0xFFu;
+
 // Maps a current-frame world-space point to its previous-frame world position via the per-triangle
 // motion delta (identity → returns `point` unchanged, the static / camera-only path).
 static inline float3 pt_previous_world_position(thread const PathTracerTriangle& triangle, float3 point) {

@@ -95,6 +95,8 @@ struct PathTracerGeometryKey: Equatable, Sendable {
         var meshID: UUID
         var meshContentVersion: UInt64
         var worldMatrix: simd_float4x4
+        /// Its instance carries the bit (``MetalRTAccelerationStructureBuilder``).
+        var isHiddenFromCamera: Bool
     }
 
     var items: [Item]
@@ -104,7 +106,8 @@ struct PathTracerGeometryKey: Equatable, Sendable {
             Item(
                 meshID: item.meshID,
                 meshContentVersion: item.meshContentVersion,
-                worldMatrix: item.worldMatrix.simdMatrix
+                worldMatrix: item.worldMatrix.simdMatrix,
+                isHiddenFromCamera: item.isHiddenFromCamera
             )
         }
     }
