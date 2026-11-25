@@ -10,8 +10,8 @@
 // Radius.x = resolved animation phase, textureSlots.xy = layer atlas slots) — the packing contract
 // lives at the lane packers in MetalPathTracerPass and the readers in PathTracerMaterial.h.
 struct PathTracerTriangle {
-    float4 v0;
-    float4 v1;
+    float4 v0; // xyz = position, w = how its maps are laid on (`ptMapping…`)
+    float4 v1; // xyz = position, w = the maps' scale down `v`, for a part's edges (`ptMappingPart`)
     float4 v2;
     float4 normalAndLighting;
     float4 baseColorAndRoughness;
@@ -57,11 +57,19 @@ struct PathTracerTriangle {
     float4 vertexNormal0;
     float4 vertexNormal1;
     float4 vertexNormal2;
+    // The w lanes of the three: how much the base-colour map takes off white on average, linear red, green
+    // and blue. White less that stands in where the map is not resident; 0 for a map that does not know.
     // World-space authored tangents at v0/v1/v2 in x/y/z, each packed as `int1010102Normalized`
     // (`VertexTangent`: xyz along +u, the bitangent's sign in the 2-bit w); zero for none. w: what camera
     // rays pass through (`ptCameraHidden`, `ptCameraCullsBackFaces`, `ptCameraCullsFrontFaces`).
     uint4 vertexTangents;
 };
+
+// `v0.w`, mirroring `MaterialTextureMapping`. A world-mapped triangle keeps its maps' offset and scale in
+// `uv0uv1` instead of corner UVs, which it has no use for.
+constant int ptMappingUV = 0;
+constant int ptMappingWorld = 1;
+constant int ptMappingPart = 2;
 
 // `vertexTangents.w` bits. Camera rays see what the raster camera draws — no hidden item, no face the
 // material culls — while every other ray meets all geometry, so a room shown open to the camera is

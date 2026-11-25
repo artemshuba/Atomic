@@ -2036,7 +2036,7 @@ final class MetalPathTracerPass {
             v1: SIMD4<Float>(p1.x, p1.y, p1.z, 0),
             v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
             normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lightingFlag(for: item.material)),
-            baseColorAndRoughness: baseColorAndRoughness(for: item.material),
+            baseColorAndRoughness: unmappedBaseColorAndRoughness(for: item.material),
             material: materialOptions(for: item.material, diffuseTextureSlot: -1),
             emissionColorAndStrength: emissionColorAndStrength(for: item.material),
             clearcoat: clearcoatOptions(for: item.material),
@@ -2105,6 +2105,12 @@ final class MetalPathTracerPass {
         /// material's cull mode hides from the raster camera, and the whole item when it is hidden from
         /// the camera. Every other ray meets them.
         var cameraVisibility: UInt32 = 0
+        /// How the maps are laid on (`v0.w`), a ``MaterialTextureMapping`` raw value.
+        var textureMapping: Float = 0
+        /// The maps' UV offset (xy) and scale (zw): what a world-mapped triangle carries for its UVs.
+        var uvTransform = SIMD4<Float>(0, 0, 1, 1)
+        /// The base-colour map's mean, where it is not resident.
+        var meanMapColor = SIMD3<Float>(1, 1, 1)
     }
 
     /// `vertexTangents.w` bits: what the path tracer's camera rays pass through, so they see exactly
@@ -2158,8 +2164,29 @@ final class MetalPathTracerPass {
             lightmapLayerCount: baked.count,
             lightLayerWeights: bakedLightingWeights(for: material),
             opacityThreshold: opacityThreshold(for: material),
-            cameraVisibility: PathTracerCameraVisibility.bits(cullMode: material.cullMode)
+            cameraVisibility: PathTracerCameraVisibility.bits(cullMode: material.cullMode),
+            textureMapping: textureMapping(for: material),
+            uvTransform: uvOffsetAndScale(for: material),
+            meanMapColor: meanMapColor(for: material)
         )
+    }
+
+    private static func textureMapping(for material: RenderMaterialSnapshot) -> Float {
+        guard case .texture(let texture) = material else { return 0 }
+        return Float(texture.textureMapping.rawValue)
+    }
+
+    private static func uvOffsetAndScale(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        let transform = PathTracerInstancePlacementKey.uvTransform(of: material)
+        return SIMD4<Float>(transform.offset.x, transform.offset.y, transform.scale.x, transform.scale.y)
+    }
+
+    /// The mean of a material's base-colour map, white for one that has none or does not know it.
+    private static func meanMapColor(for material: RenderMaterialSnapshot) -> SIMD3<Float> {
+        guard case .texture(let texture) = material, let mean = texture.meanDiffuseColor else {
+            return SIMD3<Float>(1, 1, 1)
+        }
+        return SIMD3<Float>(mean.x, mean.y, mean.z)
     }
 
     /// Alpha-cutout threshold for a material, or `0` when it does not alpha-test. Portal backdrops and
@@ -2185,6 +2212,9 @@ final class MetalPathTracerPass {
         return material.surface.opacityThreshold
     }
 
+    private static let worldMapping = Float(MaterialTextureMapping.worldTriplanar.rawValue)
+    private static let partMapping = Float(MaterialTextureMapping.partUV.rawValue)
+
     /// Assembles one packed triangle from its geometry and the owning item's precomputed lanes.
     private static func packTriangle(
         v0: Vector3,
@@ -2205,8 +2235,8 @@ final class MetalPathTracerPass {
         motionRows: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
     ) -> GPUPathTracerTriangle {
         GPUPathTracerTriangle(
-            v0: SIMD4<Float>(v0.x, v0.y, v0.z, 0),
-            v1: SIMD4<Float>(v1.x, v1.y, v1.z, 0),
+            v0: SIMD4<Float>(v0.x, v0.y, v0.z, lanes.textureMapping),
+            v1: SIMD4<Float>(v1.x, v1.y, v1.z, lanes.textureMapping == partMapping ? lanes.uvTransform.w : 0),
             v2: SIMD4<Float>(v2.x, v2.y, v2.z, 0),
             normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lanes.lightingFlag),
             baseColorAndRoughness: lanes.baseColorAndRoughness,
@@ -2215,7 +2245,8 @@ final class MetalPathTracerPass {
             clearcoat: lanes.clearcoat,
             sheen: lanes.sheen,
             anisotropy: lanes.anisotropy,
-            uv0uv1: SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
+            uv0uv1: lanes.textureMapping == worldMapping
+                ? lanes.uvTransform : SIMD4<Float>(uv0.x, uv0.y, uv1.x, uv1.y),
             uv2AndTexture: SIMD4<Float>(uv2.x, uv2.y, lanes.textureSlots.x, lanes.opacityThreshold),
             textureSlots: lanes.textureSlots,
             textureSlots2: lanes.textureSlots2,
@@ -2233,9 +2264,9 @@ final class MetalPathTracerPass {
             ),
             lightmapSlots: lanes.lightmapSlots,
             lightLayerWeights: lanes.lightLayerWeights,
-            vertexNormal0: SIMD4<Float>(vertexNormal0.x, vertexNormal0.y, vertexNormal0.z, 0),
-            vertexNormal1: SIMD4<Float>(vertexNormal1.x, vertexNormal1.y, vertexNormal1.z, 0),
-            vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 0),
+            vertexNormal0: SIMD4<Float>(vertexNormal0.x, vertexNormal0.y, vertexNormal0.z, 1 - lanes.meanMapColor.x),
+            vertexNormal1: SIMD4<Float>(vertexNormal1.x, vertexNormal1.y, vertexNormal1.z, 1 - lanes.meanMapColor.y),
+            vertexNormal2: SIMD4<Float>(vertexNormal2.x, vertexNormal2.y, vertexNormal2.z, 1 - lanes.meanMapColor.z),
             vertexTangents: SIMD4<UInt32>(vertexTangents.x, vertexTangents.y, vertexTangents.z,
                                           lanes.cameraVisibility)
         )
@@ -2393,6 +2424,17 @@ final class MetalPathTracerPass {
         // 3 = area). Rect area lights are 4; kernels without a rect branch skip types > 2.5.
         case .area: return 4
         }
+    }
+
+    /// ``baseColorAndRoughness(for:)`` for a tracer that samples no maps (probes, the reflections' ray-traced
+    /// fallback): the colour a mapped surface comes to on average, not the factor over its map.
+    private static func unmappedBaseColorAndRoughness(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        var lane = baseColorAndRoughness(for: material)
+        let mean = meanMapColor(for: material)
+        lane.x *= mean.x
+        lane.y *= mean.y
+        lane.z *= mean.z
+        return lane
     }
 
     private static func baseColorAndRoughness(for material: RenderMaterialSnapshot) -> SIMD4<Float> {

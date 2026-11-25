@@ -40,7 +40,7 @@ static inline float3 preview_base_color(PreviewHit hit,
         materialSampler,
         hit.triangle.textureSlots.x,
         hit.uv,
-        float3(1.0)
+        1.0 - float3(hit.triangle.vertexNormal0.w, hit.triangle.vertexNormal1.w, hit.triangle.vertexNormal2.w)
     ), float3(0.0));
     return baseColor;
 }

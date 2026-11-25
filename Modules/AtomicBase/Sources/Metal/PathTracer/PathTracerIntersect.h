@@ -129,6 +129,65 @@ static inline float3 pt_smooth_surface_position(float3 position,
     return position + displacement;
 }
 
+/// A uniform number in 0...1 for a hit point: one for each sample, since each meets the surface elsewhere.
+static inline float pt_position_random(float3 position) {
+    uint3 v = as_type<uint3>(position) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    return float(v.x) * (1.0 / 4294967295.0);
+}
+
+/// Where a part with seed `seed` (the fraction of its `uv1.x`) starts on tiling maps, 0...1 each way: the
+/// raster `part_texture_offset` (Shaders.metal).
+static inline float2 pt_part_texture_offset(float packedSeed) {
+    float seed = fract(packedSeed);
+    return fract(float2(sin(seed * 127.1 + 0.3) * 43758.5453, sin(seed * 311.7 + 1.7) * 24634.6345));
+}
+
+/// Parts store their depth in `uv1.y` offset by this (`BoxMeshBuilder.partDepthOffset`); below half of it, a
+/// mesh has no part frame.
+constant float ptPartDepthOffset = 8.0;
+
+/// Lays the maps on a hit as the raster does (`MaterialTextureMapping`), where not through plain UVs: in
+/// world space on the three axis planes, or through a furniture part's own frame.
+///
+/// The raster blends the three planes by the normal to the fourth power. Here each sample takes one, as
+/// likely as its weight, and the samples blend them: the same mean for a third of the lookups.
+static inline void pt_map_hit(thread PreviewHit& hit) {
+    int mapping = int(round(hit.triangle.v0.w));
+    if (mapping == ptMappingWorld) {
+        float3 weights = pow(abs(hit.normal), float3(4.0));
+        float pick = pt_position_random(hit.position) * (weights.x + weights.y + weights.z);
+        float2 plane;
+        float3 alongU, alongV;
+        if (pick < weights.x) {
+            plane = hit.position.zy;
+            alongU = float3(0.0, 0.0, 1.0);
+            alongV = float3(0.0, 1.0, 0.0);
+        } else if (pick < weights.x + weights.y) {
+            plane = hit.position.xz;
+            alongU = float3(1.0, 0.0, 0.0);
+            alongV = float3(0.0, 0.0, 1.0);
+        } else {
+            plane = hit.position.xy;
+            alongU = float3(1.0, 0.0, 0.0);
+            alongV = float3(0.0, 1.0, 0.0);
+        }
+        hit.uv = plane * hit.triangle.uv0uv1.zw + hit.triangle.uv0uv1.xy;
+        float handedness = dot(cross(hit.normal, alongU), alongV) < 0.0 ? -1.0 : 1.0;
+        hit.tangent = float4(alongU, handedness);
+    } else if (mapping == ptMappingPart) {
+        if (hit.lightmapUV.y >= ptPartDepthOffset * 0.5) {
+            float3 grain = hit.tangent.xyz;
+            float endGrain = smoothstep(0.6, 0.9, abs(dot(hit.normal, grain)) / max(length(grain), 1e-5));
+            hit.uv.y += (hit.lightmapUV.y - ptPartDepthOffset) * (1.0 - endGrain) * hit.triangle.v1.w;
+        }
+        // The seed is the part's, the same at every corner.
+        hit.uv += pt_part_texture_offset(hit.triangle.lightmapUV01.x);
+    }
+}
+
 static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
                                         float3 origin,
                                         float3 direction,
@@ -180,6 +239,7 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
         + triangle.lightmapUV2AndCount.xy * barycentricUV.y;
     hit.triangle = triangle;
     hit.didHit = true;
+    pt_map_hit(hit);
 }
 
 static inline PreviewHit preview_intersect_scene_bruteforce(float3 origin,

@@ -2002,7 +2002,7 @@ public final class ShaderMaterial: Material {
     public var nonRasterFallback: TextureMaterial?
     /// A textured bake of this material, drawn instead of its fragment wherever it is set: the
     /// realtime raster path and, unless ``nonRasterFallback`` names another, the path tracer and
-    /// ray-traced passes when the bake maps through UVs (they cannot sample a triplanar one yet). Set it when a bake of the shader lands; the next frame draws it without the
+    /// ray-traced passes. Set it when a bake of the shader lands; the next frame draws it without the
     /// scene changing, and nil goes back to the fragment. Keep its cull mode the material's.
     public var baked: TextureMaterial?
     /// Raster blending policy used when a registered shader fragment is available.
@@ -2519,6 +2519,12 @@ public class TextureMaterial: Material {
     }
     /// How the maps are laid onto the surface: through UVs (the default) or triplanar in world space.
     public var textureMapping: MaterialTextureMapping = .uv {
+        didSet { captureRevision &+= 1 }
+    }
+    /// The linear mean of ``diffuseTexture``, where it is known (a bake knows it): what stands for the map in
+    /// tracers that sample none — light probes, the reflections' ray-traced fallback — and in the path tracer
+    /// until the map is resident. Nil leaves those the surface's colour alone.
+    public var meanDiffuseColor: Vector3? {
         didSet { captureRevision &+= 1 }
     }
     /// Scalar multipliers over the sampled data maps (and displacement height).

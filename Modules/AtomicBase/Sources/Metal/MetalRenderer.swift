@@ -4186,6 +4186,8 @@ public final class MetalRenderer: @MainActor Renderer {
         // `library`) all cross the boundary safely.
         let savedAspect = camera.aspect
         camera.setAspect(width: Float(renderWidth), height: Float(renderHeight))
+        // A realtime frame before this one left the set the tracer needs out of the collection.
+        sceneRenderCollector.collectsSceneItems = true
         let snapshot = SceneRenderSnapshot.make(
             scene: scene,
             camera: camera,

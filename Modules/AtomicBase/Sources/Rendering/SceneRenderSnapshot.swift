@@ -394,9 +394,7 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                 material: material,
                 pinningWith: &texturePins))
         case let material as ShaderMaterial:
-            // A triplanar bake stays raster-only: the path tracer samples maps through UVs.
-            let uvBake = material.baked.flatMap { $0.textureMapping == .worldTriplanar ? nil : $0 }
-            if let textured = material.nonRasterFallback ?? uvBake {
+            if let textured = material.nonRasterFallback ?? material.baked {
                 self = .texture(RenderTextureMaterialSnapshot(
                     material: textured,
                     pinningWith: &texturePins))
@@ -546,6 +544,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let textureFiltering: MaterialTextureFiltering
     /// How the raster path lays the maps onto the surface.
     public let textureMapping: MaterialTextureMapping
+    /// The linear mean of the diffuse map, where it is known.
+    public let meanDiffuseColor: Vector3?
 
     /// Captures a live texture material.
     public init(material: TextureMaterial) {
@@ -585,6 +585,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.cullMode = material.cullMode
         self.textureFiltering = material.textureFiltering
         self.textureMapping = material.textureMapping
+        self.meanDiffuseColor = material.meanDiffuseColor
     }
 
     /// Cache-key projection that preserves material equality while dropping frame-owned historical
@@ -618,6 +619,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.cullMode = snapshot.cullMode
         self.textureFiltering = snapshot.textureFiltering
         self.textureMapping = snapshot.textureMapping
+        self.meanDiffuseColor = snapshot.meanDiffuseColor
     }
 }
 
