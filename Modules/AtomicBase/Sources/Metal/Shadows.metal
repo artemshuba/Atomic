@@ -495,6 +495,28 @@ fragment float4 f_point_shadow_cutout(PointShadowCutoutVSOut in [[stage_in]],
 // Must match MetalPointShadowPass.cubeSize: lets `softness` (texels) map to an angular PCF radius.
 constant float pointShadowFaceSize = 1024.0;
 
+/// Taps of `shadowPoissonDisk` at its rim, one to a quarter, and in its middle.
+constant int pointShadowProbeCount = 5;
+constant int pointShadowProbes[pointShadowProbeCount] = { 1, 5, 7, 13, 15 };
+
+/// Whether tap `index` of the disk round `direction` sees the light: 1 or 0.
+static float point_shadow_tap(int index,
+                              float3 direction,
+                              float3 tangent,
+                              float3 bitangent,
+                              float2x2 rotation,
+                              float diskRadius,
+                              float currentDistance,
+                              uint slice,
+                              texturecube_array<float> pointShadowTexture,
+                              sampler pointShadowSampler) {
+    float2 offset = (rotation * shadowPoissonDisk[index]) * diskRadius;
+    // A cube lookup takes a direction of any length.
+    float3 sampleDirection = direction + tangent * offset.x + bitangent * offset.y;
+    float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
+    return currentDistance > storedDistance ? 0.0 : 1.0;
+}
+
 // Visibility (0 = shadowed, 1 = lit) for a point light: sample its cube-array slice along the
 // fragment->light direction and compare normalized distance after the texel-measured biases.
 // `softness` is the same penumbra-in-texels control the directional shadow uses, so one slider
@@ -542,12 +564,24 @@ float sample_point_shadow(float3 worldPos,
     float angle = shadow_disk_rotation(pixel, frame);
     float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
 
-    float visibility = 0.0;
-    for (int i = 0; i < 16; ++i) {
-        float2 offset = (rotation * shadowPoissonDisk[i]) * diskRadius;
-        float3 sampleDirection = normalize(direction + tangent * offset.x + bitangent * offset.y);
-        float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
-        visibility += (currentDistance > storedDistance) ? 0.0 : 1.0;
+    // The disk's rim and middle first. Where they agree the whole disk does, all but at the edges of shadows: the
+    // lamps of a home cast theirs over every pixel of it.
+    float probed = 0.0;
+    for (int i = 0; i < pointShadowProbeCount; ++i) {
+        probed += point_shadow_tap(pointShadowProbes[i], direction, tangent, bitangent, rotation, diskRadius,
+                                   currentDistance, slice, pointShadowTexture, pointShadowSampler);
     }
-    return visibility / 16.0;
+    if (probed <= 0.0 || probed >= float(pointShadowProbeCount)) {
+        return probed / float(pointShadowProbeCount);
+    }
+
+    // Under temporal AA every other tap, in turns, as for the directional shadow.
+    int temporalFrame = int(frame.volumetricRender.y);
+    int step = temporalFrame != 0 ? 2 : 1;
+    float visibility = 0.0;
+    for (int i = temporalFrame & (step - 1); i < 16; i += step) {
+        visibility += point_shadow_tap(i, direction, tangent, bitangent, rotation, diskRadius,
+                                       currentDistance, slice, pointShadowTexture, pointShadowSampler);
+    }
+    return visibility * float(step) / 16.0;
 }
