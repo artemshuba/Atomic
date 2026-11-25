@@ -404,6 +404,7 @@ private struct RendererScreenSpaceReflectionSettingsFile: Decodable, Sendable {
     var coneBlurStrength: Float?
     var isTemporalStabilizationEnabled: Bool?
     var isRayTracedFallbackEnabled: Bool?
+    var replacesEnvironment: Bool?
 
     func makeScreenSpaceReflection(
         defaults: RendererScreenSpaceReflectionSettings
@@ -420,7 +421,8 @@ private struct RendererScreenSpaceReflectionSettingsFile: Decodable, Sendable {
             isTemporalStabilizationEnabled: isTemporalStabilizationEnabled
                 ?? defaults.isTemporalStabilizationEnabled,
             isRayTracedFallbackEnabled: isRayTracedFallbackEnabled
-                ?? defaults.isRayTracedFallbackEnabled
+                ?? defaults.isRayTracedFallbackEnabled,
+            replacesEnvironment: replacesEnvironment ?? defaults.replacesEnvironment
         )
     }
 }

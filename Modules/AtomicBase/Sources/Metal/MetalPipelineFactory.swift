@@ -150,12 +150,13 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
-        sampleCount: Int = 1
+        sampleCount: Int = 1,
+        fragmentFunctionName: String = "f_gbuffer"
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_main")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_gbuffer")
+        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunctionName)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
         descriptor.rasterSampleCount = sampleCount
@@ -314,6 +315,31 @@ enum MetalPipelineFactory {
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
         descriptor.fragmentFunction = try makeSSRFragmentFunction(
             library: library, rayTracedFallback: rayTracedFallback)
+        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Injected reflections: the trace the forward pass reads (`f_reflection_trace`), written without
+    /// blending.
+    static func makeReflectionTracePipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_reflection_trace")
+        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// Injected reflections: the resolved picture scaled to the trace's size (`f_reflection_color`).
+    static func makeReflectionColorPipelineState(
+        device: MTLDevice,
+        library: MTLLibrary
+    ) throws -> MTLRenderPipelineState {
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_reflection_color")
         descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }

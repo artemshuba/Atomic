@@ -861,6 +861,7 @@ constant uint forwardFeatureTransmission = 1u << 10;
 constant uint forwardFeatureImageBasedLighting = 1u << 11;
 constant uint forwardFeatureDebugViews = 1u << 12;
 constant uint forwardFeatureUnlitOverlay = 1u << 13;
+constant uint forwardFeatureReflections = 1u << 14;   // traced reflections in the specular lobes
 constant uint forwardFeaturesAll = 0xFFFFFFFFu;
 
 // Screen-space GI relief: how squarely the stored direction must face the geometric normal to be trusted, and
@@ -868,6 +869,9 @@ constant uint forwardFeaturesAll = 0xFFFFFFFFu;
 constant float ssgiMinGeometricShare = 0.15;
 constant float ssgiMinRelief = 0.1;
 constant float ssgiMaxRelief = 3.0;
+
+// Least clear coat that makes the coat, not the surface under it, what a traced reflection follows.
+constant float reflectionMinCoat = 0.05;
 
 // A fully gathered surface handed to the engine's forward PBR lighting (`shade_surface`). `shade_forward_main`
 // resolves textures/normal/parallax/debug-view state into these channels, then `shade_surface` applies
@@ -1181,6 +1185,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> probeIrradianceTexture,
                             texture2d<float> probeDepthTexture,
                             texture2d<float> ssgiDirectionTexture,
+                            texture2d<float> reflectionTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1464,6 +1469,23 @@ static float4 shade_surface(ForwardSurface surface,
         float specularVisibility = specular_occlusion_from_visibility(NdotV, 1.0 - ssgiConfidence, specularRoughness);
         indirectSpecular = indirectSpecular * specularVisibility
             + ssgiBounce * specularLobeWeight * (1.0 - specularVisibility);
+    }
+
+    // Traced reflections: where a mirror ray met lit geometry, what it sends replaces the environment the
+    // lobes would see through it, in the lobes' own weights. This frame's trace, so it lies on the surface
+    // it was made for; at half size and premultiplied, so a neighbour without one only weakens it. Rough
+    // surfaces keep the environment: the trace follows the smoothest lobe, and a neighbour's would bleed in.
+    if ((features & forwardFeatureReflections) != 0 && frame.reflectionOptions.x > 0.5
+        && surface.allowsScreenSpaceGI) {
+        float smoothest = clearcoatAmount > reflectionMinCoat ? min(roughness, surface.clearcoatSpecularRoughness)
+            : roughness;
+        if (smoothest < frame.reflectionOptions.y) {
+            constexpr sampler reflectionSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+            float4 traced = reflectionTexture.sample(reflectionSampler, fragCoord.xy * frame.reflectionOptions.zw);
+            float confidence = saturate(traced.a);
+            indirectSpecular = indirectSpecular * (1.0 - confidence)
+                + max(traced.rgb, float3(0.0)) * specularLobeWeight;
+        }
     }
 
     // Diffuse outgoing radiance: energy-conserving (1 - specular) * non-metal albedo * irradiance.

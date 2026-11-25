@@ -873,6 +873,14 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
     /// unsupported devices and disabled frames keep the march-only behavior byte-identically.
     /// Default `false`.
     public var isRayTracedFallbackEnabled: Bool
+    /// Whether reflections replace the environment in the surfaces' own specular lobes instead of being
+    /// added over the finished picture. The trace then runs before the forward pass, against this frame's
+    /// depth and the last frame's temporally resolved color, and each surface weighs it by its own lobes,
+    /// a clear coat's included: lacquered wood, gloss laminate, glazed ceramic. Needs temporal
+    /// anti-aliasing in HDR (`antiAliasing = .temporal`, like screen-space GI), does nothing without it
+    /// and in offscreen stills, and ignores the temporal stabilizer and the ray-traced fallback.
+    /// Default `false`.
+    public var replacesEnvironment: Bool
 
     /// Creates sanitized screen-space reflection settings.
     public init(
@@ -885,7 +893,8 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         stepCount: Int = 64,
         coneBlurStrength: Float = 1,
         isTemporalStabilizationEnabled: Bool = true,
-        isRayTracedFallbackEnabled: Bool = false
+        isRayTracedFallbackEnabled: Bool = false,
+        replacesEnvironment: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.intensity = max(0, min(1, intensity))
@@ -897,6 +906,7 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
         self.coneBlurStrength = max(0, min(4, coneBlurStrength))
         self.isTemporalStabilizationEnabled = isTemporalStabilizationEnabled
         self.isRayTracedFallbackEnabled = isRayTracedFallbackEnabled
+        self.replacesEnvironment = replacesEnvironment
     }
 
     /// Returns a sanitized copy of these settings.
@@ -911,7 +921,8 @@ public struct RendererScreenSpaceReflectionSettings: Equatable, Sendable {
             stepCount: stepCount,
             coneBlurStrength: coneBlurStrength,
             isTemporalStabilizationEnabled: isTemporalStabilizationEnabled,
-            isRayTracedFallbackEnabled: isRayTracedFallbackEnabled
+            isRayTracedFallbackEnabled: isRayTracedFallbackEnabled,
+            replacesEnvironment: replacesEnvironment
         )
     }
 }
@@ -951,6 +962,11 @@ extension RendererScreenSpaceReflectionSettings: RenderSettingsProviding {
             .infer(
                 "isRayTracedFallbackEnabled", \.isRayTracedFallbackEnabled,
                 title: "SSR RT Fallback", help: "Requires hardware ray tracing.",
+                visibleWhen: \.isEnabled
+            ),
+            .infer(
+                "replacesEnvironment", \.replacesEnvironment,
+                title: "SSR Replaces Environment", help: "Requires temporal anti-aliasing.",
                 visibleWhen: \.isEnabled
             )
         ]

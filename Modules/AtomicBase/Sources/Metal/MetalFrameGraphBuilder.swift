@@ -412,9 +412,45 @@ struct MetalFrameGraphBuilder {
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 
+        // Injected reflections: a prepass and a trace before the forward pass, which weighs the result by
+        // each surface's lobes. They reflect the last frame's resolved HDR color, so they need that chain.
+        let injectsReflections = screenSpaceReflection.isEnabled && screenSpaceReflection.replacesEnvironment
+            && inputs.taaActive && hdrOrderingActive
+            && rasterFrameSnapshot.hasSurfaceSmoother(than: screenSpaceReflection.maxRoughness)
+        let reflectionResource = injectsReflections ? graph.declareTransient("reflectionInjection") : nil
+        if let reflectionResource {
+            graph.addPass("reflections", reads: [shadowMapsResource], writes: [reflectionResource]) {
+                guard context.pipelineFailure == nil,
+                      let reflections = passes.encodeInjectedReflections(
+                          snapshot: rasterFrameSnapshot,
+                          frameUniforms: context.frameUniforms,
+                          frameWidth: graphWidth,
+                          frameHeight: graphHeight,
+                          viewProjection: viewProjectionMatrix,
+                          cameraPosition: cameraPosition,
+                          ditherFrame: temporalDitherFrame,
+                          environment: context.forwardEnvironment,
+                          shadows: context.forwardShadows,
+                          options: context.forwardOptions,
+                          frameSlot: frameSlot,
+                          commandBuffer: cmd,
+                          stats: &statsBox.stats) else {
+                    return
+                }
+                context.forwardEnvironment.reflectionTexture = reflections
+                context.frameUniforms.reflectionOptions = SIMD4<Float>(
+                    1,
+                    screenSpaceReflection.maxRoughness,
+                    1 / Float(max(graphWidth, 1)),
+                    1 / Float(max(graphHeight, 1))
+                )
+            }
+        }
+
         let forwardWrites = [forwardTarget, forwardDepthResource]
             + (sceneColorResource == nil ? [worldColorCompleteResource] : [])
-        graph.addPass("forward", reads: [shadowMapsResource, rtShadowMaskResource], writes: forwardWrites) {
+        let forwardReads = [shadowMapsResource, rtShadowMaskResource] + [reflectionResource].compactMap { $0 }
+        graph.addPass("forward", reads: forwardReads, writes: forwardWrites) {
             guard context.pipelineFailure == nil else { return }
             // GPU light tiling (opt-in): build the per-tile light lists via a compute pass on cmd
             // before the forward render encoder; the transparent node reuses the same bindings.
@@ -1013,7 +1049,7 @@ struct MetalFrameGraphBuilder {
             let rasterPostDepthTexture = postForwardDepth?.usage.contains(.shaderRead) == true
                 ? postForwardDepth
                 : nil
-            if screenSpaceReflection.isEnabled {
+            if screenSpaceReflection.isEnabled, !screenSpaceReflection.replacesEnvironment {
                 // Reflect the resolved opaque scene color before post/bloom. RMW of the scene-color
                 // resource orders this after the forward/transparent writers and before the post read.
                 // With TAA active and stabilization on, the node also reads the velocity target
@@ -1126,6 +1162,19 @@ struct MetalFrameGraphBuilder {
                     }
                     context.sceneColor = resolved
                     statsBox.stats.usedTemporalAntiAliasing = true
+                }
+
+                // Injected reflections: the resolved color is what the next frame reflects. Imported, so
+                // the compiler keeps the pass though nothing reads it this frame.
+                if injectsReflections {
+                    let reflectionColorResource = graph.importResource("reflectionColor")
+                    graph.addPass("reflectionColor", reads: [sceneColorResource], writes: [reflectionColorResource]) {
+                        guard context.pipelineFailure == nil, let resolvedColor = context.sceneColor else { return }
+                        passes.screenSpaceReflectionPass.keepColor(
+                            resolvedColor,
+                            viewProjection: inputs.unjitteredViewProjectionMatrix,
+                            commandBuffer: cmd)
+                    }
                 }
 
                 // SSGI: gather one-bounce diffuse GI from this frame's TAA-resolved

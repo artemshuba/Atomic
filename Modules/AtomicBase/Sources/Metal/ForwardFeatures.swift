@@ -22,6 +22,8 @@ struct ForwardFeatures: OptionSet, Hashable, Sendable {
     static let debugViews = ForwardFeatures(rawValue: 1 << 12)
     /// The additive dynamic-light overlay of unlit materials.
     static let unlitOverlay = ForwardFeatures(rawValue: 1 << 13)
+    /// Traced reflections in the specular lobes.
+    static let reflections = ForwardFeatures(rawValue: 1 << 14)
 
     /// Every group: what a pipeline that may draw anything uses.
     static let all = ForwardFeatures(rawValue: .max)
@@ -46,6 +48,7 @@ extension ForwardFeatures {
         if frame.skyOcclusionParams.x > 0.5 { features.insert(.skyOcclusion) }
         if frame.probeVolumeOrigin.w > 0.5 { features.insert(.probeVolume) }
         if frame.ssgiOptions.x > 0.5 { features.insert(.screenSpaceGI) }
+        if frame.reflectionOptions.x > 0.5 { features.insert(.reflections) }
         if frame.volumetricParams.x > 0.5 { features.insert(.volumetrics) }
         if frame.atmosphereEnabledRadii.x > 0.5 { features.insert(.atmosphere) }
         if frame.iblParameters.x > 0.5 || frame.iblParameters.y > 0.5 { features.insert(.imageBasedLighting) }

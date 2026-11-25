@@ -58,6 +58,15 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     private var historyTextures: [MTLTexture?] = [nil, nil]
     private var historyIndex = 0
     private var historyValid = false
+    /// Injected reflections: the prepass and trace pipelines, the traced radiance + confidence the
+    /// forward pass reads, the last frame's resolved color (with mips, for rough lobes) and the
+    /// transform that frame was seen through.
+    private var injectionGBufferPipeline: MTLRenderPipelineState?
+    private var injectionTracePipeline: MTLRenderPipelineState?
+    private var injectionColorPipeline: MTLRenderPipelineState?
+    private var injectionTexture: MTLTexture?
+    private var previousColorTexture: MTLTexture?
+    private var previousViewProjection: Matrix4x4?
 
     init(device: MTLDevice) {
         self.device = device
@@ -82,6 +91,16 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             device: device, library: library)
         temporalPipeline = try MetalPipelineFactory.makeSSGIPipelineState(
             device: device, library: library, fragmentFunctionName: "f_ssgi_temporal")
+        injectionGBufferPipeline = try MetalPipelineFactory.makeGBufferPipelineState(
+            device: device,
+            library: library,
+            colorPixelFormat: Self.gBufferPixelFormat,
+            depthPixelFormat: Self.gBufferDepthFormat,
+            fragmentFunctionName: "f_gbuffer_smoothest")
+        injectionTracePipeline = try MetalPipelineFactory.makeReflectionTracePipelineState(
+            device: device, library: library)
+        injectionColorPipeline = try MetalPipelineFactory.makeReflectionColorPipelineState(
+            device: device, library: library)
     }
 
     /// The ray-march pipeline whose color format matches `colorFormat`: the configured pipeline when
@@ -196,6 +215,8 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         colorSourceTexture = nil
         reflectionTexture = nil
         historyTextures = [nil, nil]
+        injectionTexture = nil
+        previousColorTexture = nil
         invalidateHistory()
     }
 
@@ -205,6 +226,109 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// on SSR settings changes (so parameter edits do not blend two looks).
     func invalidateHistory() {
         historyValid = false
+        previousViewProjection = nil
+    }
+
+    // MARK: - Injected reflections
+
+    /// The injected trace's prepass pipeline, or `nil` before `configure`.
+    var injectionPrepassPipeline: MTLRenderPipelineState? { injectionGBufferPipeline }
+
+    /// The size injected reflections are drawn, traced and kept at for a frame of this size: half of it.
+    static func injectionSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        (max(1, (width + 1) / 2), max(1, (height + 1) / 2))
+    }
+
+    /// Whether the last frame left a color of this (halved) size to reflect.
+    func hasPreviousColor(width: Int, height: Int) -> Bool {
+        guard previousViewProjection != nil, let color = previousColorTexture else { return false }
+        return color.width == width && color.height == height
+    }
+
+    /// Traces this frame's reflections against the G-buffer just drawn and the last frame's color, and
+    /// returns them for the forward pass. `nil` when there is nothing to trace against yet.
+    func encodeInjection(
+        uniforms: GPUReflectionTraceUniforms,
+        width: Int,
+        height: Int,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        guard let injectionTracePipeline, let previousColorTexture, let previousViewProjection,
+              let gBufferTexture, let gBufferDepthTexture,
+              let target = injectionTarget(width: width, height: height) else {
+            return nil
+        }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = target
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return nil }
+
+        var traceUniforms = uniforms
+        traceUniforms.previousViewProj = previousViewProjection.metalSIMD
+        encoder.label = "Reflection Trace"
+        encoder.setRenderPipelineState(injectionTracePipeline)
+        encoder.setFragmentTexture(previousColorTexture, index: 0)
+        encoder.setFragmentTexture(gBufferTexture, index: 1)
+        encoder.setFragmentTexture(gBufferDepthTexture, index: 2)
+        encoder.setFragmentBytes(&traceUniforms, length: MemoryLayout<GPUReflectionTraceUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+        return target
+    }
+
+    /// Keeps `color`, this frame's resolved picture, for the next frame to reflect.
+    func keepColor(_ color: MTLTexture, viewProjection: Matrix4x4, commandBuffer: MTLCommandBuffer) {
+        previousViewProjection = nil
+        let size = Self.injectionSize(width: color.width, height: color.height)
+        guard let injectionColorPipeline,
+              let target = previousColorTarget(width: size.width, height: size.height) else {
+            return
+        }
+
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = target
+        descriptor.colorAttachments[0].loadAction = .dontCare
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
+
+        encoder.label = "Reflection Color"
+        encoder.setRenderPipelineState(injectionColorPipeline)
+        encoder.setFragmentTexture(color, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+
+        // The mips are what rough lobes read.
+        if target.mipmapLevelCount > 1, let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: target)
+            blit.endEncoding()
+        }
+        previousViewProjection = viewProjection
+    }
+
+    private func injectionTarget(width: Int, height: Int) -> MTLTexture? {
+        if let texture = injectionTexture, texture.width == width, texture.height == height { return texture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.reflectionPixelFormat, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        injectionTexture = device.makeTexture(descriptor: descriptor)
+        injectionTexture?.label = "Reflection Injection"
+        return injectionTexture
+    }
+
+    private func previousColorTarget(width: Int, height: Int) -> MTLTexture? {
+        if let texture = previousColorTexture, texture.width == width, texture.height == height { return texture }
+
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.reflectionPixelFormat, width: width, height: height, mipmapped: true)
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .renderTarget]
+        previousColorTexture = device.makeTexture(descriptor: descriptor)
+        previousColorTexture?.label = "Reflection Previous Color"
+        return previousColorTexture
     }
 
     /// The temporally accumulated reflection contribution (premultiplied HDR rgb + strength), or

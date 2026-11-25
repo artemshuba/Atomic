@@ -41,6 +41,23 @@ fragment float4 f_gbuffer(VSOut in [[stage_in]],
     return float4(ssr_octa_encode(worldNormal), roughness, metallic);
 }
 
+/// Least clear coat that makes the coat, not the surface under it, what the reflection follows
+/// (`reflectionMinCoat` in AtomicForwardShading.h).
+constant float ssrMinCoat = 0.05;
+
+// The same prepass for injected reflections: the roughness is that of the smoothest lobe, so a lacquered
+// surface reflects as its lacquer does whatever lies under it. A surface that takes its roughness from a
+// map reads as 1 here (the maps are not bound) and keeps the environment, unless it has a coat.
+fragment float4 f_gbuffer_smoothest(VSOut in [[stage_in]],
+                                    constant MaterialUniforms& material [[buffer(0)]]) {
+    float3 worldNormal = normalize(in.normal);
+    float roughness = clamp(material.surface.x, 0.0, 1.0);
+    if (material.clearcoat.x > ssrMinCoat) {
+        roughness = min(roughness, clamp(material.clearcoat.y, 0.0, 1.0));
+    }
+    return float4(ssr_octa_encode(worldNormal), roughness, clamp(material.surface.y, 0.0, 1.0));
+}
+
 // --- Ray-march reflection pass ---
 
 struct SSRUniforms {
@@ -326,4 +343,176 @@ fragment float4 f_ssr_compose(SSROut in [[stage_in]],
                               texture2d<float> reflection [[texture(0)]]) {
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     return reflection.sample(pointSampler, in.uv);
+}
+
+// --- Injected reflections (`RendererScreenSpaceReflectionSettings.replacesEnvironment`) ---
+//
+// The trace runs before the forward pass and hands it radiance and confidence; the forward shader weighs
+// them by the surface's own lobes (texture 37). Prepass, trace and color are half the frame's size: a
+// lacquer blurs what it mirrors, and the whole chain costs a quarter of the pixels. The trace marches this
+// frame's prepass depth, and reads the color of what it meets from the last frame's resolved picture,
+// reprojected.
+
+struct ReflectionTraceUniforms {
+    float4x4 viewProj;
+    float4x4 invViewProj;
+    float4x4 previousViewProj;
+    float4 cameraPos;   // xyz = world camera position
+    float4 params0;     // x = intensity, y = maxRayDistance, z = thickness, w = maxRoughness
+    float4 params1;     // x = edgeFade, y = stepCount, z = cone-blur strength, w = dither frame
+};
+
+/// Refinement steps between the last march step in front of a surface and the first behind it.
+constant int reflectionRefinements = 6;
+/// How far a ray starts off its surface, as a share of the distance to the camera.
+constant float reflectionStartOffset = 0.004;
+/// Share of the longest ray over which a reflection fades out.
+constant float reflectionDistanceFade = 0.25;
+/// Tangent of the cone a lobe's reflections blur over, as a share of its roughness. The engine's roughness is
+/// the GGX alpha itself, the tangent of the half-angle that holds half of the lobe.
+constant float reflectionConeShare = 0.75;
+/// Brightest reflected radiance kept, so one hot texel does not sparkle in the lobes it feeds.
+constant float reflectionMaxRadiance = 16.0;
+
+static float3 reflection_ndc(float3 world, float4x4 viewProj, thread float& w) {
+    float4 clip = viewProj * float4(world, 1.0);
+    w = clip.w;
+    return clip.xyz / max(clip.w, 1e-5);
+}
+
+static float2 reflection_uv(float2 ndc) {
+    return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+/// How far in from the edge of the screen `uv` lies, 0...1 over `edgeFade`.
+static float reflection_edge(float2 uv, float edgeFade) {
+    float2 inside = min(uv, 1.0 - uv);
+    return smoothstep(0.0, max(edgeFade, 1e-4), min(inside.x, inside.y));
+}
+
+fragment float4 f_reflection_trace(SSROut in [[stage_in]],
+                                   texture2d<float> previousColor [[texture(0)]],
+                                   texture2d<float> gbuffer [[texture(1)]],
+                                   depth2d<float> sceneDepth [[texture(2)]],
+                                   constant ReflectionTraceUniforms& U [[buffer(0)]]) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+
+    float depth = sceneDepth.sample(pointSampler, in.uv);
+    if (depth >= 1.0 || depth <= 0.0) {
+        return float4(0.0);
+    }
+    float4 packed = gbuffer.sample(pointSampler, in.uv);
+    float roughness = packed.b;
+    float maxRoughness = U.params0.w;
+    if (roughness > maxRoughness) {
+        return float4(0.0);
+    }
+
+    float3 N = ssr_octa_decode(packed.rg);
+    float3 origin = ssr_world_position(in.uv, depth, U.invViewProj);
+    float3 toPoint = origin - U.cameraPos.xyz;
+    float viewDistance = length(toPoint);
+    float3 V = toPoint / max(viewDistance, 1e-5);
+    if (dot(V, N) > 0.0) {
+        N = -N;
+    }
+    float3 R = reflect(V, N);
+
+    // The ray on screen: device depth runs straight along it, so it is marched in normalized device
+    // coordinates between its start and its end, cut where it leaves the space in front of the camera.
+    float3 start = origin + N * (reflectionStartOffset * viewDistance);
+    float startW, endW;
+    float3 startNDC = reflection_ndc(start, U.viewProj, startW);
+    float reach = U.params0.y;
+    float4 alongClip = U.viewProj * float4(R, 0.0);
+    if (alongClip.w < 0.0) {
+        reach = min(reach, 0.95 * startW / -alongClip.w);
+    }
+    float3 endNDC = reflection_ndc(start + R * reach, U.viewProj, endW);
+    if (startW <= 0.0 || endW <= 0.0) {
+        return float4(0.0);
+    }
+    float3 delta = endNDC - startNDC;
+
+    // Stop at the screen's edge rather than spend steps past it.
+    float span = 1.0;
+    for (int axis = 0; axis < 2; axis++) {
+        if (abs(delta[axis]) > 1e-6) {
+            float edge = delta[axis] > 0.0 ? 1.0 : -1.0;
+            span = min(span, max((edge - startNDC[axis]) / delta[axis], 0.0));
+        }
+    }
+
+    uint steps = uint(max(U.params1.y, 8.0));
+    float dither = ssr_ign(in.position.xy, U.params1.w);
+    float previousT = 0.0;
+    float hitT = -1.0;
+    for (uint i = 0; i < steps; ++i) {
+        // Denser near the surface, where contacts are.
+        float s = (float(i) + dither) / float(steps);
+        float t = span * mix(s, s * s, 0.5);
+        float3 p = startNDC + delta * t;
+        float sceneZ = sceneDepth.sample(pointSampler, reflection_uv(p.xy));
+        if (sceneZ < 1.0 && p.z > sceneZ) {
+            // Behind a surface: inside it, or merely past it?
+            float3 rayWorld = ssr_world_position(reflection_uv(p.xy), p.z, U.invViewProj);
+            float3 surfaceWorld = ssr_world_position(reflection_uv(p.xy), sceneZ, U.invViewProj);
+            if (length(rayWorld - U.cameraPos.xyz) - length(surfaceWorld - U.cameraPos.xyz) < U.params0.z) {
+                hitT = t;
+                break;
+            }
+        }
+        previousT = t;
+    }
+    if (hitT < 0.0) {
+        return float4(0.0);
+    }
+
+    float inFront = previousT;
+    float behind = hitT;
+    for (int i = 0; i < reflectionRefinements; i++) {
+        float middle = 0.5 * (inFront + behind);
+        float3 p = startNDC + delta * middle;
+        if (p.z > sceneDepth.sample(pointSampler, reflection_uv(p.xy))) {
+            behind = middle;
+        } else {
+            inFront = middle;
+        }
+    }
+    float2 hitUV = reflection_uv((startNDC + delta * behind).xy);
+    float hitZ = sceneDepth.sample(pointSampler, hitUV);
+    float3 hitWorld = ssr_world_position(hitUV, hitZ, U.invViewProj);
+    float3 hitNormal = ssr_octa_decode(gbuffer.sample(pointSampler, hitUV).rg);
+    float hitDistance = length(hitWorld - origin);
+
+    // Its color, from where the last frame showed it, blurred by the lobe's cone.
+    float previousW;
+    float3 previousNDC = reflection_ndc(hitWorld, U.previousViewProj, previousW);
+    float2 previousUV = reflection_uv(previousNDC.xy);
+    if (previousW <= 0.0 || any(previousUV < 0.0) || any(previousUV > 1.0)) {
+        return float4(0.0);
+    }
+    float2 screenSize = float2(previousColor.get_width(), previousColor.get_height());
+    float radiusPixels = roughness * reflectionConeShare * U.params1.z * length((hitUV - in.uv) * screenSize);
+    float lod = clamp(log2(max(radiusPixels, 1.0)), 0.0, float(previousColor.get_num_mip_levels()) - 1.0);
+    float3 radiance = previousColor.sample(colorSampler, previousUV, level(lod)).rgb;
+    radiance = min(max(radiance, float3(0.0)), float3(reflectionMaxRadiance));
+
+    // Trust it less near the screen's edge, at the ray's end, on a surface seen from behind, on a ray that
+    // comes back at the camera and on a surface about too rough for a mirror ray.
+    float edge = reflection_edge(hitUV, U.params1.x) * reflection_edge(previousUV, U.params1.x);
+    float far = 1.0 - smoothstep(1.0 - reflectionDistanceFade, 1.0, hitDistance / max(U.params0.y, 1e-4));
+    float facing = smoothstep(0.0, 0.1, -dot(hitNormal, R));
+    float towardsCamera = 1.0 - smoothstep(0.6, 0.9, -dot(R, V));
+    float smoothness = 1.0 - smoothstep(0.7 * maxRoughness, maxRoughness, roughness);
+    float confidence = U.params0.x * edge * far * facing * towardsCamera * smoothness;
+    return float4(radiance * confidence, confidence);
+}
+
+/// The resolved picture at the reflections' size: four texels into one.
+fragment float4 f_reflection_color(SSROut in [[stage_in]],
+                                   texture2d<float> color [[texture(0)]]) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return float4(color.sample(linearSampler, in.uv).rgb, 1.0);
 }

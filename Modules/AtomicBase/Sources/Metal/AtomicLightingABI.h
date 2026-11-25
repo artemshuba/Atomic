@@ -170,6 +170,8 @@ struct FrameUniforms {
     float4 probeVolumeParams;        // x = intensity open to the sky, y = intensity under cover, z = normal bias (m), w = view bias (m)
     // --- Directional casters (append-only) ---
     float4 shadowCascadeCasterReach[4]; // per cascade: where in its clip xy a lookup can meet a caster, xy = min, zw = max
+    // --- Reflection injection (append-only) ---
+    float4 reflectionOptions;        // x = active (0/1): texture(37) = reflected radiance + confidence, y = max roughness, zw = 1/viewport size px
 };
 
 // =============================================================================

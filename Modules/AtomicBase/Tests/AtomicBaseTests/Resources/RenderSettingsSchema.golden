@@ -47,6 +47,7 @@ setting screenSpaceReflection.stepCount title=Step Count help=- control=integer 
 setting screenSpaceReflection.coneBlurStrength title=SSR Cone Blur help=- control=float range=0.0...4.0 step=0.05 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[screenSpaceReflection.coneBlurStrength]
 setting screenSpaceReflection.isTemporalStabilizationEnabled title=SSR Temporal help=- control=toggle visible(default)=false visible(allOff)=false visible(allOn)=true writes=[screenSpaceReflection.isTemporalStabilizationEnabled]
 setting screenSpaceReflection.isRayTracedFallbackEnabled title=SSR RT Fallback help=Requires hardware ray tracing. control=toggle visible(default)=false visible(allOff)=false visible(allOn)=true writes=[screenSpaceReflection.isRayTracedFallbackEnabled]
+setting screenSpaceReflection.replacesEnvironment title=SSR Replaces Environment help=Requires temporal anti-aliasing. control=toggle visible(default)=false visible(allOff)=false visible(allOn)=true writes=[screenSpaceReflection.replacesEnvironment]
 group volumetric title=Volumetric help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 setting volumetric.isEnabled title=Volumetric help=- control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[volumetric.isEnabled]
 setting volumetric.scattering title=Scattering help=- control=float range=0.0...1.0 step=0.005 visible(default)=false visible(allOff)=false visible(allOn)=true writes=[volumetric.scattering]

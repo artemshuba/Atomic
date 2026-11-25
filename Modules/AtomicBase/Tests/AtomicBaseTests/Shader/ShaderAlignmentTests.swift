@@ -525,8 +525,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1296 → 1392: the sky-occlusion matrix and two parameter slots appended after it.
         // 1392 → 1456: the probe volume's four grid slots.
         // 1456 → 1520: where each cascade's lookups can meet a caster.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1520)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1520)
+        // 1520 → 1536: reflection injection.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1536)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1536)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -594,6 +595,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // Directional casters, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeCasterReach0), 1456)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeCasterReach3), 1504)
+        // Reflection injection, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.reflectionOptions), 1520)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1049,6 +1052,7 @@ private struct RasterFrameUniformsLayout {
     var shadowCascadeCasterReach1: SIMD4<Float>
     var shadowCascadeCasterReach2: SIMD4<Float>
     var shadowCascadeCasterReach3: SIMD4<Float>
+    var reflectionOptions: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1101,6 +1105,7 @@ private struct ShaderMaterialFrameLayout {
     var shadowCascadeCasterReach1: SIMD4<Float>
     var shadowCascadeCasterReach2: SIMD4<Float>
     var shadowCascadeCasterReach3: SIMD4<Float>
+    var reflectionOptions: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

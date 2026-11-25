@@ -1105,7 +1105,9 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         sampleCount: Int,
         colorFormat: MTLPixelFormat
     ) -> ShaderMaterialPipeline? {
-        guard case .shader(let shaderMaterial)? = material else { return nil }
+        // A prepass that binds no fragment resources (the reflection G-buffer) draws every material with
+        // its own pipeline: a host fragment would write its colour where the pass keeps surface data.
+        guard bindsFragmentResources, case .shader(let shaderMaterial)? = material else { return nil }
         switch mode {
         case .disabled:
             return nil

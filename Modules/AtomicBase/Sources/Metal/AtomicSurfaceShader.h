@@ -616,6 +616,7 @@ static float sample_point_shadow(float3 worldPos,
 // ltcMatrixLUT (24), ltcMagnitudeLUT (25): the baked LTC fit tables of rect area lights.
 // ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
 //   ssgiDirectionTexture (36): where that injection comes from, so relief shades in it.
+//   reflectionTexture (37): this frame's traced reflections, radiance + confidence.
 //   skyOcclusionTexture (33): the top-down sky-occlusion height map (`RendererSkyOcclusionSettings`).
 //   probeIrradianceTexture (34), probeDepthTexture (35): the probe volume's irradiance and distance
 //   atlases (`RendererProbeVolumeSettings`).
@@ -626,7 +627,8 @@ static float sample_point_shadow(float3 worldPos,
     X(depth2d<float>,           skyOcclusionTexture,              33) \
     X(texture2d<float>,         probeIrradianceTexture,           34) \
     X(texture2d<float>,         probeDepthTexture,                35) \
-    X(texture2d<float>,         ssgiDirectionTexture,             36)
+    X(texture2d<float>,         ssgiDirectionTexture,             36) \
+    X(texture2d<float>,         reflectionTexture,                37)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
@@ -804,7 +806,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          // area lights reach host surfaces exactly as they reach `f_main`.
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture, skyOcclusionTexture, probeIrradianceTexture, probeDepthTexture
-                         , ssgiDirectionTexture
+                         , ssgiDirectionTexture, reflectionTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices, forwardFeaturesAll);
 }

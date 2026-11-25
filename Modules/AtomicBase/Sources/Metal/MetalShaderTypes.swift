@@ -140,6 +140,11 @@ struct GPUFrameUniforms {
     var shadowCascadeCasterReach1: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
     var shadowCascadeCasterReach2: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
     var shadowCascadeCasterReach3: SIMD4<Float> = MetalShadowFrame.wholeCascadeRect
+    /// Reflection injection: x = active (0/1), y = the roughness past which a surface keeps the
+    /// environment, zw = 1/viewport size in pixels. When active the forward shader reads this frame's
+    /// traced reflections (texture 37) and, weighted by their confidence, they replace the environment
+    /// in the specular lobes. Appended slot.
+    var reflectionOptions: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -478,6 +483,22 @@ struct GPUSSRUniforms {
     var rtSunColor: SIMD4<Float> = .zero
     /// rgb = constant ambient light applied at RT hit points, w = reserved.
     var rtAmbient: SIMD4<Float> = .zero
+}
+
+/// Uniforms of the injected reflection trace (`f_reflection_trace`).
+struct GPUReflectionTraceUniforms {
+    /// This frame's world→clip transform, the one its prepass depth was drawn with.
+    var viewProj: simd_float4x4
+    /// Its inverse, to rebuild world positions from that depth.
+    var invViewProj: simd_float4x4
+    /// World→clip of the frame the scene color was kept from.
+    var previousViewProj: simd_float4x4
+    /// xyz = world-space camera position.
+    var cameraPos: SIMD4<Float>
+    /// x = intensity, y = max ray distance, z = thickness, w = max roughness.
+    var params0: SIMD4<Float>
+    /// x = edge fade, y = step count, z = cone-blur strength, w = dither frame.
+    var params1: SIMD4<Float>
 }
 
 

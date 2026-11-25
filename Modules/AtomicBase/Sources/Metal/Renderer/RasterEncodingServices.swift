@@ -82,7 +82,7 @@ extension RasterPassBundle {
         temporalFeedback: Float = 0
     ) {
         let settings = screenSpaceReflection
-        guard settings.isEnabled,
+        guard settings.isEnabled, !settings.replacesEnvironment,
               screenSpaceReflectionPass.isReady,
               let gPipeline = screenSpaceReflectionPass.pipeline,
               let targets = screenSpaceReflectionPass.gBufferTargets(width: width, height: height),
@@ -220,6 +220,67 @@ extension RasterPassBundle {
                 encoder: ssrEncoder)
             ssrEncoder.endEncoding()
         }
+    }
+
+    /// Draws the reflection prepass and traces this frame's reflections for the forward pass that follows.
+    /// Returns `nil`, having encoded nothing, until a frame has left a color to reflect.
+    func encodeInjectedReflections(
+        snapshot: RenderFrameSnapshot,
+        frameUniforms: GPUFrameUniforms,
+        frameWidth: Int,
+        frameHeight: Int,
+        viewProjection: Matrix4x4,
+        cameraPosition: Vector3,
+        ditherFrame: Float,
+        environment: MetalForwardRenderPass.EnvironmentBindings,
+        shadows: MetalForwardRenderPass.ShadowBindings,
+        options: MetalForwardRenderPass.RenderOptions,
+        frameSlot: Int,
+        commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) -> MTLTexture? {
+        let settings = screenSpaceReflection
+        let (width, height) = MetalScreenSpaceReflectionPass.injectionSize(width: frameWidth, height: frameHeight)
+        guard screenSpaceReflectionPass.hasPreviousColor(width: width, height: height),
+              let pipeline = screenSpaceReflectionPass.injectionPrepassPipeline,
+              let targets = screenSpaceReflectionPass.gBufferTargets(width: width, height: height),
+              let encoder = commandBuffer.makeRenderCommandEncoder(
+                  descriptor: screenSpaceReflectionPass.makeGBufferRenderPassDescriptor(
+                      color: targets.color, depth: targets.depth)) else {
+            return nil
+        }
+
+        var prepassUniforms = frameUniforms
+        encoder.label = "Reflection Prepass"
+        forwardPass.encodeForwardPass(
+            snapshot: snapshot,
+            frameUniforms: &prepassUniforms,
+            pipeline: pipeline,
+            transparentPipeline: pipeline,
+            viewportSize: CGSize(width: width, height: height),
+            drawsViewportGrid: false,
+            environment: environment,
+            shadows: shadows,
+            options: options,
+            encoder: encoder,
+            stats: &stats,
+            frameSlot: frameSlot,
+            layerMode: .opaqueOnly,
+            sampleCount: 1,
+            bindsFragmentResources: false)
+        encoder.endEncoding()
+
+        let uniforms = GPUReflectionTraceUniforms(
+            viewProj: viewProjection.metalSIMD,
+            invViewProj: viewProjection.inverse.metalSIMD,
+            previousViewProj: viewProjection.metalSIMD,
+            cameraPos: SIMD4<Float>(cameraPosition.x, cameraPosition.y, cameraPosition.z, 1),
+            params0: SIMD4<Float>(
+                settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
+            params1: SIMD4<Float>(
+                settings.edgeFade, Float(settings.stepCount), settings.coneBlurStrength, ditherFrame))
+        return screenSpaceReflectionPass.encodeInjection(
+            uniforms: uniforms, width: width, height: height, commandBuffer: commandBuffer)
     }
 
     /// Encodes the shared content shadow plan, then returns bindings containing the just-produced
