@@ -82,7 +82,7 @@ final class PathTracerTerminatorTests: XCTestCase {
         let backends: [RayTracingBackend] = device.supportsRaytracing ? [.compute, .hardware] : [.compute]
         for backend in backends {
             let image = try pathTracedStill(of: scene, from: camera, backend: backend)
-            let luminances = hollowLuminances(of: image, radius: 0.4)
+            let luminances = Self.hollowLuminances(of: image, radius: 0.4)
             let median = luminances[luminances.count / 2]
             let darkest = luminances[0]
             // Measured: a median of 0.66 and a darkest of 0.59; both were 0 with rays leaving from under the facets.
@@ -90,27 +90,8 @@ final class PathTracerTerminatorTests: XCTestCase {
         }
     }
 
-    /// A 240 px still of 64 samples, linear and without denoising.
-    private func pathTracedStill(of scene: Scene, from camera: Node, backend: RayTracingBackend) throws -> RenderedImage {
-        let configuration = RenderConfiguration(
-            renderMode: .pathTracer, pathTracerBackend: backend, pathTracerMaximumDimension: 240,
-            pathTracerSettings: RendererPathTracerSettings(
-                maxBounces: 4, denoiseStrength: 0, upscalerMode: .native,
-                samplingBudget: .convergeTo(samples: 64), pathTracerDisplayTransform: RendererToneMappingMode.none))
-        let renderer = try MetalRenderer(configuration: configuration)
-        defer { renderer.teardown() }
-
-        var image: RenderedImage?
-        for _ in 0..<80 {
-            image = renderer.renderPathTracerPreviewImageForTesting(
-                scene: scene, camera: camera, size: CGSize(width: 240, height: 240))
-        }
-
-        return try XCTUnwrap(image)
-    }
-
     /// The luminances of the pixels within `radius` (a share of the image's width) of its middle, darkest first.
-    private func hollowLuminances(of image: RenderedImage, radius: Float) -> [Float] {
+    fileprivate static func hollowLuminances(of image: RenderedImage, radius: Float) -> [Float] {
         let pixels = image.rgba8Pixels
         let middle = Float(image.width - 1) / 2
         let reach = radius * Float(image.width)
@@ -129,7 +110,7 @@ final class PathTracerTerminatorTests: XCTestCase {
 
     /// Half a hollow sphere, open upwards, as one closed mesh with smooth normals: its profile (the hollow from its
     /// bottom up, a rounded rim, the outside down to its bottom) turned about the y axis.
-    private static func closedBowl(radius: Float, thickness: Float, spacing: Float) -> Mesh {
+    fileprivate static func closedBowl(radius: Float, thickness: Float, spacing: Float) -> Mesh {
         var profile: [(position: SIMD2<Float>, normal: SIMD2<Float>)] = []
         func addArc(center: SIMD2<Float>, radius: Float, from start: Float, to end: Float, facing: Float) {
             let steps = max(Int((abs(end - start) * radius / spacing).rounded()), 1)
@@ -169,6 +150,25 @@ final class PathTracerTerminatorTests: XCTestCase {
         }
 
         return Mesh(vertices: vertices, indices: indices)
+    }
+
+    /// A 240 px still of 64 samples, linear and without denoising.
+    private func pathTracedStill(of scene: Scene, from camera: Node, backend: RayTracingBackend) throws -> RenderedImage {
+        let configuration = RenderConfiguration(
+            renderMode: .pathTracer, pathTracerBackend: backend, pathTracerMaximumDimension: 240,
+            pathTracerSettings: RendererPathTracerSettings(
+                maxBounces: 4, denoiseStrength: 0, upscalerMode: .native,
+                samplingBudget: .convergeTo(samples: 64), pathTracerDisplayTransform: RendererToneMappingMode.none))
+        let renderer = try MetalRenderer(configuration: configuration)
+        defer { renderer.teardown() }
+
+        var image: RenderedImage?
+        for _ in 0..<80 {
+            image = renderer.renderPathTracerPreviewImageForTesting(
+                scene: scene, camera: camera, size: CGSize(width: 240, height: 240))
+        }
+
+        return try XCTUnwrap(image)
     }
 }
 
@@ -217,5 +217,37 @@ final class RayTracedShadowTerminatorTests: XCTestCase {
         // Measured: 1 px per row with shadow rays leaving from the smooth surface; a 9 px facet step
         // from the depth-reconstructed facet.
         XCTAssertLessThanOrEqual(maxJump, 4, "the ray-traced shadow terminator must follow the smooth surface (max jump \(maxJump) px)")
+    }
+
+    /// The hollow of a closed, coarse, smooth-shaded bowl, from straight above, under a light the whole hollow sees.
+    /// There the smooth surface lies below the facets, and a shadow ray that started from it met the bowl's own facet
+    /// from inside.
+    func testCoarseSmoothHollowHasNoFalseShadow() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), device.supportsRaytracing else {
+            throw XCTSkip("Hardware ray tracing unavailable")
+        }
+        let scene = Scene(environment: .init(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 5, 0.001), lookAt: Vector3(0, -0.5, 0), fov: 24)
+        camera.getComponent(CameraComponent.self)?.aspect = 1
+        let bowl = PathTracerTerminatorTests.closedBowl(radius: 1, thickness: 0.5, spacing: 0.25)
+        scene.addMesh(name: "Bowl", mesh: bowl, material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), roughness: 1),
+                      position: Vector3(0, 0, 0))
+        // At the middle of the sphere the hollow is half of, so that it lights all of the hollow alike.
+        scene.addLight(type: .point, intensity: 3, range: 12, castsShadows: true, shadowTechnique: .rayTraced,
+                       position: Vector3(0, 0, 0))
+
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .msaa(4))
+        let rendered = await renderer.renderAccumulatedImage(
+            scene: scene, camera: camera, size: CGSize(width: 240, height: 240), frames: 8)
+        let image = try XCTUnwrap(rendered)
+        XCTAssertGreaterThan(renderer.stats.rayTracedShadowRayCount, 0, "the light must actually be ray-traced")
+
+        let luminances = PathTracerTerminatorTests.hollowLuminances(of: image, radius: 0.4)
+        let median = luminances[luminances.count / 2]
+        let darkest = luminances[0]
+        // Measured: both 0.72, as without a shadow; both were 0 with shadow rays leaving from under the facets.
+        XCTAssertGreaterThan(darkest, 0.75 * median, "the hollow has a false shadow (median \(median))")
     }
 }

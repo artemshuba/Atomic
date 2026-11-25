@@ -51,8 +51,10 @@ struct RTPrimitiveVertexData {
 // lit neighbours. Re-tracing the camera ray recovers the triangle and its vertex normals, and the
 // Phong-tessellation estimate of the smooth surface (the hit projected onto each vertex's tangent
 // plane, blended by the barycentrics) is where the shadow rays leave from — exactly what the path
-// tracer does. Flat-shaded and finely tessellated meshes get no displacement; a back-facing hit
-// (a two-sided interior) and a miss keep the depth-reconstructed position.
+// tracer does (`pt_smooth_surface_position`). Where that surface is concave it lies under the facet,
+// and a ray from there would meet the facet from inside, so the origin never goes below the facet.
+// Flat-shaded and finely tessellated meshes get no displacement; a back-facing hit (a two-sided
+// interior) and a miss keep the depth-reconstructed position.
 static float3 rt_shadow_ray_origin(float3 cameraPos,
                                    float3 worldPos,
                                    instance_acceleration_structure accelerationStructure) {
@@ -107,9 +109,13 @@ static float3 rt_shadow_ray_origin(float3 cameraPos,
     float3 P = cameraRay.origin + cameraRay.direction * hit.distance;
     float2 bc = hit.triangle_barycentric_coord;
     float w = 1.0 - bc.x - bc.y;
-    float3 displacement = -(w * dot(P - v0, n0) * n0
-                            + bc.x * dot(P - v1, n1) * n1
-                            + bc.y * dot(P - v2, n2) * n2);
+    // A vertex whose tangent plane lies below the point — a concave surface — contributes nothing.
+    float3 displacement = -(w * min(dot(P - v0, n0), 0.0) * n0
+                            + bc.x * min(dot(P - v1, n1), 0.0) * n1
+                            + bc.y * min(dot(P - v2, n2), 0.0) * n2);
+    // A vertex normal that leans past the face plane still points below the facet.
+    float3 geometricNormal = normalize(faceNormal);
+    displacement -= min(dot(displacement, geometricNormal), 0.0) * geometricNormal;
     float extent = max(length(v1 - v0), max(length(v2 - v1), length(v0 - v2)));
     float magnitude = length(displacement);
     float limit = 0.25 * extent;
