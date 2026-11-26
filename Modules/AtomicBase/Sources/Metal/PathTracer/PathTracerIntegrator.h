@@ -683,7 +683,7 @@ static inline float3 pt_trace_path(float3 origin,
         } else if (lobeXi < pDiffuse + pSpecular) {
             // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
             // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).
-            float alpha = max(material.roughness, 0.04);
+            float alpha = pt_reflection_alpha(material.roughness);
             float3 specTangent = preview_perpendicular(normal);
             float3 specBitangent = normalize(cross(normal, specTangent));
             float3 Vt = float3(dot(viewDir, specTangent), dot(viewDir, specBitangent), dot(viewDir, normal));
@@ -702,7 +702,7 @@ static inline float3 pt_trace_path(float3 origin,
         } else if (lobeXi < pDiffuse + pSpecular + pClearcoat) {
             // Clearcoat GGX lobe: the same VNDF reflection as specular, but a clear-dielectric F0=0.04 and
             // the clearcoat roughness. It sits on top of the base, so it is not attenuated by baseAtten.
-            float ccAlpha = max(material.clearcoatRoughness, 0.04);
+            float ccAlpha = pt_reflection_alpha(material.clearcoatRoughness);
             float3 ccTangent = preview_perpendicular(normal);
             float3 ccBitangent = normalize(cross(normal, ccTangent));
             float3 ccVt = float3(dot(viewDir, ccTangent), dot(viewDir, ccBitangent), dot(viewDir, normal));

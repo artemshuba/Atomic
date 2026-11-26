@@ -118,6 +118,24 @@ static inline float pt_ggx_lambda(float NdotX, float alpha) {
     return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
 }
 
+// The lobe a reflection continuation samples, for a surface of `roughness` (GGX alpha, floored at
+// `SurfaceProperties.minimumRoughness`, 0.04). The floor keeps highlights from aliasing, but as a reflection it is
+// a blur of a few centimetres a metre: a polished floor or a lacquered table would never mirror anything. So, as
+// the transmission lobe does, a reflection re-bases the bottom of the range: the floor is a near mirror and the
+// lobe widens back to the authored roughness by `ptReflectionRebaseTop`, above which it is unchanged.
+constant float ptReflectionFloor = 0.04;
+constant float ptReflectionRebaseTop = 0.08;
+constant float ptMirrorAlpha = 0.002;
+
+static inline float pt_reflection_alpha(float roughness) {
+    float r = max(roughness, ptReflectionFloor);
+    if (r >= ptReflectionRebaseTop) {
+        return r;
+    }
+    float share = (r - ptReflectionFloor) / (ptReflectionRebaseTop - ptReflectionFloor);
+    return mix(ptMirrorAlpha, ptReflectionRebaseTop, share);
+}
+
 static inline float pt_ggx_g1(float NdotX, float alpha) {
     return 1.0 / (1.0 + pt_ggx_lambda(NdotX, alpha));
 }
