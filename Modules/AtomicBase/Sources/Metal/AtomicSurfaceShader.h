@@ -721,6 +721,7 @@ static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& 
     s.clearcoatSpecularRoughness = specular_antialias_roughness(clamp(surface.clearcoatRoughness, 0.04, 1.0), s.N, frame);
     s.ambientOcclusion = saturate(surface.ambientOcclusion);
     s.keyLightRelief = 1.0;
+    s.diffuseRoughness = 0.0;
     s.explicitEmission = max(surface.emission, float3(0.0));
     s.clearcoatAmount = saturate(surface.clearcoat);
     s.sheenAmount = 0.0;

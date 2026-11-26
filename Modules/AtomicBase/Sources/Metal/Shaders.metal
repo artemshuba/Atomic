@@ -915,6 +915,8 @@ static float4 shade_forward_main(VSOut in,
     surface.clearcoatSpecularRoughness = clearcoatSpecularRoughness;
     surface.ambientOcclusion = ambientOcclusion;
     surface.keyLightRelief = reliefVisibility;
+    // A rough diffuse reflection, as rough as the sampled roughness (which carries the relief the mips flattened).
+    surface.diffuseRoughness = saturate(material.emissionTextureOptions.w) * saturate(roughness);
     surface.explicitEmission = explicitEmission;
     surface.clearcoatAmount = clearcoatAmount;
     surface.sheenAmount = sheenAmount;

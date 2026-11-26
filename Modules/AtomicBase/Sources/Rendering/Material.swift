@@ -2093,7 +2093,7 @@ struct MaterialUniforms {
     var backdropLayer0ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
     var backdropLayer1Transform: SIMD4<Float> // xy=offset, zw=scale
     var backdropLayer1ScrollOpacity: SIMD4<Float> // xy=scroll velocity, z=opacity, w=has texture
-    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=reserved
+    var emissionTextureOptions: SIMD4<Float> // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=diffuse roughness (0 = Lambert; TextureMaterial.diffuseRoughness)
     var lightLayerWeights: SIMD4<Float> // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
     // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r),
     // z=has subsurface mask (texture 31, read .r), w=reserved
@@ -2531,6 +2531,16 @@ public class TextureMaterial: Material {
     /// How the maps are laid onto the surface: through UVs (the default) or triplanar in world space.
     public var textureMapping: MaterialTextureMapping = .uv {
         didSet { captureRevision &+= 1 }
+    }
+    /// How rough the diffuse reflection is, `0...1`: 0 is Lambert; above it the realtime raster scatters light as a
+    /// rough surface does (energy-preserving Oren-Nayar, OpenPBR's EON), lighter towards the light and darker
+    /// where light grazes, scaled by the sampled roughness. Relief finer than a pixel (cloth's pebbles and loops,
+    /// whose normals the mips flatten) keeps its look from afar that way. Ignored by the path tracer.
+    public var diffuseRoughness: Float = 0 {
+        didSet {
+            diffuseRoughness = max(0, min(1, diffuseRoughness))
+            captureRevision &+= 1
+        }
     }
     /// The linear mean of ``diffuseTexture``, where it is known (a bake knows it): what stands for the map in
     /// tracers that sample none — light probes, the reflections' ray-traced fallback — and in the path tracer

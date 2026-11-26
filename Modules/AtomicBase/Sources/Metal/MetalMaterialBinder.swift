@@ -397,6 +397,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         )
         // `anisotropy.w`: the texture mapping `f_main` lays the maps on with.
         uniforms.anisotropy.w = Float(material.textureMapping.rawValue)
+        // `emissionTextureOptions.w`: how rough the diffuse reflection is (Oren-Nayar), 0 for Lambert.
+        uniforms.emissionTextureOptions.w = material.diffuseRoughness
         setMaterialUniforms(&uniforms, encoder: encoder)
     }
 

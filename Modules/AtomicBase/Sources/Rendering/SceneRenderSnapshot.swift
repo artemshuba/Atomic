@@ -544,6 +544,8 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
     public let textureFiltering: MaterialTextureFiltering
     /// How the raster path lays the maps onto the surface.
     public let textureMapping: MaterialTextureMapping
+    /// How rough the diffuse reflection is (0 is Lambert).
+    public let diffuseRoughness: Float
     /// The linear mean of the diffuse map, where it is known.
     public let meanDiffuseColor: Vector3?
 
@@ -585,6 +587,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.cullMode = material.cullMode
         self.textureFiltering = material.textureFiltering
         self.textureMapping = material.textureMapping
+        self.diffuseRoughness = material.diffuseRoughness
         self.meanDiffuseColor = material.meanDiffuseColor
     }
 
@@ -619,6 +622,7 @@ public struct RenderTextureMaterialSnapshot: Sendable, Equatable {
         self.cullMode = snapshot.cullMode
         self.textureFiltering = snapshot.textureFiltering
         self.textureMapping = snapshot.textureMapping
+        self.diffuseRoughness = snapshot.diffuseRoughness
         self.meanDiffuseColor = snapshot.meanDiffuseColor
     }
 }

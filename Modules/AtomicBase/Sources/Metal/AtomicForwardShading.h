@@ -492,6 +492,35 @@ static inline float forward_micro_shadow(float NdotL, float ambientOcclusion) {
     return saturate(NdotL + 2.0 * ambientOcclusion * ambientOcclusion - 1.0);
 }
 
+/// Energy-preserving Oren-Nayar diffuse (Portsmouth, Kutz and Hill 2024, "EON", OpenPBR's diffuse): a rough
+/// surface's single scattering, lighter towards the light and darker where light grazes, plus the multiple
+/// scattering that restores the energy plain Oren-Nayar loses. `roughness` in `0...1`; 0 is Lambert. Returns the
+/// BRDF (to be multiplied by N.L), for `L`, `V` and `N` in world space.
+constant float eonConstant1 = 0.5 - 2.0 / (3.0 * pi);
+constant float eonConstant2 = 2.0 / 3.0 - 28.0 / (15.0 * pi);
+
+/// The directional albedo of the single-scattering lobe for a unit albedo, fitted (EON's `E_FON_approx`).
+static inline float eon_directional_albedo(float cosine, float roughness) {
+    float complement = 1.0 - cosine;
+    float gOverPi = complement * (0.0571085289 + complement * (0.491881867
+        + complement * (-0.332181442 + complement * 0.0714429953)));
+    return (1.0 + roughness * gOverPi) / (1.0 + eonConstant1 * roughness);
+}
+
+static inline float3 eon_diffuse(float3 albedo, float roughness, float NdotL, float NdotV, float LdotV) {
+    float s = LdotV - NdotL * NdotV;
+    float sOverT = s > 0.0 ? s / max(max(NdotL, NdotV), 1e-4) : s;
+    float a = 1.0 / (1.0 + eonConstant1 * roughness);
+    float3 single = albedo / pi * a * (1.0 + roughness * sOverT);
+    float albedoOut = eon_directional_albedo(NdotV, roughness);
+    float albedoIn = eon_directional_albedo(NdotL, roughness);
+    float averageAlbedo = a * (1.0 + eonConstant2 * roughness);
+    float3 multipleAlbedo = albedo * albedo * averageAlbedo / max(float3(1.0) - albedo * (1.0 - averageAlbedo), float3(1e-4));
+    float3 multiple = multipleAlbedo / pi * max(1e-7, 1.0 - albedoOut) * max(1e-7, 1.0 - albedoIn)
+        / max(1e-7, 1.0 - averageAlbedo);
+    return max(single + multiple, float3(0.0));
+}
+
 static inline float directional_light_incidence(float NdotL) {
     return smoothstep(-0.1, 0.1, NdotL);
 }
@@ -929,6 +958,8 @@ struct ForwardSurface {
     // Share of the shadowed directional light the surface's own marched relief lets reach this point
     // (parallax self-shadowing); 1 for a surface without relief to march.
     float keyLightRelief;
+    // How rough the diffuse reflection is (energy-preserving Oren-Nayar, `eon_diffuse`); 0 is Lambert.
+    float diffuseRoughness;
     float3 explicitEmission;
     float clearcoatAmount;
     float sheenAmount;
@@ -1235,6 +1266,7 @@ static float4 shade_surface(ForwardSurface surface,
     float specularRoughness = surface.specularRoughness;
     float clearcoatSpecularRoughness = surface.clearcoatSpecularRoughness;
     float ambientOcclusion = surface.ambientOcclusion;
+    float diffuseRoughness = surface.diffuseRoughness;
     float3 explicitEmission = surface.explicitEmission;
     bool allowsLobes = (features & forwardFeatureSurfaceLobes) != 0;
     float clearcoatAmount = allowsLobes ? surface.clearcoatAmount : 0.0;
@@ -1799,7 +1831,9 @@ static float4 shade_surface(ForwardSurface surface,
 
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
             float3 kD = (1.0 - F) * (1.0 - metallic);
-            float3 diffuseBRDF = kD * baseColor.rgb / pi;
+            float3 diffuseBRDF = diffuseRoughness > 0.0
+                ? kD * eon_diffuse(baseColor.rgb, diffuseRoughness, NdotL, NdotV, dot(lightDir, viewDir))
+                : kD * baseColor.rgb / pi;
             float3 contribution = (diffuseBRDF + specularBRDF) * radiance * NdotL;
 
             if (clearcoatAmount > 0.0) {
