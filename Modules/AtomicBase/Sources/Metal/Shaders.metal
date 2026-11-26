@@ -476,7 +476,7 @@ static float3 triplanar_normal(texture2d<float> map, sampler textureSampler, Tri
 constant float parallaxMinimumSteps = 8.0;
 constant float parallaxMaximumSteps = 32.0;
 /// Texels per pixel over which the march fades out.
-constant float2 parallaxFadeTexels = float2(1.0, 3.0);
+constant float2 parallaxFadeTexels = float2(3.0, 8.0);
 /// Plane weight below which a plane is not marched (its share of the blend is too small to see).
 constant float parallaxMinimumWeight = 0.02;
 /// Light-ward samples of the self-shadow march, and how sharply relief above the ray darkens it.
