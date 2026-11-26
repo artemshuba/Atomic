@@ -484,6 +484,14 @@ static bool primary_directional_light(constant SceneLight* lights, uint count,
 
 // Smooth incidence factor in [0,1]: ~1 where the key directional light faces the surface (N·L > 0),
 // ~0 where it is shadowed from it, blended across the boundary. Shared by light-gated emission.
+/// Micro-shadowing (Chan 2018, "Material Advances in Call of Duty: WWII", as Unreal's AO on direct light): a
+/// crevice a surface's ambient occlusion marks is shadowed from direct light too, the more the light grazes
+/// it. The occlusion read as a cone of open sky (aperture cos^2 = AO): light inside the cone reaches, light
+/// outside it doesn't. A surface without occlusion (AO 1) is left as it is.
+static inline float forward_micro_shadow(float NdotL, float ambientOcclusion) {
+    return saturate(NdotL + 2.0 * ambientOcclusion * ambientOcclusion - 1.0);
+}
+
 static inline float directional_light_incidence(float NdotL) {
     return smoothstep(-0.1, 0.1, NdotL);
 }
@@ -1739,7 +1747,7 @@ static float4 shade_surface(ForwardSurface surface,
                                                    frame, pointShadowTexture, textureSampler, fragCoord.xy);
         }
         float3 unshadowedRadiance = radiance;
-        radiance *= shadowVisibility;
+        radiance *= shadowVisibility * forward_micro_shadow(NdotL, ambientOcclusion);
 
         if (scattersByRadius) {
             // Part of the Lambert diffuse becomes the wrapped one: its terminator softens per channel.
