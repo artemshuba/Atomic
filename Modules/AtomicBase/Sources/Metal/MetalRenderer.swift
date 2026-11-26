@@ -3882,7 +3882,10 @@ public final class MetalRenderer: @MainActor Renderer {
                 atmosphere: rasterFrameSnapshot.settings.atmosphere,
                 atmosphereTransmittanceLUT: environmentCoordinator.transmittanceLUT,
                 encoder: forwardEncoder,
-                targetColorFormat: stillHDROrdering ? stillContentFormat : nil
+                // Matched to the still's own target: once a view is attached the instance sky pipeline carries
+                // the view's MSAA count, and binding it here asserted.
+                targetColorFormat: target.colorTexture.pixelFormat,
+                sampleCount: target.colorTexture.sampleCount
             )
             forwardPass.encodeForwardPass(
                 snapshot: rasterFrameSnapshot,

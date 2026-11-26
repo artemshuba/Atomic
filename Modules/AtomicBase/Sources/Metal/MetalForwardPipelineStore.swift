@@ -73,6 +73,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private(set) var viewportGridPlanePipeline: MTLRenderPipelineState?
     private(set) var singleSampleViewportGridPlanePipeline: MTLRenderPipelineState?
     private(set) var skyboxPipeline: MTLRenderPipelineState?
+    /// The sample count `skyboxPipeline` was built for: 1 headless, the view's MSAA count once a view is attached.
+    private(set) var skyboxPipelineSampleCount = 1
     private(set) var lightVisualPipeline: MTLRenderPipelineState?
     /// A guaranteed single-sample light-visual pipeline. `lightVisualPipeline` carries the on-screen
     /// view's MSAA sample count once a view is attached (`configureView`), so binding it into the
@@ -307,13 +309,16 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         return variant
     }
 
-    /// HDR ordering: the skybox pipeline matched to `colorFormat`/`sampleCount`. Same
+    /// The skybox pipeline matched to `colorFormat`/`sampleCount`: the HDR scene colour (HDR ordering), or a
+    /// single-sample still while the instance pipeline carries an attached view's MSAA count. Same
     /// lazily-built-and-cached policy as ``formatMatchedOpaquePipeline(colorFormat:sampleCount:)``.
     func formatMatchedSkyboxPipeline(
         colorFormat: MTLPixelFormat,
         sampleCount: Int = 1
     ) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return skyboxPipeline }
+        guard colorFormat != colorPixelFormat || max(1, sampleCount) != skyboxPipelineSampleCount else {
+            return skyboxPipeline
+        }
         let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
         if let cached = formatMatchedSkyboxPipelines[key] { return cached }
         guard let library = defaultLibrary,
@@ -458,6 +463,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: colorPixelFormat,
             depthPixelFormat: .depth32Float
         )
+        skyboxPipelineSampleCount = 1
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,
@@ -510,6 +516,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             sampleCount: 1
         )
         skyboxPipeline = try MetalPipelineFactory.makeSkyboxPipelineState(device: device, library: library, formats: formats)
+        skyboxPipelineSampleCount = formats.sampleCount
         lightVisualPipeline = try MetalPipelineFactory.makeLightVisualPipelineState(
             device: device,
             library: library,

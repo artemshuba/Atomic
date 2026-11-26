@@ -515,6 +515,29 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
+    /// The same for the sky: `configureView` rebuilds `skyboxPipeline` at the view's MSAA count, and the
+    /// single-sample still bound it under a procedural sky.
+    func testOffscreenStillWithSkyAndAttachedMSAAViewDoesNotCrash() async throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try XCTSkipUnless(renderer.rasterSampleCount > 1,
+                          "device does not support MSAA; cannot reproduce the sample-count mismatch")
+        try renderer.attachTo(view: view)
+
+        let scene = Scene(environment: SceneEnvironment(background: .proceduralSky(ProceduralSky()),
+                                                        ambientLight: .none))
+        let camera = scene.addCamera(position: .zero, lookAt: Vector3(0, 0.2, -1), fov: 55)
+
+        for factor in [1, 2] {
+            let image = await renderer.renderImage(
+                scene: scene,
+                camera: camera,
+                size: CGSize(width: 128, height: 96),
+                options: RenderImageOptions(supersampleFactor: factor, includesPostProcessing: false))
+            XCTAssertNotNil(image, "still export must succeed at supersample factor \(factor)")
+        }
+    }
+
     // MARK: - Drawable-acquisition flag permutations
 
     /// The three drawable-acquisition modes the pacer supports, spanning *when* × *where*.
