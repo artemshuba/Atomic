@@ -467,6 +467,117 @@ static float3 triplanar_normal(texture2d<float> map, sampler textureSampler, Tri
                      + normalZ.xyz * mapping.weights.z);
 }
 
+// MARK: Triplanar parallax occlusion
+
+/// Parallax occlusion for triplanar maps: the height map's relief marched along the view on each plane, so deep
+/// relief (bouclé's pebbles) stands out of the surface and hides what lies behind it, and the key light marched
+/// from the point found, so the relief shades itself. The marches fade out where a texel shrinks below a pixel
+/// or two: there the relief is finer than the march could show, and its cost would be wasted.
+constant float parallaxMinimumSteps = 8.0;
+constant float parallaxMaximumSteps = 32.0;
+/// Texels per pixel over which the march fades out.
+constant float2 parallaxFadeTexels = float2(1.0, 3.0);
+/// Plane weight below which a plane is not marched (its share of the blend is too small to see).
+constant float parallaxMinimumWeight = 0.02;
+/// Light-ward samples of the self-shadow march, and how sharply relief above the ray darkens it.
+constant float parallaxShadowSteps = 8.0;
+constant float parallaxShadowSharpness = 6.0;
+/// Shallowest view or light angle (cosine) the march works at; flatter rays are clamped to it.
+constant float parallaxMinimumCosine = 0.15;
+/// Relief depth, in texels, below which no march runs.
+constant float parallaxMinimumDepthTexels = 1.0;
+
+/// The depth (`1 - height`) of the height map at `uv`, sampled with the pixel's own derivatives.
+static float parallax_depth(texture2d<float> heightMap, sampler textureSampler, float2 uv, float2 dx, float2 dy) {
+    return 1.0 - saturate(heightMap.sample(textureSampler, uv, gradient2d(dx, dy)).r);
+}
+
+/// One plane's march. `view` and `light` are in the plane's frame (x along u, y along v, z out of the surface);
+/// `depth` is the relief's full depth in UV units; `dx` and `dy` the UV's screen derivatives, taken before any
+/// branch. Returns the shifted UV; `visibility` the key light's share.
+static float2 parallax_plane(float2 uv, float2 dx, float2 dy, float3 view, float3 light, float depth,
+                             texture2d<float> heightMap, sampler textureSampler, thread float& visibility) {
+    float texels = max(length(dx), length(dy)) * float(heightMap.get_width());
+    float fade = 1.0 - smoothstep(parallaxFadeTexels.x, parallaxFadeTexels.y, texels);
+    visibility = 1.0;
+    // Relief shallower than a texel shifts nothing the eye could see: woven cloth's yarns are left to their normals.
+    if (fade <= 0.0 || depth * float(heightMap.get_width()) < parallaxMinimumDepthTexels) {
+        return uv;
+    }
+
+    // Step into the surface along the view, layer by layer, until the ray falls below the relief; the crossing
+    // is then refined between the last two layers.
+    float scale = depth * fade;
+    float cosine = max(view.z, parallaxMinimumCosine);
+    float steps = mix(parallaxMaximumSteps, parallaxMinimumSteps, cosine);
+    float layer = 1.0 / steps;
+    float2 shift = view.xy / cosine * scale * layer;
+    float2 current = uv;
+    float rayDepth = 0.0;
+    float surface = parallax_depth(heightMap, textureSampler, current, dx, dy);
+    float previousSurface = surface;
+    for (float step = 0.0; step < steps && rayDepth < surface; step += 1.0) {
+        previousSurface = surface;
+        current -= shift;
+        rayDepth += layer;
+        surface = parallax_depth(heightMap, textureSampler, current, dx, dy);
+    }
+    float after = surface - rayDepth;
+    float before = previousSurface - (rayDepth - layer);
+    float blend = saturate(after / min(after - before, -1e-5));
+    float2 hit = mix(current, current + shift, blend);
+
+    // Self-shadow: relief standing above the ray from the point to the key light darkens it, softly.
+    if (light.z > 0.0) {
+        float hitHeight = 1.0 - parallax_depth(heightMap, textureSampler, hit, dx, dy);
+        float2 toward = light.xy / max(light.z, parallaxMinimumCosine) * scale * (1.0 - hitHeight)
+            / parallaxShadowSteps;
+        float blocked = 0.0;
+        for (float step = 1.0; step <= parallaxShadowSteps; step += 1.0) {
+            float rayHeight = hitHeight + (1.0 - hitHeight) * step / parallaxShadowSteps;
+            float relief = 1.0 - parallax_depth(heightMap, textureSampler, hit + toward * step, dx, dy);
+            blocked = max(blocked, (relief - rayHeight) * (1.0 - step / (parallaxShadowSteps + 1.0)));
+        }
+        visibility = mix(1.0, 1.0 - saturate(blocked * parallaxShadowSharpness), fade);
+    }
+    return hit;
+}
+
+/// Parallax occlusion on every plane of `mapping` that shows, its UVs shifted in place. `depth` is the relief's
+/// depth in UV units; `light` the key light's direction (zero for none). Returns the key light's share.
+static float triplanar_parallax(thread TriplanarMapping& mapping, float3 geometricNormal, float3 view,
+                                float3 light, float depth, texture2d<float> heightMap, sampler textureSampler) {
+    float3 facing = sign(geometricNormal + 1e-6);
+    // Derivatives first, in uniform control flow: the planes below are marched only where they show.
+    float2 dxX = dfdx(mapping.uvX), dyX = dfdy(mapping.uvX);
+    float2 dxY = dfdx(mapping.uvY), dyY = dfdy(mapping.uvY);
+    float2 dxZ = dfdx(mapping.uvZ), dyZ = dfdy(mapping.uvZ);
+    float visibility = 0.0;
+    float weight = 0.0;
+    if (mapping.weights.x > parallaxMinimumWeight) {
+        float shade = 1.0;
+        mapping.uvX = parallax_plane(mapping.uvX, dxX, dyX, float3(view.zy, view.x * facing.x),
+                                     float3(light.zy, light.x * facing.x), depth, heightMap, textureSampler, shade);
+        visibility += shade * mapping.weights.x;
+        weight += mapping.weights.x;
+    }
+    if (mapping.weights.y > parallaxMinimumWeight) {
+        float shade = 1.0;
+        mapping.uvY = parallax_plane(mapping.uvY, dxY, dyY, float3(view.xz, view.y * facing.y),
+                                     float3(light.xz, light.y * facing.y), depth, heightMap, textureSampler, shade);
+        visibility += shade * mapping.weights.y;
+        weight += mapping.weights.y;
+    }
+    if (mapping.weights.z > parallaxMinimumWeight) {
+        float shade = 1.0;
+        mapping.uvZ = parallax_plane(mapping.uvZ, dxZ, dyZ, float3(view.xy, view.z * facing.z),
+                                     float3(light.xy, light.z * facing.z), depth, heightMap, textureSampler, shade);
+        visibility += shade * mapping.weights.z;
+        weight += mapping.weights.z;
+    }
+    return weight > 0.0 ? visibility / weight : 1.0;
+}
+
 static float4 shade_forward_main(VSOut in,
                                  bool frontFacing,
                                  texture2d<float> diffuseTexture,
@@ -575,6 +686,23 @@ static float4 shade_forward_main(VSOut in,
     float metallicTextureFactor = max(material.textureFactors.y, 0.0);
     float ambientOcclusionStrength = saturate(material.textureFactors.z);
     float displacementScale = clamp(material.textureFactors.w, 0.0, 0.25);
+
+    // Triplanar relief marched along the view (parallax occlusion) and towards the key light: the height map
+    // holds metres over `displacementScale`, so the UV transform's scale turns it into UV units.
+    float reliefVisibility = 1.0;
+    if (hasDisplacement && displacementScale > 0.0 && triplanar) {
+        uint keyLightIndex = (uint)round(frame.rendererOptions.w);
+        uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
+        float3 keyLight = float3(0.0);
+        if (keyLightIndex < lightCount && lights[keyLightIndex].positionAndType.w > 0.5
+            && lights[keyLightIndex].positionAndType.w < 1.5) {
+            keyLight = normalize(-lights[keyLightIndex].directionAndRange.xyz);
+        }
+        float3 view = normalize(frame.cameraPositionAndTime.xyz - in.worldPos);
+        reliefVisibility = triplanar_parallax(triplanarMapping, N, view, keyLight,
+                                              displacementScale * material.uvTransform.z, displacementTexture,
+                                              textureSampler);
+    }
 
     if (hasDisplacement && displacementScale > 0.0 && !triplanar) {
         materialUV = apply_parallax_height(materialUV,
@@ -786,6 +914,7 @@ static float4 shade_forward_main(VSOut in,
     surface.specularRoughness = specularRoughness;
     surface.clearcoatSpecularRoughness = clearcoatSpecularRoughness;
     surface.ambientOcclusion = ambientOcclusion;
+    surface.keyLightRelief = reliefVisibility;
     surface.explicitEmission = explicitEmission;
     surface.clearcoatAmount = clearcoatAmount;
     surface.sheenAmount = sheenAmount;

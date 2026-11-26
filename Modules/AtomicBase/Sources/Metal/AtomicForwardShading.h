@@ -926,6 +926,9 @@ struct ForwardSurface {
     float specularRoughness;
     float clearcoatSpecularRoughness;
     float ambientOcclusion;
+    // Share of the shadowed directional light the surface's own marched relief lets reach this point
+    // (parallax self-shadowing); 1 for a surface without relief to march.
+    float keyLightRelief;
     float3 explicitEmission;
     float clearcoatAmount;
     float sheenAmount;
@@ -1748,6 +1751,9 @@ static float4 shade_surface(ForwardSurface surface,
         }
         float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility * forward_micro_shadow(NdotL, ambientOcclusion);
+        if (lightIndex == shadowedLightIndex) {
+            radiance *= surface.keyLightRelief;
+        }
 
         if (scattersByRadius) {
             // Part of the Lambert diffuse becomes the wrapped one: its terminator softens per channel.
