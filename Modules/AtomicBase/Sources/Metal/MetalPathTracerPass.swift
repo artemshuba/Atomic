@@ -2059,7 +2059,8 @@ final class MetalPathTracerPass {
             lightmapUV01: SIMD4<Float>(
                 vertices[i0].uv1.x, vertices[i0].uv1.y, vertices[i1].uv1.x, vertices[i1].uv1.y
             ),
-            lightmapUV2AndCount: SIMD4<Float>(vertices[i2].uv1.x, vertices[i2].uv1.y, 0, 0),
+            lightmapUV2AndCount: SIMD4<Float>(vertices[i2].uv1.x, vertices[i2].uv1.y, 0,
+                                              diffuseTransmission(for: item.material)),
             lightmapSlots: SIMD4<Float>(repeating: -1),
             lightLayerWeights: SIMD4<Float>(repeating: 1),
             vertexNormal0: SIMD4<Float>(n0.x, n0.y, n0.z, 0),
@@ -2111,6 +2112,8 @@ final class MetalPathTracerPass {
         var uvTransform = SIMD4<Float>(0, 0, 1, 1)
         /// The base-colour map's mean, where it is not resident.
         var meanMapColor = SIMD3<Float>(1, 1, 1)
+        /// ``SurfaceProperties/diffuseTransmission`` (`lightmapUV2AndCount.w`).
+        var diffuseTransmission: Float = 0
     }
 
     /// `vertexTangents.w` bits: what the path tracer's camera rays pass through, so they see exactly
@@ -2167,7 +2170,8 @@ final class MetalPathTracerPass {
             cameraVisibility: PathTracerCameraVisibility.bits(cullMode: material.cullMode),
             textureMapping: textureMapping(for: material),
             uvTransform: uvOffsetAndScale(for: material),
-            meanMapColor: meanMapColor(for: material)
+            meanMapColor: meanMapColor(for: material),
+            diffuseTransmission: diffuseTransmission(for: material)
         )
     }
 
@@ -2260,7 +2264,7 @@ final class MetalPathTracerPass {
             motionRow2: motionRows.2,
             lightmapUV01: SIMD4<Float>(lightmapUV0.x, lightmapUV0.y, lightmapUV1.x, lightmapUV1.y),
             lightmapUV2AndCount: SIMD4<Float>(
-                lightmapUV2.x, lightmapUV2.y, lanes.lightmapLayerCount, 0
+                lightmapUV2.x, lightmapUV2.y, lanes.lightmapLayerCount, lanes.diffuseTransmission
             ),
             lightmapSlots: lanes.lightmapSlots,
             lightLayerWeights: lanes.lightLayerWeights,
@@ -2588,6 +2592,13 @@ final class MetalPathTracerPass {
         let surface = surfaceProperties(for: material)
         let color = surface.colorEncoding.decodeToLinear(surface.subsurfaceColor)
         return SIMD4<Float>(color.x, color.y, color.z, max(0, surface.subsurfaceRadius))
+    }
+
+    /// The share of light a thin surface lets through (``SurfaceProperties/diffuseTransmission``); none for a
+    /// portal backdrop, whose lanes carry its layers.
+    private static func diffuseTransmission(for material: RenderMaterialSnapshot) -> Float {
+        if case .portalBackdrop = material { return 0 }
+        return max(0, min(1, surfaceProperties(for: material).diffuseTransmission))
     }
 
     private static var missingTextureSlots: SIMD4<Float> { SIMD4<Float>(repeating: -1) }

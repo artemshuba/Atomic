@@ -237,6 +237,16 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var subsurfaceRadius: Float {
         didSet { subsurfaceRadius = Self.nonNegative(subsurfaceRadius) }
     }
+    /// Share of the light a thin surface lets through, in `0...1`, tinted by its base colour: a lampshade's
+    /// or a curtain's fabric, paper, a leaf. What passes scatters out of the far side; the rest is reflected
+    /// as before. Unlike ``transmission`` (glass, seen through) and ``subsurface`` (light wandering inside a
+    /// solid), nothing is seen through such a surface and no shadow ray crosses it: light reaches the far
+    /// side only by scattering in it (glTF `KHR_materials_diffuse_transmission`, thin-walled). The path
+    /// tracer draws it; the raster renderer does not yet, where a lamp's ``LightShade`` stands in for its
+    /// shade. Default 0.
+    public var diffuseTransmission: Float = 0 {
+        didSet { diffuseTransmission = Self.saturate(diffuseTransmission) }
+    }
     /// Alpha-cutout threshold in `0...1`. `0` (default) disables the alpha test and preserves the
     /// pre-cutout look; a positive value discards fragments and ray hits whose resolved opacity is
     /// **strictly below** it, giving a hard-edged mask rather than blending.

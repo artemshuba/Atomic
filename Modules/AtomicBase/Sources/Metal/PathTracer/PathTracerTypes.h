@@ -43,7 +43,8 @@ struct PathTracerTriangle {
     // Secondary (baked-lighting) UV set, mirroring the raster path's `Vertex.uv1`:
     // xy = vertex 0 uv1, zw = vertex 1 uv1.
     float4 lightmapUV01;
-    // xy = vertex 2 uv1, z = active baked-lighting layer count (0 = no baked lighting), w = reserved.
+    // xy = vertex 2 uv1, z = active baked-lighting layer count (0 = no baked lighting), w = diffuse
+    // transmission (`pt_diffuse_transmission`).
     float4 lightmapUV2AndCount;
     // Atlas slots for baked-lighting layers 0..3, -1 when absent.
     float4 lightmapSlots;
@@ -232,6 +233,14 @@ static inline bool pt_cutout_rejects(thread const PathTracerTriangle& triangle,
 /// Bound on how many masked surfaces one ray may pass through before it is treated as blocked.
 /// Layered foliage needs several; an unbounded loop would let a degenerate scene hang the GPU.
 constant uint ptMaxCutoutSkips = 8;
+
+// Share of the light a thin surface lets through to its far side, tinted by its colour
+// (`SurfaceProperties.diffuseTransmission`, packed in `lightmapUV2AndCount.w`): a lampshade's fabric.
+// Thin-walled: the light scatters out of the far side, nothing is seen through it, and a shadow ray does
+// not cross it.
+static inline float pt_diffuse_transmission(PathTracerTriangle triangle) {
+    return saturate(triangle.lightmapUV2AndCount.w);
+}
 
 struct PathTracerUniforms {
     float4 cameraPosition;

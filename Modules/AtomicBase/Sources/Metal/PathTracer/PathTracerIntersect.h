@@ -423,6 +423,15 @@ static inline bool pt_camera_ray_skips(thread const PreviewHit& hit) {
     return (visibility & culledFace) != 0u;
 }
 
+// Whether a ray passes through `hit` because it met the back of a thin translucent sheet drawn one-sided
+// (diffuse transmission, back faces culled): such a sheet modelled with a thickness, a lampshade's drum with
+// an outer and an inner wall, is one sheet of fabric, and its back faces are that sheet's other side, not a
+// second layer. Every ray passes them, so light crosses the fabric once, where it meets a front face.
+static inline bool pt_thin_sheet_skips(thread const PreviewHit& hit) {
+    return !hit.frontFacing && pt_diffuse_transmission(hit.triangle) > 0.0
+        && (hit.triangle.vertexTangents.w & ptCameraCullsBackFaces) != 0u;
+}
+
 // Alpha-cutout re-trace, shared by both backends.
 //
 // A closest hit whose texel is masked out is not a hit at all: the ray must continue as if the
@@ -450,7 +459,7 @@ static inline bool pt_camera_ray_skips(thread const PreviewHit& hit) {
             if (!hit.didHit) {                                                                     \
                 return hit;                                                                        \
             }                                                                                      \
-            bool skipped = cameraRay && pt_camera_ray_skips(hit);                                  \
+            bool skipped = (cameraRay && pt_camera_ray_skips(hit)) || pt_thin_sheet_skips(hit);    \
             if (!skipped && !pt_cutout_rejects(hit.triangle, hit.uv, cutout)) {                    \
                 return hit;                                                                        \
             }                                                                                      \

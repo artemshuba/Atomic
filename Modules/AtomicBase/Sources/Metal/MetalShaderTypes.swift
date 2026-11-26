@@ -551,7 +551,8 @@ struct GPUPathTracerTriangle {
     /// baked-lighting layers by `Vertex.uv1`; the path tracer needs the same per-corner set to interpolate
     /// it at a hit. Zero for meshes with no second UV set. Appended — layout is append-only.
     var lightmapUV01: SIMD4<Float>
-    /// xy = vertex 2 uv1, z = active baked-lighting layer count (0 disables the whole stack), w = reserved.
+    /// xy = vertex 2 uv1, z = active baked-lighting layer count (0 disables the whole stack), w = the
+    /// material's diffuse transmission (``SurfaceProperties/diffuseTransmission``).
     var lightmapUV2AndCount: SIMD4<Float>
     /// Atlas slots for baked-lighting layers 0…3 (-1 if absent). Layer 0 is `TextureMaterial.lightmapTexture`.
     var lightmapSlots: SIMD4<Float>

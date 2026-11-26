@@ -266,6 +266,9 @@ static inline float3 pt_trace_path(float3 origin,
         float3 normal = normalize(material.normal);
         float3 viewDir = -rayDir;
         float transmission = saturate(hit.triangle.transmission.x);
+        // A thin translucent sheet's share sent through to its far side (`pt_diffuse_transmission`); its diffuse
+        // reflection keeps the rest.
+        float diffuseTransmission = pt_diffuse_transmission(hit.triangle) * (1.0 - material.metallic);
         // Seed must vary per sample, otherwise the lobe choice and Russian roulette below are frozen
         // per pixel across samples and that Monte Carlo dimension never converges.
         uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
@@ -328,7 +331,8 @@ static inline float3 pt_trace_path(float3 origin,
         uint emissiveCount = neeEmissiveCount;
         uint risCandidates = neeRisCandidates; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
         bool bsdfOnly = risCandidates == 0xFFFFFFFFu;
-        float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 / 3.14159265);
+        float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 - diffuseTransmission)
+            * (1.0 / 3.14159265);
 
         // Diffuse lobe-selection probability, computed here (before NEE) so both the balance-heuristic NEE
         // weight and the continuation-lobe pick below share ONE value. It must match the lobe weighting
@@ -345,9 +349,10 @@ static inline float3 pt_trace_path(float3 origin,
             float ccReflectSel = ccAmountSel > 0.0
                 ? fresnel_schlick(NdotVsel, float3(0.04)).x * ccAmountSel : 0.0;
             float3 diffuseAlbedoSel = material.baseColor * (1.0 - material.metallic);
-            float wDiffuseSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission);
+            float wDiffuseSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission) * (1.0 - diffuseTransmission);
+            float wDiffuseTransmitSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission) * diffuseTransmission;
             float wSpecularSel = preview_luminance(fresnelSel) * (1.0 - transmission);
-            float wTotalSel = wDiffuseSel + wSpecularSel + transmission + ccReflectSel;
+            float wTotalSel = wDiffuseSel + wDiffuseTransmitSel + wSpecularSel + transmission + ccReflectSel;
             pDiffuseSelect = wTotalSel > 1e-4 ? (wDiffuseSel / wTotalSel) : 0.0;
         }
         if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnly) {
@@ -616,19 +621,21 @@ static inline float3 pt_trace_path(float3 origin,
         float ccReflect = ccAmount > 0.0 ? fresnel_schlick(NdotV, float3(0.04)).x * ccAmount : 0.0;
         float baseAtten = 1.0 - ccReflect;
 
-        float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission);
+        float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * (1.0 - diffuseTransmission);
+        float wDiffuseTransmit = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * diffuseTransmission;
         // Transmissive surfaces reflect through the dielectric lobe below, so keep the opaque GGX
         // specular lobe weighted only by the non-transmissive fraction (avoids double reflection).
         float wSpecular = preview_luminance(fresnel) * (1.0 - transmission);
         float wTransmit = transmission;
         float wClearcoat = ccReflect;
-        float wTotal = wDiffuse + wSpecular + wTransmit + wClearcoat;
+        float wTotal = wDiffuse + wSpecular + wTransmit + wClearcoat + wDiffuseTransmit;
         if (wTotal < 1e-4) {
             break; // fully absorbed
         }
         float pDiffuse = wDiffuse / wTotal;
         float pSpecular = wSpecular / wTotal;
         float pClearcoat = wClearcoat / wTotal;
+        float pDiffuseTransmit = wDiffuseTransmit / wTotal;
 
         float lobeXi = preview_hash_unit(vertexSeed * 40503u + 7u);
         float3 nextDir;
@@ -665,7 +672,8 @@ static inline float3 pt_trace_path(float3 origin,
                 break; // below the surface: absorbed, not re-hit
             }
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
-            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten / max(pDiffuse, 1e-4);
+            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten * (1.0 - diffuseTransmission)
+                / max(pDiffuse, 1e-4);
             // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
             // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
             // pdfs the next vertex's emissive hit / background miss use for their balance weights.
@@ -710,6 +718,18 @@ static inline float3 pt_trace_path(float3 origin,
             float ccWeight = pt_ggx_g2(NdotV, ccNdotL, ccAlpha) / max(pt_ggx_g1(NdotV, ccAlpha), 1e-4);
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
+        } else if (lobeXi < pDiffuse + pSpecular + pClearcoat + pDiffuseTransmit) {
+            // Diffuse transmission through a thin sheet: out of its far side, cosine-weighted round the
+            // reversed normal, tinted by its colour (BTDF·cos/pdf cancels to it, as the diffuse lobe's does).
+            // Light sampling covers only the near side, so this continuation has no partner and the next
+            // vertex keeps its emission whole (`prevBounceWasDiffuse` stays false).
+            nextDir = preview_cosine_weighted_hemisphere_direction(-normal, sampleIndex, vertexSeed);
+            if (dot(nextDir, -geometricNormal) <= 1e-4) {
+                break;
+            }
+            nextOrigin = hit.position - geometricNormal * surfaceBias;
+            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten * diffuseTransmission
+                / max(pDiffuseTransmit, 1e-4);
         } else {
             // Rough dielectric (glass): a GGX microfacet normal sampled from the visible distribution
             // stands in for the surface normal, exact Fresnel at that microfacet picks reflection vs
@@ -782,7 +802,7 @@ static inline float3 pt_trace_path(float3 origin,
                     throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
                 }
             }
-            float pTransmit = max(1.0 - pDiffuse - pSpecular - pClearcoat, 1e-4);
+            float pTransmit = max(1.0 - pDiffuse - pSpecular - pClearcoat - pDiffuseTransmit, 1e-4);
             throughput *= baseAtten / pTransmit;
         }
 

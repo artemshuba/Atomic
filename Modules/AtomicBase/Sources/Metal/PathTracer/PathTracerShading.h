@@ -279,6 +279,9 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
         preview_rotated_anisotropy_frame(hit, normal, anisotropyRotation, anisotropicTangent, anisotropicBitangent);
     }
     float3 color = float3(0.0);
+    // A thin translucent surface lets this share of the light through to its far side (`pt_diffuse_transmission`):
+    // its diffuse reflection keeps the rest, and a light behind it shines through, scattered.
+    float diffuseTransmission = pt_diffuse_transmission(hit.triangle) * (1.0 - metallic);
     // Share the host's admitted count; a second shader cap silently drops valid lights.
     uint lightCount = (uint)round(uniforms.principalPointAndCounts.w);
 
@@ -389,6 +392,15 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
         }
 
         float NdotL = max(dot(normal, L), 0.0);
+        if (diffuseTransmission > 0.0 && NdotL <= 0.0 && attenuation > 0.0) {
+            // The light is behind the sheet: what passes it scatters out of this side. The shadow ray leaves
+            // from the far side, so the sheet itself does not block it.
+            float farVisibility = light.shadowData.x > 0.5
+                ? scene.visibility(hit.position, -normal, L, shadowMaxDistance)
+                : 1.0;
+            float3 farRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * farVisibility;
+            color += diffuseTransmission * baseColor / pi * farRadiance * max(-dot(normal, L), 0.0);
+        }
         if (NdotL <= 0.0 || attenuation <= 0.0) {
             continue;
         }
@@ -409,7 +421,7 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
         float3 kD = includeSpecular
             ? (1.0 - F) * (1.0 - metallic)
             : float3(1.0 - metallic);
-        float3 diffuseBRDF = kD * baseColor / pi;
+        float3 diffuseBRDF = kD * baseColor / pi * (1.0 - diffuseTransmission);
         color += diffuseBRDF * radiance * NdotL;
 
         if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
