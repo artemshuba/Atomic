@@ -117,6 +117,7 @@ public extension Scene {
         areaWidth: Float = LightComponent.defaultAreaExtent,
         areaHeight: Float = LightComponent.defaultAreaExtent,
         isTwoSided: Bool = false,
+        shade: LightShade? = nil,
         position: Vector3 = .zero,
         rotation: Vector3 = .zero,
         parent: Node? = nil
@@ -139,6 +140,7 @@ public extension Scene {
                                          innerConeAngle: innerConeAngle, outerConeAngle: outerConeAngle,
                                          areaWidth: areaWidth, areaHeight: areaHeight,
                                          isTwoSided: isTwoSided))
+        node.getComponent(LightComponent.self)?.shade = shade
         (parent ?? root).addChild(node)
         return node
     }

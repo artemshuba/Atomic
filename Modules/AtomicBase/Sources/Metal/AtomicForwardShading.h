@@ -51,6 +51,23 @@ static inline float punctual_distance_attenuation(float distanceToLight, float r
     return falloffMode > 0.5 ? window : window * window;
 }
 
+// A point light's shade (`LightShade`): its light leaves whole through the shade's two openings round its axis
+// and through the fabric at the shade's transmittance, with edges as soft as the bulb looks from the rims.
+// `lightToSurface` is the unit direction from the light to the surface. Packed in `SceneLight` for a point
+// light: `areaTangentAndHalfWidth` = axis and edge half-width in radians (0 = no shade), `areaData.xy` = the
+// bottom and top openings' half-angles round the axis, `rtShadowData.yzw` = transmittance.
+static inline float3 point_light_shade(SceneLight light, float3 lightToSurface) {
+    float edge = light.areaTangentAndHalfWidth.w;
+    if (edge <= 0.0) {
+        return float3(1.0);
+    }
+    float fromTop = acos(clamp(dot(lightToSurface, light.areaTangentAndHalfWidth.xyz), -1.0, 1.0));
+    float fromBottom = pi - fromTop;
+    float throughTop = 1.0 - smoothstep(light.areaData.y - edge, light.areaData.y + edge, fromTop);
+    float throughBottom = 1.0 - smoothstep(light.areaData.x - edge, light.areaData.x + edge, fromBottom);
+    return mix(max(light.rtShadowData.yzw, float3(0.0)), float3(1.0), max(throughTop, throughBottom));
+}
+
 static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
     float heightFalloff = max(frame.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
@@ -156,6 +173,7 @@ static float3 volumetric_light_radiance(float3 samplePosition,
         * max(light.colorAndIntensity.w, 0.0)
         * volumetricMultiplier
         * attenuation
+        * (isDirectional || isSpot ? float3(1.0) : point_light_shade(light, -lightDirection))
         * visibility
         * phase;
 }
@@ -838,6 +856,7 @@ static float3 additive_light_overlay(float3 albedo,
         float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
             * max(light.colorAndIntensity.w, 0.0)
             * attenuation
+            * (isPoint ? point_light_shade(light, -lightDir) : float3(1.0))
             * shadowVisibility;
         overlayLighting += radiance;
         overlay += albedo * radiance;
@@ -1694,6 +1713,9 @@ static float4 shade_surface(ForwardSurface surface,
             continue;
         }
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+        if (!isDirectional && !isSpot) {
+            radiance *= point_light_shade(light, -lightDir);
+        }
         float shadowVisibility = 1.0;
         // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples
         // the traced mask (r8Unorm visibility) at this pixel instead of its shadow map. Every other

@@ -234,6 +234,10 @@ public struct RenderLight: Sendable, Equatable {
     public var isTwoSided: Bool
     /// The meshes this light reaches (mirrors ``LightComponent/lightingChannels``).
     public var lightingChannels: LightingChannels = .all
+    /// The shade round a point light (mirrors ``LightComponent/shade``), along ``shadeAxis``.
+    public var shade: LightShade?
+    /// World-space unit axis of ``shade``: the light node's up axis.
+    public var shadeAxis = Vector3(0, 1, 0)
     /// Stable identity of the light's source node, used as a key for per-light shadow-map caching.
     /// `nil` for lights with no backing node (such lights are never shadow-cached).
     public var nodeID: ObjectIdentifier?
@@ -1623,6 +1627,10 @@ public final class SceneRenderCollector {
                 nodeID: ObjectIdentifier(node)
             )
             light.lightingChannels = lightComponent.lightingChannels
+            if lightComponent.type == .point, let shade = lightComponent.shade {
+                light.shade = shade
+                light.shadeAxis = node.up
+            }
             let priority = lightPriority(light, cameraPosition: cameraPosition)
             collectedLightCandidates.append(LightCandidate(
                 light: light,

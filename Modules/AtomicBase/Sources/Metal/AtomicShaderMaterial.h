@@ -104,9 +104,9 @@ struct SceneLight {
     float4 shadowData;
     float4 volumetricData;      // x=participates in volumetrics (0/1), y=volumetric multiplier,
                                 // z=distance falloff mode (0=smooth window, 1=linear), w=lighting channels (0=all)
-    float4 rtShadowData;        // x=RT shadow-mask layer (-1=none), yzw=reserved (appended, inert for hosts)
-    float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width (appended, inert for hosts)
-    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1); point: z=source radius (m); w=reserved (appended, inert for hosts)
+    float4 rtShadowData;        // x=RT shadow-mask layer (-1=none); point: yzw=shade transmittance (appended, inert for hosts)
+    float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width; point: xyz=shade axis, w=shade edge half-width (0=no shade) (appended, inert for hosts)
+    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1); point: xy=shade bottom/top opening half-angles, z=source radius (m); w=reserved (appended, inert for hosts)
 };
 
 struct ShaderMaterialParameters {

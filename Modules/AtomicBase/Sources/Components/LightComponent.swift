@@ -235,6 +235,9 @@ public class LightComponent: Component {
     /// The lighting channels this light reaches: it lights a mesh only when they share a channel
     /// (``LightingChannels``). Default ``LightingChannels/all``. Realtime raster only.
     public var lightingChannels: LightingChannels = .all
+    /// The shade round a ``LightType/point`` light, along the node's up axis (``LightShade``). `nil`, the
+    /// default, lets the light out whole in every direction. Ignored by other light types.
+    public var shade: LightShade?
 
     /// Sensible default spot cone (≈25° inner / ≈35° outer half-angles). `nonisolated` so they can
     /// be referenced as default argument values from nonisolated initializers (`RenderLight`, etc.).

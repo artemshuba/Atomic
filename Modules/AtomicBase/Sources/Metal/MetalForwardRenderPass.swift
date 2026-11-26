@@ -1499,7 +1499,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let cosOuter = cos(outer)
         let cosInner = cos(max(min(light.innerConeAngle, outer), 0))
 
-        // Rect area data (type 3), and a point light's source radius in `z`; zero otherwise.
+        // Rect area data (type 3), and a point light's source radius and shade; zero otherwise.
         // If the baked LTC tables failed to load, submit the area light with zero intensity: the
         // shader's area branch then exits before touching the (placeholder) LUTs, and index
         // alignment with the per-light shadow-slice arrays is preserved.
@@ -1516,9 +1516,19 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 intensity = 0
             }
         }
+        var shadeTransmittance = SIMD3<Float>.zero
         if light.type == .point {
             // The bulb's size softens its shadow map's edges (`sample_point_shadow`); 0 keeps them hard.
             areaData.z = max(light.sourceRadius, 0)
+            // The shade's profile (`point_light_shade`): a zero edge half-width is the shader's "no shade".
+            if let shade = light.shade {
+                let axis = light.shadeAxis.normalized()
+                areaTangentAndHalfWidth = SIMD4<Float>(axis.x, axis.y, axis.z, max(shade.edgeSoftness, 0.0001))
+                areaData.x = shade.bottomOpeningAngle
+                areaData.y = shade.topOpeningAngle
+                shadeTransmittance = SIMD3<Float>(shade.transmittance.x, shade.transmittance.y,
+                                                  shade.transmittance.z)
+            }
         }
 
         return GPULight(
@@ -1532,7 +1542,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                 light.distanceFalloff.shaderValue,
                 light.lightingChannels.shaderValue
             ),
-            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), 0, 0, 0),
+            rtShadowData: SIMD4<Float>(Float(rtShadowLayer), shadeTransmittance.x, shadeTransmittance.y,
+                                       shadeTransmittance.z),
             areaTangentAndHalfWidth: areaTangentAndHalfWidth,
             areaData: areaData
         )
