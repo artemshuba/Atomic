@@ -727,7 +727,8 @@ struct GPULight {
     /// GPU-layout rule).
     var areaTangentAndHalfWidth: SIMD4<Float> = .zero
     /// Rect area light (type 3, LTC): x = half-height in meters, y = two-sided flag (0 one-sided /
-    /// 1 both faces emit), zw = reserved. Appended field, zero for non-area lights.
+    /// 1 both faces emit). Point light (type 0): z = source radius in meters, which softens its shadow
+    /// map. w = reserved. Appended field, zero otherwise.
     var areaData: SIMD4<Float> = .zero
 
     static let empty = GPULight(

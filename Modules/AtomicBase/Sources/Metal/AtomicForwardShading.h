@@ -147,6 +147,7 @@ static float3 volumetric_light_radiance(float3 samplePosition,
                                          frame,
                                          pointShadowTexture,
                                          textureSampler,
+                                         0.0,
                                          pixel);
     }
 
@@ -830,7 +831,8 @@ static float3 additive_light_overlay(float3 albedo,
         } else if (light.shadowData.x >= 0.0) {
             shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame, pointShadowTexture, textureSampler, fragCoord.xy);
+                                                   frame, pointShadowTexture, textureSampler, light.areaData.z,
+                                                   fragCoord.xy);
         }
 
         float3 radiance = max(light.colorAndIntensity.rgb, float3(0.0))
@@ -1714,7 +1716,8 @@ static float4 shade_surface(ForwardSurface surface,
         } else if (light.shadowData.x >= 0.0) {
             shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
                                                    light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame, pointShadowTexture, textureSampler, fragCoord.xy);
+                                                   frame, pointShadowTexture, textureSampler, light.areaData.z,
+                                                   fragCoord.xy);
         }
         float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility;

@@ -189,8 +189,8 @@ public class LightComponent: Component {
     public var luxAtDistance: Float {
         didSet { luxAtDistance = Self.sanitizePositive(luxAtDistance, fallback: Self.defaultLuxAtDistance) }
     }
-    /// Physical radius in meters for progressive path-tracer area-light sampling. Zero keeps
-    /// legacy point/spot behavior.
+    /// Physical radius in meters: progressive path-tracer area-light sampling, ray-traced shadows'
+    /// penumbra, and a point light's shadow-map penumbra. Zero keeps legacy point/spot behavior.
     public var sourceRadius: Float
     /// Requests a shadow map within the renderer's budget (directional → cascades, point → cube,
     /// spot → perspective). Raster cascades select the strongest opted-in directional light.

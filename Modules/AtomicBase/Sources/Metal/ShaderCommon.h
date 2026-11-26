@@ -196,6 +196,7 @@ float sample_point_shadow(float3 worldPos,
                           constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
                           sampler pointShadowSampler,
+                          float sourceRadius,
                           float2 pixel);
 
 // Spot-light perspective shadow visibility. Defined in Shadows.metal; called by f_main.

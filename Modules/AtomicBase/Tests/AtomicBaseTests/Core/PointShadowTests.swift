@@ -23,9 +23,36 @@ final class PointShadowTests: XCTestCase {
         XCTAssertLessThan(row.min() ?? lit, lit * 0.75, "a pole of 2 cm still casts a shadow")
     }
 
-    /// Mean green (0–255), over the middle rows, of each column of a floor 4 m under a point light, with a bar of
-    /// `occluder` metres across 2 m up.
-    private func renderRow(occluder: Float, softness: Float) async throws -> [Float] {
+    /// A bulb of some size draws a caster near it with a wide penumbra far below, where a point draws a hard edge:
+    /// a lampshade's rim must not cut a circle into the floor.
+    func testABulbsSizeSoftensTheShadowOfACasterNearIt() async throws {
+        let point = try await renderRow(occluder: 0.2, softness: 1, occluderHeight: 3)
+        let bulb = try await renderRow(occluder: 0.2, softness: 1, occluderHeight: 3, sourceRadius: 0.05)
+
+        XCTAssertGreaterThan(penumbraColumns(bulb), penumbraColumns(point) * 3, "the bulb's penumbra is wider")
+        XCTAssertLessThan(bulb[bulb.count / 2], 10, "the middle of the shadow stays dark")
+        XCTAssertGreaterThan(bulb[4], 80, "beside it is lit")
+    }
+
+    /// The wide search of a bulb's shadow still finds a thin caster.
+    func testAPolesShadowIsNotLostUnderABulb() async throws {
+        let row = try await renderRow(occluder: 0.02, softness: 1, sourceRadius: 0.03)
+        let lit = row[4]
+
+        XCTAssertGreaterThan(lit, 80)
+        XCTAssertLessThan(row.min() ?? lit, lit * 0.75, "a pole of 2 cm still casts a shadow")
+    }
+
+    /// Columns between the shadow's dark middle and the lit floor round it.
+    private func penumbraColumns(_ row: [Float]) -> Int {
+        let lit = row[4]
+        return row.filter { $0 > lit * 0.1 && $0 < lit * 0.9 }.count
+    }
+
+    /// Mean green (0–255), over the middle rows, of each column of a floor 4 m under a point light of `sourceRadius`,
+    /// with a bar of `occluder` metres across `occluderHeight` metres up.
+    private func renderRow(occluder: Float, softness: Float, occluderHeight: Float = 2,
+                           sourceRadius: Float = 0) async throws -> [Float] {
         let renderer = try MetalRenderer()
         var shadows = renderer.shadowSettings
         shadows.softness = softness
@@ -36,8 +63,9 @@ final class PointShadowTests: XCTestCase {
                                   specularStrength: 0, roughness: 1)
         scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10), material: white)
         scene.addMesh(name: "Bar", mesh: Primitives.cube(size: 1), material: white,
-                      position: Vector3(0, 2, 0), scale: Vector3(occluder, occluder, 6))
-        scene.addLight(type: .point, intensity: 40, range: 12, castsShadows: true, position: Vector3(0, 4, 0))
+                      position: Vector3(0, occluderHeight, 0), scale: Vector3(occluder, occluder, 6))
+        scene.addLight(type: .point, intensity: 40, range: 12, sourceRadius: sourceRadius, castsShadows: true,
+                       position: Vector3(0, 4, 0))
         // From under the bar, so that only its shadow is in view.
         let camera = scene.addCamera(position: Vector3(0, 1.6, 0.01), lookAt: Vector3(0, 0, 0), fov: 70)
 

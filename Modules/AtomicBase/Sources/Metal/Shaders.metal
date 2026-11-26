@@ -46,7 +46,7 @@ struct SceneLight {
                                 // z=distance falloff mode (0=smooth window, 1=linear), w=lighting channels (0=all)
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none, uses shadow map), yzw=reserved
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width
-    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1), zw=reserved
+    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1); point: z=source radius (m); w=reserved
 };
 
 constant uint debugViewAlbedo = 1;
