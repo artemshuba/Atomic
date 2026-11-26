@@ -243,7 +243,8 @@ public struct SurfaceProperties: Sendable, Equatable {
     /// solid), nothing is seen through such a surface and no shadow ray crosses it: light reaches the far
     /// side only by scattering in it (glTF `KHR_materials_diffuse_transmission`, thin-walled). The path
     /// tracer draws it; the raster renderer does not yet, where a lamp's ``LightShade`` stands in for its
-    /// shade. Default 0.
+    /// shade and the surface's emission for its glow. So the path tracer leaves out the emission of a surface
+    /// that lets light through: its lights light it through, and the glow would light it twice. Default 0.
     public var diffuseTransmission: Float = 0 {
         didSet { diffuseTransmission = Self.saturate(diffuseTransmission) }
     }

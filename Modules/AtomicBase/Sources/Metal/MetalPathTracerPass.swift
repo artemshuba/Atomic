@@ -2458,6 +2458,9 @@ final class MetalPathTracerPass {
     }
 
     private static func emissionColorAndStrength(for material: RenderMaterialSnapshot) -> SIMD4<Float> {
+        // A thin surface that lets light through (a lampshade) is lit through by its lights here; its emission
+        // is the raster's stand-in for that (``SurfaceProperties/diffuseTransmission``).
+        guard diffuseTransmission(for: material) <= 0 else { return .zero }
         let surface = surfaceProperties(for: material)
         let color = surface.colorEncoding.decodeToLinear(surface.emissionColor)
         return SIMD4<Float>(

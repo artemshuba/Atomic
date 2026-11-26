@@ -27,6 +27,26 @@ final class PathTracerDiffuseTransmissionTests: XCTestCase {
         XCTAssertEqual(box, plane, accuracy: plane * 0.2)
     }
 
+    /// A glowing sheet that lets light through is lit through by its lights in the path tracer: its glow, the
+    /// raster's stand-in for that, would light it twice, so it is no emitter here.
+    func testTheGlowOfASheetThatLetsLightThroughIsLeftOut() throws {
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 4), lookAt: .zero, fov: 60)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        for (index, transmission) in [Float(0), Self.share].enumerated() {
+            let fabric = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear)
+            fabric.emissionColor = Vector3(1, 0.9, 0.7)
+            fabric.emissionStrength = 2
+            fabric.surface.diffuseTransmission = transmission
+            scene.addMesh(name: "Shade\(index)", mesh: Primitives.quad(size: 0.5), material: fabric,
+                          position: Vector3(Float(index), 0, 0))
+        }
+
+        let lights = MetalPathTracerPass.packEmissiveLights(from: SceneRenderSnapshot.make(scene: scene, camera: camera))
+
+        XCTAssertEqual(lights.count, 2, "only the opaque sheet's two triangles emit")
+    }
+
     private enum Sheet {
         /// A closed slab 1 cm thick, drawn one-sided: a lampshade's wall.
         case box
