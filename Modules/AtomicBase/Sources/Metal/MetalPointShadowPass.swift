@@ -10,13 +10,29 @@ import simd
 /// Metal resources and static-shadow cache state, so callers must serialize access through the
 /// renderer's render pipeline.
 final class MetalPointShadowPass: @unchecked Sendable {
-    /// A resolved shadow-casting point light: where it is, which cube-array slice it owns, and a stable
-    /// identity (its source node) used to detect when a slice still holds the same light's shadow.
+    /// A resolved shadow-casting point light: where it is, which cube-array slice it owns, a stable
+    /// identity (its source node) used to detect when a slice still holds the same light's shadow, and
+    /// the radius of its bulb, which keeps casters right round the bulb out of the map.
     struct Light {
         var position: Vector3
         var range: Float
         var slice: Int
         var id: ObjectIdentifier?
+        var sourceRadius: Float = 0
+    }
+
+    /// Nearest a caster is drawn into a cube face, metres, whatever the bulb.
+    static let minimumNearClip: Float = 0.05
+    /// Nearest a caster is drawn into a cube face, in the bulb's radii. A caster this close to a bulb is
+    /// lit round its sides by the bulb and casts no umbra, only a faint wide dimming: a lamp's holder,
+    /// about 2.6 radii under its bulb, drew a hard disk a metre wide on the floor. Left out, it costs
+    /// nothing per pixel, where softening every pixel's lookup by the bulb's size cost several times the
+    /// whole frame.
+    static let nearClipRadii: Float = 3
+
+    /// How near a light's casters are drawn into its cube, metres.
+    static func nearClip(sourceRadius: Float) -> Float {
+        max(minimumNearClip, sourceRadius * nearClipRadii)
     }
 
     /// Maximum simultaneous point-light shadows (one cube-array slice each) — the configured
@@ -35,6 +51,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         var id: ObjectIdentifier?
         var position: Vector3
         var range: Float
+        var sourceRadius: Float
         var generation: UInt64
     }
 
@@ -111,6 +128,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 id: light.id,
                 position: light.position,
                 range: light.range,
+                sourceRadius: light.sourceRadius,
                 generation: casterGeneration
             )
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
@@ -121,7 +139,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
             // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
             stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
-            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
+            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range,
+                                                          near: Self.nearClip(sourceRadius: light.sourceRadius))
             for face in 0..<6 {
                 let descriptor = MTLRenderPassDescriptor()
                 descriptor.colorAttachments[0].texture = cubeArray
@@ -190,6 +209,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 id: light.id,
                 position: light.position,
                 range: light.range,
+                sourceRadius: light.sourceRadius,
                 generation: casterGeneration
             )
             if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
@@ -200,7 +220,8 @@ final class MetalPointShadowPass: @unchecked Sendable {
             // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
             stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
-            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range)
+            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range,
+                                                          near: Self.nearClip(sourceRadius: light.sourceRadius))
             for face in 0..<6 {
                 let descriptor = MTLRenderPassDescriptor()
                 descriptor.colorAttachments[0].texture = cubeArray
@@ -269,8 +290,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
     /// convention `ibl_cube_direction` uses (proven correct by the HDR IBL cube), with Metal's
     /// render-target Y-flip (texture t = (1 − y_ndc)/2) folded in. The view matrix is built straight
     /// from that basis rather than via `lookAt`, whose up/handedness convention does not line up.
-    private func faceViewProjections(lightPosition: Vector3, range: Float) -> [Matrix4x4] {
-        let near: Float = 0.05
+    private func faceViewProjections(lightPosition: Vector3, range: Float, near: Float) -> [Matrix4x4] {
         let far = max(range, near + 0.1)
         let projection = perspective(fovYRadians: .pi / 2, aspect: 1, near: near, far: far)
         // (forward, right, up) per face: forward = face normal; right/up = the world directions

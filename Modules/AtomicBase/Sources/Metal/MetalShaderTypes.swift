@@ -730,7 +730,7 @@ struct GPULight {
     /// Rect area light (type 3, LTC): x = half-height in meters, y = two-sided flag (0 one-sided /
     /// 1 both faces emit). Point light (type 0): xy = its shade's bottom and top opening half-angles
     /// (`LightShade`, with the axis and edge in ``areaTangentAndHalfWidth`` and the transmittance in
-    /// `rtShadowData.yzw`), z = source radius in meters, which softens its shadow map. w = reserved.
+    /// `rtShadowData.yzw`). zw = reserved.
     /// Appended field, zero otherwise.
     var areaData: SIMD4<Float> = .zero
 

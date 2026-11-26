@@ -494,13 +494,6 @@ constant float pointShadowFaceSize = 1024.0;
 constant int pointShadowProbeCount = 5;
 constant int pointShadowProbes[pointShadowProbeCount] = { 1, 5, 7, 13, 15 };
 
-/// Widest penumbra a point light's shadow is given, radians (about 14°): past it the disk's taps spread too thin.
-constant float pointShadowMaxPenumbraAngle = 0.25;
-/// Nearest a blocker is searched for, in the light's radii from its centre: a lampshade's rim, not the bulb's glass.
-constant float pointShadowNearestBlockerRadii = 2.0;
-/// Taps of the wide blocker search: every other one of `shadowPoissonDisk`, so it still spans the disk.
-constant int pointShadowSearchCount = 8;
-
 /// Whether tap `index` of the disk round `direction` sees the light: 1 or 0.
 static float point_shadow_tap(int index,
                               float3 direction,
@@ -519,104 +512,6 @@ static float point_shadow_tap(int index,
     return currentDistance > storedDistance ? 0.0 : 1.0;
 }
 
-/// The angle round the receiver's direction, seen from the light's centre, within which a blocker `blocker` metres
-/// from the light hides part of a light of radius `sourceRadius` from a receiver `receiver` metres away.
-static float point_shadow_penumbra_angle(float sourceRadius, float receiver, float blocker) {
-    return sourceRadius * max(receiver - blocker, 0.0) / max(receiver * blocker, 1e-4);
-}
-
-/// Along tap `index` of the disk round `direction`: x = the distance stored in the cube, y = the distance the
-/// receiver's plane lies at, less the bias, both over the light's range. Compared with the plane rather than with
-/// the receiver's own distance, a wide disk does not find the receiver's own surface in front of it.
-static float2 point_shadow_plane_tap(int index,
-                                     float3 direction,
-                                     float3 tangent,
-                                     float3 bitangent,
-                                     float2x2 rotation,
-                                     float diskRadius,
-                                     float3 planeNormal,
-                                     float planeDistance,
-                                     float depthBias,
-                                     float currentDistance,
-                                     float range,
-                                     uint slice,
-                                     texturecube_array<float> pointShadowTexture,
-                                     sampler pointShadowSampler) {
-    float2 offset = (rotation * shadowPoissonDisk[index]) * diskRadius;
-    float3 sampleDirection = normalize(direction + tangent * offset.x + bitangent * offset.y);
-    float stored = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
-    // A direction nearly along the plane meets it far away or never: compare it as the receiver's own.
-    float facing = dot(planeNormal, -sampleDirection);
-    float receiver = facing > 0.05
-        ? (planeDistance / facing - depthBias) / max(range, 0.0001)
-        : currentDistance;
-    return float2(stored, receiver);
-}
-
-/// Visibility for a point light of radius `sourceRadius` (percentage-closer soft shadows over the cube): the
-/// blockers' mean distance sets how wide the penumbra is, so a shadow is sharp where its caster touches the
-/// receiver and widens away from it, as a lampshade's rim draws a soft circle on the floor far below.
-/// `planeNormal` faces the light and `planeDistance` is how far the receiver's plane is from it, metres.
-static float point_shadow_soft(float3 direction,
-                               float3 tangent,
-                               float3 bitangent,
-                               float2x2 rotation,
-                               float diskRadius,
-                               float3 planeNormal,
-                               float planeDistance,
-                               float depthBias,
-                               float currentDistance,
-                               float range,
-                               float sourceRadius,
-                               uint slice,
-                               constant FrameUniforms& frame,
-                               texturecube_array<float> pointShadowTexture,
-                               sampler pointShadowSampler) {
-    float receiver = currentDistance * range;
-    float nearest = min(sourceRadius * pointShadowNearestBlockerRadii, receiver * 0.5);
-    float searchRadius = clamp(point_shadow_penumbra_angle(sourceRadius, receiver, nearest),
-                               diskRadius, pointShadowMaxPenumbraAngle);
-
-    // Blockers: the small disk's rim and middle, so that a thin caster (a lamp's pole) is not missed, then the
-    // wide disk a blocker near the light could hide the light from.
-    float blockerSum = 0.0;
-    float blockerCount = 0.0;
-    for (int i = 0; i < pointShadowProbeCount + pointShadowSearchCount; ++i) {
-        bool isProbe = i < pointShadowProbeCount;
-        int index = isProbe ? pointShadowProbes[i] : (i - pointShadowProbeCount) * 2;
-        float2 tap = point_shadow_plane_tap(index, direction, tangent, bitangent, rotation,
-                                            isProbe ? diskRadius : searchRadius, planeNormal, planeDistance,
-                                            depthBias, currentDistance, range, slice, pointShadowTexture,
-                                            pointShadowSampler);
-        if (tap.y > tap.x) {
-            blockerSum += tap.x;
-            blockerCount += 1.0;
-        }
-    }
-    if (blockerCount < 0.5) {
-        return 1.0;
-    }
-    if (blockerCount > float(pointShadowProbeCount + pointShadowSearchCount) - 0.5) {
-        return 0.0;
-    }
-
-    float blocker = blockerSum / blockerCount * range;
-    float penumbraRadius = clamp(point_shadow_penumbra_angle(sourceRadius, receiver, blocker),
-                                 diskRadius, pointShadowMaxPenumbraAngle);
-
-    // Under temporal AA every other tap, in turns, as for the hard shadow.
-    int temporalFrame = int(frame.volumetricRender.y);
-    int step = temporalFrame != 0 ? 2 : 1;
-    float visibility = 0.0;
-    for (int i = temporalFrame & (step - 1); i < 16; i += step) {
-        float2 tap = point_shadow_plane_tap(i, direction, tangent, bitangent, rotation, penumbraRadius, planeNormal,
-                                            planeDistance, depthBias, currentDistance, range, slice,
-                                            pointShadowTexture, pointShadowSampler);
-        visibility += tap.y > tap.x ? 0.0 : 1.0;
-    }
-    return visibility * float(step) / 16.0;
-}
-
 static float sample_point_shadow(float3 worldPos,
                           float3 surfaceNormal,
                           float3 lightPosition,
@@ -625,7 +520,6 @@ static float sample_point_shadow(float3 worldPos,
                           constant FrameUniforms& frame,
                           texturecube_array<float> pointShadowTexture,
                           sampler pointShadowSampler,
-                          float sourceRadius,
                           float2 pixel) {
     float3 toFragment = worldPos - lightPosition;
     float distanceToLight = length(toFragment);
@@ -660,11 +554,6 @@ static float sample_point_shadow(float3 worldPos,
     float3 bitangent = cross(direction, tangent);
     float angle = shadow_disk_rotation(pixel, frame);
     float2x2 rotation = float2x2(cos(angle), -sin(angle), sin(angle), cos(angle));
-    if (sourceRadius > 0.0) {
-        return point_shadow_soft(direction, tangent, bitangent, rotation, diskRadius, N, -dot(N, toBiased),
-                                 depthBias, currentDistance, range, sourceRadius, slice, frame,
-                                 pointShadowTexture, pointShadowSampler);
-    }
 
     // The disk's rim and middle first. Where they agree the whole disk does, all but at the edges of shadows: the
     // lamps of a home cast theirs over every pixel of it.

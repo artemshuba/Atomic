@@ -106,7 +106,7 @@ struct SceneLight {
                                 // z=distance falloff mode (0=smooth window, 1=linear), w=lighting channels (0=all)
     float4 rtShadowData;        // x=RT shadow-mask layer (-1=none); point: yzw=shade transmittance (appended, inert for hosts)
     float4 areaTangentAndHalfWidth; // area rect (type 3): xyz=world tangent (width axis), w=half-width; point: xyz=shade axis, w=shade edge half-width (0=no shade) (appended, inert for hosts)
-    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1); point: xy=shade bottom/top opening half-angles, z=source radius (m); w=reserved (appended, inert for hosts)
+    float4 areaData;            // area rect (type 3): x=half-height, y=two-sided (0/1); point: xy=shade bottom/top opening half-angles; zw=reserved (appended, inert for hosts)
 };
 
 struct ShaderMaterialParameters {
