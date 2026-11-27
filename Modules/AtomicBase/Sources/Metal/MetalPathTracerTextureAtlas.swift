@@ -34,7 +34,7 @@ enum MetalPathTracerTextureAtlasPage: Int, CaseIterable, Sendable {
     static func page(for pixelFormat: TextureAssetPixelFormat, colorEncoding: ColorEncoding) -> Self {
         switch pixelFormat {
         case .rgba8Unorm, .bc1RGBA, .bc2RGBA, .bc3RGBA: return colorEncoding == .sRGB ? .srgb8 : .linear8
-        case .rg8Unorm, .bc4R, .bc5RG: return .linear8
+        case .rg8Unorm, .r8Unorm, .bc4R, .bc5RG: return .linear8
         case .rgba16Float: return .half
         }
     }
@@ -1451,7 +1451,7 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
             guard sourceBytes.count >= asset.width * asset.height * 4 else { return nil }
             let bytes = downscaleRGBA8(sourceBytes, width: asset.width, height: asset.height, targetWidth: width, targetHeight: height)
             return SourceImage(sourceIndex: descriptor.sourceIndex, page: descriptor.page, width: width, height: height, bytes: bytes)
-        case .rgba8Unorm, .rg8Unorm, .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG:
+        case .rgba8Unorm, .rg8Unorm, .r8Unorm, .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG:
             // Expanded (and swizzled) to RGBA8 as the raster samples it; the 8-bit page stores that.
             guard let decoded = TexturePixelDecoding.rgba8(of: asset) else { return nil }
             let bytes = downscaleRGBA8(decoded, width: asset.width, height: asset.height, targetWidth: width, targetHeight: height)

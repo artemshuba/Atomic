@@ -36,6 +36,15 @@ enum TexturePixelDecoding {
                     out[target + 3] = 255
                 }
             }
+        case .r8Unorm:
+            out = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let target = (y * width + x) * 4
+                    out[target] = asset.bytes[offset + y * rowStride + x]
+                    out[target + 3] = 255
+                }
+            }
         case .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG:
             out = decodeBlocks(asset.bytes, offset: offset, rowStride: rowStride, width: width, height: height,
                                format: asset.pixelFormat)
@@ -112,7 +121,7 @@ enum TexturePixelDecoding {
             for texel in 0..<16 { block[texel * 4 + 2] = 0; block[texel * 4 + 3] = 255 }
             decodeChannel(source, at: start, channel: 0, into: &block)
             decodeChannel(source, at: start + 8, channel: 1, into: &block)
-        case .rgba8Unorm, .rgba16Float, .rg8Unorm:
+        case .rgba8Unorm, .rgba16Float, .rg8Unorm, .r8Unorm:
             break
         }
     }

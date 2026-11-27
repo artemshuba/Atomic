@@ -469,30 +469,131 @@ static float3 triplanar_normal(texture2d<float> map, sampler textureSampler, Tri
 
 // MARK: Triplanar parallax occlusion
 
-/// Parallax occlusion for triplanar maps: the height map's relief marched along the view on each plane, so deep
-/// relief (bouclé's pebbles) stands out of the surface and hides what lies behind it, and the key light marched
-/// from the point found, so the relief shades itself. The marches fade out where a texel shrinks below a pixel
-/// or two: there the relief is finer than the march could show, and its cost would be wasted.
+// Parallax occlusion for triplanar maps: the height map's relief marched along the view on each plane, so deep
+// relief (bouclé's pebbles) stands out of the surface and hides what lies behind it, and the key light marched
+// from the point found, so the relief shades itself. The marches fade out where a pixel covers several texels:
+// there the relief is finer than the march could show, and its cost would be wasted. Every floor and wall pays
+// for it, so each march takes only the samples it can show: the view march about one a pixel of the relief's
+// shift on screen, the shadow march about one a texel of its reach, all at one mip level a plane.
+
+/// View-march layers the view's angle allows, face-on and at grazing angles.
 constant float parallaxMinimumSteps = 8.0;
 constant float parallaxMaximumSteps = 32.0;
+/// View-march layers per screen pixel the relief's full depth shifts the image, and the fewest a march takes.
+constant float parallaxStepsPerPixel = 1.0;
+constant float parallaxFewestSteps = 4.0;
+/// Shift of the relief's full depth on screen, pixels, below which the view is not marched.
+constant float parallaxMinimumShiftPixels = 0.25;
 /// Texels per pixel over which the march fades out.
 constant float2 parallaxFadeTexels = float2(3.0, 8.0);
+/// Most taps the material sampler's anisotropic filter spreads along a footprint (its `maxAnisotropy`).
+constant float parallaxAnisotropy = 8.0;
 /// Plane weight below which a plane is not marched (its share of the blend is too small to see).
 constant float parallaxMinimumWeight = 0.02;
-/// Light-ward samples of the self-shadow march, and how sharply relief above the ray darkens it.
+/// Light-ward samples of the self-shadow march at most and at least, and how sharply relief above the ray
+/// darkens it.
 constant float parallaxShadowSteps = 8.0;
+constant float parallaxShadowMinimumSteps = 2.0;
 constant float parallaxShadowSharpness = 6.0;
+/// How much less a blocker darkens at the ray's far end than at its start (8 / 9: the weight of the last of
+/// eight samples once stood at a ninth).
+constant float parallaxShadowFalloff = 8.0 / 9.0;
+/// Reach of the shadow ray across the map, in texels, below which it is not marched.
+constant float parallaxShadowMinimumReachTexels = 0.5;
 /// Shallowest view or light angle (cosine) the march works at; flatter rays are clamped to it.
 constant float parallaxMinimumCosine = 0.15;
 /// Relief depth, in texels, below which no march runs.
 constant float parallaxMinimumDepthTexels = 1.0;
 
-/// The depth (`1 - height`) of the height map at `uv`, sampled with the pixel's own derivatives.
-static float parallax_depth(texture2d<float> heightMap, sampler textureSampler, float2 uv, float2 dx, float2 dy) {
-    return 1.0 - saturate(heightMap.sample(textureSampler, uv, gradient2d(dx, dy)).r);
+/// The depth (`1 - height`) of the height map at `uv`, sampled at mip level `lod`.
+static float parallax_depth(texture2d<float> heightMap, sampler textureSampler, float2 uv, float lod) {
+    return 1.0 - saturate(heightMap.sample(textureSampler, uv, level(lod)).r);
 }
 
-/// One plane's march. `view` and `light` are in the plane's frame (x along u, y along v, z out of the surface);
+/// The mip level a plane's marches read, once for all their samples: the level the sampler's anisotropic
+/// filter would pick for the pixel's footprint (`dx`, `dy`, in UV units), its longer axis cut by the most
+/// taps the filter spreads along it, but read with one tap.
+static float parallax_level(float2 dx, float2 dy, float width) {
+    float2 axes = float2(length(dx), length(dy)) * width;
+    float major = max(axes.x, axes.y);
+    float minor = min(axes.x, axes.y);
+    return max(log2(max(minor, major / parallaxAnisotropy)), 0.0);
+}
+
+/// The key light's share at `hit`, `hitDepth` down the relief, once relief standing above the ray from it towards
+/// `light` (in the plane's frame) has darkened it, softly; `scale` is the marched relief's depth in UV units. The
+/// ray's reach across the map sets its samples, about one a texel: from near the relief's top, or under a high
+/// light, it ends within a texel and nothing can stand above it.
+static float parallax_shadow(float2 hit, float hitDepth, float lod, float3 light, float scale, float fade,
+                             texture2d<float> heightMap, sampler textureSampler) {
+    if (light.z <= 0.0) {
+        return 1.0;
+    }
+    float hitHeight = 1.0 - hitDepth;
+    float2 reach = light.xy / max(light.z, parallaxMinimumCosine) * scale * (1.0 - hitHeight);
+    float reachTexels = length(reach) * float(heightMap.get_width());
+    if (reachTexels < parallaxShadowMinimumReachTexels) {
+        return 1.0;
+    }
+
+    float steps = clamp(ceil(reachTexels), parallaxShadowMinimumSteps, parallaxShadowSteps);
+    float blocked = 0.0;
+    for (float step = 1.0; step <= steps; step += 1.0) {
+        float along = step / steps;
+        float rayHeight = hitHeight + (1.0 - hitHeight) * along;
+        float relief = 1.0 - parallax_depth(heightMap, textureSampler, hit + reach * along, lod);
+        // Nearer relief darkens more: the weight falls along the ray as it did over the full eight samples.
+        blocked = max(blocked, (relief - rayHeight) * (1.0 - along * parallaxShadowFalloff));
+    }
+    return mix(1.0, 1.0 - saturate(blocked * parallaxShadowSharpness), fade);
+}
+
+/// How far the relief's full depth shifts the image along `view` (in the plane's frame), in screen pixels: the
+/// UV shift at the bottom of `scale` carried back through the inverse of the UV's screen derivatives.
+static float parallax_shift_pixels(float2 dx, float2 dy, float3 view, float scale) {
+    float2 shift = view.xy / max(view.z, parallaxMinimumCosine) * scale;
+    float determinant = dx.x * dy.y - dy.x * dx.y;
+    float2 pixels = float2(dy.y * shift.x - dy.x * shift.y, dx.x * shift.y - dx.y * shift.x);
+    return length(pixels) / max(abs(determinant), 1e-20);
+}
+
+/// The point where the ray along `view` (in the plane's frame) first falls below the relief of depth `scale`
+/// (UV units) under `uv`: stepped layer by layer, about one layer a pixel of the relief's shift on screen (and
+/// never more than the view's angle asks for), then refined between the last two layers. `hitDepth` is the
+/// relief's depth (`1 - height`) there.
+static float2 parallax_march(float2 uv, float2 dx, float2 dy, float lod, float3 view, float scale,
+                             texture2d<float> heightMap, sampler textureSampler, thread float& hitDepth) {
+    float shiftPixels = parallax_shift_pixels(dx, dy, view, scale);
+    if (shiftPixels < parallaxMinimumShiftPixels) {
+        hitDepth = parallax_depth(heightMap, textureSampler, uv, lod);
+        return uv;
+    }
+
+    float cosine = max(view.z, parallaxMinimumCosine);
+    float angleSteps = mix(parallaxMaximumSteps, parallaxMinimumSteps, cosine);
+    float steps = min(angleSteps, max(ceil(shiftPixels * parallaxStepsPerPixel), parallaxFewestSteps));
+    float layer = 1.0 / steps;
+    float2 shift = view.xy / cosine * scale * layer;
+    float2 current = uv;
+    float rayDepth = 0.0;
+    float surface = parallax_depth(heightMap, textureSampler, current, lod);
+    float previousSurface = surface;
+    for (float step = 0.0; step < steps && rayDepth < surface; step += 1.0) {
+        previousSurface = surface;
+        current -= shift;
+        rayDepth += layer;
+        surface = parallax_depth(heightMap, textureSampler, current, lod);
+    }
+
+    float after = surface - rayDepth;
+    float before = previousSurface - (rayDepth - layer);
+    float blend = saturate(after / min(after - before, -1e-5));
+    // The ray meets the relief where it crosses: its own depth there is the relief's.
+    hitDepth = rayDepth - layer * blend;
+    return mix(current, current + shift, blend);
+}
+
+/// One plane's relief. `view` and `light` are in the plane's frame (x along u, y along v, z out of the surface);
 /// `depth` is the relief's full depth in UV units; `dx` and `dy` the UV's screen derivatives, taken before any
 /// branch. Returns the shifted UV; `visibility` the key light's share.
 static float2 parallax_plane(float2 uv, float2 dx, float2 dy, float3 view, float3 light, float depth,
@@ -505,41 +606,11 @@ static float2 parallax_plane(float2 uv, float2 dx, float2 dy, float3 view, float
         return uv;
     }
 
-    // Step into the surface along the view, layer by layer, until the ray falls below the relief; the crossing
-    // is then refined between the last two layers.
     float scale = depth * fade;
-    float cosine = max(view.z, parallaxMinimumCosine);
-    float steps = mix(parallaxMaximumSteps, parallaxMinimumSteps, cosine);
-    float layer = 1.0 / steps;
-    float2 shift = view.xy / cosine * scale * layer;
-    float2 current = uv;
-    float rayDepth = 0.0;
-    float surface = parallax_depth(heightMap, textureSampler, current, dx, dy);
-    float previousSurface = surface;
-    for (float step = 0.0; step < steps && rayDepth < surface; step += 1.0) {
-        previousSurface = surface;
-        current -= shift;
-        rayDepth += layer;
-        surface = parallax_depth(heightMap, textureSampler, current, dx, dy);
-    }
-    float after = surface - rayDepth;
-    float before = previousSurface - (rayDepth - layer);
-    float blend = saturate(after / min(after - before, -1e-5));
-    float2 hit = mix(current, current + shift, blend);
-
-    // Self-shadow: relief standing above the ray from the point to the key light darkens it, softly.
-    if (light.z > 0.0) {
-        float hitHeight = 1.0 - parallax_depth(heightMap, textureSampler, hit, dx, dy);
-        float2 toward = light.xy / max(light.z, parallaxMinimumCosine) * scale * (1.0 - hitHeight)
-            / parallaxShadowSteps;
-        float blocked = 0.0;
-        for (float step = 1.0; step <= parallaxShadowSteps; step += 1.0) {
-            float rayHeight = hitHeight + (1.0 - hitHeight) * step / parallaxShadowSteps;
-            float relief = 1.0 - parallax_depth(heightMap, textureSampler, hit + toward * step, dx, dy);
-            blocked = max(blocked, (relief - rayHeight) * (1.0 - step / (parallaxShadowSteps + 1.0)));
-        }
-        visibility = mix(1.0, 1.0 - saturate(blocked * parallaxShadowSharpness), fade);
-    }
+    float lod = parallax_level(dx, dy, float(heightMap.get_width()));
+    float hitDepth = 0.0;
+    float2 hit = parallax_march(uv, dx, dy, lod, view, scale, heightMap, textureSampler, hitDepth);
+    visibility = parallax_shadow(hit, hitDepth, lod, light, scale, fade, heightMap, textureSampler);
     return hit;
 }
 

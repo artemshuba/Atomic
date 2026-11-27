@@ -1173,6 +1173,8 @@ public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
     case rgba16Float
     /// Two 8-bit channels (red, green), always linear data. Sampled blue reads 0 and alpha 1.
     case rg8Unorm
+    /// One 8-bit channel (red), always linear data. Sampled green and blue read 0 and alpha 1.
+    case r8Unorm
     /// BC1 (DXT1): 8-byte 4×4 blocks of colour with 1-bit alpha. sRGB or linear by the reference.
     case bc1RGBA
     /// BC2 (DXT3): 16-byte 4×4 blocks of colour with explicit 4-bit alpha. sRGB or linear.
@@ -1191,6 +1193,7 @@ public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
         case .rgba8Unorm: return 4
         case .rgba16Float: return 8
         case .rg8Unorm: return 2
+        case .r8Unorm: return 1
         case .bc1RGBA, .bc2RGBA, .bc3RGBA, .bc4R, .bc5RG: return 0
         }
     }
@@ -1203,14 +1206,14 @@ public enum TextureAssetPixelFormat: String, Sendable, Hashable, Codable {
         switch self {
         case .bc1RGBA, .bc4R: return 8
         case .bc2RGBA, .bc3RGBA, .bc5RG: return 16
-        case .rgba8Unorm, .rgba16Float, .rg8Unorm: return 0
+        case .rgba8Unorm, .rgba16Float, .rg8Unorm, .r8Unorm: return 0
         }
     }
 
     /// Number of channels the format stores (before any ``TextureChannelSwizzle``).
     public var channelCount: Int {
         switch self {
-        case .bc4R: return 1
+        case .r8Unorm, .bc4R: return 1
         case .rg8Unorm, .bc5RG: return 2
         case .rgba8Unorm, .rgba16Float, .bc1RGBA, .bc2RGBA, .bc3RGBA: return 4
         }

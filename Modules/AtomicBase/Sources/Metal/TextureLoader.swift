@@ -924,6 +924,8 @@ public class TextureLoader {
             return .rgba16Float
         case .rg8Unorm:
             return .rg8Unorm
+        case .r8Unorm:
+            return .r8Unorm
         case .bc1RGBA:
             return colorEncoding == .sRGB ? .bc1_rgba_srgb : .bc1_rgba
         case .bc2RGBA:

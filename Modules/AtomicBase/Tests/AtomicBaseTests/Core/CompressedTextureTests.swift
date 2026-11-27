@@ -50,6 +50,13 @@ final class CompressedTextureTests: XCTestCase {
         XCTAssertTrue(rg8.hasValidStorage)
         XCTAssertTrue(rg8.isTwoChannelNormalSource)
         XCTAssertTrue(Self.dxt5nm.isTwoChannelNormalSource)
+
+        // One channel of data (a height map): a byte a texel, red alone when decoded.
+        let r8 = TextureAsset(width: 3, height: 2, pixelFormat: .r8Unorm, bytes: [10, 20, 30, 40, 50, 60])
+        XCTAssertEqual(r8.bytesPerRow, 3)
+        XCTAssertTrue(r8.hasValidStorage)
+        XCTAssertFalse(r8.isTwoChannelNormalSource)
+        XCTAssertEqual(TexturePixelDecoding.rgba8(of: r8)?.prefix(8), [10, 0, 0, 255, 20, 0, 0, 255])
         XCTAssertFalse(Self.rgbNormal.isTwoChannelNormalSource)
     }
 
@@ -121,6 +128,11 @@ final class CompressedTextureTests: XCTestCase {
         let rg8 = try XCTUnwrap(loader.createTexture(from: Self.rg8Normal, colorEncoding: .linear))
         XCTAssertEqual(rg8.pixelFormat, .rg8Unorm)
         XCTAssertGreaterThan(rg8.mipmapLevelCount, 1, "one uncompressed level still gets a generated chain")
+
+        let r8 = try XCTUnwrap(loader.createTexture(from: TextureAsset(
+            width: 4, height: 4, pixelFormat: .r8Unorm, bytes: [UInt8](repeating: 128, count: 16)), colorEncoding: .sRGB))
+        XCTAssertEqual(r8.pixelFormat, .r8Unorm, "one-channel data is never sRGB")
+        XCTAssertGreaterThan(r8.mipmapLevelCount, 1)
 
         let swizzled = try XCTUnwrap(loader.createTexture(from: Self.dxt5nm, colorEncoding: .linear))
         XCTAssertEqual(swizzled.pixelFormat, .bc3_rgba)
