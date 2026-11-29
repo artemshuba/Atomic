@@ -367,6 +367,11 @@ final class InputCaptureNSView: NSView, NSMenuItemValidation, PointerLockHolder 
         super.init(coder: coder)
     }
 
+    /// The window's title bar is the window's, though the view goes on under it (``NSView/liesUnderTitleBar(_:)``).
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        liesUnderTitleBar(point) ? nil : super.hitTest(point)
+    }
+
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {

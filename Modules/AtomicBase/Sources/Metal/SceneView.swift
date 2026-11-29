@@ -103,6 +103,11 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
 
 private final class SceneMTKView: MTKView {
     #if os(macOS)
+    /// The window's title bar is the window's, though the scene is drawn on under it (``NSView/liesUnderTitleBar(_:)``).
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        liesUnderTitleBar(point) ? nil : super.hitTest(point)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         // The screen is only known once the view is in a window, and it can change when the
