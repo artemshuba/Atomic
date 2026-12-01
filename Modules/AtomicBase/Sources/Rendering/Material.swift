@@ -1304,8 +1304,12 @@ public struct TextureAsset: Sendable {
     /// Number of source bytes per row of level 0: a row of texels, or a row of 4×4 blocks for a
     /// block-compressed format. Levels after the first are always tightly packed.
     public var bytesPerRow: Int
-    /// Source pixel bytes: ``mipmapLevelCount`` levels back to back, level 0 first.
-    public var bytes: [UInt8]
+    /// Source pixel bytes: ``mipmapLevelCount`` levels back to back, level 0 first. Read back through
+    /// ``makeReloadable(_:)``'s reader when they were let go (``releaseBytesIfReloadable()``).
+    public var bytes: [UInt8] {
+        get { storage.bytes }
+        set { storage = TextureAssetBytes(newValue) }
+    }
     /// Number of mip levels in ``bytes``. With 1 the renderer generates the chain for uncompressed
     /// formats; a block-compressed asset is sampled with exactly the levels it brings, because the GPU
     /// cannot generate compressed mips. More than one level requires a tightly packed level 0.
@@ -1313,6 +1317,9 @@ public struct TextureAsset: Sendable {
     /// Which stored channel each sampled channel reads. A swizzle that sends blue to `zero` (or a
     /// two-channel format) makes a normal map two-channel: its Z is rebuilt from X and Y.
     public var channelSwizzle: TextureChannelSwizzle
+
+    /// The bytes, shared by every copy of the asset, so letting them go frees them for all.
+    private var storage: TextureAssetBytes
 
     /// Creates an in-memory texture asset.
     public init(
@@ -1332,7 +1339,7 @@ public struct TextureAsset: Sendable {
         self.height = height
         self.pixelFormat = pixelFormat
         self.bytesPerRow = bytesPerRow ?? pixelFormat.bytesPerRow(width: width)
-        self.bytes = bytes
+        self.storage = TextureAssetBytes(bytes)
         self.mipmapLevelCount = max(1, mipmapLevelCount)
         self.channelSwizzle = channelSwizzle
     }
@@ -1406,6 +1413,24 @@ public struct TextureAsset: Sendable {
             && (mipmapLevelCount == 1 || bytesPerRow == minimumBytesPerRow)
             && mipmapLevelCount <= Self.fullMipmapLevelCount(width: width, height: height)
             && bytes.count >= requiredByteCount
+    }
+
+    /// Lets the renderer drop the bytes once it has them on the GPU, `read` giving them back when they are
+    /// needed again (another renderer, the path tracer's atlas): for a host that keeps them elsewhere, as a
+    /// file. Applies to every copy of the asset.
+    public func makeReloadable(_ read: @escaping @Sendable () -> [UInt8]?) {
+        storage.setReader(read)
+    }
+
+    /// Drops the bytes when ``makeReloadable(_:)`` gave a way to read them back; otherwise keeps them.
+    /// The renderer calls it once it has uploaded the asset.
+    public func releaseBytesIfReloadable() {
+        storage.releaseIfReloadable()
+    }
+
+    /// Whether the bytes are in memory now, rather than let go to be read back.
+    public var areBytesResident: Bool {
+        storage.isResident
     }
 
     /// Number of levels in a full chain down to 1×1.

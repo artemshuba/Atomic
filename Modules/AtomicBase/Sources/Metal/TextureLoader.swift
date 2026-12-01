@@ -191,6 +191,8 @@ public class TextureLoader {
             guard let texture = createTexture(from: asset, colorEncoding: reference.colorEncoding) else {
                 throw TextureLoaderError.textureCreationFailed
             }
+            // On the GPU now: a host that can read the bytes back gets their memory back.
+            asset.releaseBytesIfReloadable()
             return texture
         case .dynamic(let asset):
             guard let resource = createTexture(
