@@ -469,7 +469,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
         // Reduced-resolution AO: the composite upsamples the reduced factor when aoUpsampleParams
         // selects it (mode > 0), otherwise it estimates AO inline at full resolution.
-        XCTAssertTrue(metalSource.contains("fragment float4 f_raster_ao_reduced("))
+        XCTAssertTrue(metalSource.contains("kernel void k_raster_ao_reduced("))
         XCTAssertTrue(metalSource.contains("float raster_ssao_upsample("))
         XCTAssertTrue(metalSource.contains("texture2d<float> aoTexture [[texture(5)]]"))
         XCTAssertTrue(metalSource.contains("post.aoUpsampleParams.x > 0.5"))

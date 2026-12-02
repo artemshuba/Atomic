@@ -172,7 +172,7 @@ final class MetalSkyOcclusionPass: @unchecked Sendable {
 
         let items = snapshot.shadowItems
         for item in items.hot where item.castsShadow && item.vertexCount > 0 {
-            guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { continue }
+            guard let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot, stats: &stats) else { continue }
 
             let participatesInClip = hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
             let transforms = items.cold.indices.contains(item.coldIndex)

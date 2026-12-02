@@ -41,7 +41,7 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
     @MainActor
     private func runPass(
         _ pass: MetalPointShadowPass,
-        submission: SceneRenderSubmission,
+        snapshot: RenderFrameSnapshot,
         light: MetalPointShadowPass.Light,
         casterGeneration: UInt64,
         queue: MTLCommandQueue,
@@ -50,7 +50,7 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         var stats = RendererStats()
         let commandBuffer = try XCTUnwrap(queue.makeCommandBuffer())
         pass.render(
-            submission: submission,
+            snapshot: snapshot,
             lights: [light],
             casterGeneration: casterGeneration,
             commandBuffer: commandBuffer,
@@ -70,16 +70,17 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let resourceCache = MetalResourceCache(device: device)
         let pass = try makeConfiguredPass(device: device)
-        let (submission, _) = try makeCasterSubmission()
+        let (submission, camera) = try makeCasterSubmission()
+        let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
         // Stable identity for the light across passes (the cache keys on the node id).
         let node = Node(name: "Light")
         let light = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: ObjectIdentifier(node))
         let generation: UInt64 = 0x1234
 
-        let first = try runPass(pass, submission: submission, light: light, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
+        let first = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(first, 1, "First pass must render the light's cube slice once.")
 
-        let second = try runPass(pass, submission: submission, light: light, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
+        let second = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(
             second,
             0,
@@ -95,16 +96,17 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let resourceCache = MetalResourceCache(device: device)
         let pass = try makeConfiguredPass(device: device)
-        let (submission, _) = try makeCasterSubmission()
+        let (submission, camera) = try makeCasterSubmission()
+        let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
         let node = Node(name: "Light")
         let light = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: ObjectIdentifier(node))
 
-        _ = try runPass(pass, submission: submission, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
-        let settled = try runPass(pass, submission: submission, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
+        _ = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
+        let settled = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(settled, 0)
 
         // A different caster generation models a caster moving/appearing/disappearing.
-        let afterCasterMove = try runPass(pass, submission: submission, light: light, casterGeneration: 0x2, queue: queue, resourceCache: resourceCache)
+        let afterCasterMove = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x2, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(
             afterCasterMove,
             1,
@@ -119,18 +121,19 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let resourceCache = MetalResourceCache(device: device)
         let pass = try makeConfiguredPass(device: device)
-        let (submission, _) = try makeCasterSubmission()
+        let (submission, camera) = try makeCasterSubmission()
+        let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
         let node = Node(name: "Light")
         let identity = ObjectIdentifier(node)
         let generation: UInt64 = 0x9
 
         let stationary = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: identity)
-        _ = try runPass(pass, submission: submission, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
-        let settled = try runPass(pass, submission: submission, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
+        _ = try runPass(pass, snapshot: snapshot, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
+        let settled = try runPass(pass, snapshot: snapshot, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(settled, 0)
 
         let moved = MetalPointShadowPass.Light(position: Vector3(2, 2, 1), range: 10, slice: 0, id: identity)
-        let afterMove = try runPass(pass, submission: submission, light: moved, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
+        let afterMove = try runPass(pass, snapshot: snapshot, light: moved, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(
             afterMove,
             1,

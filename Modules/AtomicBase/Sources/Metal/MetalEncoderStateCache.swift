@@ -49,6 +49,13 @@ final class MetalEncoderStateCache {
     /// Reset by ``begin(_:)`` with the rest of the encoder state.
     private var lastBasicMaterial: RenderBasicMaterialSnapshot?
     private var lastBasicMaterialUniforms: MaterialUniforms?
+    /// Materials already prepared for binding on the current encoder, by their frame capture
+    /// (``RasterMaterialBox``): their maps resolved and their uniforms decoded once, not once a draw.
+    /// The frame snapshot keeps every box alive while its passes encode, so an identity cannot be
+    /// reused within one encoder. Reset by ``begin(_:)`` with the rest of the encoder state.
+    private var preparedMaterials: [ObjectIdentifier: MetalPreparedMaterial] = [:]
+    /// The texture cache generation read once for the current encoder (``textureGeneration(of:on:)``).
+    private var textureGeneration: UInt64?
 
     /// Starts tracking a fresh encoder, dropping all cached state.
     func begin(_ encoder: MTLRenderCommandEncoder) {
@@ -74,6 +81,18 @@ final class MetalEncoderStateCache {
         suppressFragmentTextures = false
         lastBasicMaterial = nil
         lastBasicMaterialUniforms = nil
+        preparedMaterials.removeAll(keepingCapacity: true)
+        textureGeneration = nil
+    }
+
+    /// `cache`'s ``MetalResourceCache/textureContentGeneration``, read once per encoder rather than per
+    /// draw. Textures that load while the encoder draws only make later frames prepare once more.
+    func textureGeneration(of cache: MetalResourceCache, on encoder: MTLRenderCommandEncoder) -> UInt64 {
+        reuseOrBegin(encoder)
+        if let textureGeneration { return textureGeneration }
+        let generation = cache.textureContentGeneration
+        textureGeneration = generation
+        return generation
     }
 
     /// Binds a vertex buffer, skipping the call when the same buffer+offset is already bound at
@@ -136,6 +155,17 @@ final class MetalEncoderStateCache {
     func storeBasicMaterialUniforms(_ uniforms: MaterialUniforms, for material: RenderBasicMaterialSnapshot) {
         lastBasicMaterial = material
         lastBasicMaterialUniforms = uniforms
+    }
+
+    /// The binding of `material` prepared earlier on `encoder`, if any.
+    func preparedMaterial(_ material: RasterMaterialBox, on encoder: MTLRenderCommandEncoder) -> MetalPreparedMaterial? {
+        reuseOrBegin(encoder)
+        return preparedMaterials[ObjectIdentifier(material)]
+    }
+
+    /// Keeps the prepared binding of `material` for the rest of the current encoder.
+    func storePreparedMaterial(_ prepared: MetalPreparedMaterial, for material: RasterMaterialBox) {
+        preparedMaterials[ObjectIdentifier(material)] = prepared
     }
 
     func setRenderPipelineState(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {

@@ -6,6 +6,10 @@ import simd
 /// distance-from-light is rasterized into the 6 faces of one slice of an r32Float cube array; the
 /// forward pass samples it along the fragment→light direction (see `sample_point_shadow`).
 ///
+/// A light's cube is one layered render pass: each caster is drawn once with six instances, and the
+/// vertex shader sends instance `n` to face `n` (`render_target_array_index`). Six passes of every
+/// caster cost six times the encoders and draws for the same pixels.
+///
 /// Snapshot-backed rendering is nonisolated for the render worker migration. The pass mutates
 /// Metal resources and static-shadow cache state, so callers must serialize access through the
 /// renderer's render pipeline.
@@ -20,6 +24,9 @@ final class MetalPointShadowPass: @unchecked Sendable {
         var id: ObjectIdentifier?
         var sourceRadius: Float = 0
     }
+
+    /// Faces of a cube, and the instances each caster is drawn with.
+    static let faceCount = 6
 
     /// Nearest a caster is drawn into a cube face, metres, whatever the bulb.
     static let minimumNearClip: Float = 0.05
@@ -99,94 +106,15 @@ final class MetalPointShadowPass: @unchecked Sendable {
         cube.usage = [.renderTarget, .shaderRead]
         cubeArray = device.makeTexture(descriptor: cube)
 
+        // One depth layer per face, kept on chip: the pass never stores it.
         let depth = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .depth32Float, width: cubeSize, height: cubeSize, mipmapped: false
         )
-        depth.storageMode = .private
+        depth.textureType = .type2DArray
+        depth.arrayLength = Self.faceCount
+        depth.storageMode = .memoryless
         depth.usage = [.renderTarget]
         depthTexture = device.makeTexture(descriptor: depth)
-    }
-
-    @MainActor
-    func render(
-        submission: SceneRenderSubmission,
-        lights: [Light],
-        casterGeneration: UInt64,
-        commandBuffer: MTLCommandBuffer,
-        resourceCache: MetalResourceCache,
-        stats: inout RendererStats
-    ) {
-        guard let pipeline, let depthState, !lights.isEmpty else { return }
-        ensureTextures()
-        guard let cubeArray, let depthTexture else { return }
-
-        for light in lights where light.slice >= 0 && light.slice < maxLights {
-            // Static-shadow cache: skip a light's 6 faces if its slice already holds the same light
-            // (by node id), at the same position/range, with the same shadow-caster generation. The
-            // private cube texture retains the previous content, so the forward pass samples it as-is.
-            let content = SliceContent(
-                id: light.id,
-                position: light.position,
-                range: light.range,
-                sourceRadius: light.sourceRadius,
-                generation: casterGeneration
-            )
-            if cacheStaticShadows, light.id != nil, sliceContent[light.slice] == content {
-                continue
-            }
-            // Cache miss (or caching off): this slice's 6 faces are re-rasterized this frame. On a
-            // static scene with `cacheStaticShadows` on, an unchanged light must not reach here — a
-            // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
-            stats.pointShadowRerenderCount += 1
-            sliceContent[light.slice] = content
-            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range,
-                                                          near: Self.nearClip(sourceRadius: light.sourceRadius))
-            for face in 0..<6 {
-                let descriptor = MTLRenderPassDescriptor()
-                descriptor.colorAttachments[0].texture = cubeArray
-                descriptor.colorAttachments[0].slice = light.slice * 6 + face
-                descriptor.colorAttachments[0].loadAction = .clear
-                descriptor.colorAttachments[0].storeAction = .store
-                descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
-                descriptor.depthAttachment.texture = depthTexture
-                descriptor.depthAttachment.loadAction = .clear
-                descriptor.depthAttachment.storeAction = .dontCare
-                descriptor.depthAttachment.clearDepth = 1.0
-
-                guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-                encoder.setRenderPipelineState(pipeline)
-                encoder.setDepthStencilState(depthState)
-                encoder.setFrontFacing(.counterClockwise)
-                // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
-                // point light it would also detach shadows by the wall thickness. Bias controls acne.
-                encoder.setCullMode(.none)
-                encoder.setViewport(MTLViewport(
-                    originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1
-                ))
-
-                var faceUniforms = GPUPointShadowFaceUniforms(
-                    viewProjection: faceViewProjections[face].metalSIMD,
-                    lightPositionAndRange: SIMD4<Float>(light.position.x, light.position.y, light.position.z,
-                                                        max(light.range, 0.0001))
-                )
-                encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                var clipEquation = GPUSectionCutEquations(submission.clipPlane)
-                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
-                let hasClipPlane = submission.clipPlane != nil
-
-                for item in submission.shadowItems where castsShadow(item) {
-                    drawMesh(
-                        item: item,
-                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                }
-                encoder.endEncoding()
-            }
-        }
     }
 
     func render(
@@ -220,67 +148,83 @@ final class MetalPointShadowPass: @unchecked Sendable {
             // non-zero `pointShadowRerenderCount` on a settled frame is a silent per-frame recompute.
             stats.pointShadowRerenderCount += 1
             sliceContent[light.slice] = content
-            let faceViewProjections = faceViewProjections(lightPosition: light.position, range: light.range,
-                                                          near: Self.nearClip(sourceRadius: light.sourceRadius))
-            for face in 0..<6 {
-                let descriptor = MTLRenderPassDescriptor()
-                descriptor.colorAttachments[0].texture = cubeArray
-                descriptor.colorAttachments[0].slice = light.slice * 6 + face
-                descriptor.colorAttachments[0].loadAction = .clear
-                descriptor.colorAttachments[0].storeAction = .store
-                descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
-                descriptor.depthAttachment.texture = depthTexture
-                descriptor.depthAttachment.loadAction = .clear
-                descriptor.depthAttachment.storeAction = .dontCare
-                descriptor.depthAttachment.clearDepth = 1.0
-
-                guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
-                encoder.setDepthStencilState(depthState)
-                encoder.setFrontFacing(.counterClockwise)
-                // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
-                // point light it would also detach shadows by the wall thickness. Bias controls acne.
-                encoder.setCullMode(.none)
-                encoder.setViewport(MTLViewport(
-                    originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1
-                ))
-
-                var faceUniforms = GPUPointShadowFaceUniforms(
-                    viewProjection: faceViewProjections[face].metalSIMD,
-                    lightPositionAndRange: SIMD4<Float>(light.position.x, light.position.y, light.position.z,
-                                                        max(light.range, 0.0001))
+            guard let encoder = makeCubeEncoder(for: light, cubeArray: cubeArray, depthTexture: depthTexture,
+                                                depthState: depthState, clipPlane: snapshot.clipPlane,
+                                                commandBuffer: commandBuffer) else { continue }
+            let hasClipPlane = snapshot.clipPlane != nil
+            var boundPipeline: ObjectIdentifier?
+            // One memo per encoder: each light's cube opens its own.
+            var cutoutState = MetalAlphaCutoutEncoderState()
+            for item in snapshot.shadowItems.hot where item.castsShadow {
+                selectPipeline(
+                    for: item,
+                    cold: snapshot.shadowItems.cold,
+                    opaquePipeline: pipeline,
+                    boundPipeline: &boundPipeline,
+                    cutoutState: &cutoutState,
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
                 )
-                encoder.setVertexBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&faceUniforms, length: MemoryLayout<GPUPointShadowFaceUniforms>.stride, index: 1)
-                var clipEquation = GPUSectionCutEquations(snapshot.clipPlane)
-                encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
-                let hasClipPlane = snapshot.clipPlane != nil
-
-                var boundPipeline: ObjectIdentifier?
-                // One memo per encoder: each cube face opens its own.
-                var cutoutState = MetalAlphaCutoutEncoderState()
-                for item in snapshot.shadowItems.hot where item.castsShadow {
-                    selectPipeline(
-                        for: item,
-                        cold: snapshot.shadowItems.cold,
-                        opaquePipeline: pipeline,
-                        boundPipeline: &boundPipeline,
-                        cutoutState: &cutoutState,
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                    drawMesh(
-                        item: item,
-                        cold: snapshot.shadowItems.cold,
-                        participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
-                        encoder: encoder,
-                        resourceCache: resourceCache,
-                        stats: &stats
-                    )
-                }
-                encoder.endEncoding()
+                drawMesh(
+                    item: item,
+                    cold: snapshot.shadowItems.cold,
+                    participatesInClip: participatesInClip(item, hasClipPlane: hasClipPlane),
+                    encoder: encoder,
+                    resourceCache: resourceCache,
+                    stats: &stats
+                )
             }
+            encoder.endEncoding()
         }
+    }
+
+    /// Opens the layered pass that draws `light`'s cube: its slice's six faces cleared to the far
+    /// distance, the six face transforms bound for the vertex shader to pick by instance.
+    private func makeCubeEncoder(
+        for light: Light,
+        cubeArray: MTLTexture,
+        depthTexture: MTLTexture,
+        depthState: MTLDepthStencilState,
+        clipPlane: ClipPlane?,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLRenderCommandEncoder? {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = cubeArray
+        // The base layer: the shader's layer index counts from here.
+        descriptor.colorAttachments[0].slice = light.slice * Self.faceCount
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].storeAction = .store
+        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+        descriptor.depthAttachment.texture = depthTexture
+        descriptor.depthAttachment.loadAction = .clear
+        descriptor.depthAttachment.storeAction = .dontCare
+        descriptor.depthAttachment.clearDepth = 1.0
+        descriptor.renderTargetArrayLength = Self.faceCount
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return nil }
+
+        encoder.label = "Point Shadow Cube"
+        encoder.setDepthStencilState(depthState)
+        encoder.setFrontFacing(.counterClockwise)
+        // Two-sided (no culling): front-face culling peter-pans thin walls; for an interior
+        // point light it would also detach shadows by the wall thickness. Bias controls acne.
+        encoder.setCullMode(.none)
+        encoder.setViewport(MTLViewport(
+            originX: 0, originY: 0, width: Double(cubeSize), height: Double(cubeSize), znear: 0, zfar: 1
+        ))
+
+        let lightPositionAndRange = SIMD4<Float>(light.position.x, light.position.y, light.position.z,
+                                                 max(light.range, 0.0001))
+        var faces = faceViewProjections(lightPosition: light.position, range: light.range,
+                                        near: Self.nearClip(sourceRadius: light.sourceRadius)).map {
+            GPUPointShadowFaceUniforms(viewProjection: $0.metalSIMD, lightPositionAndRange: lightPositionAndRange)
+        }
+        let facesLength = MemoryLayout<GPUPointShadowFaceUniforms>.stride * faces.count
+        encoder.setVertexBytes(&faces, length: facesLength, index: 1)
+        encoder.setFragmentBytes(&faces, length: facesLength, index: 1)
+        var clipEquation = GPUSectionCutEquations(clipPlane)
+        encoder.setVertexBytes(&clipEquation, length: MemoryLayout<GPUSectionCutEquations>.stride, index: 3)
+        return encoder
     }
 
     /// The 6 cube-face view-projections (90° perspective from the light).
@@ -331,59 +275,10 @@ final class MetalPointShadowPass: @unchecked Sendable {
         ])
     }
 
-    @MainActor
-    private func castsShadow(_ item: RenderItem) -> Bool {
-        // `MeshComponent.castsShadows` (already applied when building `shadowItems`) is authoritative. The
-        // pass only drops what physically cannot cast an opaque shadow: transparent surfaces and portal
-        // backdrops. Emissive / unlit materials cast like any solid — matching the ray-traced path.
-        if (item.material?.rasterTransmission ?? 0) > 0.001 {
-            return false
-        }
-        return !(item.material is PortalBackdropMaterial)
-    }
-
     /// Whether a caster is cut by the plane: a plane exists, the item is not opted out, and it is not
     /// a background-layer mesh (background is excluded from the cut by default).
-    private func participatesInClip(_ item: RenderItem, hasClipPlane: Bool) -> Bool {
-        hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
-    }
-
     private func participatesInClip(_ item: RasterRenderItemHot, hasClipPlane: Bool) -> Bool {
         hasClipPlane && !item.ignoresClipPlane && item.renderLayer != .background
-    }
-
-    @MainActor
-    private func drawMesh(
-        item: RenderItem,
-        participatesInClip: Bool,
-        encoder: MTLRenderCommandEncoder,
-        resourceCache: MetalResourceCache,
-        stats: inout RendererStats
-    ) {
-        let mesh = item.mesh
-        guard !mesh.vertices.isEmpty else { return }
-
-        let transforms = item.copyTransforms
-
-        guard let buffers = resourceCache.buffers(for: mesh, stats: &stats) else { return }
-        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-        // An instance-set cluster draws each of its instances in turn.
-        for transform in transforms {
-            var drawUniforms = GPUDrawUniforms(
-                model: transform.world.metalSIMD,
-                normalMatrix: transform.normal,
-                clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
-            )
-            encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
-            if let indexBuffer = buffers.indexBuffer {
-                encoder.drawIndexedPrimitives(
-                    type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                    indexBuffer: indexBuffer, indexBufferOffset: 0
-                )
-            } else {
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
-            }
-        }
     }
 
     /// Selects the opaque or alpha-tested caster pipeline for one item (see `MetalShadowPass`). The
@@ -430,7 +325,7 @@ final class MetalPointShadowPass: @unchecked Sendable {
         let transforms = cold.indices.contains(item.coldIndex)
             ? cold[item.coldIndex].copyTransforms(hot: item) : [(item.worldMatrix, item.normalMatrix)]
 
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         // An instance-set cluster draws each of its instances in turn.
         for transform in transforms {
@@ -440,13 +335,15 @@ final class MetalPointShadowPass: @unchecked Sendable {
                 clipControl: SIMD4<Float>(participatesInClip ? 1 : 0, 0, 0, 0)
             )
             encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)
+            // One instance per cube face (see the type's notes).
             if let indexBuffer = buffers.indexBuffer {
                 encoder.drawIndexedPrimitives(
                     type: .triangle, indexCount: buffers.indexCount, indexType: .uint32,
-                    indexBuffer: indexBuffer, indexBufferOffset: 0
+                    indexBuffer: indexBuffer, indexBufferOffset: 0, instanceCount: Self.faceCount
                 )
             } else {
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.vertexCount,
+                                       instanceCount: Self.faceCount)
             }
         }
     }

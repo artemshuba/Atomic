@@ -69,7 +69,7 @@ final class GroundTruthAmbientOcclusionTests: XCTestCase {
         let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
         let factorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r16Float, width: size, height: size, mipmapped: false)
-        factorDescriptor.usage = [.renderTarget, .shaderRead]
+        factorDescriptor.usage = [.shaderWrite, .shaderRead]
         factorDescriptor.storageMode = .private
         let factor = try XCTUnwrap(device.makeTexture(descriptor: factorDescriptor))
 
@@ -103,7 +103,9 @@ final class GroundTruthAmbientOcclusionTests: XCTestCase {
         uniforms.aoTechniqueParams = settings.gpuTechniqueParams
 
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
-        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, commandBuffer: cmd)
+        let encoder = try XCTUnwrap(harness.pass.makeEncoder(commandBuffer: cmd))
+        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, encoder: encoder)
+        encoder.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
         return factor

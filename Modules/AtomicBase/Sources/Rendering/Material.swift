@@ -2013,22 +2013,42 @@ public final class ShaderMaterial: Material {
     /// function at texture slots 18...21.
     public static let maximumTextureCount = 4
 
+    /// Bumped by every stored-property change, so the renderer can reuse this material's captured
+    /// raster snapshot across frames until the material changes (see `RasterMaterialCaptureCache`).
+    /// A change inside ``baked`` or ``nonRasterFallback`` bumps theirs, not this one.
+    private(set) var captureRevision: UInt64 = 0
+
     /// Stable ID used to look up a renderer-registered shader definition.
-    public var shaderID: String
+    public var shaderID: String {
+        didSet { captureRevision &+= 1 }
+    }
     /// Fixed parameter payload uploaded to the fragment function at buffer slot 5.
-    public var parameters: ShaderMaterialParameters
+    public var parameters: ShaderMaterialParameters {
+        didSet { captureRevision &+= 1 }
+    }
     /// Custom texture references uploaded to texture slots 18...21.
     public var textures: [TextureReference] {
-        didSet { textures = Array(textures.prefix(Self.maximumTextureCount)) }
+        didSet {
+            textures = Array(textures.prefix(Self.maximumTextureCount))
+            captureRevision &+= 1
+        }
     }
     /// Standard surface used by RT/PT paths, depth/shadow passes, and unregistered shader IDs.
-    public var fallbackSurface: SurfaceProperties
+    public var fallbackSurface: SurfaceProperties {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether the fallback surface emits and ignores lighting.
-    public var fallbackIsEmissive: Bool
+    public var fallbackIsEmissive: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether scene lights affect the fallback surface.
-    public var fallbackLightingEnabled: Bool
+    public var fallbackLightingEnabled: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Whether vertex colours modulate the fallback surface.
-    public var fallbackUsesVertexColor: Bool
+    public var fallbackUsesVertexColor: Bool {
+        didSet { captureRevision &+= 1 }
+    }
     /// Optional textured stand-in for render paths that cannot run the raster fragment: the path
     /// tracer, ray-traced passes, and CPU acceleration structures snapshot this material instead of
     /// the scalar ``fallbackSurface`` — typically PBR maps baked from the same procedural shader, so a
@@ -2038,20 +2058,30 @@ public final class ShaderMaterial: Material {
     /// unregistered shader ID, depth, and shadow passes keep using ``fallbackSurface``. When set, the
     /// non-raster paths also take their cull mode from this material, so keep the two in agreement.
     /// Nil (the default) preserves the scalar-fallback behaviour.
-    public var nonRasterFallback: TextureMaterial?
+    public var nonRasterFallback: TextureMaterial? {
+        didSet { captureRevision &+= 1 }
+    }
     /// A textured bake of this material, drawn instead of its fragment wherever it is set: the
     /// realtime raster path and, unless ``nonRasterFallback`` names another, the path tracer and
     /// ray-traced passes. Set it when a bake of the shader lands; the next frame draws it without the
     /// scene changing, and nil goes back to the fragment. Keep its cull mode the material's.
-    public var baked: TextureMaterial?
+    public var baked: TextureMaterial? {
+        didSet { captureRevision &+= 1 }
+    }
     /// Raster blending policy used when a registered shader fragment is available.
-    public var rasterBlendMode: ShaderMaterialRasterBlendMode
+    public var rasterBlendMode: ShaderMaterialRasterBlendMode {
+        didSet { captureRevision &+= 1 }
+    }
     /// Face culling mode for raster, depth, and shadow passes.
-    public var cullMode: MaterialCullMode
+    public var cullMode: MaterialCullMode {
+        didSet { captureRevision &+= 1 }
+    }
     /// Opt-in reduced-resolution + temporal reconstruction for this material's raster draw.
     /// `nil` (default) renders at full native resolution, unchanged. Only meaningful for transparent
     /// draws in the first slice. Generic host-flag — see `RendererReducedResolutionSettings`.
-    public var reducedResolution: RendererReducedResolutionSettings?
+    public var reducedResolution: RendererReducedResolutionSettings? {
+        didSet { captureRevision &+= 1 }
+    }
 
     /// Creates a custom shader material with a standard fallback surface.
     public init(

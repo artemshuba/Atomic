@@ -488,6 +488,8 @@ public final class SceneRenderCollector {
     /// once per unique material instead of once per mesh (many meshes typically share a material).
     private var collectedMaterialIDs = Set<ObjectIdentifier>()
     private var collectedMaterials: [any Material] = []
+    /// The textures ``collectedMaterials`` reference, kept while they and their revisions stay the same.
+    private var activeTextureMemo = ActiveTextureReferenceMemo()
     private var collectedMaterialCullModes: [MaterialCullMode] = []
     private var lightSources: [(node: Node, component: LightComponent)] = []
     private var particleSources: [any ParticleSource] = []
@@ -837,7 +839,6 @@ public final class SceneRenderCollector {
     private func refreshDynamicCapture(scene: Scene, camera: CameraComponent) {
         reusableSubmission.lights.removeAll(keepingCapacity: true)
         reusableSubmission.particleBatches.removeAll(keepingCapacity: true)
-        reusableSubmission.activeTextureReferences.removeAll(keepingCapacity: true)
         reusableSubmission.ambientLight = scene.environment.ambientLight.resolved(rendererDefault: defaultAmbientLight)
         reusableSubmission.lightSelectionChangeCount = 0
         collectedLightCandidates.removeAll(keepingCapacity: true)
@@ -850,11 +851,21 @@ public final class SceneRenderCollector {
                          submission: &reusableSubmission)
         }
         selectCollectedLights(into: &reusableSubmission)
-        for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
-        for material in collectedMaterials {
-            Self.collectTextureReferences(from: material, into: &reusableSubmission.activeTextureReferences)
+        // The materials' textures first: particle sources add theirs to the set.
+        let materials = collectedMaterials
+        reusableSubmission.activeTextureReferences = activeTextureMemo.references(for: materials) {
+            var references = Set<TextureReference>()
+            for material in materials {
+                Self.collectTextureReferences(from: material, into: &references)
+            }
+            Self.expandAnimatedFrames(in: &references)
+            return references
         }
-        Self.expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
+        for source in particleSources { collectParticleSource(source, submission: &reusableSubmission) }
+        if !reusableSubmission.particleBatches.isEmpty {
+            // A particle texture may be animated too.
+            Self.expandAnimatedFrames(in: &reusableSubmission.activeTextureReferences)
+        }
         reusableSubmission.ambientLight = Vector3(
             min(reusableSubmission.ambientLight.x, 1),
             min(reusableSubmission.ambientLight.y, 1),

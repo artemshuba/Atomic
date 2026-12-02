@@ -43,19 +43,38 @@ struct MetalMeshBufferUploadRequest: Sendable {
 /// dictionaries internally so async encoding cannot race with main-side cleanup.
 final class MetalResourceCache: @unchecked Sendable {
     private static let logger = AtomicLog.logger("MetalResourceCache")
+    /// Mesh slots past this many are looked up by key alone: the slot table is a dense array.
+    private static let maximumMeshSlotCount = 1 << 20
+
+    /// A mesh slot's last lookup.
+    private struct MeshSlotEntry {
+        let key: RenderMeshResourceKey
+        let buffers: GPUMeshBuffers
+    }
 
     let device: MTLDevice
     private let textureLoader: TextureLoader
     /// Internal failure-injection seam, invoked synchronously under the cache lock. It must copy
     /// the supplied bytes before returning, exactly like MTLDevice.makeBuffer(bytes:length:options:).
     private let meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)?
+    /// Holds mesh buffers and generated textures, so a frame's submission lists a few heaps rather
+    /// than every allocation.
+    private let heapArena: MetalResourceHeapArena
     private let lock = NSLock()
 
     /// Published generations are immutable. Different contents of one logical asset may coexist in
     /// one frame, so a last-generation-only map cannot serve frame-resource lookups correctly.
     private var meshBufferCache: [RenderMeshResourceKey: GPUMeshBuffers] = [:]
+    /// Cached buffers by the collector's mesh slot (``RasterRenderItemHot/meshSlot``), each with the key
+    /// it was looked up for. Passes look a draw's buffers up here by comparing that key rather than
+    /// hashing it into ``meshBufferCache``. Emptied whenever a key leaves the cache, so an entry never
+    /// outlives its buffers there.
+    private var meshBuffersBySlot: [MeshSlotEntry?] = []
     private var latestMeshResourceKeys: [UUID: RenderMeshResourceKey] = [:]
     private var textureResourceCache: [TextureReference: MTLTexture] = [:]
+    /// Moves on whenever what ``resolveTexture(_:stats:)`` returns for a file or generated texture can
+    /// change: a texture loaded, published, pruned or failed, or the cache cleared.
+    private var textureGeneration: UInt64 = 0
     private enum DynamicTextureAllocationSlot: Hashable {
         case synchronous
         case liveFrame(Int)
@@ -142,7 +161,9 @@ final class MetalResourceCache: @unchecked Sendable {
          meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
         self.device = device
         self.meshBufferAllocator = meshBufferAllocator
-        self.textureLoader = TextureLoader(device: device)
+        let heapArena = MetalResourceHeapArena(device: device)
+        self.heapArena = heapArena
+        self.textureLoader = TextureLoader(device: device, heapArena: heapArena)
     }
 
     var meshBufferCacheCount: Int {
@@ -197,8 +218,10 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         meshBufferCache.removeAll()
+        meshBuffersBySlot.removeAll()
         latestMeshResourceKeys.removeAll()
         textureResourceCache.removeAll()
+        textureGeneration &+= 1
         dynamicTextureResourceCache.removeAll()
         nextDynamicUploadToken = 0
         failedTextureReferences.removeAll()
@@ -211,7 +234,11 @@ final class MetalResourceCache: @unchecked Sendable {
         preparationNeedsPrune = false
         preparationEpoch &+= 1
         offFramePublicationCounters = OffFramePublicationCounters()
+        heapArena.releaseEmptyHeaps()
     }
+
+    /// Heaps holding mesh buffers and generated textures. Diagnostic for tests.
+    var resourceHeapCount: Int { heapArena.heapCount }
 
     /// Distinct released identities remembered for re-decode reporting. Diagnostic guard for tests:
     /// the history must stay bounded however long a host streams.
@@ -295,6 +322,7 @@ final class MetalResourceCache: @unchecked Sendable {
             Self.recordSynchronousTextureLoad(since: loadStart, uploadedByteCount: 0, stats: &stats)
             lock.lock()
             let isFirstFailure = failedTextureReferences.insert(identity).inserted
+            if isFirstFailure { textureGeneration &+= 1 }
             lock.unlock()
             if isFirstFailure {
                 Self.logger.error(
@@ -310,6 +338,7 @@ final class MetalResourceCache: @unchecked Sendable {
             return cached
         }
         textureResourceCache[identity] = texture
+        textureGeneration &+= 1
         let isRedecode = releasedTextureIdentities.consumeRelease(of: identity)
         lock.unlock()
         stats.textureUploadCount += 1
@@ -605,9 +634,10 @@ final class MetalResourceCache: @unchecked Sendable {
             !activeTextureReferences.contains($0)
         }
         guard !staleReferences.isEmpty || !staleDynamicReferences.isEmpty else {
-            failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
+            pruneFailedTextureReferences(retaining: activeTextureReferences)
             return
         }
+        if !staleReferences.isEmpty { textureGeneration &+= 1 }
 
         for reference in staleReferences {
             textureResourceCache.removeValue(forKey: reference)
@@ -616,8 +646,26 @@ final class MetalResourceCache: @unchecked Sendable {
         for reference in staleDynamicReferences {
             dynamicTextureResourceCache.removeValue(forKey: reference)
         }
-        failedTextureReferences = failedTextureReferences.filter { activeTextureReferences.contains($0) }
+        pruneFailedTextureReferences(retaining: activeTextureReferences)
         stats.texturePruneCount += staleReferences.count + staleDynamicReferences.count
+        heapArena.releaseEmptyHeaps()
+    }
+
+    /// Forgets failures of textures no frame uses any more, so they load again when they return.
+    /// Caller holds the lock.
+    private func pruneFailedTextureReferences(retaining activeTextureReferences: Set<TextureReference>) {
+        let retained = failedTextureReferences.filter { activeTextureReferences.contains($0) }
+        guard retained.count != failedTextureReferences.count else { return }
+        failedTextureReferences = retained
+        textureGeneration &+= 1
+    }
+
+    /// The current ``textureGeneration``: a binding prepared from resolved textures stays valid while
+    /// it does not move.
+    var textureContentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return textureGeneration
     }
 
     func buffers(for mesh: Mesh, frameSlot: Int = 0, stats: inout RendererStats) -> GPUMeshBuffers? {
@@ -713,6 +761,41 @@ final class MetalResourceCache: @unchecked Sendable {
         return meshBufferCache[key]
     }
 
+    /// The buffers of `key`, found through the draw's mesh `slot`: a key compare when the slot last
+    /// held the same key, the hashed lookup otherwise.
+    func cachedBuffers(for key: RenderMeshResourceKey, slot: UInt32) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
+        return slotBuffers(for: key, slot: slot)
+    }
+
+    /// As ``cachedBuffers(for:slot:)``, counting the hit or miss.
+    func cachedBuffers(for key: RenderMeshResourceKey, slot: UInt32, stats: inout RendererStats) -> GPUMeshBuffers? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let buffers = slotBuffers(for: key, slot: slot) else {
+            stats.meshCacheMissCount += 1
+            return nil
+        }
+        stats.meshCacheHitCount += 1
+        return buffers
+    }
+
+    /// Caller holds the lock.
+    private func slotBuffers(for key: RenderMeshResourceKey, slot: UInt32) -> GPUMeshBuffers? {
+        let index = Int(slot)
+        if index < meshBuffersBySlot.count, let entry = meshBuffersBySlot[index], entry.key == key {
+            return entry.buffers
+        }
+        guard let buffers = meshBufferCache[key] else { return nil }
+        guard index < Self.maximumMeshSlotCount else { return buffers }
+        if index >= meshBuffersBySlot.count {
+            meshBuffersBySlot.append(contentsOf: repeatElement(nil, count: index - meshBuffersBySlot.count + 1))
+        }
+        meshBuffersBySlot[index] = MeshSlotEntry(key: key, buffers: buffers)
+        return buffers
+    }
+
     /// Drops inactive generations from the cache. Already encoded command buffers retain their bound
     /// allocations. Legacy callers without generation sets retain every generation of an active ID.
     ///
@@ -724,6 +807,7 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let pinned = pinnedMeshGenerations()
+        let countBeforePrune = meshBufferCache.count
         meshBufferCache = meshBufferCache.filter { key, _ in
             let retained = (generations?.contains(key) ?? activeMeshIDs.contains(key.meshID))
                 || pinned.contains(key)
@@ -731,6 +815,10 @@ final class MetalResourceCache: @unchecked Sendable {
                 releasedMeshGenerations.recordRelease(key)
             }
             return retained
+        }
+        if meshBufferCache.count < countBeforePrune {
+            meshBuffersBySlot.removeAll(keepingCapacity: true)
+            heapArena.releaseEmptyHeaps()
         }
         latestMeshResourceKeys.removeAll(keepingCapacity: true)
         for key in meshBufferCache.keys {
@@ -797,7 +885,7 @@ final class MetalResourceCache: @unchecked Sendable {
         return values.withUnsafeBytes { bytes in
             guard let source = bytes.baseAddress else { return nil }
             if let meshBufferAllocator { return meshBufferAllocator(source, byteCount) }
-            return device.makeBuffer(bytes: source, length: byteCount, options: .storageModeShared)
+            return heapArena.makeBuffer(bytes: source, byteCount: byteCount)
         }
     }
 }
@@ -948,6 +1036,7 @@ extension MetalResourceCache {
             guard textureResourceCache[prepared.reference] == nil else { continue }
             textureResourceCache[prepared.reference] = prepared.texture
             failedTextureReferences.remove(prepared.reference)
+            textureGeneration &+= 1
             offFramePublicationCounters.textures += 1
             offFramePublicationCounters.uploadBytes += prepared.texture.allocatedSize
             if releasedTextureIdentities.consumeRelease(of: prepared.reference) {
@@ -975,7 +1064,10 @@ extension MetalResourceCache {
         for failed in failedTextures where pendingTexturePublications.isCurrent(failed.reference, token: failed.token) {
             pendingTexturePublications.end(failed.reference, token: failed.token)
             outcome.failedTextures.append(failed.reference)
-            if failedTextureReferences.insert(failed.reference).inserted { newlyFailed.append(failed.reference) }
+            if failedTextureReferences.insert(failed.reference).inserted {
+                newlyFailed.append(failed.reference)
+                textureGeneration &+= 1
+            }
         }
         for failed in failedMeshes where pendingMeshPublications.isCurrent(failed.key, token: failed.token) {
             pendingMeshPublications.end(failed.key, token: failed.token)

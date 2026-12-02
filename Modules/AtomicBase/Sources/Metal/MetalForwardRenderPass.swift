@@ -803,14 +803,16 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let itemFillMode: MTLTriangleFillMode = options.isWireframeModeEnabled ? .lines : .fill
 
         // Tile options reach every layer's uniforms. The graph supplies precomputed per-grid
-        // bindings; light uploads below are shared across encoders of this frame.
-        let tileBindings = precomputedTileBindings ?? updateForwardLightTilesCPU(
+        // bindings; light uploads below are shared across encoders of this frame. A pass that binds
+        // no fragment resources (the reflection G-buffer) never reads the light lists, so it bins
+        // nothing.
+        let tileBindings = precomputedTileBindings ?? (bindsFragmentResources ? updateForwardLightTilesCPU(
             layerMode: layerMode,
             lights: snapshot.lights,
             viewProjection: frameUniforms.viewProj,
             viewportSize: viewportSize,
             frameSlot: frameSlot
-        )
+        ) : nil)
         frameUniforms.forwardTileOptions = tileBindings?.options ?? .zero
         frameUniforms.setSceneInputs(viewportSize: viewportSize, hasSceneColor: refractionTexture != nil,
                                      hasSceneDepth: sceneDepthTexture != nil)

@@ -510,9 +510,16 @@ fragment float4 f_reflection_trace(SSROut in [[stage_in]],
     return float4(radiance * confidence, confidence);
 }
 
-/// The resolved picture at the reflections' size: four texels into one.
-fragment float4 f_reflection_color(SSROut in [[stage_in]],
-                                   texture2d<float> color [[texture(0)]]) {
+/// The resolved picture at the reflections' size, four texels into one, and each mip of it from the
+/// level above: one dispatch per level, all in one encoder.
+kernel void k_reflection_color(texture2d<float> source [[texture(0)]],
+                               texture2d<float, access::write> target [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(target.get_width(), target.get_height());
+    if (any(gid >= size)) {
+        return;
+    }
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    return float4(color.sample(linearSampler, in.uv).rgb, 1.0);
+    float2 uv = (float2(gid) + 0.5) / float2(size);
+    target.write(float4(source.sample(linearSampler, uv).rgb, 1.0), gid);
 }

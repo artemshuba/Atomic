@@ -90,7 +90,7 @@ final class ReducedResolutionAmbientOcclusionTests: XCTestCase {
     ) throws -> MTLTexture {
         let device = harness.device
         let depth = try XCTUnwrap(makeTexture(device, fullSize, fullSize, .depth32Float, usage: [.renderTarget, .shaderRead]))
-        let factor = try XCTUnwrap(makeTexture(device, reducedSize, reducedSize, .r16Float, usage: [.renderTarget, .shaderRead]))
+        let factor = try XCTUnwrap(makeTexture(device, reducedSize, reducedSize, .r16Float, usage: [.shaderWrite, .shaderRead]))
 
         // Upload the per-column device depth through a shared staging buffer + blit (a depth texture
         // cannot be written directly, so stage a Float32 depth image and copy it in).
@@ -115,7 +115,9 @@ final class ReducedResolutionAmbientOcclusionTests: XCTestCase {
         uniforms.aoParams = SIMD4<Float>(1, intensity, radiusPixels, 0.002)
         uniforms.aoWorldParams = SIMD4<Float>(0, 0.5, 1, 0) // pixel mode (undithered, deterministic)
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
-        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, commandBuffer: cmd)
+        let encoder = try XCTUnwrap(harness.pass.makeEncoder(commandBuffer: cmd))
+        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, encoder: encoder)
+        encoder.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
         return factor

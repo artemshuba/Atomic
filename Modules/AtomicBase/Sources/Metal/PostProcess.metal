@@ -466,16 +466,30 @@ static float raster_ssao_factor(float2 uv,
     return saturate(1.0 - averageOcclusion * clamp(post.aoParams.y, 0.0, 2.0));
 }
 
-// Reduced-resolution SSAO pass: evaluates `raster_ssao_factor` (the same estimator the inline post
+// The dedicated AO chain runs as compute, one thread per AO texel, all three stages in one encoder.
+// A thread reads the texel centre a fullscreen triangle would interpolate: `uv` is the centre over
+// the target size and the dither position is the centre in texels.
+static float2 raster_ao_texel_centre(uint2 gid) {
+    return float2(gid) + 0.5;
+}
+
+// Reduced-resolution SSAO: evaluates `raster_ssao_factor` (the same estimator the inline post
 // path uses) at `RendererAmbientOcclusionSettings.resolutionScale × native`, sampling the
 // full-resolution resolved depth. The result is a single-channel occlusion factor (1 = unoccluded)
 // reconstructed to full resolution by `raster_ssao_upsample` in the composite. AO is low-frequency,
-// so a quarter of the fragment invocations is nearly lossless while the paired-sample world
-// estimator — otherwise resolution-bound at Retina sizes — costs about a quarter as much.
-fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
-                                    depth2d<float> sceneDepth [[texture(0)]],
-                                    constant RasterPostUniforms& post [[buffer(0)]]) {
-    return float4(raster_ssao_factor(in.uv, in.position.xy, sceneDepth, post), 0.0, 0.0, 1.0);
+// so a quarter of the invocations is nearly lossless while the paired-sample world estimator —
+// otherwise resolution-bound at Retina sizes — costs about a quarter as much.
+kernel void k_raster_ao_reduced(depth2d<float> sceneDepth [[texture(0)]],
+                                texture2d<float, access::write> target [[texture(1)]],
+                                constant RasterPostUniforms& post [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(target.get_width(), target.get_height());
+    if (any(gid >= size)) {
+        return;
+    }
+    float2 centre = raster_ao_texel_centre(gid);
+    float factor = raster_ssao_factor(centre / float2(size), centre, sceneDepth, post);
+    target.write(float4(factor, 0.0, 0.0, 1.0), gid);
 }
 
 // Temporal accumulation over the AO factor texture (TAA frames only): the animated estimator
@@ -488,18 +502,21 @@ fragment float4 f_raster_ao_reduced(RasterPostOut in [[stage_in]],
 // AO is low-frequency, so it re-converges within ~1/(1−feedback) frames), then blend with
 // `aoUpsampleParams.w` feedback (0 on the first frame after a resize: history invalid → pass
 // through). Runs between the estimate and the spatial denoise, so the blur sees a stable signal.
-fragment float4 f_raster_ao_temporal(RasterPostOut in [[stage_in]],
-                                     texture2d<float> currentAO [[texture(0)]],
-                                     texture2d<float> historyAO [[texture(1)]],
-                                     texture2d<float> motionTexture [[texture(2)]],
-                                     constant RasterPostUniforms& post [[buffer(0)]]) {
+//
+// The thread writes the result twice: into the pass's next history slot and into the frame's own
+// target, which the denoise and the composite read.
+static float raster_ao_temporal(float2 uv,
+                                texture2d<float> currentAO,
+                                texture2d<float> historyAO,
+                                texture2d<float> motionTexture,
+                                constant RasterPostUniforms& post) {
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 
-    float current = currentAO.sample(pointSampler, in.uv).r;
+    float current = currentAO.sample(pointSampler, uv).r;
     float feedback = clamp(post.aoUpsampleParams.w, 0.0, 0.98);
     if (feedback <= 0.0) {
-        return float4(current, 0.0, 0.0, 1.0);
+        return current;
     }
 
     float2 texel = 1.0 / float2(currentAO.get_width(), currentAO.get_height());
@@ -508,20 +525,37 @@ fragment float4 f_raster_ao_temporal(RasterPostOut in [[stage_in]],
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) { continue; }
-            float neighbor = currentAO.sample(pointSampler, in.uv + float2(dx, dy) * texel).r;
+            float neighbor = currentAO.sample(pointSampler, uv + float2(dx, dy) * texel).r;
             minBox = min(minBox, neighbor);
             maxBox = max(maxBox, neighbor);
         }
     }
 
-    float2 motion = motionTexture.sample(pointSampler, in.uv).xy;
-    float2 historyUV = in.uv + motion / float2(motionTexture.get_width(), motionTexture.get_height());
+    float2 motion = motionTexture.sample(pointSampler, uv).xy;
+    float2 historyUV = uv + motion / float2(motionTexture.get_width(), motionTexture.get_height());
     if (any(historyUV < float2(0.0)) || any(historyUV > float2(1.0))) {
-        return float4(current, 0.0, 0.0, 1.0);
+        return current;
     }
 
     float history = clamp(historyAO.sample(linearSampler, historyUV).r, minBox, maxBox);
-    return float4(mix(current, history, feedback), 0.0, 0.0, 1.0);
+    return mix(current, history, feedback);
+}
+
+kernel void k_raster_ao_temporal(texture2d<float> currentAO [[texture(0)]],
+                                 texture2d<float> historyAO [[texture(1)]],
+                                 texture2d<float> motionTexture [[texture(2)]],
+                                 texture2d<float, access::write> nextHistory [[texture(3)]],
+                                 texture2d<float, access::write> target [[texture(4)]],
+                                 constant RasterPostUniforms& post [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(target.get_width(), target.get_height());
+    if (any(gid >= size)) {
+        return;
+    }
+    float2 uv = raster_ao_texel_centre(gid) / float2(size);
+    float4 accumulated = float4(raster_ao_temporal(uv, currentAO, historyAO, motionTexture, post), 0.0, 0.0, 1.0);
+    nextHistory.write(accumulated, gid);
+    target.write(accumulated, gid);
 }
 
 // Depth-aware bilateral blur over the AO factor texture, run between the AO estimate and the
@@ -534,10 +568,10 @@ fragment float4 f_raster_ao_temporal(RasterPostOut in [[stage_in]],
 // sampled depth exactly like the composite's upsample, so edge behavior matches. Each tap weighs a
 // spatial gaussian against the view-depth difference to the center — occlusion smears across flat
 // surfaces (where the noise lives) but not across silhouettes.
-fragment float4 f_raster_ao_denoise(RasterPostOut in [[stage_in]],
-                                    texture2d<float> aoTexture [[texture(0)]],
-                                    depth2d<float> sceneDepth [[texture(1)]],
-                                    constant RasterPostUniforms& post [[buffer(0)]]) {
+static float raster_ao_denoise(float2 uv,
+                               texture2d<float> aoTexture,
+                               depth2d<float> sceneDepth,
+                               constant RasterPostUniforms& post) {
     constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
     float2 dims = float2(aoTexture.get_width(), aoTexture.get_height());
     float2 texel = 1.0 / dims;
@@ -545,7 +579,7 @@ fragment float4 f_raster_ao_denoise(RasterPostOut in [[stage_in]],
     float depthA = post.aoDepthParams.x;
     float depthB = post.aoDepthParams.y;
     bool linearDepth = depthB != 0.0;
-    float centerDepth = sceneDepth.sample(pointSampler, in.uv);
+    float centerDepth = sceneDepth.sample(pointSampler, uv);
     float centerMetric = linearDepth ? depthB / (centerDepth + depthA) : centerDepth;
     float sigmaDepth = max(post.aoUpsampleParams.y, 1e-4);
 
@@ -558,7 +592,7 @@ fragment float4 f_raster_ao_denoise(RasterPostOut in [[stage_in]],
     float weightSum = 0.0;
     for (int oy = -radius; oy <= radius; ++oy) {
         for (int ox = -radius; ox <= radius; ++ox) {
-            float2 tapUV = clamp(in.uv + float2(float(ox), float(oy)) * texel,
+            float2 tapUV = clamp(uv + float2(float(ox), float(oy)) * texel,
                                  texel * 0.5, float2(1.0) - texel * 0.5);
             float tapDepth = sceneDepth.sample(pointSampler, tapUV);
             float tapMetric = linearDepth ? depthB / (tapDepth + depthA) : tapDepth;
@@ -569,10 +603,22 @@ fragment float4 f_raster_ao_denoise(RasterPostOut in [[stage_in]],
             weightSum += weight;
         }
     }
-    float filtered = weightSum > 1e-4
+    return weightSum > 1e-4
         ? aoAccum / weightSum
-        : aoTexture.sample(pointSampler, in.uv).r;
-    return float4(filtered, 0.0, 0.0, 1.0);
+        : aoTexture.sample(pointSampler, uv).r;
+}
+
+kernel void k_raster_ao_denoise(texture2d<float> aoTexture [[texture(0)]],
+                                depth2d<float> sceneDepth [[texture(1)]],
+                                texture2d<float, access::write> target [[texture(2)]],
+                                constant RasterPostUniforms& post [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    uint2 size = uint2(target.get_width(), target.get_height());
+    if (any(gid >= size)) {
+        return;
+    }
+    float2 uv = raster_ao_texel_centre(gid) / float2(size);
+    target.write(float4(raster_ao_denoise(uv, aoTexture, sceneDepth, post), 0.0, 0.0, 1.0), gid);
 }
 
 // Reconstructs the full-resolution AO factor from the reduced-resolution pass (aoUpsampleParams.x:

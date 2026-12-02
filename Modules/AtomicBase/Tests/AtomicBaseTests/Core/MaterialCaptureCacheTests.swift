@@ -102,6 +102,38 @@ final class MaterialCaptureCacheTests: XCTestCase {
         XCTAssertEqual(frame5.activeTextureReferences, fresh.activeTextureReferences)
     }
 
+    func testShaderMaterialsAreReusedUntilTheyOrTheirBakeChange() throws {
+        let baked = TextureMaterial(diffuse: texture(10))
+        let shader = ShaderMaterial(shaderID: "test.shader", textures: [texture(30)], baked: baked)
+        let unbaked = ShaderMaterial(shaderID: "test.unbaked", textures: [texture(40)])
+        let fixture = try makeFixture(materials: [shader, unbaked])
+
+        let frame1 = first(fixture)
+        XCTAssertEqual(frame1.capturedMaterialCount, 2)
+        let frame2 = next(fixture, after: frame1)
+        XCTAssertEqual(frame2.capturedMaterialCount, 0, "nothing changed: neither shader material is captured")
+        XCTAssertTrue(frame2.reusedItemStores)
+
+        baked.diffuseTexture = texture(99)
+        let frame3 = next(fixture, after: frame2)
+        XCTAssertEqual(frame3.capturedMaterialCount, 1, "a change inside the bake is seen")
+        XCTAssertFalse(frame3.reusedItemStores)
+
+        unbaked.parameters.vector0 = SIMD4<Float>(1, 0, 0, 0)
+        let frame4 = next(fixture, after: frame3)
+        XCTAssertEqual(frame4.capturedMaterialCount, 1, "a parameter change is seen")
+
+        shader.baked = nil
+        let frame5 = next(fixture, after: frame4)
+        XCTAssertEqual(frame5.capturedMaterialCount, 1, "losing the bake is seen")
+        let fresh = RenderFrameSnapshot(
+            submission: fixture.collector.collect(scene: fixture.scene, camera: fixture.camera),
+            camera: fixture.camera, settings: frame5.settings, target: frame5.target, time: 0)
+        XCTAssertEqual(frame5.visibleItems.cold.map(\.material), fresh.visibleItems.cold.map(\.material),
+                       "a cached capture is exactly a fresh capture")
+        XCTAssertEqual(next(fixture, after: frame5).capturedMaterialCount, 0, "settled again")
+    }
+
     func testSubclassesAreCapturedEveryFrameAndDynamicTexturesWhenTheyChange() throws {
         final class Tinted: BasicMaterial {
             var tint: Float = 0

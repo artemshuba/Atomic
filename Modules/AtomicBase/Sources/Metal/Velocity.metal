@@ -9,6 +9,13 @@ constant bool kVelocitySectionClipping [[function_constant(0)]];
 constant bool kVelocityWritesNormalsValue [[function_constant(1)]];
 constant bool kVelocityWritesNormals = is_function_constant_defined(kVelocityWritesNormalsValue)
     && kVelocityWritesNormalsValue;
+// Injected reflections: the `_reflections` fragment entry points also write the reflection surface
+// (the SSR G-buffer) to a third target, so the reflection trace needs no prepass of its own.
+constant bool kVelocityWritesReflectionsValue [[function_constant(2)]];
+constant bool kVelocityWritesReflections = is_function_constant_defined(kVelocityWritesReflectionsValue)
+    && kVelocityWritesReflectionsValue;
+// The vertex stage passes the world normal on when either output needs it.
+constant bool kVelocityNeedsNormal = kVelocityWritesNormals || kVelocityWritesReflections;
 
 // Raster velocity / motion-vector pass.
 //
@@ -87,7 +94,7 @@ static inline VelocityInOut velocity_project(VelocityVSIn in,
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
     out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
-    out.worldNormal = kVelocityWritesNormals ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
+    out.worldNormal = kVelocityNeedsNormal ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
     return out;
 }
 
@@ -153,7 +160,7 @@ static inline VelocityCutoutInOut velocity_project_cutout(VelocityCutoutVSIn in,
     out.prevClip = frame.prevViewProj * prevWorld;
     out.clipDistance = kVelocitySectionClipping ? dot(draw.clipPlane, world) : 0.0;
     out.boundDistance = kVelocitySectionClipping && any(draw.clipBound != 0.0) ? dot(draw.clipBound, world) : -1.0e30;
-    out.worldNormal = kVelocityWritesNormals ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
+    out.worldNormal = kVelocityNeedsNormal ? velocity_world_normal(draw.model, in.normal) : float3(0.0);
     out.uv = in.uv;
     return out;
 }
@@ -238,5 +245,86 @@ fragment VelocityNormalsOut f_velocity_cutout_normals(VelocityCutoutInOut in [[s
     VelocityNormalsOut out;
     out.motion = velocity_motion(in.curClip, in.prevClip, frame);
     out.normal = velocity_encoded_normal(in.worldNormal, frontFacing);
+    return out;
+}
+
+// --- Reflection surface (third target) ---
+//
+// What the injected reflection trace reads (`f_reflection_trace`): the world normal turned toward the
+// side the camera sees, octahedral-encoded into [0, 1] as `ssr_octa_encode` does, then the roughness of
+// the material's smoothest lobe and its metallic, which the host sets once per material at buffer 3.
+// Like the SSGI normals, these are vertex normals and a material's scalar roughness: the same the old
+// reflection prepass (`f_gbuffer_smoothest`) wrote. Format `MetalScreenSpaceReflectionPass.gBufferPixelFormat`.
+
+struct VelocityReflectionsOut {
+    float4 motion [[color(0)]];
+    float4 surface [[color(2)]];
+};
+
+struct VelocityNormalsReflectionsOut {
+    float4 motion [[color(0)]];
+    float4 normal [[color(1)]];
+    float4 surface [[color(2)]];
+};
+
+static inline float4 velocity_reflection_surface(float3 worldNormal, bool frontFacing, float2 surface) {
+    return float4(velocity_encoded_normal(worldNormal, frontFacing).xy * 0.5 + 0.5, surface.x, surface.y);
+}
+
+fragment VelocityReflectionsOut f_velocity_reflections(VelocityInOut in [[stage_in]],
+                                                       bool frontFacing [[front_facing]],
+                                                       constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                                       constant float2& surface [[buffer(3)]]) {
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityReflectionsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.surface = velocity_reflection_surface(in.worldNormal, frontFacing, surface);
+    return out;
+}
+
+fragment VelocityReflectionsOut f_velocity_cutout_reflections(VelocityCutoutInOut in [[stage_in]],
+                                                              bool frontFacing [[front_facing]],
+                                                              constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+                                                              constant VelocityFrameUniforms& frame [[buffer(1)]],
+                                                              constant float2& surface [[buffer(3)]],
+                                                              texture2d<float> opacitySource [[texture(0)]]) {
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityReflectionsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.surface = velocity_reflection_surface(in.worldNormal, frontFacing, surface);
+    return out;
+}
+
+fragment VelocityNormalsReflectionsOut f_velocity_normals_reflections(
+    VelocityInOut in [[stage_in]],
+    bool frontFacing [[front_facing]],
+    constant VelocityFrameUniforms& frame [[buffer(1)]],
+    constant float2& surface [[buffer(3)]]) {
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityNormalsReflectionsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.normal = velocity_encoded_normal(in.worldNormal, frontFacing);
+    out.surface = velocity_reflection_surface(in.worldNormal, frontFacing, surface);
+    return out;
+}
+
+fragment VelocityNormalsReflectionsOut f_velocity_cutout_normals_reflections(
+    VelocityCutoutInOut in [[stage_in]],
+    bool frontFacing [[front_facing]],
+    constant AlphaCutoutUniforms& cutout [[buffer(0)]],
+    constant VelocityFrameUniforms& frame [[buffer(1)]],
+    constant float2& surface [[buffer(3)]],
+    texture2d<float> opacitySource [[texture(0)]]) {
+    if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
+        discard_fragment();
+    }
+    if (kVelocitySectionClipping && max(in.clipDistance, in.boundDistance) < 0.0) { discard_fragment(); }
+    VelocityNormalsReflectionsOut out;
+    out.motion = velocity_motion(in.curClip, in.prevClip, frame);
+    out.normal = velocity_encoded_normal(in.worldNormal, frontFacing);
+    out.surface = velocity_reflection_surface(in.worldNormal, frontFacing, surface);
     return out;
 }

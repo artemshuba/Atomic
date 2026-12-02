@@ -294,7 +294,7 @@ struct MetalFrameGraphBuilder {
         let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
         let aoTextureDescriptor = RenderGraph.RenderGraphTextureDescriptor(
             width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
-            usage: MTLTextureUsage([.renderTarget, .shaderRead]).rawValue)
+            usage: MTLTextureUsage([.shaderRead, .shaderWrite]).rawValue)
         let ambientOcclusionResource: RenderGraph.ResourceHandle? = usesDedicatedAO
             ? graph.declareTransient("ambientOcclusion", descriptor: aoTextureDescriptor)
             : nil
@@ -412,31 +412,51 @@ struct MetalFrameGraphBuilder {
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 
-        // Injected reflections: a prepass and a trace before the forward pass, which weighs the result by
-        // each surface's lobes. They reflect the last frame's resolved HDR color, so they need that chain.
+        // Injected reflections: a trace before the forward pass, which weighs the result by each surface's
+        // lobes. They reflect the last frame's resolved HDR color, so they need that chain. The trace reads
+        // the reflection surface the velocity pass draws alongside motion, so the scene is not drawn again
+        // for it; a frame without the velocity pass draws a prepass of its own instead.
         let injectsReflections = screenSpaceReflection.isEnabled && screenSpaceReflection.replacesEnvironment
             && inputs.taaActive && hdrOrderingActive
             && rasterFrameSnapshot.hasSurfaceSmoother(than: screenSpaceReflection.maxRoughness)
         let reflectionResource = injectsReflections ? graph.declareTransient("reflectionInjection") : nil
+        // The velocity pass runs inside the scene-color chain below, whenever TAA does.
+        let reflectionSurfaceResource = injectsReflections && sceneColorResource != nil && velocityMotionResource != nil
+            ? graph.declareTransient("reflectionSurface") : nil
         if let reflectionResource {
-            graph.addPass("reflections", reads: [shadowMapsResource], writes: [reflectionResource]) {
-                guard context.pipelineFailure == nil,
-                      let reflections = passes.encodeInjectedReflections(
-                          snapshot: rasterFrameSnapshot,
-                          frameUniforms: context.frameUniforms,
-                          frameWidth: graphWidth,
-                          frameHeight: graphHeight,
-                          viewProjection: viewProjectionMatrix,
-                          cameraPosition: cameraPosition,
-                          ditherFrame: temporalDitherFrame,
-                          environment: context.forwardEnvironment,
-                          shadows: context.forwardShadows,
-                          options: context.forwardOptions,
-                          frameSlot: frameSlot,
-                          commandBuffer: cmd,
-                          stats: &statsBox.stats) else {
-                    return
+            let reflectionReads = [shadowMapsResource] + [reflectionSurfaceResource].compactMap { $0 }
+            graph.addPass("reflections", reads: reflectionReads, writes: [reflectionResource]) {
+                guard context.pipelineFailure == nil else { return }
+                let reflections: MTLTexture?
+                if reflectionSurfaceResource != nil,
+                   let surface = velocityPass.reflectionSurfaceTexture,
+                   let depth = velocityPass.depthTexture {
+                    reflections = passes.encodeInjectedReflections(
+                        surface: surface,
+                        depth: depth,
+                        frameWidth: graphWidth,
+                        frameHeight: graphHeight,
+                        viewProjection: inputs.unjitteredViewProjectionMatrix,
+                        cameraPosition: cameraPosition,
+                        ditherFrame: temporalDitherFrame,
+                        commandBuffer: cmd)
+                } else {
+                    reflections = passes.encodeInjectedReflections(
+                        snapshot: rasterFrameSnapshot,
+                        frameUniforms: context.frameUniforms,
+                        frameWidth: graphWidth,
+                        frameHeight: graphHeight,
+                        viewProjection: viewProjectionMatrix,
+                        cameraPosition: cameraPosition,
+                        ditherFrame: temporalDitherFrame,
+                        environment: context.forwardEnvironment,
+                        shadows: context.forwardShadows,
+                        options: context.forwardOptions,
+                        frameSlot: frameSlot,
+                        commandBuffer: cmd,
+                        stats: &statsBox.stats)
                 }
+                guard let reflections else { return }
                 context.forwardEnvironment.reflectionTexture = reflections
                 context.frameUniforms.reflectionOptions = SIMD4<Float>(
                     1,
@@ -914,111 +934,24 @@ struct MetalFrameGraphBuilder {
             }
         }
 
-        // Reduced-resolution SSAO: estimate occlusion at `ambientOcclusion.resolutionScale × native`
-        // against the resolved opaque depth. The post composite reads this factor and upsamples it,
-        // so it must be ordered before the post pass (the read edge below enforces that).
+        // Dedicated AO, one node and one compute encoder: the estimate at
+        // `ambientOcclusion.resolutionScale × native` against the resolved opaque depth, then on TAA
+        // frames the temporal accumulation (reprojected through the velocity target), then the
+        // optional denoise on the most stable signal there is. The post composite reads the last
+        // stage's factor and upsamples it, so it must be ordered before the post pass (the read
+        // edges below enforce that).
         if usesDedicatedAO,
            let ambientOcclusionResource,
            let aoFullDepth = postForwardDepth {
             let usesReducedResolution = ambientOcclusionSettings.usesReducedResolution
-            graph.addPass("ambientOcclusion", reads: [forwardDepthResource], writes: [ambientOcclusionResource]) {
-                guard context.pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass, let graphAmbientOcclusion = context.ambientOcclusion else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let projection = rasterFrameSnapshot.camera.projectionMatrix
-                let aoUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
-                    aoParams: ambientOcclusionSettings.gpuParams,
-                    bloomParams: .zero,
-                    bloomOptions: .zero,
-                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame)
-                )
-                ambientOcclusionPass.encode(
-                    sceneDepth: aoFullDepth,
-                    target: graphAmbientOcclusion,
-                    postUniforms: aoUniforms,
-                    commandBuffer: cmd
-                )
-                statsBox.stats.usedReducedResolutionAmbientOcclusion = usesReducedResolution
-            }
-        }
-
-        if aoTemporalActive,
-           let ambientOcclusionResource,
-           let ambientOcclusionTemporalResource,
-           let velocityMotionResource {
-            graph.addPass(
-                "aoTemporal",
-                reads: [ambientOcclusionResource, velocityMotionResource],
-                writes: [ambientOcclusionTemporalResource]
-            ) {
+            let aoReads = [forwardDepthResource] + (aoTemporalActive ? [velocityMotionResource].compactMap { $0 } : [])
+            let aoWrites = [ambientOcclusionResource, ambientOcclusionTemporalResource,
+                            ambientOcclusionDenoisedResource].compactMap { $0 }
+            graph.addPass("ambientOcclusion", reads: aoReads, writes: aoWrites) {
                 guard context.pipelineFailure == nil else { return }
                 guard let ambientOcclusionPass,
                       let graphAmbientOcclusion = context.ambientOcclusion,
-                      let graphTemporal = context.ambientOcclusionTemporal else {
-                    context.pipelineFailure = .failedRenderEncoding
-                    return
-                }
-                let projection = rasterFrameSnapshot.camera.projectionMatrix
-                let aoUniforms = GPURasterPostUniforms(
-                    tintAndSaturation: SIMD4<Float>(1, 1, 1, 1),
-                    gradeParams: SIMD4<Float>(0, 1, 0, 0),
-                    aoParams: ambientOcclusionSettings.gpuParams,
-                    bloomParams: .zero,
-                    bloomOptions: .zero,
-                    aoWorldParams: ambientOcclusionSettings.gpuWorldParams(projectionMatrix: projection),
-                    aoDepthParams: ambientOcclusionSettings.gpuDepthParams(projectionMatrix: projection),
-                    aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
-                        temporalFrame: temporalDitherFrame)
-                )
-                // Missing motion target (first frame edge) → fall back to the raw estimate so the
-                // composite never reads an unwritten transient. Written as direct statements, not
-                // an Optional.map closure: a closure formed inside this @MainActor-typed graph
-                // closure reifies MainActor isolation, and the stdlib's dynamic check then aborts
-                // on the render worker (dispatch_assert_queue_fail — editor crash on scene open).
-                var accumulated = false
-                if let motion = velocityPass.motionTexture {
-                    accumulated = ambientOcclusionPass.encodeTemporal(
-                        current: graphAmbientOcclusion,
-                        motion: motion,
-                        target: graphTemporal,
-                        feedback: 0.9,
-                        postUniforms: aoUniforms,
-                        commandBuffer: cmd
-                    )
-                }
-                if !accumulated, let blit = cmd.makeBlitCommandEncoder() {
-                    blit.label = "AO Temporal Fallback Copy"
-                    blit.copy(from: graphAmbientOcclusion, to: graphTemporal)
-                    blit.endEncoding()
-                }
-            }
-        }
-
-        if aoDenoiseActive,
-           let ambientOcclusionResource,
-           let ambientOcclusionDenoisedResource,
-           let aoFullDepth = postForwardDepth {
-            // The blur runs on the temporally accumulated signal when available (stable input →
-            // stable output); otherwise on the raw estimate.
-            let denoiseSourceResource = ambientOcclusionTemporalResource ?? ambientOcclusionResource
-            graph.addPass(
-                "aoDenoise",
-                reads: [denoiseSourceResource],
-                writes: [ambientOcclusionDenoisedResource]
-            ) {
-                guard context.pipelineFailure == nil else { return }
-                guard let ambientOcclusionPass,
-                      let denoiseSource = aoTemporalActive
-                          ? context.ambientOcclusionTemporal
-                          : context.ambientOcclusion,
-                      let graphDenoised = context.ambientOcclusionDenoised else {
+                      var encoder = ambientOcclusionPass.makeEncoder(commandBuffer: cmd) else {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
@@ -1034,14 +967,60 @@ struct MetalFrameGraphBuilder {
                     aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
                         temporalFrame: temporalDitherFrame)
                 )
-                aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
-                ambientOcclusionPass.encodeDenoise(
-                    source: denoiseSource,
+                ambientOcclusionPass.encode(
                     sceneDepth: aoFullDepth,
-                    target: graphDenoised,
+                    target: graphAmbientOcclusion,
                     postUniforms: aoUniforms,
-                    commandBuffer: cmd
+                    encoder: encoder
                 )
+                statsBox.stats.usedReducedResolutionAmbientOcclusion = usesReducedResolution
+
+                // Missing motion target (first frame edge) or history → the raw estimate stands in
+                // for the accumulated one, so the composite never reads an unwritten transient. Written
+                // as direct statements, not an Optional.map closure: a closure formed inside this
+                // @MainActor-typed graph closure reifies MainActor isolation, and the stdlib's dynamic
+                // check then aborts on the render worker (dispatch_assert_queue_fail — editor crash
+                // on scene open).
+                var denoiseSource = graphAmbientOcclusion
+                if aoTemporalActive, let graphTemporal = context.ambientOcclusionTemporal {
+                    var accumulated = false
+                    if let motion = velocityPass.motionTexture {
+                        accumulated = ambientOcclusionPass.encodeTemporal(
+                            current: graphAmbientOcclusion,
+                            motion: motion,
+                            target: graphTemporal,
+                            feedback: 0.9,
+                            postUniforms: aoUniforms,
+                            encoder: encoder
+                        )
+                    }
+                    if !accumulated {
+                        encoder.endEncoding()
+                        if let blit = cmd.makeBlitCommandEncoder() {
+                            blit.label = "AO Temporal Fallback Copy"
+                            blit.copy(from: graphAmbientOcclusion, to: graphTemporal)
+                            blit.endEncoding()
+                        }
+                        guard let reopened = ambientOcclusionPass.makeEncoder(commandBuffer: cmd) else {
+                            context.pipelineFailure = .failedRenderEncoding
+                            return
+                        }
+                        encoder = reopened
+                    }
+                    denoiseSource = graphTemporal
+                }
+
+                if aoDenoiseActive, let graphDenoised = context.ambientOcclusionDenoised {
+                    aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
+                    ambientOcclusionPass.encodeDenoise(
+                        source: denoiseSource,
+                        sceneDepth: aoFullDepth,
+                        target: graphDenoised,
+                        postUniforms: aoUniforms,
+                        encoder: encoder
+                    )
+                }
+                encoder.endEncoding()
             }
         }
 
@@ -1120,7 +1099,8 @@ struct MetalFrameGraphBuilder {
             if inputs.taaActive, let velocityMotionResource {
                 // Abstract dependency token (declared with the AO resources): orders taa — and the
                 // AO temporal accumulation — after the velocity writer.
-                graph.addPass("velocity", writes: [velocityMotionResource]) {
+                let velocityWrites = [velocityMotionResource] + [reflectionSurfaceResource].compactMap { $0 }
+                graph.addPass("velocity", writes: velocityWrites) {
                     guard context.pipelineFailure == nil else { return }
                     let opaqueItems = forwardPass.velocityOpaqueItems(in: rasterFrameSnapshot)
                     velocityPass.encode(
@@ -1138,6 +1118,7 @@ struct MetalFrameGraphBuilder {
                         usesInstancing: rasterFrameSnapshot.settings.usesInstancedMeshDrawing,
                         // The SSGI gather hemispheres around these instead of depth-rebuilt normals.
                         writesNormals: inputs.ssgiActive,
+                        writesReflections: reflectionSurfaceResource != nil,
                         commandBuffer: cmd,
                         stats: &statsBox.stats
                     )

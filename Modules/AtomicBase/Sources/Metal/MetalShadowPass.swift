@@ -70,8 +70,11 @@ final class MetalShadowPass: @unchecked Sendable {
     private var cascadeCasters: [Bool] = []
     /// What the slices hold from frame to frame, and which of their texels a frame draws.
     private var cache = DirectionalShadowCache()
-    /// This frame's casters as the cache compares them, reused across frames.
-    private var cacheCasters: [DirectionalShadowCache.Caster] = []
+    /// The casters as the cache compares them, kept while frames hand over the same shadow items.
+    private var cacheCasters = RasterItemStoreMemo<Bool, [DirectionalShadowCache.Caster]>()
+    /// The hash of everything the shadow casters write into depth (``casterGeneration(of:)``), kept
+    /// while frames hand over the same shadow items and clip plane.
+    private var casterGenerationMemo = RasterItemStoreMemo<ClipPlane?, UInt64>()
     /// When `false`, cascades encode one draw per caster instead of instanced runs — the
     /// pre-optimization behavior. Kept as a switch so a same-session interleaved A/B can measure the
     /// two encodings under identical load, and as a
@@ -107,6 +110,16 @@ final class MetalShadowPass: @unchecked Sendable {
         depthState = MetalPipelineFactory.makeDepthState(device: device)
         clearPipeline = try MetalPipelineFactory.makeShadowClearPipelineState(device: device, library: library)
         clearDepthState = MetalPipelineFactory.makeDepthAlwaysWriteState(device: device)
+    }
+
+    /// A hash of everything the snapshot's shadow casters write into depth, which the cached spot,
+    /// point and sky-occlusion shadows compare to know whether to draw again. Worked out once for a
+    /// run of frames that hand over the same shadow items.
+    func casterGeneration(of snapshot: RenderFrameSnapshot) -> UInt64 {
+        casterGenerationMemo.value(for: snapshot.shadowItems.hot, key: snapshot.clipPlane) {
+            UInt64(truncatingIfNeeded: RasterDepthContentSignature.hash(
+                items: snapshot.shadowItems.hot, clipPlane: snapshot.clipPlane))
+        }
     }
 
     func updateMapSize(_ mapSize: Int, cascadeCount: Int) {
@@ -432,15 +445,12 @@ final class MetalShadowPass: @unchecked Sendable {
     /// the whole slice where it has only a matrix.
     private func planRegions(snapshot: RenderFrameSnapshot, shadowFrame: MetalShadowFrame,
                              reusesTexels: Bool) -> [[CascadeRegion]] {
-        cacheCasters.removeAll(keepingCapacity: true)
-        if reusesTexels {
-            for item in snapshot.shadowItems.hot where item.castsShadow {
-                cacheCasters.append(DirectionalShadowCache.Caster(item))
-            }
+        let casters = cacheCasters.value(for: snapshot.shadowItems.hot, key: reusesTexels) {
+            reusesTexels ? snapshot.shadowItems.hot.filter(\.castsShadow).map(DirectionalShadowCache.Caster.init) : []
         }
         let windows = shadowFrame.cascadeWindows
         let windowed = windows.count == shadowFrame.cascadeViewProjections.count
-        let rects = cache.plan(windows: windowed ? windows : [], casters: cacheCasters,
+        let rects = cache.plan(windows: windowed ? windows : [], casters: casters,
                                clipPlane: snapshot.clipPlane?.equation ?? .zero,
                                clipBound: snapshot.clipPlane?.boundEquation ?? .zero, reuses: reusesTexels && windowed)
         guard windowed else {
@@ -628,7 +638,7 @@ final class MetalShadowPass: @unchecked Sendable {
         for run in instanceRuns {
             let item = items[run.itemRange.lowerBound]
             guard item.castsShadow, item.vertexCount > 0 else { continue }
-            guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { continue }
+            guard let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot, stats: &stats) else { continue }
             // An instanced run is material-homogeneous (`RasterInstanceBatchKey` keys on the material
             // identity slot), so the run's first item decides the pipeline for the whole run.
             selectShadowPipeline(
@@ -737,7 +747,7 @@ final class MetalShadowPass: @unchecked Sendable {
         stats: inout RendererStats
     ) {
         guard item.vertexCount > 0,
-              let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+              let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         // An instance-set cluster on the scalar path draws each of its instances in turn.
         for copy in 0..<item.instanceCount {

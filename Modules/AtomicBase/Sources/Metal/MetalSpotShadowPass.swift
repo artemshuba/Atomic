@@ -395,7 +395,7 @@ final class MetalSpotShadowPass: @unchecked Sendable {
         let transforms = cold.indices.contains(item.coldIndex)
             ? cold[item.coldIndex].copyTransforms(hot: item) : [(item.worldMatrix, item.normalMatrix)]
 
-        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, stats: &stats) else { return }
+        guard let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot, stats: &stats) else { return }
         encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         // An instance-set cluster draws each of its instances in turn.
         for transform in transforms {

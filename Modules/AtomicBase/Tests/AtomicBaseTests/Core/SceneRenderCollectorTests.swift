@@ -481,13 +481,23 @@ final class SceneRenderCollectorTests: XCTestCase {
             .appendingPathComponent("../../../Sources/Metal")
             .standardizedFileURL
 
-        for fileName in ["MetalShadowPass.swift", "MetalPointShadowPass.swift", "MetalSpotShadowPass.swift"] {
+        for fileName in ["MetalShadowPass.swift", "MetalSpotShadowPass.swift"] {
             let source = try String(contentsOf: baseURL.appendingPathComponent(fileName), encoding: .utf8)
             XCTAssertTrue(
                 source.contains("rasterTransmission"),
                 "\(fileName) must skip raster-transparent materials until transparent shadows ship"
             )
         }
+
+        // The point pass draws from the frame snapshot only, whose caster flag drops transmissive
+        // surfaces when the snapshot is captured.
+        let pointSource = try String(contentsOf: baseURL.appendingPathComponent("MetalPointShadowPass.swift"),
+                                     encoding: .utf8)
+        XCTAssertTrue(pointSource.contains("where item.castsShadow"))
+        let snapshotSource = try String(
+            contentsOf: baseURL.appendingPathComponent("../Rendering/RenderFrameSnapshot.swift").standardizedFileURL,
+            encoding: .utf8)
+        XCTAssertTrue(snapshotSource.contains("self.castsShadow = transmission <= 0.001"))
     }
 
     @MainActor

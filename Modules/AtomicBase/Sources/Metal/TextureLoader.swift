@@ -28,12 +28,23 @@ public class TextureLoader {
     private let device: MTLDevice
     private let textureLoader: MTKTextureLoader
     private let commandQueue: MTLCommandQueue?
+    /// Where textures made from in-memory assets are placed; `nil` gives each its own allocation.
+    private let heapArena: MetalResourceHeapArena?
 
     /// Creates a texture loader for a Metal device.
     public init(device: MTLDevice) {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
         self.commandQueue = device.makeCommandQueue()
+        self.heapArena = nil
+    }
+
+    /// A loader that places textures made from in-memory assets in `heapArena`.
+    init(device: MTLDevice, heapArena: MetalResourceHeapArena) {
+        self.device = device
+        self.textureLoader = MTKTextureLoader(device: device)
+        self.commandQueue = device.makeCommandQueue()
+        self.heapArena = heapArena
     }
 
     /// Internal queue injection lets tests exercise failure of a required software conversion.
@@ -41,6 +52,7 @@ public class TextureLoader {
         self.device = device
         self.textureLoader = MTKTextureLoader(device: device)
         self.commandQueue = conversionQueue
+        self.heapArena = nil
     }
 
     /// Loads an equirectangular HDR (e.g. a `.hdr`/Radiance or OpenEXR file) into a linear
@@ -440,7 +452,12 @@ public class TextureLoader {
             descriptor.swizzle = Self.metalSwizzle(asset.channelSwizzle)
         }
 
-        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        let made: MTLTexture? = if let heapArena {
+            heapArena.makeTexture(descriptor: descriptor)
+        } else {
+            device.makeTexture(descriptor: descriptor)
+        }
+        guard let texture = made else { return nil }
         let uploadBytes = preparedUploadBytes(
             asset.bytes,
             pixelFormat: asset.pixelFormat,

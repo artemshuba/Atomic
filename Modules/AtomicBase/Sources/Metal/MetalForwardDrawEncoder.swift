@@ -58,10 +58,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// meshes render whole). Reused across frames like the other split buffers.
     private var clipParticipatingOpaqueItems: [RasterRenderItemHot] = []
     private var clipExemptOpaqueItems: [RasterRenderItemHot] = []
-    /// GPU buffers for each distinct mesh in the pass being encoded, indexed by
-    /// ``RasterRenderItemHot/meshSlot``. Resolved once per pass by ``resolveMeshBufferSlots(for:)``;
-    /// storage is reused across frames.
-    private var meshBufferSlots: [GPUMeshBuffers?] = []
 
     /// The plane equation captured at the start of the current forward pass, restored by
     /// ``setClipPlane(enabled:into:state:)`` when re-enabling the cut after a whole-mesh group.
@@ -338,10 +334,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // Draws after this bucket (overlays, particles, other passes' state) assume an unbiased
         // encoder; a no-op unless a biased mesh drew.
         defer { encoderState.setDepthBias(.none, on: encoder) }
-        resolveMeshBufferSlots(for: items)
-        // This is an encoding memo, not scene residency. Encoded commands retain their readers;
-        // release CPU references on every exit, including an entirely excluded scalar pass.
-        defer { meshBufferSlots.removeAll(keepingCapacity: true) }
         guard let instanceFrame else {
             for item in items where excludedObjectIDs?.contains(item.visibilityObjectID) != true {
                 drawMesh(
@@ -741,23 +733,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// loop reads an array element instead of taking the resource-cache lock and hashing the mesh key
     /// on every draw (the profiled item-6 hotspot: 1,600 locked UUID-keyed lookups per grid10k frame
     /// collapse to one per distinct mesh). Reuses its storage across frames.
-    private func resolveMeshBufferSlots<Items: RandomAccessCollection>(
-        for items: Items
-    ) where Items.Element == RasterRenderItemHot {
-        meshBufferSlots.removeAll(keepingCapacity: true)
-        for item in items {
-            let slot = Int(item.meshSlot)
-            if slot >= meshBufferSlots.count {
-                meshBufferSlots.append(
-                    contentsOf: repeatElement(nil, count: slot - meshBufferSlots.count + 1)
-                )
-            }
-            if meshBufferSlots[slot] == nil {
-                meshBufferSlots[slot] = resourceCache.cachedBuffers(for: item.mesh)
-            }
-        }
-    }
-
     /// Whether a draw loop over `items` would encode anything — that is, whether at least one item
     /// has non-degenerate geometry with GPU buffers currently resident in the resource cache.
     ///
@@ -769,14 +744,6 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     func hasDrawableMeshBuffers<Items: RandomAccessCollection>(_ items: Items) -> Bool
     where Items.Element == RasterRenderItemHot {
         items.contains { $0.vertexCount > 0 && resourceCache.cachedBuffers(for: $0.mesh) != nil }
-    }
-
-    /// Buffers resolved for `slot` this pass, or `nil` when the mesh has no cached GPU buffers — the
-    /// draw is then skipped, exactly as the old per-draw cache lookup skipped a miss.
-    private func meshBufferSlot(_ slot: UInt32) -> GPUMeshBuffers? {
-        let index = Int(slot)
-        guard index >= 0, index < meshBufferSlots.count else { return nil }
-        return meshBufferSlots[index]
     }
 
     /// Alpha-cutout state for an item when the caller supplied a cutout pipeline, else `nil`.
@@ -852,15 +819,14 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// nearest draw must not inherit it). Deduplicated by the state cache, so a frame without
     /// nearest materials binds nothing beyond the frame resources.
     private func bindMaterialTextureSampler(
-        for material: RasterMaterialSnapshot,
+        for material: RasterMaterialBox,
         usage: RenderPipelineBindingUsage,
         encoder: MTLRenderCommandEncoder
     ) {
         guard usage.readsFragmentSampler(0) else { return }
         let sampler: MTLSamplerState?
-        if case .texture(let texture) = material, texture.textureFiltering != .linear {
-            sampler = texture.textureFiltering == .nearest ? pipelines.nearestSamplerState
-                : pipelines.bilinearSamplerState
+        if let filtering = material.textureFiltering, filtering != .linear {
+            sampler = filtering == .nearest ? pipelines.nearestSamplerState : pipelines.bilinearSamplerState
         } else {
             sampler = pipelines.defaultSamplerState
         }
@@ -889,14 +855,15 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         // debug layer reports once per binding. Not hypothetical: the path-tracer preview's chrome
         // depth prepass runs over items the PT-only session deliberately never uploaded raster buffers
         // for (`MetalRenderer.encodePathTracerFrame`), so its whole item list resolves to nothing.
-        guard item.vertexCount > 0, let buffers = meshBufferSlot(item.meshSlot) else { return }
+        guard item.vertexCount > 0, let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot) else { return }
 
         // Reach the cold material only at bind time — and not at all for fragmentless targets (the
         // depth pre-pass): every fragment-stage bind would be dead there, and Metal validation
-        // flags each one as an unused binding.
-        let material: RasterMaterialSnapshot? = bindsMaterial ? cold[item.coldIndex].material : nil
+        // flags each one as an unused binding. The capture stays in its shared box: copying the
+        // material enum out of it per draw was a measurable share of the draw loop.
+        let material: RasterMaterialBox? = bindsMaterial ? cold[item.coldIndex].materialBox : nil
         let shaderPipeline = resolveShaderMaterialPipeline(
-            material: material,
+            shaderID: material?.shaderID,
             mode: shaderPipelineMode,
             sampleCount: sampleCount,
             colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
@@ -984,12 +951,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         bindsCullMode: Bool
     ) {
         // Same ordering rule as `drawMesh`: no binds before the geometry is known to be drawable.
-        guard item.vertexCount > 0, instanceCount > 1, let buffers = meshBufferSlot(item.meshSlot) else { return }
+        guard item.vertexCount > 0, instanceCount > 1, let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot) else { return }
 
         // Same single-bind rule as `drawMesh`: the shader material's own pipeline, or the base one.
-        let material: RasterMaterialSnapshot? = bindsMaterial ? cold[item.coldIndex].material : nil
+        let material: RasterMaterialBox? = bindsMaterial ? cold[item.coldIndex].materialBox : nil
         let shaderPipeline = resolveShaderMaterialPipeline(
-            material: material,
+            shaderID: material?.shaderID,
             mode: shaderPipelineMode,
             sampleCount: sampleCount,
             colorFormat: shaderColorFormat ?? pipelines.colorPixelFormat
@@ -1105,17 +1072,30 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         sampleCount: Int,
         colorFormat: MTLPixelFormat
     ) -> ShaderMaterialPipeline? {
+        guard case .shader(let shaderMaterial)? = material else { return nil }
+        return resolveShaderMaterialPipeline(shaderID: shaderMaterial.shaderID, mode: mode,
+                                             sampleCount: sampleCount, colorFormat: colorFormat)
+    }
+
+    /// ``resolveShaderMaterialPipeline(material:mode:sampleCount:colorFormat:)`` for the registered
+    /// shader `shaderID` names; `nil` for a material that is not a shader material.
+    func resolveShaderMaterialPipeline(
+        shaderID: String?,
+        mode: ShaderPipelineMode,
+        sampleCount: Int,
+        colorFormat: MTLPixelFormat
+    ) -> ShaderMaterialPipeline? {
         // A prepass that binds no fragment resources (the reflection G-buffer) draws every material with
         // its own pipeline: a host fragment would write its colour where the pass keeps surface data.
-        guard bindsFragmentResources, case .shader(let shaderMaterial)? = material else { return nil }
+        guard bindsFragmentResources, let shaderID else { return nil }
         switch mode {
         case .disabled:
             return nil
         case .weightedOIT:
-            return pipelines.shaderMaterialOITPipeline(shaderID: shaderMaterial.shaderID)
+            return pipelines.shaderMaterialOITPipeline(shaderID: shaderID)
         case .opaque, .alphaBlend:
             return pipelines.shaderMaterialPipeline(
-                shaderID: shaderMaterial.shaderID,
+                shaderID: shaderID,
                 colorFormat: colorFormat,
                 sampleCount: max(1, sampleCount),
                 isBlendingEnabled: mode.isBlendingEnabled
@@ -1141,7 +1121,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         var usage = RenderPipelineBindingUsage.none
         for item in items where item.vertexCount > 0 {
             guard let pipeline = resolveShaderMaterialPipeline(
-                material: cold[item.coldIndex].material,
+                shaderID: cold[item.coldIndex].materialBox.shaderID,
                 mode: mode,
                 sampleCount: sampleCount,
                 colorFormat: colorFormat

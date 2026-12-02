@@ -427,6 +427,10 @@ float sample_spot_shadow_pcss(float3 worldPos,
 // Each shadow-casting point light renders the scene's distance-from-light into one slice of an
 // r32Float cube array (6 faces, 90° perspective each). The forward pass then compares a fragment's
 // distance to the light against the stored nearest-occluder distance along that direction.
+//
+// A light's six faces are one layered pass: every caster is drawn with six instances, and instance
+// `n` goes to face `n` through `render_target_array_index`, counted from the light's slice. The face
+// uniforms are bound as an array of six; the light's position and range are the same in each.
 
 struct PointShadowFaceUniforms {
     float4x4 viewProjection;
@@ -438,15 +442,18 @@ struct PointShadowVSOut {
     float3 worldPos;
     // Section-cut half-space (see `v_shadow`): removed geometry casts no cube-map shadow either.
     float clipDistance [[clip_distance]];
+    uint face [[render_target_array_index]];
 };
 
 vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
-                                       constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                       uint face [[instance_id]],
+                                       constant PointShadowFaceUniforms* faces [[buffer(1)]],
                                        constant DrawUniforms& D [[buffer(2)]],
                                        constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowVSOut out;
-    out.position = F.viewProjection * worldPos;
+    out.position = faces[face].viewProjection * worldPos;
+    out.face = face;
     out.worldPos = worldPos.xyz;
     out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     return out;
@@ -454,8 +461,9 @@ vertex PointShadowVSOut v_point_shadow(VSIn in [[stage_in]],
 
 // Stores normalized distance from the light (0 at the light, 1 at its range).
 fragment float4 f_point_shadow(PointShadowVSOut in [[stage_in]],
-                               constant PointShadowFaceUniforms& F [[buffer(1)]]) {
-    float dist = length(in.worldPos - F.lightPositionAndRange.xyz) / max(F.lightPositionAndRange.w, 0.0001);
+                               constant PointShadowFaceUniforms* faces [[buffer(1)]]) {
+    float4 light = faces[0].lightPositionAndRange;
+    float dist = length(in.worldPos - light.xyz) / max(light.w, 0.0001);
     return float4(dist, 0.0, 0.0, 1.0);
 }
 
@@ -466,15 +474,18 @@ struct PointShadowCutoutVSOut {
     float3 worldPos;
     float clipDistance [[clip_distance]];
     float2 uv;
+    uint face [[render_target_array_index]];
 };
 
 vertex PointShadowCutoutVSOut v_point_shadow_cutout(VSIn in [[stage_in]],
-                                                    constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                                    uint face [[instance_id]],
+                                                    constant PointShadowFaceUniforms* faces [[buffer(1)]],
                                                     constant DrawUniforms& D [[buffer(2)]],
                                                     constant SectionCutEquations& cut [[buffer(3)]]) {
     float4 worldPos = D.model * float4(in.position, 1.0);
     PointShadowCutoutVSOut out;
-    out.position = F.viewProjection * worldPos;
+    out.position = faces[face].viewProjection * worldPos;
+    out.face = face;
     out.worldPos = worldPos.xyz;
     out.clipDistance = D.clipControl.x < 0.5 ? 1.0 : section_cut_distance(cut.plane, cut.bound, worldPos.xyz);
     out.uv = in.uv;
@@ -483,12 +494,13 @@ vertex PointShadowCutoutVSOut v_point_shadow_cutout(VSIn in [[stage_in]],
 
 fragment float4 f_point_shadow_cutout(PointShadowCutoutVSOut in [[stage_in]],
                                       constant AlphaCutoutUniforms& cutout [[buffer(0)]],
-                                      constant PointShadowFaceUniforms& F [[buffer(1)]],
+                                      constant PointShadowFaceUniforms* faces [[buffer(1)]],
                                       texture2d<float> opacitySource [[texture(0)]]) {
     if (alpha_cutout_rejects(cutout, opacitySource, in.uv)) {
         discard_fragment();
     }
-    float dist = length(in.worldPos - F.lightPositionAndRange.xyz) / max(F.lightPositionAndRange.w, 0.0001);
+    float4 light = faces[0].lightPositionAndRange;
+    float dist = length(in.worldPos - light.xyz) / max(light.w, 0.0001);
     return float4(dist, 0.0, 0.0, 1.0);
 }
 

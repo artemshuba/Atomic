@@ -26,6 +26,11 @@ import Metal
 /// to a second target (``normalPixelFormat``, octahedral) for the SSGI gather; frames without SSGI
 /// keep the motion-only pipelines and allocate no normal target.
 ///
+/// While injected reflections run, it also writes the reflection surface to a third target
+/// (``reflectionSurfaceTexture``): the world normal, the roughness of the material's smoothest lobe
+/// and its metallic, the G-buffer the reflection trace reads. The trace then needs no geometry pass of
+/// its own, so the scene is drawn once here for motion, normals and reflections together.
+///
 /// Encoded only while a temporal consumer (TAA) is active, so a build with TAA off encodes
 /// nothing and stays byte-identical. Targets are renderer-owned render targets, **not uploads** —
 /// the static-scene zero-upload assertions (`LiveRenderPathSmokeTests`) are unaffected.
@@ -42,8 +47,14 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// Screen-space GI normal target: the world normal, octahedral-encoded (`Velocity.metal`).
     static let normalPixelFormat: MTLPixelFormat = .rg16Snorm
 
-    /// The four draw shapes' pipelines for one specialization (section clipping on or off, normals
-    /// written or not).
+    /// Which outputs a pipeline set writes, and whether it clips to the section plane.
+    private struct PipelineVariant: Hashable {
+        var clipped = false
+        var normals = false
+        var reflections = false
+    }
+
+    /// The four draw shapes' pipelines for one ``PipelineVariant``.
     private struct PipelineSet {
         let opaque: MTLRenderPipelineState
         /// Instanced vertex variant (`v_velocity_instanced`); reads the per-object uniforms as a
@@ -54,26 +65,32 @@ final class MetalVelocityPass: @unchecked Sendable {
         let cutout: MTLRenderPipelineState
         let instancedCutout: MTLRenderPipelineState
 
-        static func make(device: MTLDevice, library: MTLLibrary, clipped: Bool, normals: Bool) throws -> PipelineSet {
-            try PipelineSet(
+        static func make(device: MTLDevice, library: MTLLibrary, variant: PipelineVariant) throws -> PipelineSet {
+            let (clipped, normals, reflections) = (variant.clipped, variant.normals, variant.reflections)
+            return try PipelineSet(
                 opaque: MetalPipelineFactory.makeVelocityPipelineState(
-                    device: device, library: library, sectionClipping: clipped, writesNormals: normals),
+                    device: device, library: library, sectionClipping: clipped, writesNormals: normals,
+                    writesReflections: reflections),
                 instanced: MetalPipelineFactory.makeVelocityPipelineState(
-                    device: device, library: library, instanced: true, sectionClipping: clipped, writesNormals: normals),
+                    device: device, library: library, instanced: true, sectionClipping: clipped,
+                    writesNormals: normals, writesReflections: reflections),
                 cutout: MetalPipelineFactory.makeVelocityCutoutPipelineState(
-                    device: device, library: library, sectionClipping: clipped, writesNormals: normals),
+                    device: device, library: library, sectionClipping: clipped, writesNormals: normals,
+                    writesReflections: reflections),
                 instancedCutout: MetalPipelineFactory.makeVelocityCutoutPipelineState(
-                    device: device, library: library, instanced: true, sectionClipping: clipped, writesNormals: normals))
+                    device: device, library: library, instanced: true, sectionClipping: clipped,
+                    writesNormals: normals, writesReflections: reflections))
         }
     }
 
+    /// The reflection surface a material without one writes: fully rough, so nothing is traced there.
+    private static let roughReflectionSurface = SIMD2<Float>(1, 0)
+
     private let device: MTLDevice
-    /// Motion-only pipelines; section-clipped companions keep discard out of the ordinary ones.
-    private var pipelines: PipelineSet?
-    private var clippedPipelines: PipelineSet?
-    /// Motion + normal pipelines, built in ``configure(library:)`` next to the motion-only ones.
-    private var normalPipelines: PipelineSet?
-    private var clippedNormalPipelines: PipelineSet?
+    /// Pipeline sets by variant. ``configure(library:)`` builds every variant but the one writing
+    /// normals and reflections together, which the first frame that needs it builds.
+    private var pipelineSets: [PipelineVariant: PipelineSet] = [:]
+    private var library: MTLLibrary?
     /// Frame-slot-isolated draw-uniform ring for the instanced path (velocity carries model +
     /// prevModel, so it cannot share the forward `MetalDrawUniformRing`).
     private var uniformRing: MetalVelocityUniformRing?
@@ -92,6 +109,13 @@ final class MetalVelocityPass: @unchecked Sendable {
     private var normalTargetStorage: MTLTexture?
     /// Whether the last encode wrote ``normalTexture``.
     private var lastEncodeWroteNormals = false
+    /// The reflection surface target, allocated on the first encode that writes it.
+    private var reflectionSurfaceStorage: MTLTexture?
+    /// Whether the last encode wrote ``reflectionSurfaceTexture``.
+    private var lastEncodeWroteReflections = false
+    /// The reflection surface bound at fragment buffer 3 in the encoder being filled; `nil` while the
+    /// pass writes none.
+    private var boundReflectionSurface: SIMD2<Float>?
     private var motionTracker = ObjectMotionTracker()
     private let motionFlagLock = NSLock()
     private var hadObjectMotionStorage = false
@@ -106,17 +130,27 @@ final class MetalVelocityPass: @unchecked Sendable {
     }
 
     /// Whether the pipeline is ready (set once the shader library is configured).
-    var isReady: Bool { pipelines != nil }
+    var isReady: Bool { pipelineSets[PipelineVariant()] != nil }
 
     /// The world normals the last encode wrote (`nil` when it wrote none): octahedral-encoded
     /// ``normalPixelFormat``, same size and depth as ``motionTexture``.
     var normalTexture: MTLTexture? { lastEncodeWroteNormals ? normalTargetStorage : nil }
 
+    /// The reflection surface the last encode wrote (`nil` when it wrote none): the
+    /// `MetalScreenSpaceReflectionPass.gBufferPixelFormat` G-buffer, same size and depth as
+    /// ``motionTexture``.
+    var reflectionSurfaceTexture: MTLTexture? { lastEncodeWroteReflections ? reflectionSurfaceStorage : nil }
+
     func configure(library: MTLLibrary) throws {
-        pipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: false)
-        clippedPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: false)
-        normalPipelines = try PipelineSet.make(device: device, library: library, clipped: false, normals: true)
-        clippedNormalPipelines = try PipelineSet.make(device: device, library: library, clipped: true, normals: true)
+        self.library = library
+        var sets: [PipelineVariant: PipelineSet] = [:]
+        for clipped in [false, true] {
+            for (normals, reflections) in [(false, false), (true, false), (false, true)] {
+                let variant = PipelineVariant(clipped: clipped, normals: normals, reflections: reflections)
+                sets[variant] = try PipelineSet.make(device: device, library: library, variant: variant)
+            }
+        }
+        pipelineSets = sets
         let depthDescriptor = MTLDepthStencilDescriptor()
         depthDescriptor.depthCompareFunction = .less
         depthDescriptor.isDepthWriteEnabled = true
@@ -129,6 +163,8 @@ final class MetalVelocityPass: @unchecked Sendable {
         depthTexture = nil
         normalTargetStorage = nil
         lastEncodeWroteNormals = false
+        reflectionSurfaceStorage = nil
+        lastEncodeWroteReflections = false
         uniformRing?.reset()
         invalidateHistory()
     }
@@ -201,6 +237,31 @@ final class MetalVelocityPass: @unchecked Sendable {
         return normalTargetStorage
     }
 
+    /// Ensures the reflection surface target exists at `width`×`height`; `nil` on allocation failure.
+    private func reflectionSurfaceTarget(width: Int, height: Int) -> MTLTexture? {
+        if let surface = reflectionSurfaceStorage, surface.width == width, surface.height == height {
+            return surface
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: MetalScreenSpaceReflectionPass.gBufferPixelFormat, width: width, height: height,
+            mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        reflectionSurfaceStorage = device.makeTexture(descriptor: descriptor)
+        reflectionSurfaceStorage?.label = "Velocity Reflection Surface"
+        return reflectionSurfaceStorage
+    }
+
+    /// The pipeline set for `variant`, building it on first use when ``configure(library:)`` did not.
+    private func pipelineSet(_ variant: PipelineVariant) -> PipelineSet? {
+        if let set = pipelineSets[variant] { return set }
+        guard let library, let set = try? PipelineSet.make(device: device, library: library, variant: variant) else {
+            return nil
+        }
+        pipelineSets[variant] = set
+        return set
+    }
+
     /// Encodes the velocity re-draw for one frame and advances the per-object motion tracking.
     ///
     /// - Parameters:
@@ -215,6 +276,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     ///   - hiZCulledObjectIDs: Objects Hi-Z visibility culled this frame (skipped, matching forward).
     ///   - writesNormals: Also write world normals to ``normalTexture`` (screen-space GI). Falls back
     ///     to motion only when the normal target cannot be allocated.
+    ///   - writesReflections: Also write the reflection surface to ``reflectionSurfaceTexture``
+    ///     (injected reflections). Left out when its target cannot be allocated.
     ///   - commandBuffer: The live frame's command buffer.
     ///   - stats: Frame stats (draw calls accumulate).
     /// - Returns: `true` if the pass encoded (targets + pipeline ready), `false` otherwise.
@@ -231,17 +294,21 @@ final class MetalVelocityPass: @unchecked Sendable {
         frameSlot: Int = 0,
         usesInstancing: Bool = false,
         writesNormals: Bool = false,
+        writesReflections: Bool = false,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> Bool {
         lastEncodeWroteNormals = false
+        lastEncodeWroteReflections = false
+        boundReflectionSurface = nil
         guard let depthState, let targets = targets(width: width, height: height) else {
             return false
         }
         let normals = writesNormals ? normalTarget(width: width, height: height) : nil
-        let normalSet = clipPlane == nil ? normalPipelines : clippedNormalPipelines
-        let motionSet = clipPlane == nil ? pipelines : clippedPipelines
-        guard let pipelineSet = normals != nil ? normalSet : motionSet else {
+        let reflectionSurface = writesReflections ? reflectionSurfaceTarget(width: width, height: height) : nil
+        let variant = PipelineVariant(clipped: clipPlane != nil, normals: normals != nil,
+                                      reflections: reflectionSurface != nil)
+        guard let pipelineSet = pipelineSet(variant) else {
             return false
         }
 
@@ -271,6 +338,14 @@ final class MetalVelocityPass: @unchecked Sendable {
             descriptor.colorAttachments[1].texture = normals
             descriptor.colorAttachments[1].loadAction = .dontCare
             descriptor.colorAttachments[1].storeAction = .store
+        }
+        if let reflectionSurface {
+            // Pixels no geometry covers read as fully rough; the trace skips them by depth anyway.
+            descriptor.colorAttachments[2].texture = reflectionSurface
+            descriptor.colorAttachments[2].loadAction = .clear
+            descriptor.colorAttachments[2].storeAction = .store
+            descriptor.colorAttachments[2].clearColor = MTLClearColor(
+                red: 0.5, green: 0.5, blue: Double(Self.roughReflectionSurface.x), alpha: 0)
         }
         descriptor.depthAttachment.texture = targets.depth
         descriptor.depthAttachment.loadAction = .clear
@@ -302,6 +377,10 @@ final class MetalVelocityPass: @unchecked Sendable {
         // (no ring, no eligible item, over-limit upload) falls through to the scalar loop, so
         // motion is never dropped — the output is byte-identical either way (same per-vertex math).
         lastEncodeWroteNormals = normals != nil
+        lastEncodeWroteReflections = reflectionSurface != nil
+        if reflectionSurface != nil {
+            bindReflectionSurface(Self.roughReflectionSurface, encoder: encoder)
+        }
         if usesInstancing,
            encodeInstancedRuns(
                items: items, cold: cold, deltas: deltas, frameSlot: frameSlot, clipPlane: clipPlane,
@@ -324,7 +403,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                 if isCap && !participatesInClip(item) { continue }
                 if let hiZCulledObjectIDs, hiZCulledObjectIDs.contains(item.visibilityObjectID) { continue }
                 guard item.vertexCount > 0,
-                      let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                      let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot) else { continue }
 
                 selectPipeline(
                     for: item,
@@ -337,6 +416,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                     resourceCache: resourceCache,
                     stats: &stats
                 )
+                bindReflectionSurface(of: item, cold: cold, encoder: encoder)
                 let cullMode: MTLCullMode = isCap ? .front : MetalMaterialBinder.metalCullMode(for: item.cullMode)
                 if cullMode != encodedCullMode {
                     encoder.setCullMode(cullMode)
@@ -388,6 +468,23 @@ final class MetalVelocityPass: @unchecked Sendable {
         guard bias != encoded else { return }
         encoded = bias
         bias.encode(on: encoder)
+    }
+
+    /// Binds the reflection surface of `item`'s material when this encode writes one and it differs
+    /// from the bound value. Instanced runs share a material, so their first item speaks for them.
+    private func bindReflectionSurface(of item: RasterRenderItemHot, cold: [RasterRenderItemCold],
+                                       encoder: MTLRenderCommandEncoder) {
+        guard boundReflectionSurface != nil else { return }
+        let surface = cold.indices.contains(item.coldIndex)
+            ? cold[item.coldIndex].materialBox.reflectionSurface : Self.roughReflectionSurface
+        bindReflectionSurface(surface, encoder: encoder)
+    }
+
+    private func bindReflectionSurface(_ surface: SIMD2<Float>, encoder: MTLRenderCommandEncoder) {
+        guard surface != boundReflectionSurface else { return }
+        var value = surface
+        encoder.setFragmentBytes(&value, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
+        boundReflectionSurface = surface
     }
 
     /// Background geometry is never section-clipped; main-layer opt-outs match forward drawing.
@@ -500,7 +597,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                 switch run.mode {
                 case .instanced:
                     guard firstItem.vertexCount > 0,
-                          let buffers = resourceCache.cachedBuffers(for: firstItem.mesh) else { continue }
+                          let buffers = resourceCache.cachedBuffers(for: firstItem.mesh, slot: firstItem.meshSlot) else { continue }
                     // Runs are material-homogeneous, so the first item decides the run's pipeline.
                     selectPipeline(
                         for: firstItem,
@@ -513,6 +610,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                         resourceCache: resourceCache,
                         stats: &stats
                     )
+                    bindReflectionSurface(of: firstItem, cold: cold, encoder: encoder)
                     // instance_id indexes this pass's compact upload, not the owning snapshot.
                     // The planner still splits source-index holes to preserve deterministic runs.
                     if !instanceUniformsBound {
@@ -539,7 +637,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                     for index in run.itemRange {
                         let item = items[index]
                         guard item.vertexCount > 0,
-                              let buffers = resourceCache.cachedBuffers(for: item.mesh) else { continue }
+                              let buffers = resourceCache.cachedBuffers(for: item.mesh, slot: item.meshSlot) else { continue }
                         selectPipeline(
                             for: item,
                             cold: cold,
@@ -551,6 +649,7 @@ final class MetalVelocityPass: @unchecked Sendable {
                             resourceCache: resourceCache,
                             stats: &stats
                         )
+                        bindReflectionSurface(of: item, cold: cold, encoder: encoder)
                         if boundVertexBufferID != ObjectIdentifier(buffers.vertexBuffer) {
                             encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
                             boundVertexBufferID = ObjectIdentifier(buffers.vertexBuffer)

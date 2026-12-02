@@ -52,16 +52,26 @@ struct DynamicTextureFramePinRegistry {
 /// ``BasicMaterial/captureRevision`` (bumped by every stored-property change) and each of its
 /// frame-varying textures (dynamic, animated) still shows the revision or frame it was pinned at.
 /// Only exact built-in ``BasicMaterial``, ``GridMaterial`` and ``TextureMaterial`` instances are
-/// kept: a subclass may override a stored property with a computed one the revision cannot see.
-/// Shader and portal materials are captured every frame as before.
+/// kept, and ``ShaderMaterial``s (final) whose ``ShaderMaterial/baked`` stand-in is one: a subclass
+/// may override a stored property with a computed one the revision cannot see. Portal materials are
+/// captured every frame as before.
 ///
 /// Every stored entry takes a new ``generation`` as its epoch. An entry older than a capture was
 /// served or stored by that capture at the same slot, which lets the next frame skip comparing it.
 @MainActor
 final class RasterMaterialCaptureCache {
+    /// What a capture was taken at: the material's own ``BasicMaterial/captureRevision`` (or its
+    /// grid, texture or shader namesake), and for a shader material drawn by its ``ShaderMaterial/baked``
+    /// stand-in, the stand-in's too — the capture is the stand-in's, which changes without the shader
+    /// material's revision moving.
+    struct Revision: Equatable {
+        let material: UInt64
+        let baked: UInt64?
+    }
+
     private struct Entry {
         let material: AnyObject
-        let revision: UInt64
+        let revision: Revision
         let projection: RasterMaterialProjection
         /// Pinned frame-varying textures of the capture.
         let variants: [TextureReference]
@@ -116,14 +126,20 @@ final class RasterMaterialCaptureCache {
     }
 
     /// The revision of an exact built-in material, or `nil` for anything the cache must not keep.
-    static func captureRevision(of material: any Material) -> UInt64? {
+    static func captureRevision(of material: any Material) -> Revision? {
         switch material {
         case let material as TextureMaterial where type(of: material) == TextureMaterial.self:
-            return material.captureRevision
+            return Revision(material: material.captureRevision, baked: nil)
         case let material as BasicMaterial where type(of: material) == BasicMaterial.self:
-            return material.captureRevision
+            return Revision(material: material.captureRevision, baked: nil)
         case let material as GridMaterial where type(of: material) == GridMaterial.self:
-            return material.captureRevision
+            return Revision(material: material.captureRevision, baked: nil)
+        case let material as ShaderMaterial:
+            guard let baked = material.baked else {
+                return Revision(material: material.captureRevision, baked: nil)
+            }
+            guard type(of: baked) == TextureMaterial.self else { return nil }
+            return Revision(material: material.captureRevision, baked: baked.captureRevision)
         default:
             return nil
         }
@@ -292,11 +308,54 @@ struct RasterMaterialProjection {
 }
 
 /// One immutable material capture, shared by reference among the items that draw it.
-final class RasterMaterialBox: Sendable {
+///
+/// Besides the capture it carries a raster backend's binding prepared from it, so that frames which
+/// reuse the capture skip the preparation (``preparedBinding(at:)``). That is the one mutable part,
+/// behind a lock.
+final class RasterMaterialBox: @unchecked Sendable {
     let value: RasterMaterialSnapshot
+    /// The registered shader a shader material draws with; `nil` for every other material. Read by the
+    /// draw loop to pick a pipeline without copying the material out of the box.
+    let shaderID: String?
+    /// How a texture material samples its maps; `nil` for every other material.
+    let textureFiltering: MaterialTextureFiltering?
+    /// What injected reflections see of the material: `x` the roughness of its smoothest lobe, `y` its
+    /// metallic (``RenderFrameSnapshot/reflectionSurface(of:)``).
+    let reflectionSurface: SIMD2<Float>
+    private let bindingLock = NSLock()
+    /// The backend's prepared binding and the backend resource generation it was prepared at.
+    private var binding: (generation: UInt64, value: AnyObject)?
 
     init(_ value: RasterMaterialSnapshot) {
         self.value = value
+        reflectionSurface = RenderFrameSnapshot.reflectionSurface(of: value)
+        switch value {
+        case .shader(let material):
+            shaderID = material.shaderID
+            textureFiltering = nil
+        case .texture(let material):
+            shaderID = nil
+            textureFiltering = material.textureFiltering
+        case .basic, .grid, .portalBackdrop, .fallback:
+            shaderID = nil
+            textureFiltering = nil
+        }
+    }
+
+    /// The binding a backend prepared from this capture at resource `generation`, or `nil` when it
+    /// prepared none or prepared it at another generation.
+    func preparedBinding(at generation: UInt64) -> AnyObject? {
+        bindingLock.lock()
+        defer { bindingLock.unlock() }
+        guard let binding, binding.generation == generation else { return nil }
+        return binding.value
+    }
+
+    /// Keeps a backend's binding prepared from this capture at resource `generation`.
+    func storePreparedBinding(_ value: AnyObject, generation: UInt64) {
+        bindingLock.lock()
+        defer { bindingLock.unlock() }
+        binding = (generation, value)
     }
 }
 
@@ -793,7 +852,10 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
         case .texture(let material):
             let references = material.frameVaryingReferences
             return references.allSatisfy { $0.frameStamp != nil } ? references : nil
-        case .portalBackdrop, .shader, .fallback: return nil
+        case .shader(let material):
+            let references = material.textures.filter { !$0.isFrameInvariant }
+            return references.allSatisfy { $0.frameStamp != nil } ? references : nil
+        case .portalBackdrop, .fallback: return nil
         }
     }
 

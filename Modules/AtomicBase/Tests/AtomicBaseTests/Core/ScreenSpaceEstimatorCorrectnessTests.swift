@@ -171,7 +171,7 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
         let factorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r16Float, width: size, height: size, mipmapped: false)
-        factorDescriptor.usage = [.renderTarget, .shaderRead]
+        factorDescriptor.usage = [.shaderWrite, .shaderRead]
         factorDescriptor.storageMode = .private
         let factor = try XCTUnwrap(device.makeTexture(descriptor: factorDescriptor))
 
@@ -206,7 +206,9 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
         uniforms.aoTechniqueParams = settings.gpuTechniqueParams(temporalFrame: temporalFrame)
 
         let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
-        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, commandBuffer: cmd)
+        let encoder = try XCTUnwrap(harness.pass.makeEncoder(commandBuffer: cmd))
+        harness.pass.encode(sceneDepth: depth, target: factor, postUniforms: uniforms, encoder: encoder)
+        encoder.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
         return factor
@@ -525,13 +527,15 @@ final class ScreenSpaceEstimatorCorrectnessTests: XCTestCase {
 
             let targetDescriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .r16Float, width: size, height: size, mipmapped: false)
-            targetDescriptor.usage = [.renderTarget, .shaderRead]
+            targetDescriptor.usage = [.shaderWrite, .shaderRead]
             targetDescriptor.storageMode = .private
             let target = try XCTUnwrap(harness.device.makeTexture(descriptor: targetDescriptor))
             let cmd = try XCTUnwrap(harness.queue.makeCommandBuffer())
+            let encoder = try XCTUnwrap(harness.pass.makeEncoder(commandBuffer: cmd))
             harness.pass.encodeTemporal(
                 current: raw, motion: motion, target: target,
-                feedback: 0.9, postUniforms: .identity, commandBuffer: cmd)
+                feedback: 0.9, postUniforms: .identity, encoder: encoder)
+            encoder.endEncoding()
             cmd.commit()
             cmd.waitUntilCompleted()
             accumulatedFrames.append(try readFactors(harness: harness, texture: target, size: size))

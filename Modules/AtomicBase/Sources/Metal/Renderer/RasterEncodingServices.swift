@@ -222,6 +222,27 @@ extension RasterPassBundle {
         }
     }
 
+    /// Traces this frame's reflections for the forward pass that follows against the reflection surface
+    /// the velocity pass drew, with no prepass. `viewProjection` must be the jitter-free one that pass
+    /// drew with. Returns `nil`, having encoded nothing, until a frame has left a color to reflect.
+    func encodeInjectedReflections(
+        surface: MTLTexture,
+        depth: MTLTexture,
+        frameWidth: Int,
+        frameHeight: Int,
+        viewProjection: Matrix4x4,
+        cameraPosition: Vector3,
+        ditherFrame: Float,
+        commandBuffer: MTLCommandBuffer
+    ) -> MTLTexture? {
+        let (width, height) = MetalScreenSpaceReflectionPass.injectionSize(width: frameWidth, height: frameHeight)
+        guard screenSpaceReflectionPass.hasPreviousColor(width: width, height: height) else { return nil }
+        return screenSpaceReflectionPass.encodeInjection(
+            uniforms: injectedReflectionTraceUniforms(
+                viewProjection: viewProjection, cameraPosition: cameraPosition, ditherFrame: ditherFrame),
+            width: width, height: height, surface: (surface, depth), commandBuffer: commandBuffer)
+    }
+
     /// Draws the reflection prepass and traces this frame's reflections for the forward pass that follows.
     /// Returns `nil`, having encoded nothing, until a frame has left a color to reflect.
     func encodeInjectedReflections(
@@ -239,7 +260,6 @@ extension RasterPassBundle {
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> MTLTexture? {
-        let settings = screenSpaceReflection
         let (width, height) = MetalScreenSpaceReflectionPass.injectionSize(width: frameWidth, height: frameHeight)
         guard screenSpaceReflectionPass.hasPreviousColor(width: width, height: height),
               let pipeline = screenSpaceReflectionPass.injectionPrepassPipeline,
@@ -270,7 +290,20 @@ extension RasterPassBundle {
             bindsFragmentResources: false)
         encoder.endEncoding()
 
-        let uniforms = GPUReflectionTraceUniforms(
+        return screenSpaceReflectionPass.encodeInjection(
+            uniforms: injectedReflectionTraceUniforms(
+                viewProjection: viewProjection, cameraPosition: cameraPosition, ditherFrame: ditherFrame),
+            width: width, height: height, commandBuffer: commandBuffer)
+    }
+
+    /// The injected trace's uniforms for a G-buffer drawn through `viewProjection`.
+    private func injectedReflectionTraceUniforms(
+        viewProjection: Matrix4x4,
+        cameraPosition: Vector3,
+        ditherFrame: Float
+    ) -> GPUReflectionTraceUniforms {
+        let settings = screenSpaceReflection
+        return GPUReflectionTraceUniforms(
             viewProj: viewProjection.metalSIMD,
             invViewProj: viewProjection.inverse.metalSIMD,
             previousViewProj: viewProjection.metalSIMD,
@@ -279,8 +312,6 @@ extension RasterPassBundle {
                 settings.intensity, settings.maxRayDistance, settings.thickness, settings.maxRoughness),
             params1: SIMD4<Float>(
                 settings.edgeFade, Float(settings.stepCount), settings.coneBlurStrength, ditherFrame))
-        return screenSpaceReflectionPass.encodeInjection(
-            uniforms: uniforms, width: width, height: height, commandBuffer: commandBuffer)
     }
 
     /// Encodes the shared content shadow plan, then returns bindings containing the just-produced
@@ -375,8 +406,7 @@ extension RasterPassBundle {
     }
 
     private func shadowCasterGeneration(_ snapshot: RenderFrameSnapshot) -> UInt64 {
-        UInt64(truncatingIfNeeded: RasterDepthContentSignature.hash(
-            items: snapshot.shadowItems.hot, clipPlane: snapshot.clipPlane))
+        shadowPass.casterGeneration(of: snapshot)
     }
 
     /// What ``encodeEditorChrome`` needs from its depth texture this frame.

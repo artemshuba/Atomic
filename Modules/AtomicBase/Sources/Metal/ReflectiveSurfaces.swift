@@ -5,13 +5,14 @@ extension RenderFrameSnapshot {
     /// prepass (`f_gbuffer_smoothest`) and the forward shader make per pixel, made once per material, so
     /// a frame with nothing glossy in it spends nothing on them.
     func hasSurfaceSmoother(than maxRoughness: Float) -> Bool {
-        var seen = Set<ObjectIdentifier>()
-        for cold in visibleItems.cold where seen.insert(ObjectIdentifier(cold.materialBox)).inserted {
-            if let surface = Self.surface(of: cold.material), Self.smoothestLobe(of: surface) < maxRoughness {
-                return true
-            }
-        }
-        return false
+        visibleItems.cold.contains { $0.materialBox.reflectionSurface.x < maxRoughness }
+    }
+
+    /// What injected reflections see of `material`: `x` the roughness of its smoothest lobe, `y` its
+    /// metallic. A material without a surface reads as fully rough, so nothing is traced on it.
+    static func reflectionSurface(of material: RasterMaterialSnapshot) -> SIMD2<Float> {
+        guard let surface = surface(of: material) else { return SIMD2<Float>(1, 0) }
+        return SIMD2<Float>(min(max(smoothestLobe(of: surface), 0), 1), min(max(surface.metallic, 0), 1))
     }
 
     /// The surface the raster prepasses bind for `material`.

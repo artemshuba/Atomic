@@ -21,6 +21,8 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// Dedicated reflection-contribution target for the temporally stabilized path:
     /// premultiplied HDR reflection rgb + strength alpha, the same value the direct path blends.
     static let reflectionPixelFormat: MTLPixelFormat = .rgba16Float
+    /// Threads per threadgroup for the kept colour and its mips.
+    private static let colorThreadgroupSize = MTLSize(width: 8, height: 8, depth: 1)
 
     private let device: MTLDevice
     private var gBufferPipeline: MTLRenderPipelineState?
@@ -63,9 +65,11 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// transform that frame was seen through.
     private var injectionGBufferPipeline: MTLRenderPipelineState?
     private var injectionTracePipeline: MTLRenderPipelineState?
-    private var injectionColorPipeline: MTLRenderPipelineState?
+    private var injectionColorPipeline: MTLComputePipelineState?
     private var injectionTexture: MTLTexture?
     private var previousColorTexture: MTLTexture?
+    /// One view per mip of `previousColorTexture`: each level is written from the one above.
+    private var previousColorLevels: [MTLTexture] = []
     private var previousViewProjection: Matrix4x4?
 
     init(device: MTLDevice) {
@@ -99,8 +103,8 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             fragmentFunctionName: "f_gbuffer_smoothest")
         injectionTracePipeline = try MetalPipelineFactory.makeReflectionTracePipelineState(
             device: device, library: library)
-        injectionColorPipeline = try MetalPipelineFactory.makeReflectionColorPipelineState(
-            device: device, library: library)
+        injectionColorPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device, library: library, function: "k_reflection_color")
     }
 
     /// The ray-march pipeline whose color format matches `colorFormat`: the configured pipeline when
@@ -217,6 +221,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         historyTextures = [nil, nil]
         injectionTexture = nil
         previousColorTexture = nil
+        previousColorLevels = []
         invalidateHistory()
     }
 
@@ -245,16 +250,20 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         return color.width == width && color.height == height
     }
 
-    /// Traces this frame's reflections against the G-buffer just drawn and the last frame's color, and
-    /// returns them for the forward pass. `nil` when there is nothing to trace against yet.
+    /// Traces this frame's reflections against a G-buffer and the last frame's color, and returns them
+    /// for the forward pass. The G-buffer is `surface` and `depth` when given (the velocity pass's, at
+    /// full size), otherwise this pass's own prepass targets. `nil` when there is nothing to trace
+    /// against yet.
     func encodeInjection(
         uniforms: GPUReflectionTraceUniforms,
         width: Int,
         height: Int,
+        surface: (texture: MTLTexture, depth: MTLTexture)? = nil,
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
         guard let injectionTracePipeline, let previousColorTexture, let previousViewProjection,
-              let gBufferTexture, let gBufferDepthTexture,
+              let gBufferTexture = surface?.texture ?? gBufferTexture,
+              let gBufferDepthTexture = surface?.depth ?? gBufferDepthTexture,
               let target = injectionTarget(width: width, height: height) else {
             return nil
         }
@@ -278,32 +287,29 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         return target
     }
 
-    /// Keeps `color`, this frame's resolved picture, for the next frame to reflect.
+    /// Keeps `color`, this frame's resolved picture, for the next frame to reflect: scaled to the
+    /// trace's size, with the mips rough lobes read, in one compute encoder.
     func keepColor(_ color: MTLTexture, viewProjection: Matrix4x4, commandBuffer: MTLCommandBuffer) {
         previousViewProjection = nil
         let size = Self.injectionSize(width: color.width, height: color.height)
         guard let injectionColorPipeline,
-              let target = previousColorTarget(width: size.width, height: size.height) else {
+              previousColorTarget(width: size.width, height: size.height) != nil,
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
             return
         }
 
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].texture = target
-        descriptor.colorAttachments[0].loadAction = .dontCare
-        descriptor.colorAttachments[0].storeAction = .store
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
-
+        // Dispatches in a serial encoder run in order, so each level reads the one just written.
         encoder.label = "Reflection Color"
-        encoder.setRenderPipelineState(injectionColorPipeline)
-        encoder.setFragmentTexture(color, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
-
-        // The mips are what rough lobes read.
-        if target.mipmapLevelCount > 1, let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.generateMipmaps(for: target)
-            blit.endEncoding()
+        encoder.setComputePipelineState(injectionColorPipeline)
+        var source = color
+        for level in previousColorLevels {
+            encoder.setTexture(source, index: 0)
+            encoder.setTexture(level, index: 1)
+            encoder.dispatchThreads(MTLSize(width: level.width, height: level.height, depth: 1),
+                                    threadsPerThreadgroup: Self.colorThreadgroupSize)
+            source = level
         }
+        encoder.endEncoding()
         previousViewProjection = viewProjection
     }
 
@@ -325,10 +331,15 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: Self.reflectionPixelFormat, width: width, height: height, mipmapped: true)
         descriptor.storageMode = .private
-        descriptor.usage = [.shaderRead, .renderTarget]
-        previousColorTexture = device.makeTexture(descriptor: descriptor)
-        previousColorTexture?.label = "Reflection Previous Color"
-        return previousColorTexture
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = "Reflection Previous Color"
+        previousColorTexture = texture
+        previousColorLevels = (0..<(texture?.mipmapLevelCount ?? 0)).compactMap { level in
+            texture?.makeTextureView(pixelFormat: Self.reflectionPixelFormat, textureType: .type2D,
+                                     levels: level..<(level + 1), slices: 0..<1)
+        }
+        return texture
     }
 
     /// The temporally accumulated reflection contribution (premultiplied HDR rgb + strength), or

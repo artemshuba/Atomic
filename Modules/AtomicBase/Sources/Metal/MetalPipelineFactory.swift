@@ -175,15 +175,18 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         instanced: Bool = false,
         sectionClipping: Bool = false,
-        writesNormals: Bool = false
+        writesNormals: Bool = false,
+        writesReflections: Bool = false
     ) throws -> MTLRenderPipelineState {
-        let constants = makeVelocityConstants(sectionClipping: sectionClipping, writesNormals: writesNormals)
+        let constants = makeVelocityConstants(
+            sectionClipping: sectionClipping, writesNormals: writesNormals, writesReflections: writesReflections)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = try library.makeFunction(name: instanced ? "v_velocity_instanced" : "v_velocity", constantValues: constants)
         descriptor.fragmentFunction = try library.makeFunction(
-            name: writesNormals ? "f_velocity_normals" : "f_velocity", constantValues: constants)
-        configureVelocityAttachments(descriptor, writesNormals: writesNormals)
+            name: velocityFragmentName("f_velocity", writesNormals: writesNormals, writesReflections: writesReflections),
+            constantValues: constants)
+        configureVelocityAttachments(descriptor, writesNormals: writesNormals, writesReflections: writesReflections)
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -196,22 +199,37 @@ enum MetalPipelineFactory {
         library: MTLLibrary,
         instanced: Bool = false,
         sectionClipping: Bool = false,
-        writesNormals: Bool = false
+        writesNormals: Bool = false,
+        writesReflections: Bool = false
     ) throws -> MTLRenderPipelineState {
         let vertexName = instanced ? "v_velocity_instanced_cutout" : "v_velocity_cutout"
-        let constants = makeVelocityConstants(sectionClipping: sectionClipping, writesNormals: writesNormals)
+        let constants = makeVelocityConstants(
+            sectionClipping: sectionClipping, writesNormals: writesNormals, writesReflections: writesReflections)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexDescriptor = makeVertexDescriptor()
         descriptor.vertexFunction = try library.makeFunction(name: vertexName, constantValues: constants)
         descriptor.fragmentFunction = try library.makeFunction(
-            name: writesNormals ? "f_velocity_cutout_normals" : "f_velocity_cutout", constantValues: constants)
-        configureVelocityAttachments(descriptor, writesNormals: writesNormals)
+            name: velocityFragmentName("f_velocity_cutout", writesNormals: writesNormals,
+                                       writesReflections: writesReflections),
+            constantValues: constants)
+        configureVelocityAttachments(descriptor, writesNormals: writesNormals, writesReflections: writesReflections)
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    /// Velocity function constants: 0 = section clipping, 1 = normals output. The normals constant is
-    /// set only when on, so the motion-only functions specialize exactly as before it existed.
-    private static func makeVelocityConstants(sectionClipping: Bool, writesNormals: Bool) -> MTLFunctionConstantValues {
+    /// The velocity fragment function for these outputs: `base`, then `_normals` and `_reflections` as
+    /// each is written.
+    private static func velocityFragmentName(_ base: String, writesNormals: Bool, writesReflections: Bool) -> String {
+        base + (writesNormals ? "_normals" : "") + (writesReflections ? "_reflections" : "")
+    }
+
+    /// Velocity function constants: 0 = section clipping, 1 = normals output, 2 = reflection surface
+    /// output. The output constants are set only when on, so the motion-only functions specialize
+    /// exactly as before they existed.
+    private static func makeVelocityConstants(
+        sectionClipping: Bool,
+        writesNormals: Bool,
+        writesReflections: Bool
+    ) -> MTLFunctionConstantValues {
         let constants = MTLFunctionConstantValues()
         var clips = sectionClipping
         constants.setConstantValue(&clips, type: .bool, index: 0)
@@ -219,13 +237,24 @@ enum MetalPipelineFactory {
             var normals = true
             constants.setConstantValue(&normals, type: .bool, index: 1)
         }
+        if writesReflections {
+            var reflections = true
+            constants.setConstantValue(&reflections, type: .bool, index: 2)
+        }
         return constants
     }
 
-    private static func configureVelocityAttachments(_ descriptor: MTLRenderPipelineDescriptor, writesNormals: Bool) {
+    private static func configureVelocityAttachments(
+        _ descriptor: MTLRenderPipelineDescriptor,
+        writesNormals: Bool,
+        writesReflections: Bool
+    ) {
         descriptor.colorAttachments[0].pixelFormat = MetalVelocityPass.motionPixelFormat
         if writesNormals {
             descriptor.colorAttachments[1].pixelFormat = MetalVelocityPass.normalPixelFormat
+        }
+        if writesReflections {
+            descriptor.colorAttachments[2].pixelFormat = MetalScreenSpaceReflectionPass.gBufferPixelFormat
         }
         descriptor.depthAttachmentPixelFormat = MetalVelocityPass.depthPixelFormat
         descriptor.rasterSampleCount = 1
@@ -328,18 +357,6 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
         descriptor.fragmentFunction = library.makeFunction(name: "f_reflection_trace")
-        descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    /// Injected reflections: the resolved picture scaled to the trace's size (`f_reflection_color`).
-    static func makeReflectionColorPipelineState(
-        device: MTLDevice,
-        library: MTLLibrary
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_ssr")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_reflection_color")
         descriptor.colorAttachments[0].pixelFormat = MetalScreenSpaceReflectionPass.reflectionPixelFormat
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
@@ -671,6 +688,8 @@ enum MetalPipelineFactory {
         descriptor.fragmentFunction = library.makeFunction(name: "f_point_shadow")
         descriptor.colorAttachments[0].pixelFormat = .r32Float
         descriptor.depthAttachmentPixelFormat = .depth32Float
+        // Layered: the vertex shader picks the cube face (`render_target_array_index`).
+        descriptor.inputPrimitiveTopology = .triangle
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -692,6 +711,8 @@ enum MetalPipelineFactory {
         descriptor.fragmentFunction = fragmentFunction
         descriptor.colorAttachments[0].pixelFormat = .r32Float
         descriptor.depthAttachmentPixelFormat = .depth32Float
+        // Layered: the vertex shader picks the cube face (`render_target_array_index`).
+        descriptor.inputPrimitiveTopology = .triangle
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -1007,45 +1028,6 @@ enum MetalPipelineFactory {
         descriptor.fragmentFunction = library.makeFunction(name: "f_volumetric")
         descriptor.colorAttachments[0].pixelFormat = .rgba16Float
         descriptor.colorAttachments[1].pixelFormat = .r32Float
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    /// The reduced-resolution SSAO pipeline (`f_raster_ao_reduced`): a fullscreen triangle writing the
-    /// single-channel occlusion factor to an `r16Float` target (no blending, no depth attachment). The
-    /// factor is reconstructed to full resolution by `f_raster_bloom_composite`'s bilateral upsample.
-    nonisolated static func makeAmbientOcclusionReducedPipelineState(
-        device: MTLDevice,
-        library: MTLLibrary
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_reduced")
-        descriptor.colorAttachments[0].pixelFormat = .r16Float
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    /// Fullscreen `r16Float` pipeline for the depth-aware AO denoise blur (runs between the AO
-    /// estimate pass and the composite when `denoiseStrength > 0`).
-    nonisolated static func makeAmbientOcclusionDenoisePipelineState(
-        device: MTLDevice,
-        library: MTLLibrary
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_denoise")
-        descriptor.colorAttachments[0].pixelFormat = .r16Float
-        return try device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    /// Fullscreen `r16Float` pipeline for the AO temporal accumulation (TAA frames only).
-    nonisolated static func makeAmbientOcclusionTemporalPipelineState(
-        device: MTLDevice,
-        library: MTLLibrary
-    ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
-        descriptor.fragmentFunction = library.makeFunction(name: "f_raster_ao_temporal")
-        descriptor.colorAttachments[0].pixelFormat = .r16Float
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
