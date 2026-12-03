@@ -5,20 +5,32 @@ import simd
 /// its bake has come, and the weight it is shown at.
 ///
 /// Layer 0 holds the environment: the sky a ray meets through the openings, and emissive and unlit
-/// surfaces. Each further layer holds one light, baked at unit white and shown at the light's colour times
-/// its intensity, so dimming, recolouring or switching a light off needs no bake. When the scene has more
-/// lights than layers, the last layer holds the rest at their own colours. A light that leaves the scene
-/// keeps its layer, shown at zero, until another light needs the room; a light that moves takes over the
-/// layer of the one it was (same kind, nearest) and re-bakes from that layer's last result.
+/// surfaces. Each further layer holds one fixture: a light, or the bulbs of one lamp (lights of one kind
+/// within ``fixtureRadius`` of the first). It is baked with its first light at unit white and the others
+/// relative to it, and shown at the first light's colour times its intensity, so dimming, recolouring or
+/// switching a lamp off needs no bake. When the scene has more fixtures than layers, the last layer holds
+/// the rest at their own colours. A fixture that leaves the scene keeps its layer, shown at zero, until
+/// another needs the room; one that moves takes over the layer of the one it was (same kind, nearest) and
+/// re-bakes from that layer's last result.
 struct LightmapLayers {
     /// What a layer holds.
     enum Source: Equatable {
         case none
         case environment
-        /// One light at unit white: its shape, without colour or intensity.
-        case light(RenderLight)
-        /// Lights at their own colours, when there are more lights than layers.
+        /// One fixture's lights, the first at unit white and the others relative to it.
+        case fixture([RenderLight])
+        /// Lights at their own colours, when there are more fixtures than layers.
         case group([RenderLight])
+    }
+
+    /// A light, or the bulbs of one lamp, as one layer bakes and shows it.
+    struct Fixture {
+        /// Its lights as the layer bakes them: the first at unit white, the others relative to it.
+        var shapes: [RenderLight]
+        /// Its lights as they are.
+        var lights: [RenderLight]
+        /// The first light's colour times its intensity: what the layer is shown at.
+        var weight: SIMD3<Float>
     }
 
     /// One layer's state.
@@ -39,6 +51,11 @@ struct LightmapLayers {
         /// The lights it bakes, as the bake sees them.
         var bakedLights: [RenderLight] = []
     }
+
+    /// Lights of one kind this close to a fixture's first light, metres, are its bulbs and share its layer.
+    static let fixtureRadius: Float = 0.75
+    /// Relative colours of a fixture's lights are kept to this step, so float noise does not re-bake it.
+    private static let relativeColorStep: Float = 1e-3
 
     /// Sweeps shown one by one before the sums restart from settled light, after a start from nothing…
     static let initialWarmupSweeps = 8
@@ -181,61 +198,54 @@ struct LightmapLayers {
         }
     }
 
-    /// Gives every light a layer, keeping the ones they already have, and sets the weights. Returns whether
-    /// the lights any layer bakes changed.
+    /// Gives every fixture a layer, keeping the ones they already have, and sets the weights. Returns
+    /// whether the lights any layer bakes changed.
     mutating func assign(lights: [RenderLight]) -> Bool {
         let before = bakedLights
-        let lightLayers = layers.count - 1
-        let overflows = lights.count > lightLayers
+        let fixtures = Self.fixtures(of: lights)
+        let overflows = fixtures.count > layers.count - 1
         let singles = Array(1..<(overflows ? layers.count - 1 : layers.count))
-        // Directional lights (the sun) take their own layers first, then the others in order.
-        let order = lights.indices.sorted { first, second in
-            let firstSun = lights[first].type == .directional
-            let secondSun = lights[second].type == .directional
-            return firstSun != secondSun ? firstSun : first < second
-        }
 
-        var owner = [Int?](repeating: nil, count: lights.count)
+        var owner = [Int?](repeating: nil, count: fixtures.count)
         var taken = Set<Int>()
-        // A layer that already holds the light.
-        for light in order {
-            let shape = Self.shape(of: lights[light])
-            if let index = singles.first(where: { !taken.contains($0) && layers[$0].source == .light(shape) }) {
-                owner[light] = index
+        // A layer that already holds the fixture.
+        for (fixture, candidate) in fixtures.enumerated() {
+            if let index = singles.first(where: {
+                !taken.contains($0) && layers[$0].source == .fixture(candidate.shapes)
+            }) {
+                owner[fixture] = index
                 taken.insert(index)
             }
         }
-        // Then the layer of a light of the same kind that left (it moved), an empty layer, any other.
-        for light in order where owner[light] == nil {
+        // Then the layer of a fixture of the same kind that left (it moved), an empty layer, any other.
+        for (fixture, candidate) in fixtures.enumerated() where owner[fixture] == nil {
             let free = singles.filter { !taken.contains($0) }
             guard !free.isEmpty else { break }
 
-            let shape = Self.shape(of: lights[light])
-            if let moved = Self.nearestOfSameKind(shape, among: free, in: layers) {
-                layers[moved].source = .light(shape)
-                restart(moved, fresh: !layers[moved].holdsLight)
-                owner[light] = moved
+            let index: Int
+            if let moved = Self.nearestOfSameKind(candidate.shapes[0], among: free, in: layers) {
+                index = moved
+                restart(index, fresh: !layers[index].holdsLight)
             } else {
-                let index = free.first { layers[$0].source == .none } ?? free[0]
-                layers[index].source = .light(shape)
+                index = free.first { layers[$0].source == .none } ?? free[0]
                 restart(index, fresh: true)
-                owner[light] = index
             }
-            taken.insert(owner[light]!)
+            layers[index].source = .fixture(candidate.shapes)
+            owner[fixture] = index
+            taken.insert(index)
         }
 
         for index in 1..<layers.count {
             layers[index].isPresent = taken.contains(index)
             layers[index].weight = .zero
         }
-        for (light, index) in owner.enumerated() {
+        for (fixture, index) in owner.enumerated() {
             guard let index else { continue }
-            let color = lights[light].color
-            layers[index].weight = SIMD3<Float>(color.x, color.y, color.z) * lights[light].intensity
-            layers[index].bakedLights = [Self.shape(of: lights[light])]
+            layers[index].weight = fixtures[fixture].weight
+            layers[index].bakedLights = fixtures[fixture].shapes
         }
         if overflows {
-            assignGroup(lights.indices.filter { owner[$0] == nil }.map { lights[$0] })
+            assignGroup(fixtures.indices.filter { owner[$0] == nil }.flatMap { fixtures[$0].lights })
         }
 
         if bakedLights != before || weights != previousWeights {
@@ -243,6 +253,29 @@ struct LightmapLayers {
         }
         previousWeights = weights
         return bakedLights != before
+    }
+
+    /// The scene's lights as fixtures: each directional light alone, first; then each other light joins
+    /// the first fixture of its kind whose first light lies within ``fixtureRadius``.
+    static func fixtures(of lights: [RenderLight]) -> [Fixture] {
+        let ordered = lights.filter { $0.type == .directional } + lights.filter { $0.type != .directional }
+        var groups: [[RenderLight]] = []
+        for light in ordered {
+            if light.type != .directional,
+               let group = groups.firstIndex(where: {
+                   $0[0].type == light.type && ($0[0].position - light.position).length() <= fixtureRadius
+               }) {
+                groups[group].append(light)
+            } else {
+                groups.append([light])
+            }
+        }
+
+        return groups.map { members in
+            let weight = emitted(by: members[0])
+            return Fixture(shapes: members.map { relativeShape(of: $0, to: weight) }, lights: members,
+                           weight: weight)
+        }
     }
 
     /// The last layer holds `group` at their own colours.
@@ -263,20 +296,33 @@ struct LightmapLayers {
         layers.indices.reduce(UInt32(0)) { include($1) ? $0 | (1 << UInt32($1)) : $0 }
     }
 
-    /// A light as a layer bakes it: unit white, so its colour and intensity become the layer's weight.
-    static func shape(of light: RenderLight) -> RenderLight {
+    /// The colour a light sends out: its colour times its intensity.
+    private static func emitted(by light: RenderLight) -> SIMD3<Float> {
+        SIMD3<Float>(light.color.x, light.color.y, light.color.z) * light.intensity
+    }
+
+    /// `light` as a layer bakes it: its colour relative to the fixture's `weight`, at unit intensity. A
+    /// channel the first light does not send out counts as one, so a fixture switched off at its first
+    /// light keeps the shape it had when its bulbs were alike.
+    private static func relativeShape(of light: RenderLight, to weight: SIMD3<Float>) -> RenderLight {
+        let own = emitted(by: light)
+        var relative = SIMD3<Float>(repeating: 1)
+        for channel in 0..<3 where weight[channel] > 1e-6 {
+            relative[channel] = (own[channel] / weight[channel] / relativeColorStep).rounded() * relativeColorStep
+        }
         var shape = light
-        shape.color = Vector3(1, 1, 1)
+        shape.color = Vector3(relative.x, relative.y, relative.z)
         shape.intensity = 1
         return shape
     }
 
-    /// Among `candidates`, the layer whose light is of the same kind as `shape`, nearest to it.
+    /// Among `candidates`, the layer whose fixture's first light is of the same kind as `shape`, nearest to it.
     private static func nearestOfSameKind(_ shape: RenderLight, among candidates: [Int],
                                           in layers: [Layer]) -> Int? {
         var best: (index: Int, distance: Float)?
         for index in candidates {
-            guard case .light(let other) = layers[index].source, other.type == shape.type else { continue }
+            guard case .fixture(let others) = layers[index].source, let other = others.first,
+                  other.type == shape.type else { continue }
 
             let offset = other.position - shape.position
             let distance = shape.type == .directional ? 0 : offset.length()

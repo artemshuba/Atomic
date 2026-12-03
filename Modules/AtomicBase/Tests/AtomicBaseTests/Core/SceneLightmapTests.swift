@@ -123,14 +123,34 @@ final class SceneLightmapTests: XCTestCase {
         XCTAssertEqual(renderer.lightmapSweepCountForTesting, settled, "weights alone cost no sweeps")
     }
 
+    /// A lamp's bulbs share one layer, so a lamp of two bulbs dimmed as a whole costs no sweeps even when
+    /// the layers leave room for one lamp only (the environment's, the sun's and one more).
+    func testTheBulbsOfOneLampShareALayer() async throws {
+        let renderer = try makeRenderer(lightmap: true, maxLayers: 3)
+        let (scene, camera, _) = makeRoom(window: false)
+        let bulbs = [Vector3(-0.15, 0.6, 0), Vector3(0.15, 0.6, 0)].map { position in
+            scene.addLight(name: "Bulb", type: .point, intensity: 1, range: 6, position: position)
+        }
+        let lit = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        let settled = renderer.lightmapSweepCountForTesting
+
+        for bulb in bulbs {
+            bulb.getComponent(LightComponent.self)?.intensity = 0.5
+        }
+        let dimmed = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+
+        XCTAssertLessThan(dimmed.green, lit.green * 0.85, "the dimmed lamp lights the ceiling less")
+        XCTAssertEqual(renderer.lightmapSweepCountForTesting, settled, "one weight for the lamp, no sweeps")
+    }
+
     /// With more lights than layers the last layer holds the rest at their own colours, so a change to one
     /// of them bakes that layer again.
     func testALampBeyondTheLayersBakesAgainWhenDimmed() async throws {
         let renderer = try makeRenderer(lightmap: true, maxLayers: 2)
         let (scene, camera, _) = makeRoom(window: false)
-        scene.addLight(name: "Lamp A", type: .point, intensity: 2, range: 6, position: Vector3(-1, 0.6, 0))
+        scene.addLight(name: "Lamp A", type: .point, intensity: 2, range: 6, position: Vector3(-1.2, 0.6, 0))
         let second = scene.addLight(name: "Lamp B", type: .point, intensity: 2, range: 6,
-                                    position: Vector3(1, 0.6, 0))
+                                    position: Vector3(1.2, 0.6, 0))
         _ = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
         let settled = renderer.lightmapSweepCountForTesting
 

@@ -88,6 +88,9 @@ final class MetalLightmapPass: @unchecked Sendable {
     private static let minimumFrameSamples = 2048
     /// Weight of the latest timed frame in the speed estimate.
     private static let rateSmoothing = 0.3
+    /// Bytes the bake's own copy of the material textures may take. A bounce needs only the colour of a
+    /// surface, not its detail, so far less than the path tracer's 512 MB will do; textures shrink to fit.
+    private static let materialTextureByteBudget = 48 * 1024 * 1024
 
     private let device: MTLDevice
     private let textureAtlas: MetalPathTracerTextureAtlas
@@ -244,7 +247,8 @@ final class MetalLightmapPass: @unchecked Sendable {
             triangleBuffer = nil
         }
         let references = MetalPathTracerPass.materialTextureReferences(from: scene)
-        let textures = textureAtlas.frame(for: references, allowsSynchronousBuild: isStill(budget))
+        let textures = textureAtlas.frame(for: references, byteBudget: Self.materialTextureByteBudget,
+                                          allowsSynchronousBuild: isStill(budget))
         updateLayers(settings: settings, lights: snapshot.lights,
                      environment: EnvironmentKey(skyRadiance: skyRadiance, hasEnvironmentCube: cube != nil),
                      scene: SceneKey(casterGeneration: casterGeneration,
