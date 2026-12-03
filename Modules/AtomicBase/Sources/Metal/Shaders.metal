@@ -394,18 +394,34 @@ static float3 height_bump_normal(float3 surfaceNormal,
 // World-space triplanar texture mapping (`MaterialTextureMapping.worldTriplanar`): each map is sampled on
 // the three axis planes, x-facing through world (z, y), y-facing through (x, z), z-facing through (x, y),
 // in the material's UV transform, and blended by the geometric normal to the fourth power — the mapping
-// procedural surface shaders use, so a bake of one draws where its shader drew.
+// procedural surface shaders use, so a bake of one draws where its shader drew. The y-facing plane may be turned
+// about the vertical (`MaterialUVTransform.horizontalRotation`: a floor laid at an angle); its maps' u then runs
+// along (cos, sin) of the turn in world (x, z).
 struct TriplanarMapping {
     float2 uvX;
     float2 uvY;
     float2 uvZ;
     float3 weights;
+    /// Cosine and sine of the y-facing plane's turn.
+    float2 turnY;
 };
 
-static TriplanarMapping triplanar_mapping(float3 worldPos, float3 geometricNormal, float4 uvTransform) {
+/// World (x, z) in the turned y-facing plane's frame: along its u and its v.
+static float2 triplanar_into_turned_plane(float2 xz, float2 turn) {
+    return float2(turn.x * xz.x + turn.y * xz.y, turn.x * xz.y - turn.y * xz.x);
+}
+
+/// A vector in the turned y-facing plane's frame (along u, along v) back in world (x, z).
+static float2 triplanar_out_of_turned_plane(float2 uv, float2 turn) {
+    return float2(turn.x * uv.x - turn.y * uv.y, turn.y * uv.x + turn.x * uv.y);
+}
+
+static TriplanarMapping triplanar_mapping(float3 worldPos, float3 geometricNormal, float4 uvTransform,
+                                          float2 horizontalTurn) {
     TriplanarMapping mapping;
+    mapping.turnY = horizontalTurn;
     mapping.uvX = worldPos.zy * uvTransform.zw + uvTransform.xy;
-    mapping.uvY = worldPos.xz * uvTransform.zw + uvTransform.xy;
+    mapping.uvY = triplanar_into_turned_plane(worldPos.xz, mapping.turnY) * uvTransform.zw + uvTransform.xy;
     mapping.uvZ = worldPos.xy * uvTransform.zw + uvTransform.xy;
     float3 weights = pow(abs(geometricNormal), float3(4.0));
     mapping.weights = weights / max(weights.x + weights.y + weights.z, 1e-5);
@@ -461,7 +477,8 @@ static float3 triplanar_normal(texture2d<float> map, sampler textureSampler, Tri
     float3 normalY = unpack_normal_map(map, textureSampler, mapping.uvY, twoChannel);
     float3 normalZ = unpack_normal_map(map, textureSampler, mapping.uvZ, twoChannel);
     normalX = float3(normalX.xy + geometricNormal.zy, abs(normalX.z) * geometricNormal.x);
-    normalY = float3(normalY.xy + geometricNormal.xz, abs(normalY.z) * geometricNormal.y);
+    normalY = float3(triplanar_out_of_turned_plane(normalY.xy, mapping.turnY) + geometricNormal.xz,
+                     abs(normalY.z) * geometricNormal.y);
     normalZ = float3(normalZ.xy + geometricNormal.xy, abs(normalZ.z) * geometricNormal.z);
     return normalize(normalX.zyx * mapping.weights.x + normalY.xzy * mapping.weights.y
                      + normalZ.xyz * mapping.weights.z);
@@ -634,8 +651,10 @@ static float triplanar_parallax(thread TriplanarMapping& mapping, float3 geometr
     }
     if (mapping.weights.y > parallaxMinimumWeight) {
         float shade = 1.0;
-        mapping.uvY = parallax_plane(mapping.uvY, dxY, dyY, float3(view.xz, view.y * facing.y),
-                                     float3(light.xz, light.y * facing.y), depth, heightMap, textureSampler, shade);
+        mapping.uvY = parallax_plane(mapping.uvY, dxY, dyY,
+                                     float3(triplanar_into_turned_plane(view.xz, mapping.turnY), view.y * facing.y),
+                                     float3(triplanar_into_turned_plane(light.xz, mapping.turnY), light.y * facing.y),
+                                     depth, heightMap, textureSampler, shade);
         visibility += shade * mapping.weights.y;
         weight += mapping.weights.y;
     }
@@ -752,7 +771,8 @@ static float4 shade_forward_main(VSOut in,
         materialUV.y += part_edge_wrap(in.uv1.y, N, in.tangent.xyz) * material.uvTransform.w;
         materialUV += part_texture_offset(in.uv1.x);
     }
-    TriplanarMapping triplanarMapping = triplanar_mapping(in.worldPos, N, material.uvTransform);
+    TriplanarMapping triplanarMapping = triplanar_mapping(in.worldPos, N, material.uvTransform,
+                                                          material.horizontalTurn.xy);
     float roughnessTextureFactor = max(material.textureFactors.x, 0.0);
     float metallicTextureFactor = max(material.textureFactors.y, 0.0);
     float ambientOcclusionStrength = saturate(material.textureFactors.z);

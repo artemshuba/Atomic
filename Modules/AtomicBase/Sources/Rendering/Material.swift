@@ -1813,14 +1813,20 @@ public struct MaterialUVTransform: Sendable, Equatable {
     public var offset: Vector2
     /// UV scale/tiling factor.
     public var scale: Vector2
+    /// Radians the maps of ``MaterialTextureMapping/worldTriplanar`` turn about the vertical on faces that look up
+    /// or down: a floor laid at an angle. Their u then runs along `(cos, sin)` of it in world (x, z) instead of
+    /// along x, before scale and offset. Faces that look sideways, and the other mappings, ignore it.
+    public var horizontalRotation: Float
 
     /// Creates a UV transform.
     public init(
         offset: Vector2 = .zero,
-        scale: Vector2 = Vector2(1, 1)
+        scale: Vector2 = Vector2(1, 1),
+        horizontalRotation: Float = 0
     ) {
         self.offset = offset
         self.scale = scale
+        self.horizontalRotation = horizontalRotation
     }
 }
 
@@ -2156,6 +2162,7 @@ struct MaterialUniforms {
     // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r),
     // z=has subsurface mask (texture 31, read .r), w=reserved
     var alphaMask: SIMD4<Float>
+    var horizontalTurn: SIMD4<Float> // xy=cos, sin of the turn of world-triplanar maps on up-facing faces (MaterialUVTransform.horizontalRotation), zw=reserved
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),
@@ -2366,8 +2373,16 @@ struct MaterialUniforms {
                 hasOpacityTexture ? 1 : 0,
                 hasSubsurfaceTexture ? 1 : 0,
                 blendMode == .opaque ? 0 : 1
-            )
+            ),
+            horizontalTurn: horizontalTurn(uvTransform.horizontalRotation)
         )
+    }
+
+    /// The cosine and sine of `radians`, a turn of none for one that is not finite: worked out once a draw, not
+    /// once a pixel.
+    private static func horizontalTurn(_ radians: Float) -> SIMD4<Float> {
+        guard radians.isFinite, radians != 0 else { return SIMD4<Float>(1, 0, 0, 0) }
+        return SIMD4<Float>(cos(radians), sin(radians), 0, 0)
     }
 
     /// Maximum number of weighted baked-lighting layers a ``TextureMaterial`` composes over its base
@@ -2442,7 +2457,8 @@ struct MaterialUniforms {
             lightLayerWeights: SIMD4<Float>(repeating: 1),
             // A portal backdrop is never alpha-cutout: it returns from the forward shader before the
             // test and has no base-colour alpha of its own.
-            alphaMask: .zero
+            alphaMask: .zero,
+            horizontalTurn: SIMD4<Float>(1, 0, 0, 0)
         )
     }
 

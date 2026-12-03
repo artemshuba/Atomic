@@ -175,7 +175,8 @@ public final class MaterialThumbnailRenderer {
                 "disp:" + tex(textured.displacementTexture),
                 "ssTex:" + tex(textured.subsurfaceTexture),
                 "uv:\(textured.uvTransform.offset.x),\(textured.uvTransform.offset.y),"
-                    + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)",
+                    + "\(textured.uvTransform.scale.x),\(textured.uvTransform.scale.y)"
+                    + (textured.uvTransform.horizontalRotation == 0 ? "" : ",\(textured.uvTransform.horizontalRotation)"),
                 "f:\(textured.textureFactors.roughness),\(textured.textureFactors.metallic),"
                     + "\(textured.textureFactors.ambientOcclusionStrength),"
                     + "\(textured.textureFactors.displacementScale)"

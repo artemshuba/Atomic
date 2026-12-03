@@ -147,6 +147,7 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
         var worldMatrix: simd_float4x4
         var uvScale: SIMD2<Float>
         var uvOffset: SIMD2<Float>
+        var horizontalRotation: Float
     }
 
     var items: [Item]
@@ -157,7 +158,8 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
             return Item(
                 worldMatrix: item.worldMatrix.simdMatrix,
                 uvScale: uvTransform.scale,
-                uvOffset: uvTransform.offset
+                uvOffset: uvTransform.offset,
+                horizontalRotation: Self.horizontalRotation(of: item.material)
             )
         }
     }
@@ -172,6 +174,15 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
             SIMD2<Float>(texture.uvTransform.scale.x, texture.uvTransform.scale.y),
             SIMD2<Float>(texture.uvTransform.offset.x, texture.uvTransform.offset.y)
         )
+    }
+
+    /// The radians a world-mapped material's maps turn on up-facing faces
+    /// (``MaterialUVTransform/horizontalRotation``), none for any other material.
+    static func horizontalRotation(of material: RenderMaterialSnapshot) -> Float {
+        guard case .texture(let texture) = material else { return 0 }
+
+        let rotation = texture.uvTransform.horizontalRotation
+        return rotation.isFinite ? rotation : 0
     }
 }
 

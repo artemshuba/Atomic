@@ -73,6 +73,7 @@ struct MaterialUniforms {
     float4 emissionTextureOptions; // x=has emission texture, y=baked-lighting layer count [0,4], z=emission daylight suppression, w=diffuse roughness (0 = Lambert)
     float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
     float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), z=has subsurface mask (texture 31, read .r), w=blended, alpha or additive (1: output alpha is the resolved opacity)
+    float4 horizontalTurn; // xy=cos, sin of the turn of the world-triplanar maps' y-facing plane about the vertical (MaterialUVTransform.horizontalRotation), zw=reserved
 };
 
 /// Decodes a lighting-channel mask (`LightingChannels.shaderValue`): 0 encodes every channel, so a

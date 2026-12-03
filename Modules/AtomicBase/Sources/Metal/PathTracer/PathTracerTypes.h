@@ -67,7 +67,8 @@ struct PathTracerTriangle {
 };
 
 // `v0.w`, mirroring `MaterialTextureMapping`. A world-mapped triangle keeps its maps' offset and scale in
-// `uv0uv1` instead of corner UVs, which it has no use for.
+// `uv0uv1` instead of corner UVs, which it has no use for, and in `v2.w` the radians its up-facing plane's maps
+// turn about the vertical (`MaterialUVTransform.horizontalRotation`).
 constant int ptMappingUV = 0;
 constant int ptMappingWorld = 1;
 constant int ptMappingPart = 2;

@@ -166,9 +166,13 @@ static inline void pt_map_hit(thread PreviewHit& hit) {
             alongU = float3(0.0, 0.0, 1.0);
             alongV = float3(0.0, 1.0, 0.0);
         } else if (pick < weights.x + weights.y) {
-            plane = hit.position.xz;
-            alongU = float3(1.0, 0.0, 0.0);
-            alongV = float3(0.0, 0.0, 1.0);
+            // Turned about the vertical: u runs along (cos, sin) in world (x, z), as the raster's
+            // `triplanar_into_turned_plane`.
+            float turn = hit.triangle.v2.w;
+            float2 along = float2(cos(turn), sin(turn));
+            plane = float2(dot(hit.position.xz, along), dot(hit.position.xz, float2(-along.y, along.x)));
+            alongU = float3(along.x, 0.0, along.y);
+            alongV = float3(-along.y, 0.0, along.x);
         } else {
             plane = hit.position.xy;
             alongU = float3(1.0, 0.0, 0.0);

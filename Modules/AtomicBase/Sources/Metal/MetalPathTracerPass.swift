@@ -2110,6 +2110,8 @@ final class MetalPathTracerPass {
         var textureMapping: Float = 0
         /// The maps' UV offset (xy) and scale (zw): what a world-mapped triangle carries for its UVs.
         var uvTransform = SIMD4<Float>(0, 0, 1, 1)
+        /// ``MaterialUVTransform/horizontalRotation``: what a world-mapped triangle carries in `v2.w`.
+        var horizontalRotation: Float = 0
         /// The base-colour map's mean, where it is not resident.
         var meanMapColor = SIMD3<Float>(1, 1, 1)
         /// ``SurfaceProperties/diffuseTransmission`` (`lightmapUV2AndCount.w`).
@@ -2170,6 +2172,7 @@ final class MetalPathTracerPass {
             cameraVisibility: PathTracerCameraVisibility.bits(cullMode: material.cullMode),
             textureMapping: textureMapping(for: material),
             uvTransform: uvOffsetAndScale(for: material),
+            horizontalRotation: PathTracerInstancePlacementKey.horizontalRotation(of: material),
             meanMapColor: meanMapColor(for: material),
             diffuseTransmission: diffuseTransmission(for: material)
         )
@@ -2241,7 +2244,7 @@ final class MetalPathTracerPass {
         GPUPathTracerTriangle(
             v0: SIMD4<Float>(v0.x, v0.y, v0.z, lanes.textureMapping),
             v1: SIMD4<Float>(v1.x, v1.y, v1.z, lanes.textureMapping == partMapping ? lanes.uvTransform.w : 0),
-            v2: SIMD4<Float>(v2.x, v2.y, v2.z, 0),
+            v2: SIMD4<Float>(v2.x, v2.y, v2.z, lanes.textureMapping == worldMapping ? lanes.horizontalRotation : 0),
             normalAndLighting: SIMD4<Float>(normal.x, normal.y, normal.z, lanes.lightingFlag),
             baseColorAndRoughness: lanes.baseColorAndRoughness,
             material: lanes.material,
