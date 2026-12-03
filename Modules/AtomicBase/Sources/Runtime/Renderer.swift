@@ -3055,14 +3055,17 @@ public struct RendererStats: Equatable, Sendable {
     public var probeVolumeUpdatePending: Bool = false
     /// Texels the scene lightmap bakes (``RendererLightmapSettings``); 0 when it is off.
     public var lightmapTexelCount: Int = 0
-    /// Samples every lightmap texel holds in the bake's current accumulation.
+    /// Samples every lightmap texel holds in the bake's current accumulation: the fewest of any layer shown.
     public var lightmapSamplesPerTexel: Int = 0
+    /// Lightmap layers in use: the environment's and one per light (``RendererLightmapSettings/maxLayers``).
+    public var lightmapLayerCount: Int = 0
     /// Whether the lightmap bake has work left (the live view keeps rendering until it settles).
     public var lightmapBakePending: Bool = false
     /// GPU milliseconds the last timed lightmap bake frame took; 0 when no bake ran or the device has no
     /// timestamp counters. Published a frame or two late.
     public var lightmapBakeMilliseconds: Double = 0
-    /// Bytes the lightmap holds on the GPU: its atlas textures, texel list, sums and scene triangles.
+    /// Bytes the lightmap holds on the GPU: its atlas textures and layers, texel list, sums and scene
+    /// triangles.
     public var lightmapMemoryBytes: Int = 0
     /// Path-tracer bottom-level acceleration structures (BLAS) built this frame on the hardware
     /// (Metal RT) backend — distinct immutable mesh generations, even when many instances share one.

@@ -7,17 +7,28 @@
 //
 // Stored value: the cosine-weighted mean incoming radiance (E / π), which the forward shader multiplies by
 // the albedo exactly as it does its ambient term.
+//
+// Light is linear, so it is kept in layers, one per source, summed by weight when shown
+// (`lightmap_composite`): layer 0 holds the environment (sky through the openings, emissive and unlit
+// surfaces), each further layer one light baked at unit white, or the last one a group of lights at their
+// own colours. A path carries one radiance per layer, and a lightmapped hit reads each layer's own last
+// result, so every layer bounces only its own light. Turning a light down, off or to another colour changes
+// its weight, not its layer.
 
 #include "ShaderCommon.h"
 #include "PathTracer/PathTracerIntegrator.h"
 #include <metal_raytracing>
 using namespace raytracing;
 
+/// Most layers a lightmap holds (`RendererLightmapSettings.maxLayers`).
+constant uint lightmapMaxLayers = 16;
+
 struct LightmapBakeUniforms {
     float4 skyRadiance;   // rgb = radiance of the sky a ray that leaves sees, w = environment cube intensity (0 = none)
     float4 range;         // x = texel count, y = first texel of this dispatch, z = sample index, w = threads
-    float4 counts;        // x = triangle count, y = texture region count, z = bounces off the lightmap, w = 1 when the feedback texture holds light
+    float4 counts;        // x = triangle count, y = texture region count, z = bounces off the lightmap, w = layer count
     float4 atlasSize;     // xy = atlas size in texels, zw = denoise step and pass (denoise only)
+    uint4 layers;         // x = layers that gather this sweep (bit mask), y = layers whose feedback holds light, z = the layer a resolve or reset works on, w = 1 when a reset also empties the back-face counts
 };
 
 /// One texel on lightmapped geometry: where it lies and which way it faces.
@@ -85,18 +96,21 @@ static PreviewHit lightmap_closest_opaque_hit(thread const RTSceneQuery& scene, 
     return hit;
 }
 
+/// `lights` holds every layer's lights in turn; `layerLights[l]` is layer l's first light and count, and
+/// `layerLightUniforms[l]` carries that count for the path tracer's direct-light code.
 kernel void lightmap_bake(constant LightmapBakeUniforms& U [[buffer(0)]],
                           constant PathTracerTriangle* triangles [[buffer(1)]],
                           constant uint* instancePrimitiveOffsets [[buffer(2)]],
                           constant uint* primitiveTriangleIndices [[buffer(3)]],
                           instance_acceleration_structure accelerationStructure [[buffer(4)]],
                           constant PathTracerLight* lights [[buffer(5)]],
-                          constant PathTracerUniforms& lightUniforms [[buffer(6)]],
+                          constant PathTracerUniforms* layerLightUniforms [[buffer(6)]],
                           constant PathTracerTextureRegion* regions [[buffer(7)]],
                           device const LightmapTexel* texels [[buffer(8)]],
                           device float4* sums [[buffer(9)]],
-                          device float* backfaces [[buffer(10)]],
-                          texture2d<float> feedback [[texture(0)]],
+                          device float2* backfaces [[buffer(10)]],
+                          constant uint2* layerLights [[buffer(11)]],
+                          texture2d_array<float> feedback [[texture(0)]],
                           texturecube<float> environment [[texture(1)]],
                           texture2d<float> atlasSRGB8 [[texture(3)]],
                           texture2d<float> atlasLinear8 [[texture(9)]],
@@ -117,26 +131,34 @@ kernel void lightmap_bake(constant LightmapBakeUniforms& U [[buffer(0)]],
     RTSceneQuery scene{triangles, uint(U.counts.x), instancePrimitiveOffsets, primitiveTriangleIndices,
                        accelerationStructure, cutout};
     constexpr sampler feedbackSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    bool feedbackHoldsLight = U.counts.w > 0.5;
     uint bounces = uint(U.counts.z);
+    uint layerCount = min(uint(U.counts.w), lightmapMaxLayers);
+    uint gathering = U.layers.x;
+    uint feedbackLayers = U.layers.y;
+    bool gathersEnvironment = (gathering & 1u) != 0u;
 
     float3 normal = normalize(texel.normal.xyz);
     float3 origin = texel.position.xyz + normal * lightmapRayOffset;
     uint seed = index * 9781u + 1u;
     float3 direction = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
     float3 throughput = float3(1.0);
-    float3 radiance = float3(0.0);
+    float3 radiance[lightmapMaxLayers];
+    for (uint layer = 0; layer < lightmapMaxLayers; ++layer) {
+        radiance[layer] = float3(0.0);
+    }
 
     for (uint depth = 0; ; ++depth) {
         PreviewHit hit = lightmap_closest_opaque_hit(scene, origin, direction, throughput);
         if (!hit.didHit) {
-            radiance += throughput * lightmap_sky(direction, U, environment);
+            if (gathersEnvironment) {
+                radiance[0] += throughput * lightmap_sky(direction, U, environment);
+            }
             break;
         }
         if (!hit.frontFacing && pt_diffuse_transmission(hit.triangle) <= 0.0) {
             if (depth == 0) {
                 // The texel lies inside geometry this way (a floor under a wall): no sample.
-                backfaces[index] += 1.0;
+                backfaces[index] += float2(1.0);
                 return;
             }
             break;
@@ -145,26 +167,40 @@ kernel void lightmap_bake(constant LightmapBakeUniforms& U [[buffer(0)]],
         bool emissive = hit.triangle.material.z > 0.5;
         bool lit = hit.triangle.normalAndLighting.w > 0.5;
         if (emissive || !lit) {
-            radiance += throughput * preview_unlit_surface_radiance(hit, direction, atlas, regions, regionCount,
-                                                                    materialSampler, PT_BAKED_LIGHTING_IGNORED);
+            if (gathersEnvironment) {
+                radiance[0] += throughput * preview_unlit_surface_radiance(hit, direction, atlas, regions,
+                                                                           regionCount, materialSampler,
+                                                                           PT_BAKED_LIGHTING_IGNORED);
+            }
             break;
         }
 
-        // What the surface sends back: emission, and its albedo under the lights and under the light
-        // that reaches it already bounced.
+        // What the surface sends back: emission, and its albedo under each layer's lights and under the
+        // light of that layer that reaches it already bounced.
         float3 baseColor = preview_base_color(hit, atlas, regions, regionCount, materialSampler);
-        float3 direct = preview_direct_lighting(hit, baseColor, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, float3(0.0), 1.0,
-                                                0.0, 0.0, hit.normal, -direction, false, scene, lights,
-                                                lightUniforms, atlas, regions, regionCount, materialSampler,
-                                                sampleIndex, seed + depth * 7919u);
-        radiance += throughput * (direct + preview_emission(hit, atlas, regions, regionCount, materialSampler));
+        if (gathersEnvironment) {
+            radiance[0] += throughput * preview_emission(hit, atlas, regions, regionCount, materialSampler);
+        }
+        for (uint layer = 1; layer < layerCount; ++layer) {
+            uint2 layerRange = layerLights[layer];
+            if ((gathering & (1u << layer)) == 0u || layerRange.y == 0u) {
+                continue;
+            }
+            radiance[layer] += throughput * preview_direct_lighting(
+                hit, baseColor, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, float3(0.0), 1.0, 0.0, 0.0, hit.normal, -direction,
+                false, scene, lights + layerRange.x, layerLightUniforms[layer], atlas, regions, regionCount,
+                materialSampler, sampleIndex, seed + depth * 7919u + layer * 131u);
+        }
 
         float4 chart = lightmap_chart(hit.triangle);
         if (chart.x > 0.0) {
-            if (feedbackHoldsLight) {
-                float2 uv = hit.lightmapUV * chart.xy + chart.zw;
-                radiance += throughput * baseColor * max(feedback.sample(feedbackSampler, uv, level(0)).rgb,
-                                                         float3(0.0));
+            float2 uv = hit.lightmapUV * chart.xy + chart.zw;
+            for (uint layer = 0; layer < layerCount; ++layer) {
+                uint bit = 1u << layer;
+                if ((gathering & bit) != 0u && (feedbackLayers & bit) != 0u) {
+                    float3 bounced = feedback.sample(feedbackSampler, uv, layer, level(0)).rgb;
+                    radiance[layer] += throughput * baseColor * max(bounced, float3(0.0));
+                }
             }
             break;
         }
@@ -182,26 +218,30 @@ kernel void lightmap_bake(constant LightmapBakeUniforms& U [[buffer(0)]],
         }
     }
 
-    if (all(isfinite(radiance))) {
-        sums[index] += float4(radiance, 1.0);
+    backfaces[index].y += 1.0;
+    for (uint layer = 0; layer < layerCount; ++layer) {
+        if ((gathering & (1u << layer)) != 0u && all(isfinite(radiance[layer]))) {
+            sums[layer * texelCount + index] += float4(radiance[layer], 1.0);
+        }
     }
 }
 
-/// Sums to irradiance at each texel's atlas place; a texel that mostly met back faces is left empty.
+/// One layer's sums (`U.layers.z`) to irradiance at each texel's atlas place; a texel whose samples mostly
+/// met back faces, over every sweep since the layout, is left empty.
 kernel void lightmap_resolve(constant LightmapBakeUniforms& U [[buffer(0)]],
                              device const LightmapTexel* texels [[buffer(8)]],
                              device const float4* sums [[buffer(9)]],
-                             device const float* backfaces [[buffer(10)]],
+                             device const float2* backfaces [[buffer(10)]],
                              texture2d<float, access::write> resolved [[texture(0)]],
                              uint tid [[thread_position_in_grid]]) {
-    if (tid >= uint(U.range.x)) {
+    uint texelCount = uint(U.range.x);
+    if (tid >= texelCount) {
         return;
     }
-    float4 sum = sums[tid];
-    float back = backfaces[tid];
-    float total = sum.w + back;
+    float4 sum = sums[U.layers.z * texelCount + tid];
+    float2 back = backfaces[tid];
     uint2 coord = lightmap_texel_coord(texels[tid]);
-    if (sum.w <= 0.0 || back > lightmapBackfaceLimit * total) {
+    if (sum.w <= 0.0 || back.x > lightmapBackfaceLimit * back.y) {
         resolved.write(float4(0.0), coord);
         return;
     }
@@ -334,14 +374,43 @@ kernel void lightmap_dilate(texture2d<float, access::read> source [[texture(0)]]
     destination.write(count > 0.0 ? float4(sum / count, 1.0) : float4(0.0), gid);
 }
 
-/// Empties every texel's running sum and back-face count before a new accumulation.
+/// Empties one layer's running sums (`U.layers.z`) before a new accumulation, and after a new layout the
+/// back-face counts too (`U.layers.w`).
 kernel void lightmap_reset(constant LightmapBakeUniforms& U [[buffer(0)]],
                            device float4* sums [[buffer(9)]],
-                           device float* backfaces [[buffer(10)]],
+                           device float2* backfaces [[buffer(10)]],
                            uint tid [[thread_position_in_grid]]) {
-    if (tid >= uint(U.range.x)) {
+    uint texelCount = uint(U.range.x);
+    if (tid >= texelCount) {
         return;
     }
-    sums[tid] = float4(0.0);
-    backfaces[tid] = 0.0;
+    sums[U.layers.z * texelCount + tid] = float4(0.0);
+    if (U.layers.w != 0u) {
+        backfaces[tid] = float2(0.0);
+    }
+}
+
+/// The shown lightmap: every layer that holds light, times its weight (rgb; a = 1 when the layer is shown).
+/// Reads and writes whole atlas texels, so a ray hit can look its texel up in the result as well.
+kernel void lightmap_composite(constant LightmapBakeUniforms& U [[buffer(0)]],
+                               constant float4* weights [[buffer(12)]],
+                               texture2d_array<float, access::read> layers [[texture(0)]],
+                               texture2d<float, access::write> destination [[texture(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= destination.get_width() || gid.y >= destination.get_height()) {
+        return;
+    }
+    uint layerCount = min(uint(U.counts.w), lightmapMaxLayers);
+    float3 sum = float3(0.0);
+    float coverage = 0.0;
+    for (uint layer = 0; layer < layerCount; ++layer) {
+        float4 weight = weights[layer];
+        if (weight.a <= 0.0) {
+            continue;
+        }
+        float4 value = layers.read(gid, layer);
+        sum += value.rgb * weight.rgb;
+        coverage = max(coverage, value.a);
+    }
+    destination.write(float4(sum, coverage), gid);
 }

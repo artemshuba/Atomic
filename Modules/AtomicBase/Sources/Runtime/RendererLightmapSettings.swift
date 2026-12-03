@@ -12,10 +12,19 @@ import Foundation
 /// elsewhere. So light accumulates bounce after bounce while samples accumulate per texel. Each pass is
 /// denoised along the surfaces and spread into the gaps between charts.
 ///
+/// The light is kept in layers, one per source, summed by weight when shown: the environment (the sky
+/// through the openings and emissive surfaces), then one layer per light baked at unit white, up to
+/// ``maxLayers``. A light turned down, off or to another colour only changes its layer's weight, so it costs
+/// no bake. When the scene has more lights than layers, the last layer holds the rest at their own colours,
+/// and a change to one of them re-bakes that layer. A light that leaves the scene keeps its layer, unshown,
+/// until another light needs it, so switching a lamp back on costs nothing either. A moved light re-bakes
+/// only its own layer, from its last result.
+///
 /// Work stays within ``frameBudgetMilliseconds`` of GPU time per frame and stops once every texel has
 /// ``samplesPerTexel`` samples, so a converged lightmap costs only the lookup. A change to the lightmapped
 /// geometry or the texel size lays the atlas out again; a change to the light (the sun, the sky, lamps,
-/// anything that casts shadows) only restarts the samples, starting from the last result. The live
+/// anything that casts shadows) only restarts the samples of the layers it touches, starting from their last
+/// result. The live
 /// viewport keeps rendering while work remains; the offscreen still path finishes it before it shades.
 ///
 /// Off by default: output is unchanged until a host enables it. Needs a device with hardware ray tracing;
@@ -41,6 +50,9 @@ public struct RendererLightmapSettings: Equatable, Sendable {
     public var shelteredIntensity: Float
     /// Largest atlas edge, in texels. Clamped to `256...8192`. Default `4096`.
     public var maxAtlasSize: Int
+    /// Most layers the light is kept in: the environment's and one per light, the last holding every light
+    /// beyond. Each layer costs about 24 bytes per texel. Clamped to `2...16`. Default `8`.
+    public var maxLayers: Int
 
     /// Creates sanitized lightmap settings.
     public init(
@@ -51,7 +63,8 @@ public struct RendererLightmapSettings: Equatable, Sendable {
         bounces: Int = 1,
         intensity: Float = 1,
         shelteredIntensity: Float = 1,
-        maxAtlasSize: Int = 4096
+        maxAtlasSize: Int = 4096,
+        maxLayers: Int = 8
     ) {
         self.isEnabled = isEnabled
         self.texelSize = texelSize.isFinite ? min(max(texelSize, 0.01), 1) : 0.05
@@ -62,6 +75,7 @@ public struct RendererLightmapSettings: Equatable, Sendable {
         self.intensity = intensity.isFinite ? min(max(intensity, 0), 64) : 1
         self.shelteredIntensity = shelteredIntensity.isFinite ? min(max(shelteredIntensity, 0), 64) : 1
         self.maxAtlasSize = min(max(maxAtlasSize, 256), 8192)
+        self.maxLayers = min(max(maxLayers, 2), 16)
     }
 
     /// Returns a sanitized copy of these settings.
@@ -69,6 +83,7 @@ public struct RendererLightmapSettings: Equatable, Sendable {
         RendererLightmapSettings(isEnabled: isEnabled, texelSize: texelSize,
                                  frameBudgetMilliseconds: frameBudgetMilliseconds,
                                  samplesPerTexel: samplesPerTexel, bounces: bounces, intensity: intensity,
-                                 shelteredIntensity: shelteredIntensity, maxAtlasSize: maxAtlasSize)
+                                 shelteredIntensity: shelteredIntensity, maxAtlasSize: maxAtlasSize,
+                                 maxLayers: maxLayers)
     }
 }

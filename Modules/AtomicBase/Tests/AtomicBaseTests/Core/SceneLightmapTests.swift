@@ -74,6 +74,53 @@ final class SceneLightmapTests: XCTestCase {
         XCTAssertEqual(renderer.lightmapSweepCountForTesting, settled, "a material swap alone costs no sweeps")
     }
 
+    // MARK: - Layers
+
+    /// Each light has a layer of its own, shown at its colour and intensity: dimming, recolouring or
+    /// switching a lamp off and on again is a new weight, not a bake.
+    func testALampDimmedRecolouredOrSwitchedOffCostsNoSweeps() async throws {
+        let renderer = try makeRenderer(lightmap: true)
+        let (scene, camera, _) = makeRoom(window: false)
+        let lamp = scene.addLight(name: "Lamp", type: .point, intensity: 2, range: 6, castsShadows: true,
+                                  position: Vector3(0, 0.6, 0))
+        let light = try XCTUnwrap(lamp.getComponent(LightComponent.self))
+        let full = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        let settled = renderer.lightmapSweepCountForTesting
+
+        light.intensity = 1
+        let dimmed = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        light.color = Vector3(1, 0.2, 0.2)
+        let red = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        lamp.removeFromParent()
+        let off = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        scene.root.addChild(lamp)
+        let on = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+
+        XCTAssertGreaterThan(full.green, 20, "the lamp's bounce lights the ceiling")
+        XCTAssertLessThan(dimmed.green, full.green * 0.85, "half the lamp is a darker ceiling")
+        XCTAssertGreaterThan(red.red, red.green * 2, "a red lamp bounces red")
+        XCTAssertLessThan(off.green, 4, "no lamp, no light in the closed room")
+        XCTAssertEqual(on.red, red.red, accuracy: 2, "the lamp comes back as it was")
+        XCTAssertEqual(renderer.lightmapSweepCountForTesting, settled, "weights alone cost no sweeps")
+    }
+
+    /// With more lights than layers the last layer holds the rest at their own colours, so a change to one
+    /// of them bakes that layer again.
+    func testALampBeyondTheLayersBakesAgainWhenDimmed() async throws {
+        let renderer = try makeRenderer(lightmap: true, maxLayers: 2)
+        let (scene, camera, _) = makeRoom(window: false)
+        scene.addLight(name: "Lamp A", type: .point, intensity: 2, range: 6, position: Vector3(-1, 0.6, 0))
+        let second = scene.addLight(name: "Lamp B", type: .point, intensity: 2, range: 6,
+                                    position: Vector3(1, 0.6, 0))
+        _ = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        let settled = renderer.lightmapSweepCountForTesting
+
+        second.getComponent(LightComponent.self)?.intensity = 1
+        _ = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+
+        XCTAssertGreaterThan(renderer.lightmapSweepCountForTesting, settled, "a grouped lamp re-bakes its group")
+    }
+
     // MARK: - Charts and layout
 
     func testChartsLayEachFaceFlatAtItsSizeWithoutOverlap() throws {
@@ -138,13 +185,13 @@ final class SceneLightmapTests: XCTestCase {
         return Mesh(vertices: vertices, indices: cube.indices)
     }
 
-    private func makeRenderer(lightmap: Bool) throws -> MetalRenderer {
+    private func makeRenderer(lightmap: Bool, maxLayers: Int = 8) throws -> MetalRenderer {
         let renderer = try MetalRenderer()
         var shadows = renderer.shadowSettings
         shadows.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
         renderer.shadowSettings = shadows
         renderer.lightmap = RendererLightmapSettings(isEnabled: lightmap, texelSize: Self.texelSize,
-                                                     samplesPerTexel: Self.samplesPerTexel)
+                                                     samplesPerTexel: Self.samplesPerTexel, maxLayers: maxLayers)
         return renderer
     }
 
@@ -152,7 +199,11 @@ final class SceneLightmapTests: XCTestCase {
     private func renderCeiling(lightmap: Bool, window: Bool) async throws -> (red: Float, green: Float) {
         let renderer = try makeRenderer(lightmap: lightmap)
         let (scene, camera, _) = makeRoom(window: window)
+        return try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+    }
 
+    private func renderCeiling(renderer: MetalRenderer, scene: Scene,
+                               camera: Node) async throws -> (red: Float, green: Float) {
         let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
                                                   supersampleFactor: 1)
         let image = try XCTUnwrap(rendered)

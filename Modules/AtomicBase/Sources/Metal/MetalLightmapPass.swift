@@ -6,12 +6,14 @@ import simd
 /// (``LightmapAtlasLayout``), bakes indirect light into it a slice per frame by ray tracing
 /// (`Lightmap.metal`), and owns the texture the forward shader samples at fragment texture 38.
 ///
-/// The bake sweeps the list of texels, one sample per texel per sweep. The first sweeps warm up: each is
-/// shown at once, and lightmapped surfaces a ray meets return the last result, so bounces build up sweep
-/// by sweep. Then the sums restart and gather ``RendererLightmapSettings/samplesPerTexel`` samples from
-/// settled light; the result is shown again once it holds as many samples as the warm-up. A change of
-/// light restarts from the warm-up with the old result as the bounce; a change of lightmapped geometry
-/// lays the atlas out again.
+/// The light is kept in layers, one per source (``LightmapLayers``), each a slice of an array texture; what
+/// the forward pass samples is their sum by weight, so a light dimmed, recoloured or switched off costs one
+/// composite and no bake. The bake sweeps the list of texels, one path per texel per sweep, and the path
+/// carries one radiance per layer that is still baking. A layer's first sweeps warm up: each is shown at
+/// once, and lightmapped surfaces a ray meets return that layer's last result, so bounces build up sweep by
+/// sweep. Then its sums restart and gather ``RendererLightmapSettings/samplesPerTexel`` samples from
+/// settled light. A change of light restarts only the layers it touches, from their last result; a change
+/// of lightmapped geometry lays the atlas out again.
 ///
 /// Encoding is nonisolated for the render worker; the renderer serializes access.
 final class MetalLightmapPass: @unchecked Sendable {
@@ -48,6 +50,7 @@ final class MetalLightmapPass: @unchecked Sendable {
         var range: SIMD4<Float>
         var counts: SIMD4<Float>
         var atlasSize: SIMD4<Float>
+        var layers: SIMD4<UInt32>
     }
 
     /// Everything that, when it changes, lays the atlas out again. Charts are a set: a hidden surface whose
@@ -56,13 +59,18 @@ final class MetalLightmapPass: @unchecked Sendable {
         var charts: Set<LightmapAtlasLayout.ChartKey>
         var texelSize: Float
         var maxAtlasSize: Int
+        var maxLayers: Int
     }
 
-    /// Everything that, when it changes, restarts the samples.
-    private struct LightingKey: Equatable {
-        var lights: [RenderLight]
+    /// The sky every layer's rays could meet: when it changes, the environment layer bakes again.
+    private struct EnvironmentKey: Equatable {
         var skyRadiance: SIMD4<Float>
         var hasEnvironmentCube: Bool
+    }
+
+    /// What all light passes through: when it changes, every layer bakes again from its last result. The
+    /// lights themselves are the layers' own business (``LightmapLayers/assign(lights:)``).
+    private struct SceneKey: Equatable {
         var casterGeneration: UInt64
         /// The lightmapped surfaces' own materials: their albedo is the bounce. Other materials change the
         /// bounce too, but a host swaps them for hover highlights, so they only take effect from the next
@@ -72,12 +80,6 @@ final class MetalLightmapPass: @unchecked Sendable {
         var bounces: Int
     }
 
-    /// Sweeps shown one by one before the sums restart from settled light, after a new layout…
-    private static let initialWarmupSweeps = 8
-    /// …and after a change of light, which starts from the old result.
-    private static let restartWarmupSweeps = 4
-    /// Samples per texel the restarted sums need before they are shown instead of the warm-up.
-    private static let minimumShownSamples = 8
     /// Samples per texel below which the denoise takes three passes rather than two.
     private static let heavyDenoiseSamples = 64
     /// First guess of the bake's speed, before any frame is timed: texel samples per GPU millisecond.
@@ -96,6 +98,7 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var denoisePipeline: MTLComputePipelineState?
     private var dilatePipeline: MTLComputePipelineState?
     private var resetPipeline: MTLComputePipelineState?
+    private var compositePipeline: MTLComputePipelineState?
     private var materialSampler: MTLSamplerState?
     private let timestampCounterSet: MTLCounterSet?
     private let originTimestamps: (cpu: MTLTimestamp, gpu: MTLTimestamp)
@@ -109,12 +112,18 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var backfaceBuffer: MTLBuffer?
     private var positionTexture: MTLTexture?
     private var normalTexture: MTLTexture?
-    /// Resolve and denoise ping-pong, the dilate's scratch, and what the forward pass reads.
+    /// Resolve and denoise ping-pong, and the dilate's scratch.
     private var resolvedTexture: MTLTexture?
     private var filterTexture: MTLTexture?
     private var dilateTexture: MTLTexture?
-    private var displayTexture: MTLTexture?
+    /// Every layer's light, a slice each, and a 2D view of each slice for the dilate to write.
+    private var layerTexture: MTLTexture?
+    private var layerSlices: [MTLTexture] = []
+    /// The layers summed by weight: what the forward pass reads.
+    private var compositeTexture: MTLTexture?
     private var needsScatter = false
+    private var needsBackfaceReset = false
+    private var compositeWritten = false
 
     // The traced scene.
     private var triangleKey: PathTracerAccelerationKey?
@@ -122,23 +131,20 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var triangleBuffer: MTLBuffer?
     private var primitiveMapBuffer: MTLBuffer?
     private var triangleCount = 0
-    private var lightsKey: [RenderLight]?
+    /// Every layer's lights in turn, each layer's first light and count, and its light uniforms.
+    private var lightsKey: [[RenderLight]]?
     private var lightsBuffer: MTLBuffer?
-    private var lightUniformsBuffer: MTLBuffer?
+    private var layerLightsBuffer: MTLBuffer?
+    private var layerLightUniformsBuffer: MTLBuffer?
     private var blackCube: MTLTexture?
 
     // Bake progress.
-    private var lightingKey: LightingKey?
+    private var layers = LightmapLayers(count: 2)
+    private var environmentKey: EnvironmentKey?
+    private var sceneKey: SceneKey?
     private var cursor = 0
-    /// Samples per texel in the current sums.
-    private var sweep = 0
     /// Sweeps since creation; seeds each sweep's directions.
     private(set) var totalSweeps = 0
-    private var warmupRemaining = 0
-    private var displayHoldsLight = false
-    private var targetSamples = 0
-    /// Whether the sums must be emptied before the next sample.
-    private var needsReset = false
 
     // Speed estimate, written by command-buffer completion handlers.
     private let timingLock = NSLock()
@@ -162,7 +168,7 @@ final class MetalLightmapPass: @unchecked Sendable {
 
     /// Whether bake work remains for the current layout and light.
     var isBakePending: Bool {
-        layout != nil && (warmupRemaining > 0 || sweep < targetSamples)
+        layout != nil && layers.isPending
     }
 
     /// Texels in the current layout.
@@ -180,6 +186,7 @@ final class MetalLightmapPass: @unchecked Sendable {
         denoisePipeline = try pipeline("lightmap_denoise")
         dilatePipeline = try pipeline("lightmap_dilate")
         resetPipeline = try pipeline("lightmap_reset")
+        compositePipeline = try pipeline("lightmap_composite")
 
         let sampler = MTLSamplerDescriptor()
         sampler.minFilter = .linear
@@ -193,9 +200,10 @@ final class MetalLightmapPass: @unchecked Sendable {
     /// A failed command buffer may have left half-written sums: lay out and bake again.
     func invalidateCachedContents() {
         geometryKey = nil
-        lightingKey = nil
+        environmentKey = nil
+        sceneKey = nil
         triangleKey = nil
-        displayHoldsLight = false
+        lightsKey = nil
     }
 
     // MARK: - Update
@@ -224,28 +232,29 @@ final class MetalLightmapPass: @unchecked Sendable {
 
         let cube = environment.hasDiffuseIBL ? environment.irradianceTexture : nil
         let skyRadiance = SIMD4<Float>(sky.x, sky.y, sky.z, cube != nil ? environment.intensity : 0)
-        let sceneKey = PathTracerAccelerationKey(snapshot: scene)
-        if sceneKey != triangleKey {
-            triangleKey = sceneKey
+        let accelerationKey = PathTracerAccelerationKey(snapshot: scene)
+        if accelerationKey != triangleKey {
+            triangleKey = accelerationKey
             triangleBuffer = nil
         }
         let references = MetalPathTracerPass.materialTextureReferences(from: scene)
         let textures = textureAtlas.frame(for: references, allowsSynchronousBuild: isStill(budget))
-        let key = LightingKey(lights: snapshot.lights, skyRadiance: skyRadiance, hasEnvironmentCube: cube != nil,
-                              casterGeneration: casterGeneration,
-                              shellMaterials: Self.shellMaterials(of: scene),
-                              textureRevision: textures?.contentRevision ?? 0, bounces: settings.bounces)
-        if key != lightingKey {
-            restart(fresh: !displayHoldsLight)
-            lightingKey = key
-        }
-        targetSamples = settings.samplesPerTexel
+        updateLayers(settings: settings, lights: snapshot.lights,
+                     environment: EnvironmentKey(skyRadiance: skyRadiance, hasEnvironmentCube: cube != nil),
+                     scene: SceneKey(casterGeneration: casterGeneration,
+                                     shellMaterials: Self.shellMaterials(of: scene),
+                                     textureRevision: textures?.contentRevision ?? 0, bounces: settings.bounces))
         publish(layout: layout, settings: settings, stats: &stats)
-        guard isBakePending else { return }
+        guard isBakePending || layers.compositeDirty else { return }
 
+        guard isBakePending else {
+            encodeCompositeOnly(layout: layout, commandBuffer: commandBuffer)
+            publish(layout: layout, settings: settings, stats: &stats)
+            return
+        }
         guard let textures, let frame = accelerationFrame(),
               prepareTriangles(scene: scene, frame: frame, references: references),
-              prepareLights(snapshot.lights),
+              prepareLights(),
               let environmentCube = cube ?? makeBlackCube() else {
             return
         }
@@ -264,21 +273,45 @@ final class MetalLightmapPass: @unchecked Sendable {
         publish(layout: layout, settings: settings, stats: &stats)
     }
 
+    /// Restarts the layers the change touches and gives every light its layer.
+    private func updateLayers(settings: RendererLightmapSettings, lights: [RenderLight],
+                              environment: EnvironmentKey, scene: SceneKey) {
+        layers.targetSamples = settings.samplesPerTexel
+        if scene != sceneKey {
+            // The first key after a layout finds the layers fresh already.
+            if sceneKey != nil {
+                layers.restartAll()
+            }
+            sceneKey = scene
+        }
+        if environment != environmentKey {
+            layers.updateEnvironment(changed: environmentKey != nil)
+            environmentKey = environment
+        }
+        _ = layers.assign(lights: lights)
+        if layers.restartedSinceEncode {
+            // Every layer's sweep begins again, so one that restarted gathers over all texels alike.
+            cursor = 0
+            layers.restartedSinceEncode = false
+        }
+    }
+
     private func isStill(_ budget: Budget) -> Bool {
         if case .sweeps = budget { return true }
         return false
     }
 
     private func publish(layout: LightmapAtlasLayout, settings: RendererLightmapSettings, stats: inout RendererStats) {
-        if displayHoldsLight, let displayTexture {
-            output = Output(texture: displayTexture,
+        if compositeWritten, layers.holdsLight, let compositeTexture {
+            output = Output(texture: compositeTexture,
                             params: SIMD4<Float>(1, settings.intensity, settings.shelteredIntensity, 0),
                             charts: charts)
         } else {
             output = nil
         }
         stats.lightmapTexelCount = layout.texels.count
-        stats.lightmapSamplesPerTexel = warmupRemaining > 0 ? 0 : sweep
+        stats.lightmapSamplesPerTexel = layers.shownSamples
+        stats.lightmapLayerCount = layers.usedCount
         stats.lightmapBakePending = isBakePending
         timingLock.lock()
         stats.lightmapBakeMilliseconds = lastBakeMilliseconds
@@ -286,26 +319,15 @@ final class MetalLightmapPass: @unchecked Sendable {
         stats.lightmapMemoryBytes = memoryByteCount
     }
 
-    /// Bytes held by the atlas textures, the texel list, the sums and the traced scene's attributes.
+    /// Bytes held by the atlas textures and layers, the texel list, the sums and the traced scene's attributes.
     var memoryByteCount: Int {
         let textures: [MTLTexture?] = [positionTexture, normalTexture, resolvedTexture, filterTexture,
-                                       dilateTexture, displayTexture]
-        let buffers: [MTLBuffer?] = [texelBuffer, sumBuffer, backfaceBuffer, triangleBuffer, primitiveMapBuffer]
+                                       dilateTexture, layerTexture, compositeTexture]
+        let buffers: [MTLBuffer?] = [texelBuffer, sumBuffer, backfaceBuffer, triangleBuffer, primitiveMapBuffer,
+                                     lightsBuffer, layerLightsBuffer, layerLightUniformsBuffer]
         return textures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
             + buffers.reduce(0) { $0 + ($1?.length ?? 0) }
             + textureAtlas.memoryByteCount
-    }
-
-    /// Starts the samples over: from the warm-up with no light after a new layout (`fresh`), from a short
-    /// warm-up that bounces the old result otherwise.
-    private func restart(fresh: Bool) {
-        cursor = 0
-        sweep = 0
-        warmupRemaining = fresh ? Self.initialWarmupSweeps : Self.restartWarmupSweeps
-        needsReset = true
-        if fresh {
-            displayHoldsLight = false
-        }
     }
 
     /// The lightmapped surfaces' materials by chart: one entry for a surface drawn and its stand-in alike.
@@ -326,19 +348,23 @@ final class MetalLightmapPass: @unchecked Sendable {
         let items = scene.items.filter(\.isLightmapped)
         let key = GeometryKey(charts: Set(items.map(LightmapAtlasLayout.chartKey(of:))),
                               texelSize: settings.texelSize,
-                              maxAtlasSize: settings.maxAtlasSize)
+                              maxAtlasSize: settings.maxAtlasSize,
+                              maxLayers: settings.maxLayers)
         if key == geometryKey {
             return layout != nil
         }
 
         geometryKey = key
         layout = nil
-        displayHoldsLight = false
-        lightingKey = nil
+        layers = LightmapLayers(count: settings.maxLayers)
+        environmentKey = nil
+        sceneKey = nil
+        lightsKey = nil
+        compositeWritten = false
         guard let next = LightmapAtlasLayout.make(items: items, texelSize: settings.texelSize,
                                                   maxSize: settings.maxAtlasSize),
               !next.texels.isEmpty,
-              allocate(for: next) else {
+              allocate(for: next, layerCount: settings.maxLayers) else {
             return false
         }
 
@@ -351,11 +377,12 @@ final class MetalLightmapPass: @unchecked Sendable {
         // The traced triangles carry the charts: pack them again.
         triangleBuffer = nil
         needsScatter = true
-        restart(fresh: true)
+        needsBackfaceReset = true
+        cursor = 0
         return true
     }
 
-    private func allocate(for layout: LightmapAtlasLayout) -> Bool {
+    private func allocate(for layout: LightmapAtlasLayout, layerCount: Int) -> Bool {
         let count = layout.texels.count
         texelBuffer = layout.texels.withUnsafeBytes { bytes in
             bytes.baseAddress.flatMap {
@@ -363,9 +390,11 @@ final class MetalLightmapPass: @unchecked Sendable {
             }
         }
         texelBuffer?.label = "Lightmap Texels"
-        sumBuffer = device.makeBuffer(length: count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModePrivate)
+        sumBuffer = device.makeBuffer(length: count * layerCount * MemoryLayout<SIMD4<Float>>.stride,
+                                      options: .storageModePrivate)
         sumBuffer?.label = "Lightmap Sums"
-        backfaceBuffer = device.makeBuffer(length: count * MemoryLayout<Float>.stride, options: .storageModePrivate)
+        backfaceBuffer = device.makeBuffer(length: count * MemoryLayout<SIMD2<Float>>.stride,
+                                           options: .storageModePrivate)
         backfaceBuffer?.label = "Lightmap Back Faces"
 
         func texture(_ format: MTLPixelFormat, _ label: String) -> MTLTexture? {
@@ -382,10 +411,29 @@ final class MetalLightmapPass: @unchecked Sendable {
         resolvedTexture = texture(.rgba16Float, "Lightmap Resolved")
         filterTexture = texture(.rgba16Float, "Lightmap Filter")
         dilateTexture = texture(.rgba16Float, "Lightmap Dilate")
-        displayTexture = texture(.rgba16Float, "Lightmap")
+        compositeTexture = texture(.rgba16Float, "Lightmap")
+        allocateLayers(for: layout, count: layerCount)
         return texelBuffer != nil && sumBuffer != nil && backfaceBuffer != nil && positionTexture != nil
             && normalTexture != nil && resolvedTexture != nil && filterTexture != nil && dilateTexture != nil
-            && displayTexture != nil
+            && compositeTexture != nil && layerTexture != nil && layerSlices.count == layerCount
+    }
+
+    /// The layers' array texture, emptied, and a 2D view of each slice.
+    private func allocateLayers(for layout: LightmapAtlasLayout, count: Int) {
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = layout.width
+        descriptor.height = layout.height
+        descriptor.arrayLength = count
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        layerTexture = device.makeTexture(descriptor: descriptor)
+        layerTexture?.label = "Lightmap Layers"
+        layerSlices = (0..<count).compactMap { slice in
+            layerTexture?.makeTextureView(pixelFormat: .rgba16Float, textureType: .type2D, levels: 0..<1,
+                                          slices: slice..<(slice + 1))
+        }
     }
 
     // MARK: - Traced scene
@@ -427,22 +475,32 @@ final class MetalLightmapPass: @unchecked Sendable {
         return triangleBuffer != nil && primitiveMapBuffer != nil
     }
 
-    private func prepareLights(_ lights: [RenderLight]) -> Bool {
-        if lightsKey == lights, lightsBuffer != nil, lightUniformsBuffer != nil {
+    /// Packs every layer's lights in turn, with each layer's first light and count, and a light-uniforms
+    /// block per layer carrying that count (the only field the direct-lighting code reads).
+    private func prepareLights() -> Bool {
+        let layerLights = layers.bakedLights
+        if lightsKey == layerLights, lightsBuffer != nil, layerLightsBuffer != nil, layerLightUniformsBuffer != nil {
             return true
         }
-        let packed = MetalPathTracerPass.packLights(lights)
-        lightsBuffer = makeBuffer(from: packed, label: "Lightmap Lights")
-        // The direct-lighting code reads only the light count from the path tracer's uniforms.
-        var uniforms = [UInt8](repeating: 0, count: MemoryLayout<GPUPathTracerUniforms>.stride)
+
+        var packed: [GPULight] = []
+        var ranges: [SIMD2<UInt32>] = []
+        let stride = MemoryLayout<GPUPathTracerUniforms>.stride
+        var uniforms = [UInt8](repeating: 0, count: stride * layerLights.count)
         let countOffset = MemoryLayout<GPUPathTracerUniforms>.offset(of: \.principalPointAndCounts)! + 12
-        let lightCount = Float(min(lights.count, MetalRenderer.maxPathTracerAnalyticLights))
-        withUnsafeBytes(of: lightCount) { bytes in
-            for (index, byte) in bytes.enumerated() { uniforms[countOffset + index] = byte }
+        for (layer, lights) in layerLights.enumerated() {
+            let admitted = Array(lights.prefix(MetalRenderer.maxPathTracerAnalyticLights))
+            ranges.append(SIMD2<UInt32>(UInt32(packed.count), UInt32(admitted.count)))
+            packed += MetalPathTracerPass.packLights(admitted).prefix(admitted.count)
+            withUnsafeBytes(of: Float(admitted.count)) { bytes in
+                for (index, byte) in bytes.enumerated() { uniforms[layer * stride + countOffset + index] = byte }
+            }
         }
-        lightUniformsBuffer = makeBuffer(from: uniforms, label: "Lightmap Light Uniforms")
-        lightsKey = lights
-        return lightsBuffer != nil && lightUniformsBuffer != nil
+        lightsBuffer = makeBuffer(from: packed.isEmpty ? [GPULight.empty] : packed, label: "Lightmap Lights")
+        layerLightsBuffer = makeBuffer(from: ranges, label: "Lightmap Layer Lights")
+        layerLightUniformsBuffer = makeBuffer(from: uniforms, label: "Lightmap Layer Light Uniforms")
+        lightsKey = layerLights
+        return lightsBuffer != nil && layerLightsBuffer != nil && layerLightUniformsBuffer != nil
     }
 
     // MARK: - Encoding
@@ -452,7 +510,8 @@ final class MetalLightmapPass: @unchecked Sendable {
                             textures: MetalPathTracerTextureAtlasFrame, environmentCube: MTLTexture,
                             timed: Bool, commandBuffer: MTLCommandBuffer) {
         guard let bakePipeline, let texelBuffer, let sumBuffer, let backfaceBuffer, let triangleBuffer,
-              let primitiveMapBuffer, let lightsBuffer, let lightUniformsBuffer, let displayTexture else { return }
+              let primitiveMapBuffer, let lightsBuffer, let layerLightsBuffer, let layerLightUniformsBuffer,
+              let layerTexture else { return }
 
         let descriptor = MTLComputePassDescriptor()
         let timing = timed ? makeTimingSampleBuffer() : nil
@@ -468,16 +527,15 @@ final class MetalLightmapPass: @unchecked Sendable {
         var uniforms = BakeUniforms(
             skyRadiance: skyRadiance,
             range: SIMD4<Float>(Float(texelCount), 0, 0, 0),
-            counts: SIMD4<Float>(Float(triangleCount), Float(textures.regionCount), Float(settings.bounces), 0),
-            atlasSize: SIMD4<Float>(Float(layout.width), Float(layout.height), 1, layout.texelSize))
+            counts: SIMD4<Float>(Float(triangleCount), Float(textures.regionCount), Float(settings.bounces),
+                                 Float(layers.count)),
+            atlasSize: SIMD4<Float>(Float(layout.width), Float(layout.height), 1, layout.texelSize),
+            layers: .zero)
         if needsScatter {
             encodeScatter(encoder: encoder, uniforms: &uniforms, texelCount: texelCount)
             needsScatter = false
         }
-        if needsReset {
-            encodeReset(encoder: encoder, uniforms: &uniforms, texelCount: texelCount)
-            needsReset = false
-        }
+        encodePendingResets(encoder: encoder, uniforms: &uniforms, texelCount: texelCount)
 
         encoder.setBuffer(triangleBuffer, offset: 0, index: 1)
         encoder.setBuffer(frame.instancePrimitiveOffsetBuffer, offset: 0, index: 2)
@@ -487,12 +545,13 @@ final class MetalLightmapPass: @unchecked Sendable {
             encoder.useResource(structure, usage: .read)
         }
         encoder.setBuffer(lightsBuffer, offset: 0, index: 5)
-        encoder.setBuffer(lightUniformsBuffer, offset: 0, index: 6)
+        encoder.setBuffer(layerLightUniformsBuffer, offset: 0, index: 6)
         encoder.setBuffer(textures.regionsBuffer, offset: 0, index: 7)
         encoder.setBuffer(texelBuffer, offset: 0, index: 8)
         encoder.setBuffer(sumBuffer, offset: 0, index: 9)
         encoder.setBuffer(backfaceBuffer, offset: 0, index: 10)
-        encoder.setTexture(displayTexture, index: 0)
+        encoder.setBuffer(layerLightsBuffer, offset: 0, index: 11)
+        encoder.setTexture(layerTexture, index: 0)
         encoder.setTexture(environmentCube, index: 1)
         encoder.setTexture(textures.srgb8, index: 3)
         encoder.setTexture(textures.linear8, index: 9)
@@ -503,8 +562,9 @@ final class MetalLightmapPass: @unchecked Sendable {
         var encodedSamples = 0
         while remaining > 0 && isBakePending {
             let chunk = min(remaining, texelCount - cursor)
+            let gathering = layers.gatheringMask
             uniforms.range = SIMD4<Float>(Float(texelCount), Float(cursor), Float(totalSweeps), Float(chunk))
-            uniforms.counts.w = displayHoldsLight ? 1 : 0
+            uniforms.layers = SIMD4<UInt32>(gathering, layers.feedbackMask, 0, 0)
             encoder.setComputePipelineState(bakePipeline)
             encoder.setBytes(&uniforms, length: MemoryLayout<BakeUniforms>.stride, index: 0)
             dispatch1D(encoder, pipeline: bakePipeline, count: chunk)
@@ -513,10 +573,12 @@ final class MetalLightmapPass: @unchecked Sendable {
             cursor += chunk
             if cursor == texelCount {
                 cursor = 0
-                sweep += 1
                 totalSweeps += 1
-                finishSweep(encoder: encoder, uniforms: &uniforms, layout: layout)
+                finishSweep(gathering: gathering, encoder: encoder, uniforms: &uniforms, layout: layout)
             }
+        }
+        if layers.compositeDirty {
+            encodeComposite(encoder: encoder, uniforms: &uniforms, layout: layout)
         }
         encoder.endEncoding()
 
@@ -526,35 +588,39 @@ final class MetalLightmapPass: @unchecked Sendable {
         }
     }
 
-    /// After a sweep: shows the sums when they are worth showing, and ends the warm-up.
-    private func finishSweep(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
+    /// After a sweep: shows each layer that gathered when it is worth showing, and ends warm-ups.
+    private func finishSweep(gathering: UInt32, encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
                              layout: LightmapAtlasLayout) {
-        if warmupRemaining > 0 {
-            warmupRemaining -= 1
-            encodeResolve(encoder: encoder, uniforms: &uniforms, layout: layout)
-            if warmupRemaining == 0 {
-                sweep = 0
-                encodeReset(encoder: encoder, uniforms: &uniforms, texelCount: layout.texels.count)
+        for layer in 0..<layers.count where gathering & (1 << UInt32(layer)) != 0 {
+            switch layers.finishSweep(layer) {
+            case .none:
+                break
+            case .resolve:
+                encodeResolve(layer: layer, encoder: encoder, uniforms: &uniforms, layout: layout)
+            case .resolveAndReset:
+                encodeResolve(layer: layer, encoder: encoder, uniforms: &uniforms, layout: layout)
+                encodeReset(layer: layer, backfaces: false, encoder: encoder, uniforms: &uniforms,
+                            texelCount: layout.texels.count)
             }
-        } else if sweep >= min(Self.minimumShownSamples, targetSamples) {
-            encodeResolve(encoder: encoder, uniforms: &uniforms, layout: layout)
         }
     }
 
-    /// Sums → irradiance → denoised along the surfaces → spread into the gaps → the shown lightmap.
-    private func encodeResolve(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
+    /// One layer's sums → irradiance → denoised along the surfaces → spread into the gaps → its slice.
+    private func encodeResolve(layer: Int, encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
                                layout: LightmapAtlasLayout) {
         guard let resolvePipeline, let denoisePipeline, let dilatePipeline, let resolvedTexture, let filterTexture,
-              let dilateTexture, let displayTexture, let positionTexture, let normalTexture else { return }
+              let dilateTexture, let layerTexture, let positionTexture, let normalTexture,
+              layerSlices.indices.contains(layer) else { return }
 
         let texelCount = layout.texels.count
         uniforms.range.x = Float(texelCount)
+        uniforms.layers.z = UInt32(layer)
         encoder.setComputePipelineState(resolvePipeline)
         encoder.setBytes(&uniforms, length: MemoryLayout<BakeUniforms>.stride, index: 0)
         encoder.setTexture(resolvedTexture, index: 0)
         dispatch1D(encoder, pipeline: resolvePipeline, count: texelCount)
 
-        let steps = sweep < Self.heavyDenoiseSamples ? [1, 2, 4] : [1, 2]
+        let steps = layers.layer(layer).samples < Self.heavyDenoiseSamples ? [1, 2, 4] : [1, 2]
         var source = resolvedTexture
         var destination = filterTexture
         encoder.setComputePipelineState(denoisePipeline)
@@ -574,12 +640,43 @@ final class MetalLightmapPass: @unchecked Sendable {
         encoder.setTexture(dilateTexture, index: 1)
         dispatch2D(encoder, pipeline: dilatePipeline, width: layout.width, height: layout.height)
         encoder.setTexture(dilateTexture, index: 0)
-        encoder.setTexture(displayTexture, index: 1)
+        encoder.setTexture(layerSlices[layer], index: 1)
         dispatch2D(encoder, pipeline: dilatePipeline, width: layout.width, height: layout.height)
 
         // The bake's texture slot 0 is the feedback: give it back.
-        encoder.setTexture(displayTexture, index: 0)
-        displayHoldsLight = true
+        encoder.setTexture(layerTexture, index: 0)
+        layers.compositeDirty = true
+    }
+
+    /// Sums the layers by weight into the texture the forward pass reads.
+    private func encodeComposite(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
+                                 layout: LightmapAtlasLayout) {
+        guard let compositePipeline, let layerTexture, let compositeTexture else { return }
+
+        var weights = layers.weights
+        encoder.setComputePipelineState(compositePipeline)
+        encoder.setBytes(&uniforms, length: MemoryLayout<BakeUniforms>.stride, index: 0)
+        encoder.setBytes(&weights, length: weights.count * MemoryLayout<SIMD4<Float>>.stride, index: 12)
+        encoder.setTexture(layerTexture, index: 0)
+        encoder.setTexture(compositeTexture, index: 1)
+        dispatch2D(encoder, pipeline: compositePipeline, width: layout.width, height: layout.height)
+        encoder.setTexture(layerTexture, index: 0)
+        layers.compositeDirty = false
+        compositeWritten = true
+    }
+
+    /// A composite on its own: a light's weight changed while nothing bakes.
+    private func encodeCompositeOnly(layout: LightmapAtlasLayout, commandBuffer: MTLCommandBuffer) {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+
+        encoder.label = "Lightmap Composite"
+        var uniforms = BakeUniforms(skyRadiance: .zero, range: .zero,
+                                    counts: SIMD4<Float>(0, 0, 0, Float(layers.count)),
+                                    atlasSize: SIMD4<Float>(Float(layout.width), Float(layout.height), 1,
+                                                            layout.texelSize),
+                                    layers: .zero)
+        encodeComposite(encoder: encoder, uniforms: &uniforms, layout: layout)
+        encoder.endEncoding()
     }
 
     private func encodeScatter(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms, texelCount: Int) {
@@ -601,14 +698,29 @@ final class MetalLightmapPass: @unchecked Sendable {
         dispatch1D(encoder, pipeline: scatterPipeline, count: texelCount)
     }
 
-    private func encodeReset(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms, texelCount: Int) {
+    /// Empties the sums of every layer that restarted, and after a new layout the back-face counts.
+    private func encodePendingResets(encoder: MTLComputeCommandEncoder, uniforms: inout BakeUniforms,
+                                     texelCount: Int) {
+        for layer in 0..<layers.count where layers.layer(layer).needsReset || needsBackfaceReset {
+            encodeReset(layer: layer, backfaces: needsBackfaceReset, encoder: encoder, uniforms: &uniforms,
+                        texelCount: texelCount)
+            needsBackfaceReset = false
+            layers.didReset(layer)
+        }
+    }
+
+    private func encodeReset(layer: Int, backfaces: Bool, encoder: MTLComputeCommandEncoder,
+                             uniforms: inout BakeUniforms, texelCount: Int) {
         guard let resetPipeline else { return }
         uniforms.range.x = Float(texelCount)
+        uniforms.layers.z = UInt32(layer)
+        uniforms.layers.w = backfaces ? 1 : 0
         encoder.setComputePipelineState(resetPipeline)
         encoder.setBytes(&uniforms, length: MemoryLayout<BakeUniforms>.stride, index: 0)
         encoder.setBuffer(sumBuffer, offset: 0, index: 9)
         encoder.setBuffer(backfaceBuffer, offset: 0, index: 10)
         dispatch1D(encoder, pipeline: resetPipeline, count: texelCount)
+        uniforms.layers.w = 0
     }
 
     private func dispatch1D(_ encoder: MTLComputeCommandEncoder, pipeline: MTLComputePipelineState, count: Int) {
