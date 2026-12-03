@@ -69,7 +69,7 @@ final class ForwardFeatureSpecializationTests: XCTestCase {
         let features: [ForwardFeatures] = [
             .pointSpotLights, .areaLights, .rayTracedShadows, .skyOcclusion, .probeVolume, .screenSpaceGI,
             .volumetrics, .atmosphere, .surfaceLobes, .subsurface, .transmission, .imageBasedLighting,
-            .debugViews, .unlitOverlay
+            .debugViews, .unlitOverlay, .reflections, .lightmap
         ]
         XCTAssertEqual(Set(features.map(\.rawValue)).count, features.count)
         XCTAssertTrue(features.allSatisfy { $0.rawValue.nonzeroBitCount == 1 })

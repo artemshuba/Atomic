@@ -2163,6 +2163,9 @@ struct MaterialUniforms {
     // z=has subsurface mask (texture 31, read .r), w=reserved
     var alphaMask: SIMD4<Float>
     var horizontalTurn: SIMD4<Float> // xy=cos, sin of the turn of world-triplanar maps on up-facing faces (MaterialUVTransform.horizontalRotation), zw=reserved
+    /// The draw's place in the scene lightmap: atlas uv = uv1 × xy + zw; zero when it reads none. Set per
+    /// draw by the material binder, like the lighting channels. Appended.
+    var lightmap: SIMD4<Float> = .zero
 
     static func surface(
         color: Vector3 = Vector3(1, 1, 1),

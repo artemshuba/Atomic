@@ -67,6 +67,10 @@ public struct Mesh: Sendable {
     /// Changes only when the index array changes. Streaming meshes commonly deform every frame while
     /// retaining fixed topology; this lets a renderer keep their index buffers byte-for-byte intact.
     public private(set) var topologyContentVersion: UInt64
+    /// Whether the scene lightmap bakes this mesh: its vertices' `uv1` hold non-overlapping charts laid out
+    /// in metres (``withLightmapCharts(gap:)`` writes them). The realtime renderer gives each such
+    /// mesh a place in its lightmap atlas when ``RendererLightmapSettings`` is on. Default `false`.
+    public var isLightmapped = false
 
     /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
     /// does not run the ``vertices`` setter's recompute/bump per element.

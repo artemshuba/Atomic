@@ -2728,7 +2728,7 @@ final class MetalPathTracerPass {
         )
     }
 
-    private static func textureSlotsByReference(_ references: [TextureReference]) -> [TextureReference: Float] {
+    static func textureSlotsByReference(_ references: [TextureReference]) -> [TextureReference: Float] {
         Dictionary(uniqueKeysWithValues: references.enumerated().map { index, reference in
             (reference, Float(index))
         })

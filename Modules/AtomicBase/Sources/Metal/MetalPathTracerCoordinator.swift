@@ -115,6 +115,16 @@ final class MetalPathTracerCoordinator {
     }
 
     private var rasterReflectionTriangleBuffer: MTLBuffer?
+
+    /// The shared hardware acceleration frame for `snapshot`, built (or reused) on `commandBuffer`, for
+    /// raster passes that pack their own triangle attributes (the scene lightmap bake).
+    func prepareRasterRTAccelerationFrameIfNeeded(
+        snapshot: SceneRenderSnapshot,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalRTAccelerationStructureFrame? {
+        guard metalRTBuilder.isSupported else { return nil }
+        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
+    }
     private var rasterReflectionTriangleKey: PathTracerAccelerationKey?
 
     /// Builds (or reuses) the acceleration frame + material-triangle buffer for the SSR ray-traced

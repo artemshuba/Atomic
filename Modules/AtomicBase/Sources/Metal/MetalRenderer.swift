@@ -287,6 +287,20 @@ public final class MetalRenderer: @MainActor Renderer {
     private var probeVolumeTraceActive: Bool {
         probeVolumeStorage.isActive && probeVolumePass.isSupported
     }
+
+    /// The baked lightmap of walls, floors and ceilings (``RendererLightmapSettings``). Off by default.
+    /// Realtime raster only, on devices with hardware ray tracing; the live viewport keeps rendering while
+    /// the bake has work left, and the offscreen still path finishes it before it shades.
+    public var lightmap: RendererLightmapSettings {
+        get { lightmapStorage }
+        set { lightmapStorage = newValue.sanitized() }
+    }
+    private var lightmapStorage = RendererLightmapSettings()
+
+    /// Whether this frame's lightmap needs the traced scene: enabled on a ray-tracing device.
+    private var lightmapTraceActive: Bool {
+        lightmapStorage.isEnabled && lightmapPass.isSupported
+    }
     /// Position in the TAA jitter sequence; advances once per live raster frame while TAA is on.
     private var taaFrameIndex: UInt32 = 0
     /// Bounded convergence window for the on-demand keepalive: re-armed to
@@ -371,6 +385,7 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Test seam: probe-volume update cycles run since the renderer was created.
     var probeVolumeCycleCountForTesting: Int { probeVolumePass.totalCycles }
+    var lightmapSweepCountForTesting: Int { lightmapPass.totalSweeps }
 
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
@@ -658,6 +673,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Probe updates are the other bounded keepalive: cycles run after a change, then stop.
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
+                || (lightmapTraceActive && stats.lightmapBakePending)
         }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
@@ -809,6 +825,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private let skyOcclusionPass: MetalSkyOcclusionPass
     /// The irradiance probes of ``RendererProbeVolumeSettings``.
     private let probeVolumePass: MetalProbeVolumePass
+    /// The baked lightmap of ``RendererLightmapSettings``.
+    private let lightmapPass: MetalLightmapPass
     /// Sticky per-frame owners of the point/spot shadow slices (see `MetalShadowSlotAssigner`),
     /// sized at init from the configured shadow budgets.
     private var pointShadowSlotAssigner: MetalShadowSlotAssigner
@@ -969,6 +987,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         self.skyOcclusionPass = MetalSkyOcclusionPass(device: device)
         self.probeVolumePass = MetalProbeVolumePass(device: device)
+        self.lightmapPass = MetalLightmapPass(device: device)
         self.pointShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: pointShadowPass.maxLights)
         self.spotShadowSlotAssigner = MetalShadowSlotAssigner(slotCount: spotShadowPass.maxLights)
         self.selectionOutlinePass = MetalSelectionOutlinePass(device: device)
@@ -1156,6 +1175,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let colorFormat = configuration.metalColorPixelFormat
         let (shadow, pointShadow, spotShadow) = (shadowPass, pointShadowPass, spotShadowPass)
         let (post, sky, probes, particles) = (rasterPostProcessPass, skyOcclusionPass, probeVolumePass, particlePass)
+        let lightmap = lightmapPass
         let (reflections, velocity, temporalAA, gi) = (screenSpaceReflectionPass, velocityPass, temporalAAPass, ssgiPass)
         let (hiZPyramid, hiZVisibility) = (hiZPyramidPass, hiZVisibilityPass)
         nonisolated(unsafe) let previewDriver = pathTracerPreviewDriver
@@ -1178,6 +1198,7 @@ public final class MetalRenderer: @MainActor Renderer {
             { try gi.configure(library: library) },
             { products.ambientOcclusionPass = try MetalAmbientOcclusionPass(device: device, library: library) },
             { try probes.configure(library: library) },
+            { try lightmap.configure(library: library) },
             { try pointShadow.configure(library: library) },
             { try spotShadow.configure(library: library) },
             { products.iblPipelines = try MetalEnvironmentIBLPass.Pipelines(device: device, library: library) },
@@ -1662,6 +1683,7 @@ public final class MetalRenderer: @MainActor Renderer {
         settings.objectHighlights = objectHighlights
         settings.usesInstancedMeshDrawing = usesInstancedMeshDrawing
         settings.probeVolume = probeVolumeStorage
+        settings.lightmap = lightmapStorage
         settings.surfaceChannelView = surfaceChannelView
         return settings
     }
@@ -1775,6 +1797,7 @@ public final class MetalRenderer: @MainActor Renderer {
             || ssrRayTracedFallbackActive
             || collectsSceneItemsForRayTracedShadows
             || probeVolumeTraceActive
+            || lightmapTraceActive
         let collectStart = CACurrentMediaTime()
         var submission = sceneRenderCollector.collect(scene: scene, camera: camera)
         applyShadowTechniqueOverride(to: &submission)
@@ -1815,7 +1838,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // identity matches the previous live frame, compares material values/revisions, and
             // refreshes lights, particles and RT scalars even while geometry stores stay shared.
             let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
-                || probeVolumeTraceActive
+                || probeVolumeTraceActive || lightmapTraceActive
             if sceneRenderCollector.lastCollectWasCacheHit,
                let previous = lastCapturedRasterFrameSnapshot,
                capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
@@ -2761,6 +2784,7 @@ public final class MetalRenderer: @MainActor Renderer {
         spotShadowPass.invalidateCachedContents()
         skyOcclusionPass.invalidateCachedContents()
         probeVolumePass.invalidateCachedContents()
+        lightmapPass.invalidateCachedContents()
         lastRenderFailure = failure
     }
 
@@ -2807,6 +2831,7 @@ public final class MetalRenderer: @MainActor Renderer {
             spotShadowPass: spotShadowPass,
             skyOcclusionPass: skyOcclusionPass,
             probeVolumePass: probeVolumePass,
+            lightmapPass: lightmapPass,
             selectionOutlinePass: selectionOutlinePass,
             selectionWirePass: selectionWirePass,
             viewportOverlayPass: viewportOverlayPass,
@@ -3549,6 +3574,34 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Encodes the raster path offscreen: a still, returned for its caller to commit, or a render view,
     /// committed here. Nil when nothing is left to commit.
+    /// Sweeps of the lightmap bake one offscreen command buffer runs: short enough that no command buffer
+    /// nears the GPU watchdog on a large atlas.
+    private static let lightmapStillSweepsPerCommandBuffer = 16
+    /// Command buffers a still may spend on the lightmap bake before it shades with what it has.
+    private static let lightmapStillCommandBufferLimit = 512
+
+    /// Runs the lightmap bake to the end before a still shades, in command buffers of its own committed
+    /// ahead of the still's.
+    private func settleLightmapBake(plan: RasterContentPlan, passes: RasterPassBundle) {
+        guard plan.snapshot.settings.lightmap.isEnabled, lightmapPass.isSupported else { return }
+        for _ in 0..<Self.lightmapStillCommandBufferLimit {
+            guard let commandBuffer = queue.makeCommandBuffer() else { return }
+            commandBuffer.label = "Lightmap Bake (Still)"
+            var stats = RendererStats()
+            let sweepsBefore = lightmapPass.totalSweeps
+            passes.encodeLightmap(snapshot: plan.snapshot, environment: plan.environment,
+                                  budget: .sweeps(Self.lightmapStillSweepsPerCommandBuffer),
+                                  commandBuffer: commandBuffer, stats: &stats)
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            // Stop when done, failed, or when nothing could be traced (no acceleration structure).
+            if !lightmapPass.isBakePending || commandBuffer.status == .error
+                || lightmapPass.totalSweeps == sweepsBefore {
+                return
+            }
+        }
+    }
+
     private func encodeRasterOutput(
         scene: Scene,
         camera cameraNode: Node,
@@ -3700,6 +3753,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     || submission.lights.contains(
                         where: { $0.castsShadows && $0.shadowTechnique == .rayTraced })
                     || probeVolumeTraceActive
+                    || lightmapTraceActive
             )
             // Resolve the exact dynamic revisions retained by this still snapshot, not whichever live
             // revisions happen to exist when encoding begins. Upload + mip generation remain ordered on
@@ -3800,9 +3854,11 @@ public final class MetalRenderer: @MainActor Renderer {
                 pointShadowPass.cacheStaticShadows = savedPointShadowCache
                 spotShadowPass.cacheStaticShadows = savedSpotShadowCache
             }
-            // A still runs every pending probe cycle before it shades.
+            // A still runs every pending probe cycle and the whole lightmap bake before it shades.
+            settleLightmapBake(plan: contentPlan, passes: contentPasses)
             var forwardShadows = contentPasses.encodeShadows(plan: contentPlan,
-                frameSlot: frameSlot, probeCycles: Int.max, commandBuffer: commandBuffer, stats: &stats)
+                frameSlot: frameSlot, probeCycles: Int.max, lightmapBudget: .sweeps(0),
+                commandBuffer: commandBuffer, stats: &stats)
 
             updateShadowDiagnostics(
                 snapshot: rasterFrameSnapshot,

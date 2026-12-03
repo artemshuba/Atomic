@@ -25,7 +25,8 @@ extension RasterPassBundle {
             rtShadowLayers: rtShadowLayers,
             rtShadowMaskTexture: rtShadowMaskTexture,
             skyOcclusion: skyOcclusionPass.output,
-            probeVolume: probeVolumePass.output
+            probeVolume: probeVolumePass.output,
+            lightmap: lightmapPass.output
         )
     }
 
@@ -319,6 +320,7 @@ extension RasterPassBundle {
     /// `probeCycles` bounds this frame's probe-volume update cycles: one per live frame keeps the
     /// viewport responsive, the offscreen still runs them all.
     func encodeShadows(plan: RasterContentPlan, frameSlot: Int, probeCycles: Int = 1,
+                       lightmapBudget: MetalLightmapPass.Budget? = nil,
                        commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
         -> MetalForwardRenderPass.ShadowBindings {
         encodeShadows(snapshot: plan.snapshot, shadowFrame: plan.shadowFrame,
@@ -326,6 +328,10 @@ extension RasterPassBundle {
                       commandBuffer: commandBuffer, stats: &stats)
         encodeProbeVolume(snapshot: plan.snapshot, environment: plan.environment, maxCycles: probeCycles,
                           commandBuffer: commandBuffer, stats: &stats)
+        let lightmapSettings = plan.snapshot.settings.lightmap
+        encodeLightmap(snapshot: plan.snapshot, environment: plan.environment,
+                       budget: lightmapBudget ?? .milliseconds(lightmapSettings.frameBudgetMilliseconds),
+                       commandBuffer: commandBuffer, stats: &stats)
         return forwardShadowBindings(for: plan.shadowStage,
                                      rtShadowLayers: plan.rayTracedShadows.layerForLightIndex)
     }
@@ -355,6 +361,37 @@ extension RasterPassBundle {
             traceResources: {
                 guard let sceneSnapshot = snapshot.rayTracedSceneSnapshot else { return nil }
                 return coordinator.prepareRasterRTReflectionResourcesIfNeeded(
+                    snapshot: sceneSnapshot, commandBuffer: commandBuffer)
+            },
+            commandBuffer: commandBuffer,
+            stats: &stats)
+    }
+
+    /// Bakes the scene lightmap within `budget` when it is on and work remains. The traced scene is
+    /// prepared only when the bake runs, so a settled lightmap costs nothing here.
+    func encodeLightmap(snapshot: RenderFrameSnapshot,
+                        environment: MetalForwardRenderPass.EnvironmentBindings,
+                        budget: MetalLightmapPass.Budget,
+                        commandBuffer: MTLCommandBuffer,
+                        stats: inout RendererStats) {
+        let settings = snapshot.settings.lightmap
+        let ambient = snapshot.ambientLight
+        let environmentDiffuse = forwardPass.environmentLightingUniforms(from: snapshot.environment).diffuse
+        let sky = SIMD4<Float>(ambient.x + max(environmentDiffuse.x, 0),
+                               ambient.y + max(environmentDiffuse.y, 0),
+                               ambient.z + max(environmentDiffuse.z, 0), 0)
+        let casterGeneration = settings.isEnabled ? shadowCasterGeneration(snapshot) : 0
+        let coordinator = pathTracerCoordinator
+        lightmapPass.update(
+            settings: settings,
+            snapshot: snapshot,
+            environment: environment,
+            sky: sky,
+            casterGeneration: casterGeneration,
+            budget: budget,
+            accelerationFrame: {
+                guard let sceneSnapshot = snapshot.rayTracedSceneSnapshot else { return nil }
+                return coordinator.prepareRasterRTAccelerationFrameIfNeeded(
                     snapshot: sceneSnapshot, commandBuffer: commandBuffer)
             },
             commandBuffer: commandBuffer,

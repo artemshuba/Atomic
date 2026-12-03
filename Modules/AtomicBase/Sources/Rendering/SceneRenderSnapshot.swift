@@ -286,6 +286,8 @@ public struct RenderGeometrySnapshot: Sendable {
     /// Whether camera rays pass through this geometry while light still meets it (see
     /// ``RenderItem/isHiddenFromCamera``).
     public let isHiddenFromCamera: Bool
+    /// Whether the scene lightmap bakes this geometry (``Mesh/isLightmapped``).
+    public let isLightmapped: Bool
     /// Value-type material snapshot for non-raster shading.
     public let material: RenderMaterialSnapshot
 
@@ -326,6 +328,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.renderLayer = item.renderLayer
         self.ignoresClipPlane = item.ignoresClipPlane
         self.isHiddenFromCamera = item.isHiddenFromCamera
+        self.isLightmapped = item.mesh.isLightmapped
         self.material = memo.snapshot(for: item, pinningWith: &texturePins)
     }
 

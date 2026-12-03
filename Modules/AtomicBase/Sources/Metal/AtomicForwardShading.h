@@ -918,6 +918,7 @@ constant uint forwardFeatureImageBasedLighting = 1u << 11;
 constant uint forwardFeatureDebugViews = 1u << 12;
 constant uint forwardFeatureUnlitOverlay = 1u << 13;
 constant uint forwardFeatureReflections = 1u << 14;   // traced reflections in the specular lobes
+constant uint forwardFeatureLightmap = 1u << 15;      // the scene lightmap's baked indirect light
 constant uint forwardFeaturesAll = 0xFFFFFFFFu;
 
 // Screen-space GI relief: how squarely the stored direction must face the geometric normal to be trusted, and
@@ -986,6 +987,9 @@ struct ForwardSurface {
     // the UVs.
     float4 vertexTangent;
     float2 materialUV;
+    // The mesh's second UV set (`Vertex.uv1`): where the surface lies in the scene lightmap once mapped by
+    // `MaterialUniforms.lightmap`.
+    float2 lightmapUV;
     uint debugViewMode;
     bool isEmissive;
     bool lightingEnabled;
@@ -1247,6 +1251,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> probeDepthTexture,
                             texture2d<float> ssgiDirectionTexture,
                             texture2d<float> reflectionTexture,
+                            texture2d<float> sceneLightmapTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1418,11 +1423,18 @@ static float4 shade_surface(ForwardSurface surface,
         diffuseIrradiance *= skyVisibility;
     }
 
+    // Scene lightmap (`RendererLightmapSettings`): a draw with a place in the atlas reads the baked indirect
+    // light there (the sky through openings, every bounce of the sun and the lamps) in place of the ambient,
+    // the probes and SSGI. Decided first, so the probes and SSGI leave such a surface alone.
+    bool lightmapActive = (features & forwardFeatureLightmap) != 0 && frame.lightmapParams.x > 0.5
+        && material.lightmap.x > 0.0;
+
     // Probe volume: inside the volume the probes' irradiance — sky through openings,
     // the sun's bounce, emissive surfaces — replaces the ambient and environment terms, scaled by the
     // host's intensity for open surfaces and for surfaces under a roof (sky occlusion's height map).
     // Off: nothing here runs.
-    bool probeVolumeActive = (features & forwardFeatureProbeVolume) != 0 && frame.probeVolumeOrigin.w > 0.5;
+    bool probeVolumeActive = (features & forwardFeatureProbeVolume) != 0 && frame.probeVolumeOrigin.w > 0.5
+        && !lightmapActive;
     float3 probeIrradiance = float3(0.0);
     float probeCoverage = 0.0;
     if (probeVolumeActive) {
@@ -1436,6 +1448,17 @@ static float4 shade_surface(ForwardSurface surface,
         diffuseIrradiance = mix(diffuseIrradiance, probeIrradiance, probeCoverage);
     }
 
+    // The lightmap's irradiance, scaled like the probes' for open surfaces and for those under a roof.
+    float3 lightmapIrradiance = float3(0.0);
+    if (lightmapActive) {
+        constexpr sampler lightmapSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 atlasUV = surface.lightmapUV * material.lightmap.xy + material.lightmap.zw;
+        lightmapIrradiance = max(sceneLightmapTexture.sample(lightmapSampler, atlasUV).rgb, float3(0.0));
+        float covered = skyOcclusionActive ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame) : 0.0;
+        lightmapIrradiance *= mix(frame.lightmapParams.y, frame.lightmapParams.z, covered);
+        diffuseIrradiance = lightmapIrradiance;
+    }
+
     // Screen-space GI injection: where the SSGI gather has data (rays hit lit
     // geometry — confidence in .a), that fraction of the hemisphere is occluded from the constant
     // ambient / environment, so the measured bounce radiance *replaces* the ambient/IBL irradiance
@@ -1444,7 +1467,7 @@ static float4 shade_surface(ForwardSurface surface,
     // frame of latency — absorbed by the temporal accumulation; see SSGI.metal). Skipped entirely
     // (byte-identical) while `ssgiOptions.x == 0`.
     bool screenSpaceGIActive = (features & forwardFeatureScreenSpaceGI) != 0 && frame.ssgiOptions.x > 0.5
-        && surface.allowsScreenSpaceGI;
+        && surface.allowsScreenSpaceGI && !lightmapActive;
     float3 ssgiBounce = float3(0.0);
     float ssgiConfidence = 0.0;
     if (screenSpaceGIActive) {
@@ -1519,6 +1542,12 @@ static float4 shade_surface(ForwardSurface surface,
         float probeSpecularVisibility = skyOcclusionActive
             ? specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness) : 1.0;
         indirectSpecular += probeIrradiance * specularLobeWeight * (1.0 - probeSpecularVisibility) * probeCoverage;
+    }
+    // The lightmap stands in for the sky in the lobe the same way.
+    if (lightmapActive) {
+        float lightmapSpecularVisibility = skyOcclusionActive
+            ? specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness) : 1.0;
+        indirectSpecular += lightmapIrradiance * specularLobeWeight * (1.0 - lightmapSpecularVisibility);
     }
 
     // SSGI specular occlusion: the gather's hit confidence is the share of the hemisphere that

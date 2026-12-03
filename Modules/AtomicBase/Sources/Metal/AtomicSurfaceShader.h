@@ -617,6 +617,7 @@ static float sample_point_shadow(float3 worldPos,
 // ssgiTexture (26): the screen-space GI injection, irradiance + confidence.
 //   ssgiDirectionTexture (36): where that injection comes from, so relief shades in it.
 //   reflectionTexture (37): this frame's traced reflections, radiance + confidence.
+//   sceneLightmapTexture (38): the scene lightmap's baked indirect irradiance (`RendererLightmapSettings`).
 //   skyOcclusionTexture (33): the top-down sky-occlusion height map (`RendererSkyOcclusionSettings`).
 //   probeIrradianceTexture (34), probeDepthTexture (35): the probe volume's irradiance and distance
 //   atlases (`RendererProbeVolumeSettings`).
@@ -628,7 +629,8 @@ static float sample_point_shadow(float3 worldPos,
     X(texture2d<float>,         probeIrradianceTexture,           34) \
     X(texture2d<float>,         probeDepthTexture,                35) \
     X(texture2d<float>,         ssgiDirectionTexture,             36) \
-    X(texture2d<float>,         reflectionTexture,                37)
+    X(texture2d<float>,         reflectionTexture,                37) \
+    X(texture2d<float>,         sceneLightmapTexture,             38)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
@@ -742,6 +744,7 @@ static inline ForwardSurface atomic_forward_surface(thread const AtomicSurface& 
     s.subsurfaceRadius = 0.0;
     s.vertexTangent = in.tangent;
     s.materialUV = in.uv;
+    s.lightmapUV = in.uv1;
     s.debugViewMode = (uint)round(frame.rendererOptions.x);
     s.isEmissive = false;
     s.lightingEnabled = true;
@@ -808,7 +811,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          // area lights reach host surfaces exactly as they reach `f_main`.
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture, skyOcclusionTexture, probeIrradianceTexture, probeDepthTexture
-                         , ssgiDirectionTexture, reflectionTexture
+                         , ssgiDirectionTexture, reflectionTexture, sceneLightmapTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices, forwardFeaturesAll);
 }
@@ -824,6 +827,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
 ///   texture(22) atmosphere transmittance  texture(23) ray-traced shadow mask
 ///   texture(24)/(25) LTC area-light matrix/magnitude tables  texture(33) sky-occlusion height map
 ///   texture(34)/(35) probe-volume irradiance/distance atlases  texture(36) screen-space GI direction
+///   texture(37) traced reflections  texture(38) scene lightmap
 ///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
 ///   sampler(0) texture  sampler(1) shadow

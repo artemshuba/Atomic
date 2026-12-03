@@ -11,6 +11,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private let placeholderTexture2D: MTLTexture?
     /// Lighting channels of the draw being bound; set by ``bind(_:usage:lightingChannels:state:encoder:stats:)``.
     private var drawLightingChannels = LightingChannels.all
+    /// Where the draw being bound lies in the scene lightmap (`MaterialUniforms.lightmap`); zero for none.
+    private var drawLightmap = SIMD4<Float>.zero
     /// Whether every map the preparation under way resolved is the same texture every frame (no
     /// dynamic or animated texture), so the preparation may be kept for later frames.
     private var mapsAreFrameInvariant = true
@@ -114,11 +116,13 @@ final class MetalMaterialBinder: @unchecked Sendable {
         _ material: RasterMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,
         lightingChannels: LightingChannels = .all,
+        lightmap: SIMD4<Float> = .zero,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
         drawLightingChannels = lightingChannels
+        drawLightmap = lightmap
         switch material {
         case .basic(let material):
             bindBasicMaterial(material, usage: usage, claimsSlots: true, state: state, encoder: encoder)
@@ -144,11 +148,13 @@ final class MetalMaterialBinder: @unchecked Sendable {
         _ material: RasterMaterialBox,
         usage: RenderPipelineBindingUsage = .all,
         lightingChannels: LightingChannels = .all,
+        lightmap: SIMD4<Float> = .zero,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
         drawLightingChannels = lightingChannels
+        drawLightmap = lightmap
         let textureGeneration = state.textureGeneration(of: resourceCache, on: encoder)
         if let kept = material.preparedBinding(at: textureGeneration) as? MetalPreparedMaterialBinding,
            Self.prepared(kept.prepared, covers: usage) {
@@ -170,8 +176,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         case .shader(let shader):
             prepared = prepareShaderMaterial(shader, usage: usage, stats: &stats)
         case .grid, .portalBackdrop, .fallback:
-            bind(material.value, usage: usage, lightingChannels: lightingChannels, state: state, encoder: encoder,
-                 stats: &stats)
+            bind(material.value, usage: usage, lightingChannels: lightingChannels, lightmap: lightmap, state: state,
+                 encoder: encoder, stats: &stats)
             return
         }
         // A preparation from textures that are the same every frame stays with the capture for later
@@ -253,9 +259,11 @@ final class MetalMaterialBinder: @unchecked Sendable {
         }
     }
 
-    /// Binds a draw's material payload with the draw's lighting channels in `attenuation.w`.
+    /// Binds a draw's material payload with the draw's lighting channels in `attenuation.w` and its place in
+    /// the scene lightmap in `lightmap`.
     private func setMaterialUniforms(_ uniforms: inout MaterialUniforms, encoder: MTLRenderCommandEncoder) {
         uniforms.attenuation.w = drawLightingChannels.shaderValue
+        uniforms.lightmap = drawLightmap
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MaterialUniforms>.stride, index: 0)
     }
 

@@ -30,8 +30,8 @@ final class ShaderAlignmentTests: XCTestCase {
     }
 
     func testMaterialUniformsAlignment() {
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 480)
-        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 480)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.size, 496)
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.stride, 496)
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.color), 0)
@@ -67,6 +67,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.alphaMask), 448)
         // Appended for floors laid at an angle.
         XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.horizontalTurn), 464)
+        // Appended for the scene lightmap: the draw's place in its atlas.
+        XCTAssertEqual(MemoryLayout<MaterialUniforms>.offset(of: \.lightmap), 480)
     }
 
     func testShaderMaterialParametersAlignment() {
@@ -528,8 +530,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1392 → 1456: the probe volume's four grid slots.
         // 1456 → 1520: where each cascade's lookups can meet a caster.
         // 1520 → 1536: reflection injection.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1536)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1536)
+        // 1536 → 1552: the scene lightmap's parameters.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1552)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1552)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -599,6 +602,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.shadowCascadeCasterReach3), 1504)
         // Reflection injection, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.reflectionOptions), 1520)
+        // Scene lightmap, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.lightmapParams), 1536)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1055,6 +1060,7 @@ private struct RasterFrameUniformsLayout {
     var shadowCascadeCasterReach2: SIMD4<Float>
     var shadowCascadeCasterReach3: SIMD4<Float>
     var reflectionOptions: SIMD4<Float>
+    var lightmapParams: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1108,6 +1114,7 @@ private struct ShaderMaterialFrameLayout {
     var shadowCascadeCasterReach2: SIMD4<Float>
     var shadowCascadeCasterReach3: SIMD4<Float>
     var reflectionOptions: SIMD4<Float>
+    var lightmapParams: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

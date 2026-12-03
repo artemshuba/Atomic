@@ -1171,6 +1171,8 @@ public struct RenderFrameSettingsSnapshot: Sendable, Equatable {
     public var isWireframeModeEnabled: Bool
     /// Probe-volume settings captured for this frame. Off by default.
     public var probeVolume = RendererProbeVolumeSettings()
+    /// The baked lightmap of walls, floors and ceilings (``RendererLightmapSettings``).
+    public var lightmap = RendererLightmapSettings()
     /// Internal per-frame A/B capture for automatic opaque mesh instancing. Kept out of the public
     /// renderer contract; tests and emergency fallback toggle it on `MetalRenderer` before capture.
     var usesInstancedMeshDrawing = true

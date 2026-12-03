@@ -95,6 +95,7 @@ struct ShaderMaterialFrame {
     float4 probeVolumeParams;         // engine probe-volume parameters (appended, inert for hosts)
     float4 shadowCascadeCasterReach[4]; // engine directional-caster extents (appended, inert for hosts)
     float4 reflectionOptions;         // engine reflection injection (appended, inert for hosts)
+    float4 lightmapParams;            // engine scene lightmap (appended, inert for hosts)
 };
 
 struct SceneLight {

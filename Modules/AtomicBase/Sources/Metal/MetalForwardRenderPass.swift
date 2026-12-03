@@ -75,6 +75,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var skyOcclusion: MetalSkyOcclusionPass.Output? = nil
         /// The probe volume's atlases and grid (fragment `texture(34)`/`texture(35)`), or `nil` when off.
         var probeVolume: MetalProbeVolumePass.Output? = nil
+        /// The scene lightmap (fragment `texture(38)`) and where each draw lies in it, or `nil` when off.
+        var lightmap: MetalLightmapPass.Output? = nil
     }
 
     struct RenderOptions {
@@ -519,6 +521,11 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             uniforms.probeVolumeParams = probes.params
         }
 
+        // Scene lightmap: zero (off) unless the atlas holds light this frame.
+        if let lightmap = shadows.lightmap {
+            uniforms.lightmapParams = lightmap.params
+        }
+
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
         for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
             let offset = window.wrapOffset
@@ -819,6 +826,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // Shader materials that read the scene depth bind it per draw (`bindSceneDepth`).
         drawEncoder.sceneDepthTexture = sceneDepthTexture
         defer { drawEncoder.sceneDepthTexture = nil }
+        drawEncoder.lightmapCharts = shadows.lightmap?.charts
+        defer { drawEncoder.lightmapCharts = nil }
 
         let lightBuffer = bindsFragmentResources
             ? makeVolumetricLightBuffer(snapshot: snapshot, shadows: shadows, frameSlot: frameSlot, stats: &stats)
@@ -878,6 +887,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
             bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
             bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)
+            bindTexture(shadows.lightmap?.texture ?? pipelines.placeholderSSGITexture(), index: 38)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
             bindTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)

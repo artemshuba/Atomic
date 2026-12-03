@@ -766,6 +766,17 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// placeholder; set by the pass while it encodes.
     var sceneDepthTexture: MTLTexture?
 
+    /// Where lightmapped draws lie in the scene lightmap, or nil when it is off; set by the pass while it
+    /// encodes.
+    var lightmapCharts: MetalLightmapPass.Charts?
+
+    /// The draw's `uv1` scale and offset into the scene lightmap (`MaterialUniforms.lightmap`), zero when
+    /// it reads none. Instanced draws never do: the lightmap covers single placed meshes.
+    private func lightmapScaleOffset(for item: RasterRenderItemHot) -> SIMD4<Float> {
+        guard let lightmapCharts, item.instanceCount <= 1 else { return .zero }
+        return lightmapCharts.scaleOffset(mesh: item.mesh, world: item.worldMatrix)
+    }
+
     /// Binds the scene depth for a shader material whose pipeline reads it. Per draw rather than with
     /// the frame resources: stock pipelines never read the slot, so a frame-wide bind would be unused.
     private func bindSceneDepth(for pipeline: ShaderMaterialPipeline?, encoder: MTLRenderCommandEncoder) {
@@ -894,6 +905,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if let material {
             let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
+                                lightmap: lightmapScaleOffset(for: item),
                                 state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
             bindSceneDepth(for: shaderPipeline, encoder: encoder)
@@ -982,6 +994,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         if let material {
             let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
+                                lightmap: lightmapScaleOffset(for: item),
                                 state: encoderState, encoder: encoder, stats: &stats)
             bindMaterialTextureSampler(for: material, usage: usage, encoder: encoder)
             bindSceneDepth(for: shaderPipeline, encoder: encoder)

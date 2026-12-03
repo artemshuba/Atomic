@@ -20,6 +20,7 @@ final class RendererFeatureDefaultsTests: XCTestCase {
         XCTAssertFalse(renderer.globalIllumination.screenSpaceGI.isEnabled)
         XCTAssertFalse(renderer.screenSpaceReflection.isEnabled)
         XCTAssertFalse(renderer.probeVolume.isEnabled)
+        XCTAssertFalse(renderer.lightmap.isEnabled)
         XCTAssertFalse(renderer.volumetric.isEnabled)
         XCTAssertFalse(renderer.fog.isEnabled)
         XCTAssertFalse(renderer.atmosphere.isEnabled)

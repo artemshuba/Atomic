@@ -74,6 +74,7 @@ struct MaterialUniforms {
     float4 lightLayerWeights; // per-layer scalar weights for the baked-lighting layers (x=layer0 … w=layer3)
     float4 alphaMask; // x=opacity cutout threshold (0=off), y=has dedicated opacity map (texture 30, read .r), z=has subsurface mask (texture 31, read .r), w=blended, alpha or additive (1: output alpha is the resolved opacity)
     float4 horizontalTurn; // xy=cos, sin of the turn of the world-triplanar maps' y-facing plane about the vertical (MaterialUVTransform.horizontalRotation), zw=reserved
+    float4 lightmap; // the draw's place in the scene lightmap (texture 38): atlas uv = uv1 * xy + zw; xy = 0 when the draw reads none (appended)
 };
 
 /// Decodes a lighting-channel mask (`LightingChannels.shaderValue`): 0 encodes every channel, so a
@@ -173,6 +174,8 @@ struct FrameUniforms {
     float4 shadowCascadeCasterReach[4]; // per cascade: where in its clip xy a lookup can meet a caster, xy = min, zw = max
     // --- Reflection injection (append-only) ---
     float4 reflectionOptions;        // x = active (0/1): texture(37) = reflected radiance + confidence, y = max roughness, zw = 1/viewport size px
+    // --- Scene lightmap (append-only; `RendererLightmapSettings`) ---
+    float4 lightmapParams;           // x = active (0/1): texture(38) = baked indirect irradiance, y = intensity open to the sky, z = intensity under cover
 };
 
 // =============================================================================
