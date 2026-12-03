@@ -107,6 +107,10 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var geometryKey: GeometryKey?
     private var layout: LightmapAtlasLayout?
     private var charts = Charts(byMesh: [:])
+    /// The meshes ``charts`` was made for: a scene built again keeps the layout, with new meshes to find it.
+    private var chartMeshes: Set<RenderMeshResourceKey> = []
+    /// Each mesh generation's ``LightmapAtlasLayout/contentKey(of:)``, so it is hashed once.
+    private var contentKeys: [RenderMeshResourceKey: Int] = [:]
     private var texelBuffer: MTLBuffer?
     private var sumBuffer: MTLBuffer?
     private var backfaceBuffer: MTLBuffer?
@@ -145,6 +149,8 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var cursor = 0
     /// Sweeps since creation; seeds each sweep's directions.
     private(set) var totalSweeps = 0
+    /// Atlas layouts made since creation.
+    private(set) var totalLayouts = 0
 
     // Speed estimate, written by command-buffer completion handlers.
     private let timingLock = NSLock()
@@ -242,7 +248,7 @@ final class MetalLightmapPass: @unchecked Sendable {
         updateLayers(settings: settings, lights: snapshot.lights,
                      environment: EnvironmentKey(skyRadiance: skyRadiance, hasEnvironmentCube: cube != nil),
                      scene: SceneKey(casterGeneration: casterGeneration,
-                                     shellMaterials: Self.shellMaterials(of: scene),
+                                     shellMaterials: shellMaterials(of: scene),
                                      textureRevision: textures?.contentRevision ?? 0, bounces: settings.bounces))
         publish(layout: layout, settings: settings, stats: &stats)
         guard isBakePending || layers.compositeDirty else { return }
@@ -331,13 +337,30 @@ final class MetalLightmapPass: @unchecked Sendable {
     }
 
     /// The lightmapped surfaces' materials by chart: one entry for a surface drawn and its stand-in alike.
-    private static func shellMaterials(of scene: SceneRenderSnapshot)
+    private func shellMaterials(of scene: SceneRenderSnapshot)
         -> [LightmapAtlasLayout.ChartKey: RenderMaterialSnapshot] {
         var materials: [LightmapAtlasLayout.ChartKey: RenderMaterialSnapshot] = [:]
         for item in scene.items where item.isLightmapped {
-            materials[LightmapAtlasLayout.chartKey(of: item)] = item.material
+            materials[chartKey(of: item)] = item.material
         }
         return materials
+    }
+
+    /// Where `item` lies, by its geometry's content rather than its identity.
+    private func chartKey(of item: RenderGeometrySnapshot) -> LightmapAtlasLayout.ChartKey {
+        let mesh = Self.meshKey(of: item)
+        let content: Int
+        if let known = contentKeys[mesh] {
+            content = known
+        } else {
+            content = LightmapAtlasLayout.contentKey(of: item)
+            contentKeys[mesh] = content
+        }
+        return LightmapAtlasLayout.ChartKey(content: content, world: LightmapAtlasLayout.worldKey(item.worldMatrix))
+    }
+
+    private static func meshKey(of item: RenderGeometrySnapshot) -> RenderMeshResourceKey {
+        RenderMeshResourceKey(meshID: item.meshID, contentVersion: item.meshContentVersion)
     }
 
     // MARK: - Layout
@@ -346,11 +369,22 @@ final class MetalLightmapPass: @unchecked Sendable {
     /// layout with texels exists.
     private func prepareLayout(scene: SceneRenderSnapshot, settings: RendererLightmapSettings) -> Bool {
         let items = scene.items.filter(\.isLightmapped)
-        let key = GeometryKey(charts: Set(items.map(LightmapAtlasLayout.chartKey(of:))),
+        let meshes = Set(items.map(Self.meshKey(of:)))
+        if contentKeys.count > meshes.count * 2 {
+            contentKeys = contentKeys.filter { meshes.contains($0.key) }
+        }
+        let keys = items.map(chartKey(of:))
+        let key = GeometryKey(charts: Set(keys),
                               texelSize: settings.texelSize,
                               maxAtlasSize: settings.maxAtlasSize,
                               maxLayers: settings.maxLayers)
         if key == geometryKey {
+            if let layout, meshes != chartMeshes {
+                // The same surfaces as new meshes (the host built its scene again): same atlas, new lookup.
+                charts = Self.charts(items: items, keys: keys, layout: layout)
+                chartMeshes = meshes
+                triangleBuffer = nil
+            }
             return layout != nil
         }
 
@@ -361,7 +395,7 @@ final class MetalLightmapPass: @unchecked Sendable {
         sceneKey = nil
         lightsKey = nil
         compositeWritten = false
-        guard let next = LightmapAtlasLayout.make(items: items, texelSize: settings.texelSize,
+        guard let next = LightmapAtlasLayout.make(items: items, keys: keys, texelSize: settings.texelSize,
                                                   maxSize: settings.maxAtlasSize),
               !next.texels.isEmpty,
               allocate(for: next, layerCount: settings.maxLayers) else {
@@ -369,17 +403,26 @@ final class MetalLightmapPass: @unchecked Sendable {
         }
 
         layout = next
-        var byMesh: [RenderMeshResourceKey: [(world: SIMD16<Float>, scaleOffset: SIMD4<Float>)]] = [:]
-        for (chart, scaleOffset) in next.scaleOffsets {
-            byMesh[chart.mesh, default: []].append((chart.world, scaleOffset))
-        }
-        charts = Charts(byMesh: byMesh)
+        totalLayouts += 1
+        charts = Self.charts(items: items, keys: keys, layout: next)
+        chartMeshes = meshes
         // The traced triangles carry the charts: pack them again.
         triangleBuffer = nil
         needsScatter = true
         needsBackfaceReset = true
         cursor = 0
         return true
+    }
+
+    /// Each placed mesh's place in `layout`, looked up by mesh for the draws.
+    private static func charts(items: [RenderGeometrySnapshot], keys: [LightmapAtlasLayout.ChartKey],
+                               layout: LightmapAtlasLayout) -> Charts {
+        var byMesh: [RenderMeshResourceKey: [(world: SIMD16<Float>, scaleOffset: SIMD4<Float>)]] = [:]
+        for (item, key) in zip(items, keys) {
+            guard let scaleOffset = layout.scaleOffsets[key] else { continue }
+            byMesh[meshKey(of: item), default: []].append((key.world, scaleOffset))
+        }
+        return Charts(byMesh: byMesh)
     }
 
     private func allocate(for layout: LightmapAtlasLayout, layerCount: Int) -> Bool {

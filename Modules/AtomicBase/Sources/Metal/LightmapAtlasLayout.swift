@@ -5,9 +5,11 @@ import simd
 /// rectangle per placed mesh, sized from its `uv1` charts at the texel size, and every atlas texel that
 /// lies on one of its triangles.
 struct LightmapAtlasLayout {
-    /// One placed mesh: the mesh and the exact world matrix it is drawn with.
+    /// One placed mesh: what its geometry holds (``contentKey(of:)``) and the exact world matrix it is
+    /// drawn with. Not the mesh's identity: a host that builds its scene again makes the same walls as new
+    /// meshes, and they must find their charts where they were.
     struct ChartKey: Hashable {
-        var mesh: RenderMeshResourceKey
+        var content: Int
         var world: SIMD16<Float>
     }
 
@@ -36,13 +38,13 @@ struct LightmapAtlasLayout {
     /// Each placed mesh's `uv1` scale (xy) and offset (zw) into atlas uv.
     var scaleOffsets: [ChartKey: SIMD4<Float>]
 
-    /// The layout for `items`, or `nil` when none has triangles. The texel size grows until the charts fit
-    /// `maxSize`.
-    static func make(items: [RenderGeometrySnapshot], texelSize: Float, maxSize: Int) -> LightmapAtlasLayout? {
+    /// The layout for `items`, keyed by `keys` (one per item), or `nil` when none has triangles. The texel
+    /// size grows until the charts fit `maxSize`.
+    static func make(items: [RenderGeometrySnapshot], keys: [ChartKey], texelSize: Float,
+                     maxSize: Int) -> LightmapAtlasLayout? {
         var placed: [ChartKey: RenderGeometrySnapshot] = [:]
         var order: [ChartKey] = []
-        for item in items where item.triangleCount > 0 && placed[chartKey(of: item)] == nil {
-            let key = chartKey(of: item)
+        for (item, key) in zip(items, keys) where item.triangleCount > 0 && placed[key] == nil {
             placed[key] = item
             order.append(key)
         }
@@ -60,9 +62,23 @@ struct LightmapAtlasLayout {
         return nil
     }
 
-    static func chartKey(of item: RenderGeometrySnapshot) -> ChartKey {
-        ChartKey(mesh: RenderMeshResourceKey(meshID: item.meshID, contentVersion: item.meshContentVersion),
-                 world: worldKey(item.worldMatrix))
+    /// A hash of what decides a mesh's charts and texels: its triangles, and its vertices' positions,
+    /// normals and lightmap uvs. Costs a pass over the mesh; callers keep it per mesh generation.
+    static func contentKey(of item: RenderGeometrySnapshot) -> Int {
+        var hasher = Hasher()
+        hasher.combine(item.vertices.count)
+        for vertex in item.vertices {
+            hasher.combine(vertex.position.x)
+            hasher.combine(vertex.position.y)
+            hasher.combine(vertex.position.z)
+            hasher.combine(vertex.normal.x)
+            hasher.combine(vertex.normal.y)
+            hasher.combine(vertex.normal.z)
+            hasher.combine(vertex.uv1.x)
+            hasher.combine(vertex.uv1.y)
+        }
+        hasher.combine(item.indices)
+        return hasher.finalize()
     }
 
     static func worldKey(_ matrix: Matrix4x4) -> SIMD16<Float> {

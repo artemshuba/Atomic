@@ -58,6 +58,25 @@ final class SceneLightmapTests: XCTestCase {
         XCTAssertGreaterThan(renderer.lightmapSweepCountForTesting, settled, "a new sun restarts the bake")
     }
 
+    /// A host that builds its scene again makes the same walls as new meshes: they keep their place in the
+    /// atlas and their light, and only a wall that changed lays the atlas out again.
+    func testTheSameShellBuiltAgainKeepsItsLayout() async throws {
+        let renderer = try makeRenderer(lightmap: true)
+        let (first, firstCamera, _) = makeRoom(window: true)
+        _ = try await renderCeiling(renderer: renderer, scene: first, camera: firstCamera)
+        let layouts = renderer.lightmapLayoutCountForTesting
+
+        let (rebuilt, camera, _) = makeRoom(window: true)
+        let kept = try await renderCeiling(renderer: renderer, scene: rebuilt, camera: camera)
+        let keptLayouts = renderer.lightmapLayoutCountForTesting
+        let (edited, editedCamera, _) = makeRoom(window: false)
+        _ = try await renderCeiling(renderer: renderer, scene: edited, camera: editedCamera)
+
+        XCTAssertEqual(keptLayouts, layouts, "the same walls as new meshes keep the layout")
+        XCTAssertGreaterThan(kept.red, 20, "and their light")
+        XCTAssertGreaterThan(renderer.lightmapLayoutCountForTesting, keptLayouts, "a changed wall lays it out again")
+    }
+
     /// An editor hover gives a piece of furniture its own brightened material: that must not restart the bake.
     func testGivingFurnitureItsOwnMaterialDoesNotRestartTheBake() async throws {
         let renderer = try makeRenderer(lightmap: true)
@@ -159,7 +178,12 @@ final class SceneLightmapTests: XCTestCase {
         let submission = SceneRenderCollector().collect(scene: scene, camera: camera)
         let snapshot = SceneRenderSnapshot(submission: submission, camera: camera)
 
-        let layout = try XCTUnwrap(LightmapAtlasLayout.make(items: snapshot.items, texelSize: 0.02, maxSize: 1024))
+        let keys = snapshot.items.map {
+            LightmapAtlasLayout.ChartKey(content: LightmapAtlasLayout.contentKey(of: $0),
+                                         world: LightmapAtlasLayout.worldKey($0.worldMatrix))
+        }
+        let layout = try XCTUnwrap(LightmapAtlasLayout.make(items: snapshot.items, keys: keys, texelSize: 0.02,
+                                                            maxSize: 1024))
 
         XCTAssertLessThanOrEqual(max(layout.width, layout.height), 1024)
         XCTAssertGreaterThan(layout.texelSize, 0.02)

@@ -386,6 +386,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Test seam: probe-volume update cycles run since the renderer was created.
     var probeVolumeCycleCountForTesting: Int { probeVolumePass.totalCycles }
     var lightmapSweepCountForTesting: Int { lightmapPass.totalSweeps }
+    /// Test seam: atlas layouts the lightmap has made since the renderer was created.
+    var lightmapLayoutCountForTesting: Int { lightmapPass.totalLayouts }
 
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
