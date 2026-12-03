@@ -1165,7 +1165,8 @@ extension MetalResourceCache {
         return textureResourceCache[reference.unpinnedIdentity] != nil
     }
 
-    /// Diagnostics for tests: the cached texture for `reference`, if resident.
+    /// The cached texture for `reference`, if resident; never loads. The path tracer's atlas copies generated
+    /// maps from it instead of reading their bytes back.
     func cachedTexture(_ reference: TextureReference) -> MTLTexture? {
         lock.lock()
         defer { lock.unlock() }

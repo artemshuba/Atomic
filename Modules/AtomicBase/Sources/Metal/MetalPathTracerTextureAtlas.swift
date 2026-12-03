@@ -86,6 +86,8 @@ struct MetalPathTracerTextureAtlasTestHooks: Sendable {
 // into the page texture, so the build's transient CPU peak is one decoded image plus one bordered tile.
 final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     typealias Page = MetalPathTracerTextureAtlasPage
+    /// The raster's texture for a reference, if it has made one; never loads.
+    typealias ResidentTextureLookup = @Sendable (TextureReference) -> MTLTexture?
 
     /// What the pack needs to know about a reference before decoding it: the page it belongs on, its
     /// source extent, and the extent it will actually occupy after the byte budget's halving.
@@ -225,6 +227,15 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         /// present, so only the added ones need decoding, placing, and uploading. The build falls back to
         /// a full repack when the additions do not fit the resident pages.
         var residentLayout: ResidentLayout?
+        /// Where the build reads generated 8-bit maps on the GPU; nil keeps every decode on the CPU.
+        var gpuTiles: GPUTileSource?
+    }
+
+    /// Where a build reads generated 8-bit maps on the GPU: the decoder, and the raster's texture for a
+    /// reference when it has made one (``MetalResourceCache/cachedTexture(_:)``).
+    struct GPUTileSource: @unchecked Sendable {
+        var decoder: MetalPathTracerAtlasTileDecoder
+        var residentTexture: ResidentTextureLookup
     }
 
     private nonisolated static let borderPixels = 1
@@ -256,6 +267,9 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private var residentLayout: ResidentLayout?
     private var storedRebuildCount = 0
     private var storedIncrementalUpdateCount = 0
+    /// Made on the first build that reads maps on the GPU: compiling its kernel takes a moment.
+    private var tileDecoder: MetalPathTracerAtlasTileDecoder?
+    private var tileDecoderIsUnavailable = false
 
     init(
         device: MTLDevice,
@@ -370,10 +384,14 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     /// - Parameter byteBudget: upper bound for the resident page textures combined
     ///   (``RendererPathTracerSettings/materialTextureAtlasByteBudget``). A full repack halves the
     ///   largest tiles until the pages fit; a change of budget is a content change and repacks.
+    /// - Parameter residentTexture: the raster's texture for a reference, when it has one. Generated 8-bit
+    ///   maps are then copied into the atlas on the GPU from it (or from a texture made for the build when
+    ///   it has none) instead of being read back from disk and decoded on the CPU.
     func frame(
         for references: [TextureReference],
         byteBudget: Int = RendererPathTracerSettings.defaultMaterialTextureAtlasByteBudget,
-        allowsSynchronousBuild: Bool = false
+        allowsSynchronousBuild: Bool = false,
+        residentTexture: ResidentTextureLookup? = nil
     ) -> MetalPathTracerTextureAtlasFrame? {
         withStateLock {
             let key = Self.contentKey(for: references)
@@ -396,13 +414,14 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 return fallbackFrame(referenceCount: 0)
             }
 
+            let gpuTiles = gpuTileSource(residentTexture: residentTexture)
             if allowsSynchronousBuild {
                 // Invalidate any physically active async result without pretending its task disappeared.
                 // The task remains `activeBuild` until its completion callback drains it, preserving the
                 // active+one-latest backpressure invariant.
                 buildEpoch &+= 1
                 queuedBuild = nil
-                buildSynchronously(for: references, key: key, byteBudget: budget)
+                buildSynchronously(for: references, key: key, byteBudget: budget, gpuTiles: gpuTiles)
                 if referencesKey == key,
                    residentByteBudget == budget,
                    let frame = residentFrame() {
@@ -411,12 +430,23 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 return fallbackFrame(referenceCount: references.count)
             }
 
-            scheduleBuildIfNeeded(for: references, key: key, byteBudget: budget)
+            scheduleBuildIfNeeded(for: references, key: key, byteBudget: budget, gpuTiles: gpuTiles)
             if let reusableFrame = partiallyReusableFrame(for: references, key: key) {
                 return reusableFrame
             }
             return fallbackFrame(referenceCount: references.count)
         }
+    }
+
+    /// The GPU route for this frame's builds. Every build takes it: with no raster lookup the decoder makes
+    /// the textures itself, which still spares the CPU decode. Caller holds the lock.
+    private func gpuTileSource(residentTexture: ResidentTextureLookup?) -> GPUTileSource? {
+        if tileDecoder == nil, !tileDecoderIsUnavailable {
+            tileDecoder = MetalPathTracerAtlasTileDecoder(device: device)
+            tileDecoderIsUnavailable = tileDecoder == nil
+        }
+        guard let tileDecoder else { return nil }
+        return GPUTileSource(decoder: tileDecoder, residentTexture: residentTexture ?? { _ in nil })
     }
 
     // MARK: - Frames
@@ -524,10 +554,11 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private func buildSynchronously(
         for references: [TextureReference],
         key: [TextureReferenceContentKey],
-        byteBudget: Int
+        byteBudget: Int,
+        gpuTiles: GPUTileSource?
     ) {
         storedRebuildCount += 1
-        guard let atlas = makePackedAtlas(references: references, byteBudget: byteBudget),
+        guard let atlas = makePackedAtlas(references: references, byteBudget: byteBudget, gpuTiles: gpuTiles),
               installPackedAtlas(atlas, key: key, byteBudget: byteBudget) else {
             installFallbackAtlas(for: references, key: key, byteBudget: byteBudget)
             return
@@ -693,7 +724,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private func scheduleBuildIfNeeded(
         for references: [TextureReference],
         key: [TextureReferenceContentKey],
-        byteBudget: Int
+        byteBudget: Int,
+        gpuTiles: GPUTileSource?
     ) {
         precondition(
             key.allSatisfy { $0.reference.dynamicFrameSnapshot == nil },
@@ -723,7 +755,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 key: key,
                 byteBudget: byteBudget),
             references: references,
-            residentLayout: appendableResidentLayout(for: key, byteBudget: byteBudget))
+            residentLayout: appendableResidentLayout(for: key, byteBudget: byteBudget),
+            gpuTiles: gpuTiles)
         guard activeBuild != nil else {
             startAsyncBuild(request)
             return
@@ -780,13 +813,15 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
            let update = Self.makeAppendUpdate(
                references: request.references,
                key: request.metadata.key,
-               resident: resident
+               resident: resident,
+               gpuTiles: request.gpuTiles
            ) {
             return .append(update)
         }
         guard let atlas = makePackedAtlas(
             references: request.references,
-            byteBudget: request.metadata.byteBudget
+            byteBudget: request.metadata.byteBudget,
+            gpuTiles: request.gpuTiles
         ) else { return nil }
         return .full(atlas)
     }
@@ -854,7 +889,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     private nonisolated static func makeAppendUpdate(
         references: [TextureReference],
         key: [TextureReferenceContentKey],
-        resident: ResidentLayout
+        resident: ResidentLayout,
+        gpuTiles: GPUTileSource?
     ) -> AppendUpdate? {
         let border = borderPixels
         var layout = resident
@@ -883,7 +919,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                     reference: references[index],
                     descriptor: descriptor,
                     width: residentTile.width,
-                    height: residentTile.height
+                    height: residentTile.height,
+                    gpuTiles: gpuTiles
                 ) else { continue }
                 tiles.append(makeTile(
                     image: image,
@@ -920,7 +957,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                 reference: references[index],
                 descriptor: descriptor,
                 width: descriptor.sourceWidth,
-                height: descriptor.sourceHeight
+                height: descriptor.sourceHeight,
+                gpuTiles: gpuTiles
             ) else { continue }
 
             let placement = Placement(
@@ -1003,7 +1041,11 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
     /// Plans the pages under the byte budget, allocates them, and streams every tile into place. Runs on
     /// the build queue (or under the state lock for a synchronous build); the only state it reads is the
     /// immutable device.
-    private func makePackedAtlas(references: [TextureReference], byteBudget: Int) -> PackedAtlas? {
+    private func makePackedAtlas(
+        references: [TextureReference],
+        byteBudget: Int,
+        gpuTiles: GPUTileSource?
+    ) -> PackedAtlas? {
         let descriptors = references.enumerated().compactMap { index, reference in
             Self.describeSource(reference: reference, sourceIndex: index)
         }
@@ -1036,7 +1078,8 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
                       reference: references[placement.sourceIndex],
                       descriptor: descriptor,
                       width: placement.width,
-                      height: placement.height
+                      height: placement.height,
+                      gpuTiles: gpuTiles
                   ) else {
                 // The header promised an extent the decoder could not deliver: the reserved space stays
                 // empty and the slot resolves to the material fallback, exactly as an unreadable file did.
@@ -1376,19 +1419,32 @@ final class MetalPathTracerTextureAtlas: @unchecked Sendable {
         reference: TextureReference,
         descriptor: SourceDescriptor,
         width: Int,
-        height: Int
+        height: Int,
+        gpuTiles: GPUTileSource?
     ) -> SourceImage? {
         switch reference.source {
         case .file(let url):
             return loadImage(url: url, descriptor: descriptor, width: width, height: height)
         case .generated(let asset):
+            // An 8-bit map on the GPU: no read back from disk, no CPU block decode or box filter. The CPU
+            // decode below stays for what the GPU route cannot do (no mip level at the planned extent).
+            if let gpuTiles, descriptor.page != .half,
+               let bytes = gpuTiles.decoder.pixels(
+                   of: asset,
+                   colorEncoding: reference.colorEncoding,
+                   residentTexture: gpuTiles.residentTexture(reference),
+                   width: width,
+                   height: height) {
+                return SourceImage(sourceIndex: descriptor.sourceIndex, page: descriptor.page, width: width, height: height, bytes: bytes)
+            }
             return loadImage(asset: asset, colorEncoding: reference.colorEncoding, descriptor: descriptor, width: width, height: height)
         case .dynamic(let asset):
             let retained = reference.dynamicFrameSnapshot ?? asset.fullSnapshot()
             guard let snapshot = asset.makeTextureAssetSnapshot(from: retained) else { return nil }
             return loadImage(asset: snapshot, colorEncoding: reference.colorEncoding, descriptor: descriptor, width: width, height: height)
         case .animated:
-            return loadImage(reference: reference.resolvedFrame, descriptor: descriptor, width: width, height: height)
+            return loadImage(
+                reference: reference.resolvedFrame, descriptor: descriptor, width: width, height: height, gpuTiles: gpuTiles)
         case .external:
             return nil
         }

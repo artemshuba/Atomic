@@ -604,14 +604,14 @@ final class MetalPathTracerPass {
         )
         stats.pathTracerGeometryRebuildCount = geometryUpdate.geometryRebuilt ? 1 : 0
         stats.pathTracerGeometryRefitCount = geometryUpdate.instancesRefit ? 1 : 0
-        _ = resourceCache
         if materialSamplerState == nil {
             materialSamplerState = makeMaterialSamplerState()
         }
         guard let textureAtlasFrame = materialTextureAtlas.frame(
             for: textureReferences,
             byteBudget: qualitySettings.materialTextureAtlasByteBudget,
-            allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously
+            allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously,
+            residentTexture: { [resourceCache] in resourceCache.cachedTexture($0) }
         ) else { return nil }
         stats.pathTracerTextureAtlasBuildCount = materialTextureAtlas.rebuildCount
         stats.pathTracerTextureAtlasIncrementalUpdateCount = materialTextureAtlas.incrementalUpdateCount
