@@ -261,6 +261,27 @@ final class MetalPathTracerPass {
     var configuredMaximumDimension: Int { maximumDimension }
     var materialTextureAtlasRebuildCount: Int { materialTextureAtlas.rebuildCount }
     var hasPendingRenderResources: Bool { materialTextureAtlas.hasPendingBuild }
+
+    /// Whether the atlas holds every material texture `snapshot` draws, starting its build when it does not. The
+    /// live preview asks before it traces, so tracing starts with every material in and not on flat stand-ins.
+    /// `settings` are the ones the frame will trace with: the pass's own are applied on the render worker.
+    func prepareMaterialTextures(
+        for snapshot: SceneRenderSnapshot,
+        settings: RendererPathTracerSettings,
+        resourceCache: MetalResourceCache
+    ) -> Bool {
+        let references = Self.materialTextureReferences(
+            from: snapshot,
+            materialTextureBindingLimit: settings.materialTextureBindingLimit)
+        guard !references.isEmpty else { return true }
+
+        _ = materialTextureAtlas.frame(
+            for: references,
+            byteBudget: settings.materialTextureAtlasByteBudget,
+            allowsSynchronousBuild: buildsMaterialTextureAtlasSynchronously,
+            residentTexture: { [resourceCache] in resourceCache.cachedTexture($0) })
+        return materialTextureAtlas.isReady(for: references, byteBudget: settings.materialTextureAtlasByteBudget)
+    }
     var isMaterialTextureAtlasReady: Bool {
         materialTextureAtlas.isReady(
             for: textureReferences,

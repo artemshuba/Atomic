@@ -299,14 +299,6 @@ final class RendererStatsTests: XCTestCase {
             XCTAssertEqual(tier.shadowSettings.slopeDepthBias, balanced.shadowSettings.slopeDepthBias)
         }
 
-        XCTAssertLessThan(
-            performance.pathTracerSettings.materialTextureBindingLimit,
-            balanced.pathTracerSettings.materialTextureBindingLimit
-        )
-        XCTAssertLessThan(
-            balanced.pathTracerSettings.materialTextureBindingLimit,
-            quality.pathTracerSettings.materialTextureBindingLimit
-        )
         XCTAssertGreaterThan(
             performance.pathTracerSettings.denoiseStrength,
             balanced.pathTracerSettings.denoiseStrength
@@ -316,12 +308,15 @@ final class RendererStatsTests: XCTestCase {
             quality.pathTracerSettings.denoiseStrength
         )
 
-        // Contract anchors: the top tier spends the full texture-binding budget, and shadow
-        // strength is intentionally constant across tiers (a look choice, not a quality dial).
-        XCTAssertEqual(
-            quality.pathTracerSettings.materialTextureBindingLimit,
-            RendererPathTracerSettings.maximumMaterialTextureBindings
-        )
+        // Contract anchors: every tier draws every material's textures (the atlas's byte budget bounds
+        // its memory, a count would drop materials), and shadow strength is intentionally constant
+        // across tiers (a look choice, not a quality dial).
+        for tier in [performance, balanced, quality, RendererQualityPreset.upscaled.settings] {
+            XCTAssertEqual(
+                tier.pathTracerSettings.materialTextureBindingLimit,
+                RendererPathTracerSettings.maximumMaterialTextureBindings
+            )
+        }
         XCTAssertEqual(performance.shadowSettings.strength, balanced.shadowSettings.strength)
         XCTAssertEqual(balanced.shadowSettings.strength, quality.shadowSettings.strength)
     }
@@ -802,10 +797,12 @@ final class RendererStatsTests: XCTestCase {
         // The live snapshot capture (`captureLiveFrame`, taken in line or ahead of admission while the
         // previous frame encodes) is a two-way branch (collect-hit item-store reuse vs full capture);
         // both assign the capture's snapshot, which becomes the `capturedRasterFrameSnapshot` that
-        // feeds the worker.
+        // feeds the worker. A path-traced capture has none: the raster picture drawn while the path
+        // tracer waits for its materials takes one through the same helper.
         XCTAssertTrue(source.contains("private func captureLiveFrame("))
+        XCTAssertTrue(source.contains("private func captureRasterFrameSnapshot("))
         XCTAssertEqual(source.components(separatedBy: "snapshot = RenderFrameSnapshot(").count - 1, 2)
-        XCTAssertTrue(source.contains("guard let capturedRasterFrameSnapshot = capture.snapshot else {"))
+        XCTAssertTrue(source.contains("let capturedRasterFrameSnapshot = capture.snapshot ?? captureRasterFrameSnapshot("))
         XCTAssertTrue(source.contains("let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput("))
         XCTAssertTrue(source.contains("snapshot: capturedRasterFrameSnapshot"))
         XCTAssertTrue(source.contains("buildsHiZPyramid: buildsHiZPyramid"))

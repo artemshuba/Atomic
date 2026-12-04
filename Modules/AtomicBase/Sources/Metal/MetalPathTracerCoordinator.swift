@@ -39,6 +39,15 @@ final class MetalPathTracerCoordinator {
         pass.hasPendingRenderResources
     }
 
+    /// See ``MetalPathTracerPass/prepareMaterialTextures(for:settings:resourceCache:)``.
+    func prepareMaterialTextures(
+        for snapshot: SceneRenderSnapshot,
+        settings: RendererPathTracerSettings,
+        resourceCache: MetalResourceCache
+    ) -> Bool {
+        pass.prepareMaterialTextures(for: snapshot, settings: settings, resourceCache: resourceCache)
+    }
+
     func configure(library: MTLLibrary) throws {
         try pass.configure(library: library)
     }

@@ -992,6 +992,51 @@ final class MetalPathTracerPassTests: XCTestCase {
         XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
     }
 
+    /// The live preview asks before it traces: a texture not in the atlas yet starts its build and keeps the
+    /// raster picture up, and once it is in the path tracer may start. A scene without textures never waits.
+    @MainActor
+    func testPreparingMaterialTexturesWaitsForTheAtlas() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AtomicPrepareMaterialTexturesTests", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let textureURL = directory.appendingPathComponent("material.png")
+        try writeRGBA8PNG(to: textureURL, width: 2, height: 2, pixels: Array(repeating: 200, count: 16))
+
+        let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0), colorEncoding: .linear)))
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 5), lookAt: Vector3(0, 0, 0), fov: 45, far: 20)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let mesh = Mesh(vertices: [
+            Vertex(position: Vector3(-1, -1, 0), color: Vector3(1, 1, 1), uv: Vector2(0, 0)),
+            Vertex(position: Vector3(1, -1, 0), color: Vector3(1, 1, 1), uv: Vector2(1, 0)),
+            Vertex(position: Vector3(0, 1, 0), color: Vector3(1, 1, 1), uv: Vector2(0.5, 1))
+        ])
+        let node = scene.addMesh(name: "Plain", mesh: mesh, material: BasicMaterial(color: Vector3(1, 1, 1)))
+        let pass = MetalPathTracerPass(device: device, maximumDimension: 16, frameSlotCount: 1)
+        let resourceCache = MetalResourceCache(device: device)
+        let settings = RendererQualityPreset.balanced.settings.pathTracerSettings
+
+        XCTAssertTrue(pass.prepareMaterialTextures(
+            for: SceneRenderSnapshot.make(scene: scene, camera: camera), settings: settings,
+            resourceCache: resourceCache))
+
+        node.getComponent(MeshComponent.self)?.material = TextureMaterial(
+            diffuse: .file(textureURL, colorEncoding: .linear), lightingEnabled: false)
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        XCTAssertFalse(pass.prepareMaterialTextures(for: snapshot, settings: settings, resourceCache: resourceCache))
+        XCTAssertTrue(pass.hasPendingRenderResources)
+        var isReady = false
+        for _ in 0..<100 where !isReady {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            isReady = pass.prepareMaterialTextures(for: snapshot, settings: settings, resourceCache: resourceCache)
+        }
+        XCTAssertTrue(isReady)
+        XCTAssertEqual(pass.materialTextureAtlasRebuildCount, 1)
+    }
+
     @MainActor
     func testTextureAtlasClearsStaleAsyncBuildBeforeReschedulingSameReferences() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {

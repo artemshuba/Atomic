@@ -668,6 +668,15 @@ public final class MetalRenderer: @MainActor Renderer {
     /// live view does under ``cacheStaticShadows``. Off: a still draws its cascades whole. A switch for
     /// tests and for benchmarks that render a moving camera offscreen.
     var stillsReuseCascadeTexels = false
+    /// Whether the host still waits for some of the scene's materials, such as a bake under way. The live path
+    /// tracer waits with it, and the raster picture draws in its place: traced on the stand-ins, the picture would
+    /// converge flat and start over as each material came in.
+    public var pathTracerAwaitsHostMaterials = false
+    /// Whether the last live frame drew the raster picture in the path tracer's place, because the host still
+    /// waits for materials (``pathTracerAwaitsHostMaterials``) or the path tracer's atlas does not hold every
+    /// material texture yet.
+    public private(set) var isPathTracerWaitingForMaterials = false
+
     /// Whether asynchronous render resources are still being prepared.
     public var hasPendingRenderResources: Bool {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
@@ -684,8 +693,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// one-frame-in-flight coalescing is enforced separately by `renderFrame`'s in-flight guard, so it
     /// does not need this signal to drain.
     public var wantsContinuousRendering: Bool {
-        guard renderMode == .pathTracer else {
-            // Realtime: TAA convergence is the one genuine realtime keepalive — a *bounded*
+        guard renderMode == .pathTracer, !isPathTracerWaitingForMaterials else {
+            // Realtime (or the raster picture drawn while the path tracer waits for its materials): TAA convergence is the one genuine realtime keepalive — a *bounded*
             // settle window (`taaSettleFramesRemaining`, re-armed only by camera/content motion
             // or a history invalidation, decremented per rendered static frame). Once converged
             // it reads zero and the on-demand viewport idles; it is never derived from an
@@ -1856,25 +1865,10 @@ public final class MetalRenderer: @MainActor Renderer {
         var snapshot: RenderFrameSnapshot?
         let snapshotStart = CACurrentMediaTime()
         if renderMode != .pathTracer {
-            // A collector hit is only a reuse candidate: snapshot capture verifies that its geometry
-            // identity matches the previous live frame, compares material values/revisions, and
-            // refreshes lights, particles and RT scalars even while geometry stores stay shared.
-            let capturesRayTracedSnapshot = ssrRayTracedFallbackActive || wantsRayTracedShadows
-                || probeVolumeTraceActive || lightmapTraceActive
-            if sceneRenderCollector.lastCollectWasCacheHit,
-               let previous = lastCapturedRasterFrameSnapshot,
-               capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
-                snapshot = RenderFrameSnapshot(
-                    reusingItemStoresFrom: previous, submission: submission, camera: camera,
-                    settings: settings, target: target, time: Float(time),
-                    materialCache: rasterMaterialCaptureCache)
-            } else {
-                snapshot = RenderFrameSnapshot(
-                    submission: submission, camera: camera, settings: settings, target: target,
-                    time: Float(time), capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot,
-                    materialCache: rasterMaterialCaptureCache)
-            }
-            lastCapturedRasterFrameSnapshot = snapshot
+            snapshot = captureRasterFrameSnapshot(
+                submission: submission, camera: camera, settings: settings, target: target,
+                capturesRayTracedSnapshot: ssrRayTracedFallbackActive || wantsRayTracedShadows
+                    || probeVolumeTraceActive || lightmapTraceActive)
         }
         return LiveFrameCapture(
             scene: ObjectIdentifier(scene), cameraNode: cameraNode, cameraWorldMatrix: cameraNode.worldMatrix,
@@ -1888,6 +1882,34 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Whether a capture taken ahead of admission still describes the frame: same scene, camera and
     /// mode, no scene revision or renderer setting changed, and the same target. Only the previous
     /// frame's completion ran in between, so this guards against a completion handler editing state.
+    /// The raster frame's snapshot of `submission`. A collector hit is only a reuse candidate: snapshot capture
+    /// verifies that its geometry identity matches the previous live frame, compares material values/revisions, and
+    /// refreshes lights, particles and RT scalars even while geometry stores stay shared.
+    private func captureRasterFrameSnapshot(
+        submission: SceneRenderSubmission,
+        camera: CameraComponent,
+        settings: RenderFrameSettingsSnapshot,
+        target: RenderFrameTargetSnapshot,
+        capturesRayTracedSnapshot: Bool
+    ) -> RenderFrameSnapshot {
+        let snapshot: RenderFrameSnapshot
+        if sceneRenderCollector.lastCollectWasCacheHit,
+           let previous = lastCapturedRasterFrameSnapshot,
+           capturesRayTracedSnapshot == (previous.rayTracedSceneSnapshot != nil) {
+            snapshot = RenderFrameSnapshot(
+                reusingItemStoresFrom: previous, submission: submission, camera: camera,
+                settings: settings, target: target, time: Float(time),
+                materialCache: rasterMaterialCaptureCache)
+        } else {
+            snapshot = RenderFrameSnapshot(
+                submission: submission, camera: camera, settings: settings, target: target,
+                time: Float(time), capturesRayTracedSceneSnapshot: capturesRayTracedSnapshot,
+                materialCache: rasterMaterialCaptureCache)
+        }
+        lastCapturedRasterFrameSnapshot = snapshot
+        return snapshot
+    }
+
     private func liveFrameCaptureIsCurrent(_ capture: LiveFrameCapture, scene: Scene, cameraNode: Node) -> Bool {
         let drawableSize = accumulatedStillTarget
             .map { CGSize(width: $0.width, height: $0.height) }
@@ -2021,9 +2043,18 @@ public final class MetalRenderer: @MainActor Renderer {
         _ = forwardPass.takeLightRingWriteCount()
         frameStats.lightSelectionChangeCount = submission.lightSelectionChangeCount
 
-        if renderMode == .pathTracer {
+        // The path tracer starts once every material is in: until then the raster picture draws in its place.
+        let pathTracerSnapshot = renderMode == .pathTracer
+            ? SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
+            : nil
+        isPathTracerWaitingForMaterials = pathTracerSnapshot.map { snapshot in
+            pathTracerAwaitsHostMaterials || !pathTracerCoordinator.prepareMaterialTextures(
+                for: snapshot, settings: pathTracerSettings, resourceCache: resourceCache)
+        } ?? false
+        if let pathTracerSnapshot, !isPathTracerWaitingForMaterials {
             let scheduledAsynchronously = renderPathTracerPreview(
                 scene: scene,
+                snapshot: pathTracerSnapshot,
                 submission: submission,
                 camera: camera,
                 usesAsyncWorkerSubmission: usesAsyncWorkerSubmission,
@@ -2128,10 +2159,16 @@ public final class MetalRenderer: @MainActor Renderer {
             beforeSlotRelease: readTiling, afterSlotRelease: publishTiling)
         gpuCompletion = MetalCommandCompletionGroup(commands: [(cmd, "live raster")], policy: commandCompletionPolicy,
             gpuFrameTime: gpuFrameTime)
-        guard let capturedRasterFrameSnapshot = capture.snapshot else {
-            preconditionFailure("a raster live frame is always captured with its snapshot")
-        }
-        frameStats.cpuSnapshotCaptureTimeSeconds = capture.snapshotSeconds
+        // A path-traced capture has no raster snapshot; the raster picture drawn while the path tracer waits for
+        // its materials takes one now.
+        let rasterSnapshotStart = CACurrentMediaTime()
+        let capturedRasterFrameSnapshot = capture.snapshot ?? captureRasterFrameSnapshot(
+            submission: submission, camera: camera, settings: capture.settings, target: capture.target,
+            capturesRayTracedSnapshot: probeVolumeTraceActive || lightmapTraceActive
+                || (screenSpaceReflection.isEnabled && screenSpaceReflection.isRayTracedFallbackEnabled
+                    && pathTracerCoordinator.supportsHardwareRayTracing))
+        frameStats.cpuSnapshotCaptureTimeSeconds = capture.snapshot == nil
+            ? CACurrentMediaTime() - rasterSnapshotStart : capture.snapshotSeconds
         let usesHiZCullingThisFrame = usesHiZVisibilityCulling
         let workerFrame = renderWorker.beginFrame(MetalRenderWorker.FrameInput(
             snapshot: capturedRasterFrameSnapshot,
@@ -3031,6 +3068,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// finalizes stats and calls `completion`), `false` when the frame finished synchronously.
     private func renderPathTracerPreview(
         scene: Scene,
+        snapshot: SceneRenderSnapshot,
         submission: SceneRenderSubmission,
         camera: CameraComponent,
         usesAsyncWorkerSubmission: Bool,
@@ -3083,7 +3121,6 @@ public final class MetalRenderer: @MainActor Renderer {
         let drawableSize = view.drawableSize
         let requestedWidth = max(1, Int(drawableSize.width.rounded()))
         let requestedHeight = max(1, Int(drawableSize.height.rounded()))
-        let snapshot = SceneRenderSnapshot(submission: submission, camera: camera, volumetric: volumetric)
         let previewInput = MetalPathTracerPreviewDriver.Input(
             backend: pathTracerBackend,
             pathTracerSettings: pathTracerSettings,

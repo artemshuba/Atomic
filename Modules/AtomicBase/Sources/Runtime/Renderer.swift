@@ -1543,7 +1543,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// ``RendererPathTracerDenoiser``). Default `.resolveFilter` (unchanged behavior; stills stay
     /// byte-identical). Set `.svgfFallback` for the spatiotemporal fallback on the moving real-time preview.
     public var denoiser: RendererPathTracerDenoiser
-    /// Upper bound for material textures packed into the path-tracer atlas.
+    /// Upper bound for material textures packed into the path-tracer atlas; the textures past it draw
+    /// their material's flat colour. Every tier keeps the maximum: the atlas's byte budget is what bounds
+    /// its memory, by halving tiles, and a lower count dropped whole materials. A furnished flat's ~30
+    /// bakes, 3–5 maps each, passed Balanced's old 64 and its floors stayed flat for good.
     public var materialTextureBindingLimit: Int
     /// Upper bound, in bytes, for the path-tracer material texture atlas's resident page textures
     /// combined. 8-bit sources cost 4 bytes per texel (sRGB colour is decoded by the sampler, not
@@ -1831,18 +1834,12 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     cascadeCount: 2,
                     spotShadowMapSize: 512
                 ),
-                pathTracerSettings: RendererPathTracerSettings(
-                    denoiseStrength: 1,
-                    materialTextureBindingLimit: 32
-                )
+                pathTracerSettings: RendererPathTracerSettings(denoiseStrength: 1)
             )
         case .balanced:
             return RendererQualitySettings(
                 shadowSettings: RendererShadowSettings(),
-                pathTracerSettings: RendererPathTracerSettings(
-                    denoiseStrength: 0.85,
-                    materialTextureBindingLimit: 64
-                )
+                pathTracerSettings: RendererPathTracerSettings(denoiseStrength: 0.85)
             )
         case .quality:
             return RendererQualitySettings(
@@ -1853,10 +1850,7 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                     softness: 3,
                     spotShadowMapSize: 2048
                 ),
-                pathTracerSettings: RendererPathTracerSettings(
-                    denoiseStrength: 0.55,
-                    materialTextureBindingLimit: RendererPathTracerSettings.maximumMaterialTextureBindings
-                )
+                pathTracerSettings: RendererPathTracerSettings(denoiseStrength: 0.55)
             )
         case .upscaled:
             return RendererQualitySettings(
@@ -1870,7 +1864,6 @@ public enum RendererQualityPreset: String, CaseIterable, Sendable, Equatable {
                 ),
                 pathTracerSettings: RendererPathTracerSettings(
                     denoiseStrength: 1,
-                    materialTextureBindingLimit: 32,
                     upscalerMode: .spatial
                 )
             )
