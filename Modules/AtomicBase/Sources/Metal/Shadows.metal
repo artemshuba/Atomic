@@ -166,13 +166,14 @@ float sample_shadow_cascade(int cascade,
     return visibility * float(step) / 16.0;
 }
 
-float sample_directional_shadow(float3 worldPos,
-                                depth2d_array<float> shadowTexture,
-                                sampler shadowSampler,
-                                constant FrameUniforms& frame,
-                                float3 surfaceNormal,
-                                float3 lightDir,
-                                float2 pixel) {
+// How much of the directional light reaches `worldPos` past its casters, 0...1, before the shadow's strength.
+float directional_shadow_visibility(float3 worldPos,
+                                    depth2d_array<float> shadowTexture,
+                                    sampler shadowSampler,
+                                    constant FrameUniforms& frame,
+                                    float3 surfaceNormal,
+                                    float3 lightDir,
+                                    float2 pixel) {
     if (frame.shadowOptions.x <= 0.5) {
         return 1.0;
     }
@@ -212,7 +213,7 @@ float sample_directional_shadow(float3 worldPos,
         bool next = shadow_rotation_noise(pixel.yx + 3.17 * frame.volumetricRender.y) < t;
         float visibility = sample_shadow_cascade(next ? cascade + 1 : cascade, worldPos, N, L, shadowTexture,
                                                  shadowSampler, frame, slopeFactor, diskRotation);
-        return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
+        return visibility;
     }
     float visibility = sample_shadow_cascade(cascade, worldPos, N, L, shadowTexture, shadowSampler,
                                              frame, slopeFactor, diskRotation);
@@ -222,6 +223,19 @@ float sample_directional_shadow(float3 worldPos,
         visibility = mix(visibility, nextVisibility, t);
     }
 
+    return visibility;
+}
+
+// The directional shadow at `frame.shadowParameters.x` strength: what is in shadow keeps `1 - strength` of the light.
+float sample_directional_shadow(float3 worldPos,
+                                depth2d_array<float> shadowTexture,
+                                sampler shadowSampler,
+                                constant FrameUniforms& frame,
+                                float3 surfaceNormal,
+                                float3 lightDir,
+                                float2 pixel) {
+    float visibility = directional_shadow_visibility(worldPos, shadowTexture, shadowSampler, frame, surfaceNormal,
+                                                     lightDir, pixel);
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 

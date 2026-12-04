@@ -1528,8 +1528,11 @@ static float4 shade_surface(ForwardSurface surface,
     // Whether the surface stands under a roof, 0...1, for the light scaled by it: the probes', the lightmap's
     // and the directional lights' (`skyOcclusionLight.x`, 1 = alike everywhere).
     bool sunShelterActive = skyOcclusionActive && frame.skyOcclusionLight.x != 1.0;
+    // Under a roof the sun's shadow is whole (the light loop): a softened one there lets the sun through the ceiling.
+    bool sunShadowCoverActive = skyOcclusionActive && frame.shadowOptions.x > 0.5;
     float covered = settledCover;
-    if (skyOcclusionActive && !skyOcclusionSettled && (probeVolumeActive || lightmapActive || sunShelterActive)) {
+    if (skyOcclusionActive && !skyOcclusionSettled
+        && (probeVolumeActive || lightmapActive || sunShelterActive || sunShadowCoverActive)) {
         covered = sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame);
     }
 
@@ -1899,8 +1902,15 @@ static float4 shade_surface(ForwardSurface surface,
             shadowVisibility = rtShadowMask.read(maskCoord, uint(rtLayer)).r;
         } else if (isDirectional) {
             if (lightIndex == shadowedLightIndex) {
-                shadowVisibility = sample_directional_shadow(worldPos, shadowTexture, shadowSampler, frame, N, lightDir,
-                                                             fragCoord.xy);
+                // The shadow's strength softens it in the open; under a roof, as sky occlusion tells, it is whole, or
+                // the sun shines through ceilings, walls and furniture into a closed room.
+                float strength = saturate(frame.shadowParameters.x);
+                if (sunShadowCoverActive) {
+                    strength = mix(strength, 1.0, covered);
+                }
+                shadowVisibility = mix(1.0 - strength, 1.0,
+                                       directional_shadow_visibility(worldPos, shadowTexture, shadowSampler, frame, N,
+                                                                     lightDir, fragCoord.xy));
             }
         } else if (isSpot) {
             if (light.shadowData.y >= 0.0) {

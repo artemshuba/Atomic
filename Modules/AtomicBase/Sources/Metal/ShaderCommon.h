@@ -177,8 +177,16 @@ float3 fresnel_schlick(float cosTheta, float3 F0);
 // Exposure + tone mapping for final shaded output. Defined in Shaders.metal; reused by Sky.metal.
 float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame);
 
-// Cascaded directional shadow visibility. Defined in Shadows.metal; called by f_main (Shaders.metal).
+// Cascaded directional shadow visibility, before (`directional_shadow_visibility`) and after the shadow's strength.
+// Defined in Shadows.metal; called by f_main (Shaders.metal).
 // Every shadow sampler takes the screen pixel (fragCoord.xy) that seeds its PCF disk rotation.
+float directional_shadow_visibility(float3 worldPos,
+                                    depth2d_array<float> shadowTexture,
+                                    sampler shadowSampler,
+                                    constant FrameUniforms& frame,
+                                    float3 surfaceNormal,
+                                    float3 lightDir,
+                                    float2 pixel);
 float sample_directional_shadow(float3 worldPos,
                                 depth2d_array<float> shadowTexture,
                                 sampler shadowSampler,
