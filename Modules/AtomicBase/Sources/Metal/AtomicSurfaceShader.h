@@ -488,8 +488,6 @@ static float sample_spot_shadow_pcss(float3 worldPos,
     return mix(1.0 - saturate(frame.shadowParameters.x), 1.0, visibility);
 }
 
-constant float pointShadowFaceSize = 1024.0;
-
 /// Taps of `shadowPoissonDisk` at its rim, one to a quarter, and in its middle.
 constant int pointShadowProbeCount = 5;
 constant int pointShadowProbes[pointShadowProbeCount] = { 1, 5, 7, 13, 15 };
@@ -528,6 +526,8 @@ static float sample_point_shadow(float3 worldPos,
     }
     // The directional/spot bias contract with the cube face's texel: a 90-degree face of
     // `pointShadowFaceSize` texels spans 2 x distance, so one texel covers this many metres here.
+    // The size is read from the cube: the host picks it (`RendererShadowSettings.pointShadowCubeSize`).
+    float pointShadowFaceSize = float(max(pointShadowTexture.get_width(), 1u));
     // The normal is turned toward the light so a surface lit from behind (the unlit overlay's
     // orientation-free lighting) is offset the same way.
     float3 L = -toFragment / distanceToLight;

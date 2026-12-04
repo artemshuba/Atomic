@@ -1949,10 +1949,20 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// ``maxPointShadowLights-swift.type.property`` for the oversubscription rule);
     /// requested-vs-active counts are reported through ``ShadowDiagnostics``.
     ///
-    /// - Important: GPU memory scales linearly with the budget. One cube slice at the fixed 1024²
-    ///   face resolution is 6 × 1024² × 4 bytes ≈ 24 MB, so a budget of 16 reserves ≈ 384 MB once
-    ///   the first shadow-casting point light appears (the array stays unallocated until then).
+    /// - Important: GPU memory scales linearly with the budget and with the square of
+    ///   ``pointShadowCubeSize``. One cube slice at the default 1024² face resolution is
+    ///   6 × 1024² × 4 bytes ≈ 24 MB, so a budget of 16 reserves ≈ 384 MB once the first
+    ///   shadow-casting point light appears (the array stays unallocated until then); at 512² a
+    ///   slice is ≈ 6 MB.
     public var maxPointShadowLights: Int
+    /// Face resolution of each shadow-casting point light's cube map. Quantized on init to one of
+    /// ``supportedPointShadowCubeSizes``.
+    ///
+    /// **Init-time**, like ``maxPointShadowLights-swift.property``: the cube array is allocated at
+    /// this size when the renderer is created, a live `shadowSettings` assignment keeps it, and
+    /// quality presets never change it. A host with many soft-edged lamps trades resolution for
+    /// slices here: twelve 512² cubes take less memory than four 1024² ones.
+    public var pointShadowCubeSize: Int
     /// Budget of simultaneous shadow-casting spot lights (one perspective shadow map each).
     /// Clamped to `1...4` on init: the forward shader's `FrameUniforms.spotShadowViewProj[4]` —
     /// part of the public append-only surface-shader ABI — caps the spot budget at 4, so raising it
@@ -1993,6 +2003,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Spot shadow-map resolutions, ascending. Same quantization and Inspector contract as
     /// ``supportedMapSizes``; kept a tier lower because every shadow-casting spot light owns one.
     public static let supportedSpotShadowMapSizes = [512, 1024, 2048]
+    /// Face resolutions a point light's shadow cube can take.
+    public static let supportedPointShadowCubeSizes = [256, 512, 1024, 2048]
+    /// Default ``pointShadowCubeSize``.
+    public static let defaultPointShadowCubeSize = 1024
 
     /// Maximum number of local (point/spot) lights that can own a ray-traced shadow-mask layer in a
     /// single frame. With the directional light this bounds the mask texture-array depth at
@@ -2070,6 +2084,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         spotShadowMapSize: Int = 1024,
         maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
         maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights,
+        pointShadowCubeSize: Int = RendererShadowSettings.defaultPointShadowCubeSize,
         allowsRayTracedShadows: Bool = true,
         rayTracedShadowSamplesPerLight: Int = 2,
         rayTracedShadowDenoise: Bool = true
@@ -2086,6 +2101,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
         self.spotShadowMapSize = Self.clampedSpotMapSize(spotShadowMapSize)
         self.maxPointShadowLights = max(1, min(16, maxPointShadowLights))
         self.maxSpotShadowLights = max(1, min(Self.maxSpotShadowLights, maxSpotShadowLights))
+        self.pointShadowCubeSize = RenderSettingOptions.snapped(pointShadowCubeSize,
+                                                                to: Self.supportedPointShadowCubeSizes)
         self.allowsRayTracedShadows = allowsRayTracedShadows
         self.rayTracedShadowSamplesPerLight = max(1, min(8, rayTracedShadowSamplesPerLight))
         self.rayTracedShadowDenoise = rayTracedShadowDenoise
@@ -2106,6 +2123,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
             spotShadowMapSize: spotShadowMapSize,
             maxPointShadowLights: maxPointShadowLights,
             maxSpotShadowLights: maxSpotShadowLights,
+            pointShadowCubeSize: pointShadowCubeSize,
             allowsRayTracedShadows: allowsRayTracedShadows,
             rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
             rayTracedShadowDenoise: rayTracedShadowDenoise
@@ -2136,6 +2154,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         spotShadowMapSize: Int = 1024,
         maxPointShadowLights: Int = RendererShadowSettings.maxPointShadowLights,
         maxSpotShadowLights: Int = RendererShadowSettings.maxSpotShadowLights,
+        pointShadowCubeSize: Int = RendererShadowSettings.defaultPointShadowCubeSize,
         allowsRayTracedShadows: Bool = true,
         rayTracedShadowSamplesPerLight: Int = 2,
         rayTracedShadowDenoise: Bool = true
@@ -2151,6 +2170,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
             spotShadowMapSize: spotShadowMapSize,
             maxPointShadowLights: maxPointShadowLights,
             maxSpotShadowLights: maxSpotShadowLights,
+            pointShadowCubeSize: pointShadowCubeSize,
             allowsRayTracedShadows: allowsRayTracedShadows,
             rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
             rayTracedShadowDenoise: rayTracedShadowDenoise
@@ -2553,6 +2573,7 @@ public struct RenderConfiguration {
             let sanitizedSettings = shadowSettings.sanitized()
             presetShadowSettings.maxPointShadowLights = sanitizedSettings.maxPointShadowLights
             presetShadowSettings.maxSpotShadowLights = sanitizedSettings.maxSpotShadowLights
+            presetShadowSettings.pointShadowCubeSize = sanitizedSettings.pointShadowCubeSize
             self.shadowSettings = presetShadowSettings
         } else {
             self.shadowSettings = shadowSettings.sanitized()

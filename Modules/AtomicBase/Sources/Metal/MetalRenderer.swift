@@ -484,7 +484,8 @@ public final class MetalRenderer: @MainActor Renderer {
     private var ssrHistoryInvalidationPending = false
     /// Shadow-map quality and enablement settings.
     ///
-    /// The local-light shadow budgets (`maxPointShadowLights`/`maxSpotShadowLights`) are init-time:
+    /// The local-light shadow budgets (`maxPointShadowLights`/`maxSpotShadowLights`) and the point
+    /// cube's face size (`pointShadowCubeSize`) are init-time:
     /// the cube/spot shadow arrays and slot-assignment state were allocated at the budgets the
     /// renderer was created with (`RenderConfiguration.shadowSettings`), so assignments here keep
     /// those values (the setter normalizes the budget fields back to the active budgets). Map-size
@@ -496,6 +497,7 @@ public final class MetalRenderer: @MainActor Renderer {
             var sanitized = shadowSettings.sanitized()
             sanitized.maxPointShadowLights = pointShadowPass.maxLights
             sanitized.maxSpotShadowLights = spotShadowPass.maxLights
+            sanitized.pointShadowCubeSize = pointShadowPass.cubeResolution
             shadowSettings = sanitized
             // The cascade count sizes the directional depth array, so it reallocates like the map size;
             // comparing only `mapSize` once left a count-only change silently unapplied.
@@ -980,7 +982,9 @@ public final class MetalRenderer: @MainActor Renderer {
         // slot-assigner state are allocated at the configured size and stay fixed for the
         // renderer's lifetime (live `shadowSettings` assignments keep these budgets).
         self.pointShadowPass = MetalPointShadowPass(
-            device: device, maxLights: self.shadowSettings.maxPointShadowLights
+            device: device,
+            cubeSize: self.shadowSettings.pointShadowCubeSize,
+            maxLights: self.shadowSettings.maxPointShadowLights
         )
         self.spotShadowPass = MetalSpotShadowPass(
             device: device,

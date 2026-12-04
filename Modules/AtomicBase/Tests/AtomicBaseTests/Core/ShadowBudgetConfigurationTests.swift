@@ -235,4 +235,68 @@ final class ShadowBudgetConfigurationTests: XCTestCase {
         XCTAssertEqual(defaultBudget.shadowDiagnostics.pointShadowActiveCount, 4,
                        "the default budget still clamps to 4 active casters")
     }
+
+    // MARK: - Point shadow cube size
+
+    /// The cube's face size snaps to a supported size and is init-time like the budgets: a live
+    /// `shadowSettings` assignment and a quality preset keep the size the renderer was created with.
+    func testPointShadowCubeSizeSnapsAndStaysInitTime() throws {
+        XCTAssertEqual(RendererShadowSettings().pointShadowCubeSize, RendererShadowSettings.defaultPointShadowCubeSize)
+        XCTAssertEqual(RendererShadowSettings(pointShadowCubeSize: 600).pointShadowCubeSize, 512,
+                       "a size between two supported ones takes the smaller")
+        XCTAssertEqual(RendererShadowSettings(pointShadowCubeSize: 100_000).pointShadowCubeSize, 2048)
+        let settings = RendererShadowSettings(pointShadowCubeSize: 512)
+        XCTAssertEqual(settings.sanitized().pointShadowCubeSize, 512)
+
+        let renderer = try MetalRenderer(configuration: RenderConfiguration(shadowSettings: settings))
+        XCTAssertEqual(renderer.shadowSettings.pointShadowCubeSize, 512)
+
+        renderer.shadowSettings = RendererShadowSettings(strength: 0.5, pointShadowCubeSize: 2048)
+        XCTAssertEqual(renderer.shadowSettings.strength, 0.5, "other fields apply live")
+        XCTAssertEqual(renderer.shadowSettings.pointShadowCubeSize, 512, "the cube size stays init-time")
+
+        renderer.qualityPreset = .quality
+        XCTAssertEqual(renderer.shadowSettings.pointShadowCubeSize, 512, "a preset keeps the cube size")
+
+        let configuration = RenderConfiguration(qualityPreset: .quality, shadowSettings: settings)
+        XCTAssertEqual(configuration.shadowSettings.pointShadowCubeSize, 512)
+    }
+
+    /// A lamp over a floor with a board between them, drawn with a 512² cube and with a 1024² one. The
+    /// shading reads the texel size from the cube, so the smaller cube gives the same shadow, without
+    /// the acne a bias measured in the wrong texels would leave on the lit floor.
+    func testASmallerCubeShadowsLikeTheDefaultOne() async throws {
+        func picture(cubeSize: Int, castsShadows: Bool) async throws -> RenderedImage {
+            let scene = Scene()
+            let camera = scene.addCamera(position: Vector3(0, 5, 7), lookAt: .zero)
+            scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 20, depth: 20))
+            let board = scene.addMesh(name: "Board", mesh: Primitives.plane(width: 2, depth: 2))
+            board.position = Vector3(0, 1.5, 0)
+            scene.addLight(name: "Lamp", type: .point, intensity: 4, range: 12, castsShadows: castsShadows,
+                           position: Vector3(0.4, 3, 0.3))
+            let renderer = try MetalRenderer(configuration: RenderConfiguration(
+                shadowSettings: RendererShadowSettings(pointShadowCubeSize: cubeSize)
+            ))
+            let image = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 160, height: 120),
+                                                   supersampleFactor: 1)
+            if castsShadows {
+                XCTAssertEqual(renderer.shadowDiagnostics.pointShadowCubeSize, cubeSize)
+            }
+            return try XCTUnwrap(image)
+        }
+        /// Mean difference of the two pictures' channels, of 255.
+        func difference(_ first: RenderedImage, _ second: RenderedImage) -> Double {
+            let total = zip(first.rgba8Pixels, second.rgba8Pixels).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) }
+            return total / Double(max(first.rgba8Pixels.count, 1))
+        }
+
+        let small = try await picture(cubeSize: 512, castsShadows: true)
+        let standard = try await picture(cubeSize: 1024, castsShadows: true)
+        let unshadowed = try await picture(cubeSize: 1024, castsShadows: false)
+
+        let shadow = difference(standard, unshadowed)
+        XCTAssertGreaterThan(shadow, 1, "the board casts a shadow the picture shows")
+        XCTAssertLessThan(difference(small, standard), shadow * 0.1,
+                          "a 512² cube draws the shadow a 1024² cube draws")
+    }
 }

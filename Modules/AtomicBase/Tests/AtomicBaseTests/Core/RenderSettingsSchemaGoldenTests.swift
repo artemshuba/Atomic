@@ -86,6 +86,7 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
     private static let deliberatelyUneditableProperties = [
         "shadow.maxPointShadowLights",
         "shadow.maxSpotShadowLights",
+        "shadow.pointShadowCubeSize",
         "shadow.skyOcclusion.bounds",
         "shadow.skyOcclusion.isEnabled",
         "shadow.skyOcclusion.mapSize",
