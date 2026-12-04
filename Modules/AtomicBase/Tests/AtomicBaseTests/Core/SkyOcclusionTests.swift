@@ -81,7 +81,27 @@ final class SkyOcclusionTests: XCTestCase {
         XCTAssertLessThan(coveredTop, openTop * 0.2)
     }
 
+    /// A host that exposes rooms up for their daylight scales the sun under a roof the same way; the open
+    /// floor keeps it as it is.
+    func testTheSunUnderARoofTakesItsShelteredScale() async throws {
+        let plain = try await renderFloor(skyOcclusion: RendererSkyOcclusionSettings(isEnabled: true),
+                                          sunIntensity: Self.dimSunIntensity)
+        let scaled = try await renderFloor(
+            skyOcclusion: RendererSkyOcclusionSettings(isEnabled: true,
+                                                       shelteredDirectionalIntensity: Self.shelteredSunScale),
+            sunIntensity: Self.dimSunIntensity)
+
+        XCTAssertGreaterThan(plain.covered, 8, "the sun reaches the floor under the slab")
+        XCTAssertGreaterThan(scaled.covered, plain.covered * 1.8, "under the slab the sun is scaled up")
+        XCTAssertEqual(scaled.open, plain.open, accuracy: 1, "the open floor keeps its sun")
+    }
+
     // MARK: - Fixture
+
+    /// A sun this bright keeps the floor below white, so a scale shows.
+    private static let dimSunIntensity: Float = 0.15
+    /// The sheltered scale the sun test sets: about 1.5 EV.
+    private static let shelteredSunScale: Float = 3
 
     /// A 6 × 2.5 m wall facing +x, seen from +x, lit by ambient light alone under sky occlusion; with a
     /// thin ceiling from the wall to 2 m in front of it, just above the wall's top.
@@ -115,9 +135,17 @@ final class SkyOcclusionTests: XCTestCase {
         return total / Float(columns.count)
     }
 
-    private func makeScene() -> (Scene, Node) {
+    /// The floor and the slab, lit by ambient light alone, or by a sun of `sunIntensity` that casts no shadow,
+    /// so it reaches the floor under the slab too.
+    private func makeScene(sunIntensity: Float? = nil) -> (Scene, Node) {
+        let ambient: Float = sunIntensity == nil ? 1 : 0
         let scene = Scene(environment: SceneEnvironment(background: .color(Vector3(0, 0, 0)),
-                                                        ambientLight: .color(Vector3(1, 1, 1))))
+                                                        ambientLight: .color(Vector3(ambient, ambient, ambient))))
+        if let sunIntensity {
+            let sun = scene.addLight(name: "Sun", type: .directional, intensity: sunIntensity, castsShadows: false,
+                                     position: Vector3(0, 10, 0))
+            sun.lookAt(target: sun.position + Vector3(0.2, -1, -0.3))
+        }
         let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8), colorEncoding: .linear,
                                   specularStrength: 0, roughness: 1)
         scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 30, depth: 30), material: white)
@@ -131,12 +159,13 @@ final class SkyOcclusionTests: XCTestCase {
 
     /// Mean floor brightness (0–255) of the covered (left) and open (right) floor in the image's lower
     /// part, away from the seam.
-    private func renderFloor(skyOcclusion: RendererSkyOcclusionSettings) async throws -> (covered: Float, open: Float) {
+    private func renderFloor(skyOcclusion: RendererSkyOcclusionSettings,
+                             sunIntensity: Float? = nil) async throws -> (covered: Float, open: Float) {
         let renderer = try MetalRenderer()
         var settings = renderer.shadowSettings
         settings.skyOcclusion = skyOcclusion
         renderer.shadowSettings = settings
-        let (scene, camera) = makeScene()
+        let (scene, camera) = makeScene(sunIntensity: sunIntensity)
 
         let rendered = await renderer.renderImage(
             scene: scene, camera: camera,

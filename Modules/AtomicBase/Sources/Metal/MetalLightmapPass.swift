@@ -19,7 +19,10 @@ import simd
 final class MetalLightmapPass: @unchecked Sendable {
     /// What the forward pass binds and writes into its frame and material uniforms.
     struct Output {
+        /// The daylight's light: the sky, the sun and glowing surfaces.
         var texture: MTLTexture
+        /// The lamps' light.
+        var lampTexture: MTLTexture
         var params: SIMD4<Float>
         var charts: Charts
     }
@@ -126,8 +129,9 @@ final class MetalLightmapPass: @unchecked Sendable {
     /// Every layer's light, a slice each, and a 2D view of each slice for the dilate to write.
     private var layerTexture: MTLTexture?
     private var layerSlices: [MTLTexture] = []
-    /// The layers summed by weight: what the forward pass reads.
+    /// The layers summed by weight, the daylight's and the lamps' apart: what the forward pass reads.
     private var compositeTexture: MTLTexture?
+    private var lampCompositeTexture: MTLTexture?
     private var needsScatter = false
     private var needsBackfaceReset = false
     private var compositeWritten = false
@@ -312,9 +316,10 @@ final class MetalLightmapPass: @unchecked Sendable {
     }
 
     private func publish(layout: LightmapAtlasLayout, settings: RendererLightmapSettings, stats: inout RendererStats) {
-        if compositeWritten, layers.holdsLight, let compositeTexture {
-            output = Output(texture: compositeTexture,
-                            params: SIMD4<Float>(1, settings.intensity, settings.shelteredIntensity, 0),
+        if compositeWritten, layers.holdsLight, let compositeTexture, let lampCompositeTexture {
+            output = Output(texture: compositeTexture, lampTexture: lampCompositeTexture,
+                            params: SIMD4<Float>(1, settings.intensity, settings.shelteredIntensity,
+                                                 settings.resolvedShelteredLampIntensity),
                             charts: charts)
         } else {
             output = nil
@@ -332,7 +337,7 @@ final class MetalLightmapPass: @unchecked Sendable {
     /// Bytes held by the atlas textures and layers, the texel list, the sums and the traced scene's attributes.
     var memoryByteCount: Int {
         let textures: [MTLTexture?] = [positionTexture, normalTexture, resolvedTexture, filterTexture,
-                                       dilateTexture, layerTexture, compositeTexture]
+                                       dilateTexture, layerTexture, compositeTexture, lampCompositeTexture]
         let buffers: [MTLBuffer?] = [texelBuffer, sumBuffer, backfaceBuffer, triangleBuffer, primitiveMapBuffer,
                                      lightsBuffer, layerLightsBuffer, layerLightUniformsBuffer]
         return textures.reduce(0) { $0 + ($1?.allocatedSize ?? 0) }
@@ -459,10 +464,12 @@ final class MetalLightmapPass: @unchecked Sendable {
         filterTexture = texture(.rgba16Float, "Lightmap Filter")
         dilateTexture = texture(.rgba16Float, "Lightmap Dilate")
         compositeTexture = texture(.rgba16Float, "Lightmap")
+        lampCompositeTexture = texture(.rgba16Float, "Lightmap Lamps")
         allocateLayers(for: layout, count: layerCount)
         return texelBuffer != nil && sumBuffer != nil && backfaceBuffer != nil && positionTexture != nil
             && normalTexture != nil && resolvedTexture != nil && filterTexture != nil && dilateTexture != nil
-            && compositeTexture != nil && layerTexture != nil && layerSlices.count == layerCount
+            && compositeTexture != nil && lampCompositeTexture != nil && layerTexture != nil
+            && layerSlices.count == layerCount
     }
 
     /// The layers' array texture, emptied, and a 2D view of each slice.
@@ -704,17 +711,20 @@ final class MetalLightmapPass: @unchecked Sendable {
         layers.compositeDirty = true
     }
 
-    /// Sums the layers by weight into the texture the forward pass reads.
+    /// Sums the layers by weight into the textures the forward pass reads, the lamps' apart.
     private func encodeComposite(encoder: LightmapComputeEncoder, uniforms: inout BakeUniforms,
                                  layout: LightmapAtlasLayout) {
-        guard let compositePipeline, let layerTexture, let compositeTexture else { return }
+        guard let compositePipeline, let layerTexture, let compositeTexture, let lampCompositeTexture else { return }
 
         var weights = layers.weights
+        var lampMask = layers.lampMask
         encoder.setComputePipelineState(compositePipeline)
         encoder.setBytes(&uniforms, length: MemoryLayout<BakeUniforms>.stride, index: 0)
         encoder.setBytes(&weights, length: weights.count * MemoryLayout<SIMD4<Float>>.stride, index: 12)
+        encoder.setBytes(&lampMask, length: MemoryLayout<UInt32>.stride, index: 13)
         encoder.setTexture(layerTexture, index: 0)
         encoder.setTexture(compositeTexture, index: 1)
+        encoder.setTexture(lampCompositeTexture, index: 2)
         dispatch2D(encoder, pipeline: compositePipeline, width: layout.width, height: layout.height)
         layers.compositeDirty = false
         compositeWritten = true

@@ -146,9 +146,13 @@ struct GPUFrameUniforms {
     /// in the specular lobes. Appended slot.
     var reflectionOptions: SIMD4<Float> = .zero
     /// Scene lightmap (``RendererLightmapSettings``): x = active (0/1), y = intensity open to the sky,
-    /// z = intensity under cover. When active a draw with a place in the atlas (`MaterialUniforms.lightmap`)
-    /// reads its indirect light from texture 38 instead of the ambient, the probes and SSGI. Appended slot.
+    /// z = the daylight's intensity under cover, w = the lamps'. When active a draw with a place in the atlas
+    /// (`MaterialUniforms.lightmap`) reads its indirect light from textures 38 (the daylight) and 39 (the
+    /// lamps) instead of the ambient, the probes and SSGI. Appended slot.
     var lightmapParams: SIMD4<Float> = .zero
+    /// Sky occlusion's light (``RendererSkyOcclusionSettings/shelteredDirectionalIntensity``): x = scale of
+    /// the directional lights on surfaces under cover, 1 = none; yzw reserved. Appended slot.
+    var skyOcclusionLight = SIMD4<Float>(1, 0, 0, 0)
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

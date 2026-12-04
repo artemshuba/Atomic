@@ -48,6 +48,11 @@ public struct RendererLightmapSettings: Equatable, Sendable {
     /// ``RendererProbeVolumeSettings/shelteredIntensity``). Hosts use it as an interior exposure.
     /// Clamped to `0...64`. Default `1`.
     public var shelteredIntensity: Float
+    /// Scale of the lamps' light (every layer but the environment's and the directional lights') on
+    /// surfaces under a roof; `nil` takes ``shelteredIntensity``. A host whose interior exposure stands
+    /// for the daylight only sets ``intensity`` here, so the lamps stay as bright as their direct light.
+    /// Clamped to `0...64`. Default `nil`.
+    public var shelteredLampIntensity: Float?
     /// Largest atlas edge, in texels. Clamped to `256...8192`. Default `4096`.
     public var maxAtlasSize: Int
     /// Most layers the light is kept in: the environment's and one per light, the last holding every light
@@ -64,7 +69,8 @@ public struct RendererLightmapSettings: Equatable, Sendable {
         intensity: Float = 1,
         shelteredIntensity: Float = 1,
         maxAtlasSize: Int = 4096,
-        maxLayers: Int = 8
+        maxLayers: Int = 8,
+        shelteredLampIntensity: Float? = nil
     ) {
         self.isEnabled = isEnabled
         self.texelSize = texelSize.isFinite ? min(max(texelSize, 0.01), 1) : 0.05
@@ -76,6 +82,12 @@ public struct RendererLightmapSettings: Equatable, Sendable {
         self.shelteredIntensity = shelteredIntensity.isFinite ? min(max(shelteredIntensity, 0), 64) : 1
         self.maxAtlasSize = min(max(maxAtlasSize, 256), 8192)
         self.maxLayers = min(max(maxLayers, 2), 16)
+        self.shelteredLampIntensity = shelteredLampIntensity.map { $0.isFinite ? min(max($0, 0), 64) : 1 }
+    }
+
+    /// The lamps' scale under a roof: ``shelteredLampIntensity``, or ``shelteredIntensity`` without one.
+    public var resolvedShelteredLampIntensity: Float {
+        shelteredLampIntensity ?? shelteredIntensity
     }
 
     /// Returns a sanitized copy of these settings.
@@ -84,6 +96,6 @@ public struct RendererLightmapSettings: Equatable, Sendable {
                                  frameBudgetMilliseconds: frameBudgetMilliseconds,
                                  samplesPerTexel: samplesPerTexel, bounces: bounces, intensity: intensity,
                                  shelteredIntensity: shelteredIntensity, maxAtlasSize: maxAtlasSize,
-                                 maxLayers: maxLayers)
+                                 maxLayers: maxLayers, shelteredLampIntensity: shelteredLampIntensity)
     }
 }

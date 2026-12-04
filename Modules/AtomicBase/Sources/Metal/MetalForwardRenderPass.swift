@@ -75,7 +75,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var skyOcclusion: MetalSkyOcclusionPass.Output? = nil
         /// The probe volume's atlases and grid (fragment `texture(34)`/`texture(35)`), or `nil` when off.
         var probeVolume: MetalProbeVolumePass.Output? = nil
-        /// The scene lightmap (fragment `texture(38)`) and where each draw lies in it, or `nil` when off.
+        /// The scene lightmap (fragment `texture(38)`, its lamps' light `texture(39)`) and where each draw lies
+        /// in it, or `nil` when off.
         var lightmap: MetalLightmapPass.Output? = nil
     }
 
@@ -511,6 +512,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             // A 1.5-texel push along the normal keeps a surface from finding itself in the map.
             uniforms.skyOcclusionDepth = SIMD4<Float>(sky.depthRange, sky.texelWorldSize,
                                                       sky.texelWorldSize * 1.5, settings.softness)
+            uniforms.skyOcclusionLight = SIMD4<Float>(settings.shelteredDirectionalIntensity, 0, 0, 0)
         }
 
         // Probe volume: zero (off) unless the probes hold light this frame.
@@ -888,6 +890,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
             bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)
             bindTexture(shadows.lightmap?.texture ?? pipelines.placeholderSSGITexture(), index: 38)
+            bindTexture(shadows.lightmap?.lampTexture ?? pipelines.placeholderSSGITexture(), index: 39)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 14)
             bindTexture(pipelines.placeholderEnvironmentTexture(), index: 15)
             bindTexture(refractionTexture ?? pipelines.placeholderEnvironmentTexture(), index: 16)

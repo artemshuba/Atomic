@@ -17,6 +17,11 @@ final class SceneLightmapTests: XCTestCase {
     private static let samplesPerTexel = 16
     /// Coarse texels keep the atlas small.
     private static let texelSize: Float = 0.1
+    /// The sheltered scale the exposure test sets: 1.5 EV.
+    private static let shelteredScale: Float = 2.83
+    /// A sun and a lamp this bright keep the ceiling below white at that scale, so it shows.
+    private static let dimSunIntensity: Float = 0.6
+    private static let dimLampIntensity: Float = 0.5
 
     override func setUp() async throws {
         guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else {
@@ -93,7 +98,47 @@ final class SceneLightmapTests: XCTestCase {
         XCTAssertEqual(renderer.lightmapSweepCountForTesting, settled, "a material swap alone costs no sweeps")
     }
 
+    /// A host whose interior exposure stands for the daylight scales the lamps' layers apart: under a roof
+    /// a lamp's bounce keeps its own scale while the sky and the sun take the exposure.
+    func testUnderARoofTheLampsKeepTheirOwnScale() async throws {
+        func ceiling(window: Bool, lamp: Bool, sheltered: Float, lamps: Float?) async throws -> Float {
+            let renderer = try makeRenderer(lightmap: true, shelteredIntensity: sheltered,
+                                            shelteredLampIntensity: lamps)
+            let (scene, camera, sun) = makeRoom(window: window)
+            sun.getComponent(LightComponent.self)?.intensity = Self.dimSunIntensity
+            if lamp {
+                scene.addLight(name: "Lamp", type: .point, intensity: Self.dimLampIntensity, range: 6,
+                               castsShadows: true, position: Vector3(0, 0.6, 0))
+            }
+            return try await renderCeiling(renderer: renderer, scene: scene, camera: camera).green
+        }
+
+        let lampPlain = try await ceiling(window: false, lamp: true, sheltered: 1, lamps: nil)
+        let lampApart = try await ceiling(window: false, lamp: true, sheltered: Self.shelteredScale, lamps: 1)
+        let lampAlike = try await ceiling(window: false, lamp: true, sheltered: Self.shelteredScale, lamps: nil)
+        let sunPlain = try await ceiling(window: true, lamp: false, sheltered: 1, lamps: nil)
+        let sunApart = try await ceiling(window: true, lamp: false, sheltered: Self.shelteredScale, lamps: 1)
+
+        XCTAssertGreaterThan(lampPlain, 8, "the lamp's bounce lights the ceiling")
+        XCTAssertEqual(lampApart, lampPlain, accuracy: 2, "the lamps keep their own scale")
+        // The lamp also lights the ceiling directly, which no lightmap scale touches.
+        XCTAssertGreaterThan(lampAlike, lampPlain + 15, "without one they take the sheltered scale")
+        XCTAssertGreaterThan(sunApart, sunPlain * 1.5, "the sun's bounce takes the sheltered scale")
+    }
+
     // MARK: - Layers
+
+    /// The environment's and the sun's layers hold the daylight; a lamp's layer is masked apart.
+    func testTheLampsLayersAreMaskedApartFromTheDaylight() {
+        var layers = LightmapLayers(count: 4)
+        let sun = RenderLight(type: .directional, position: .zero, direction: Vector3(0, -1, 0),
+                              color: Vector3(1, 1, 1), intensity: 3, range: 10)
+        let lamp = RenderLight(type: .point, position: Vector3(0, 1, 0), direction: Vector3(0, -1, 0),
+                               color: Vector3(1, 1, 1), intensity: 2, range: 5)
+        _ = layers.assign(lights: [lamp, sun])
+
+        XCTAssertEqual(layers.lampMask, 0b100, "the sun takes layer 1, the lamp layer 2")
+    }
 
     /// Each light has a layer of its own, shown at its colour and intensity: dimming, recolouring or
     /// switching a lamp off and on again is a new weight, not a bake.
@@ -229,13 +274,16 @@ final class SceneLightmapTests: XCTestCase {
         return Mesh(vertices: vertices, indices: cube.indices)
     }
 
-    private func makeRenderer(lightmap: Bool, maxLayers: Int = 8) throws -> MetalRenderer {
+    private func makeRenderer(lightmap: Bool, maxLayers: Int = 8, shelteredIntensity: Float = 1,
+                              shelteredLampIntensity: Float? = nil) throws -> MetalRenderer {
         let renderer = try MetalRenderer()
         var shadows = renderer.shadowSettings
         shadows.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
         renderer.shadowSettings = shadows
         renderer.lightmap = RendererLightmapSettings(isEnabled: lightmap, texelSize: Self.texelSize,
-                                                     samplesPerTexel: Self.samplesPerTexel, maxLayers: maxLayers)
+                                                     samplesPerTexel: Self.samplesPerTexel,
+                                                     shelteredIntensity: shelteredIntensity, maxLayers: maxLayers,
+                                                     shelteredLampIntensity: shelteredLampIntensity)
         return renderer
     }
 

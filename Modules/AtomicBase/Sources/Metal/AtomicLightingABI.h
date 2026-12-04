@@ -175,7 +175,10 @@ struct FrameUniforms {
     // --- Reflection injection (append-only) ---
     float4 reflectionOptions;        // x = active (0/1): texture(37) = reflected radiance + confidence, y = max roughness, zw = 1/viewport size px
     // --- Scene lightmap (append-only; `RendererLightmapSettings`) ---
-    float4 lightmapParams;           // x = active (0/1): texture(38) = baked indirect irradiance, y = intensity open to the sky, z = intensity under cover
+    float4 lightmapParams;           // x = active (0/1): texture(38)/(39) = baked indirect irradiance, the daylight's/the lamps',
+                                     // y = intensity open to the sky, z = the daylight's under cover, w = the lamps' under cover
+    // --- Sky occlusion's light (append-only) ---
+    float4 skyOcclusionLight;        // x = directional lights' scale under cover (1 = none), yzw = reserved
 };
 
 // =============================================================================

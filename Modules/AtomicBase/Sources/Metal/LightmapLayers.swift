@@ -130,6 +130,19 @@ struct LightmapLayers {
     /// Per layer, the lights it bakes.
     var bakedLights: [[RenderLight]] { layers.map(\.bakedLights) }
 
+    /// Layers that hold lamps, as a bit mask; the others hold the daylight: the environment, the sun, and a
+    /// group of lights only when all of them are directional.
+    var lampMask: UInt32 {
+        mask { index in
+            switch layers[index].source {
+            case .none, .environment:
+                return false
+            case .fixture(let lights), .group(let lights):
+                return lights.contains { $0.type != .directional }
+            }
+        }
+    }
+
     func layer(_ index: Int) -> Layer { layers[index] }
 
     // MARK: - Restarts

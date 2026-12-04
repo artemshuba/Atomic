@@ -1650,11 +1650,20 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// default. They share the analytic-light budget (`MetalRenderer.maxPathTracerAnalyticLights`); the
     /// ones past it are left out. Changing them restarts accumulation.
     public var skyPortals: [RendererSkyPortal] = []
+    /// How much brighter the daylight is drawn: the sky (the environment light, the background a ray
+    /// that leaves meets, the sky portals) and the directional and ambient lights. Point, spot and area
+    /// lights and emissive surfaces keep their own brightness. A host that exposes a room up for the
+    /// daylight through its windows sets this instead of ``Renderer/exposure``, so its lamps stay as
+    /// bright as in the realtime renderer. Default `1`; clamped to `0…maximumDaylightScale`. Changing it
+    /// restarts accumulation.
+    public var daylightScale: Float = 1
 
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
     /// Upper bound for `restirCandidateCount`.
     public static let maximumRestirCandidateCount = 32
+    /// Upper bound for `daylightScale`: 6 EV.
+    public static let maximumDaylightScale: Float = 64
 
     /// Creates sanitized path-tracer quality settings.
     public init(
@@ -1742,6 +1751,9 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         sanitizedCopy.ambientLighting = ambientLighting
         sanitizedCopy.skyPortals = skyPortals.filter { $0.width > 0 && $0.height > 0 }
+        sanitizedCopy.daylightScale = daylightScale.isFinite
+            ? min(max(daylightScale, 0), RendererPathTracerSettings.maximumDaylightScale)
+            : 1
         return sanitizedCopy
     }
 

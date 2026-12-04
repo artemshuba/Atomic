@@ -205,6 +205,7 @@ final class MetalPathTracerPass {
     private var lightsBuffer: MTLBuffer?
     private var lightsBufferKey: [RenderLight]?
     private var portalsBufferKey: [RendererSkyPortal] = []
+    private var daylightScaleBufferKey: Float = 1
     private var emissiveLightsBuffer: MTLBuffer?
     private var emissiveLightsCount = 0
     /// Sum of `luminance(radiance) * area` over all emitters (the emitter-selection CDF's normalizer).
@@ -624,7 +625,7 @@ final class MetalPathTracerPass {
         }
         if transportHistoryDidReset { reservoirHistoryValid = false }
         if historyDidReset { denoiseHistoryValid = false }
-        updateLights(snapshot.lights, portals: qualitySettings.skyPortals)
+        updateLights(snapshot.lights, portals: qualitySettings.skyPortals, daylightScale: qualitySettings.daylightScale)
         let emissiveListRebuilt = updateEmissiveLights(snapshot)
         stats.pathTracerEmissiveRebuildCount = emissiveListRebuilt ? 1 : 0
         stats.pathTracerEmissiveTriangleCount = emissiveLightsCount
@@ -1356,11 +1357,13 @@ final class MetalPathTracerPass {
         metalRTPrimitiveMapCount = count
     }
 
-    private func updateLights(_ lights: [RenderLight], portals: [RendererSkyPortal]) {
-        guard lights != lightsBufferKey || portals != portalsBufferKey || lightsBuffer == nil else { return }
-        let gpuLights = Self.packLights(lights, portals: portals)
+    private func updateLights(_ lights: [RenderLight], portals: [RendererSkyPortal], daylightScale: Float) {
+        guard lights != lightsBufferKey || portals != portalsBufferKey || daylightScale != daylightScaleBufferKey
+            || lightsBuffer == nil else { return }
+        let gpuLights = Self.packLights(lights, portals: portals, daylightScale: daylightScale)
         lightsBufferKey = lights
         portalsBufferKey = portals
+        daylightScaleBufferKey = daylightScale
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
@@ -1539,6 +1542,7 @@ final class MetalPathTracerPass {
         reservoirState: Float = 0
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
+        let daylightScale = qualitySettings.daylightScale
         let background = Self.backgroundUniforms(for: snapshot.environment.background)
         // ReSTIR DI (RIS): number of emissive light candidates resampled per shading vertex; 0 selects the
         // single-sample NEE path; the sentinel 0xFFFFFFFF selects the BSDF-only diagnostic (no NEE). Packed
@@ -1556,6 +1560,11 @@ final class MetalPathTracerPass {
         let ambientAndEnvironment = Self.ambientAndEnvironmentLighting(
             ambient: snapshot.ambientLight, environment: snapshot.environment,
             mode: qualitySettings.ambientLighting)
+        let fill = ambientAndEnvironment.fill * daylightScale
+        var environmentLighting = ambientAndEnvironment.environment
+        environmentLighting.x *= daylightScale
+        environmentLighting.y *= daylightScale
+        environmentLighting.z *= daylightScale
         return GPUPathTracerUniforms(
             cameraPosition: SIMD4<Float>(camera.position.x, camera.position.y, camera.position.z, 0),
             cameraForward: SIMD4<Float>(camera.forward.x, camera.forward.y, camera.forward.z, 0),
@@ -1573,12 +1582,11 @@ final class MetalPathTracerPass {
                 Float(triangleCount),
                 Float(min(snapshot.lights.count, MetalRenderer.maxPathTracerAnalyticLights))
             ),
-            ambient: SIMD4<Float>(ambientAndEnvironment.fill.x, ambientAndEnvironment.fill.y,
-                                  ambientAndEnvironment.fill.z,
+            ambient: SIMD4<Float>(fill.x, fill.y, fill.z,
                                   reservoirState), // w: ReSTIR reservoir state (0 off / 1 write-only / 2 read+write)
-            backgroundZenith: background.zenith,
-            backgroundHorizon: background.horizon,
-            backgroundGround: background.ground,
+            backgroundZenith: Self.scaledColor(background.zenith, by: daylightScale),
+            backgroundHorizon: Self.scaledColor(background.horizon, by: daylightScale),
+            backgroundGround: Self.scaledColor(background.ground, by: daylightScale),
             viewOptions: SIMD4<Float>(
                 exposure,
                 Float(toneMappingMode.rawValue),
@@ -1624,8 +1632,13 @@ final class MetalPathTracerPass {
                 // it rides the uniforms instead of costing 4 bytes on every packed triangle.
                 Float(qualitySettings.bakedLightingMode.rawValue)
             ),
-            environmentLighting: ambientAndEnvironment.environment
+            environmentLighting: environmentLighting
         )
+    }
+
+    /// `color`'s rgb times `scale`, its w kept.
+    private static func scaledColor(_ color: SIMD4<Float>, by scale: Float) -> SIMD4<Float> {
+        SIMD4<Float>(color.x * scale, color.y * scale, color.z * scale, color.w)
     }
 
     /// The per-vertex ambient fill and the escaping-ray environment light for `mode`. As a fill the
@@ -2362,10 +2375,14 @@ final class MetalPathTracerPass {
     }
 
     /// The analytic lights, then the sky portals that fit (type 5: a rect the environment shines
-    /// through, sampled by the environment estimator and never lit by the light loop).
-    static func packLights(_ lights: [RenderLight], portals: [RendererSkyPortal] = []) -> [GPULight] {
+    /// through, sampled by the environment estimator and never lit by the light loop). Directional and
+    /// ambient lights, the daylight, are drawn `daylightScale` times brighter
+    /// (``RendererPathTracerSettings/daylightScale``).
+    static func packLights(_ lights: [RenderLight], portals: [RendererSkyPortal] = [],
+                           daylightScale: Float = 1) -> [GPULight] {
         var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxPathTracerAnalyticLights)
         for (index, light) in lights.prefix(MetalRenderer.maxPathTracerAnalyticLights).enumerated() {
+            let isDaylight = light.type == .directional || light.type == .ambient
             result[index] = GPULight(
                 positionAndType: SIMD4<Float>(
                     light.position.x,
@@ -2383,7 +2400,7 @@ final class MetalPathTracerPass {
                     light.color.x,
                     light.color.y,
                     light.color.z,
-                    light.intensity
+                    light.intensity * (isDaylight ? daylightScale : 1)
                 ),
                 shadowData: SIMD4<Float>(
                     light.castsShadows ? 1 : 0,

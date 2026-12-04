@@ -1252,6 +1252,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> ssgiDirectionTexture,
                             texture2d<float> reflectionTexture,
                             texture2d<float> sceneLightmapTexture,
+                            texture2d<float> sceneLightmapLampTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1435,12 +1436,19 @@ static float4 shade_surface(ForwardSurface surface,
     // Off: nothing here runs.
     bool probeVolumeActive = (features & forwardFeatureProbeVolume) != 0 && frame.probeVolumeOrigin.w > 0.5
         && !lightmapActive;
+
+    // Whether the surface stands under a roof, 0...1, for the light scaled by it: the probes', the lightmap's
+    // and the directional lights' (`skyOcclusionLight.x`, 1 = alike everywhere).
+    bool sunShelterActive = skyOcclusionActive && frame.skyOcclusionLight.x != 1.0;
+    float covered = skyOcclusionActive && (probeVolumeActive || lightmapActive || sunShelterActive)
+        ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame)
+        : 0.0;
+
     float3 probeIrradiance = float3(0.0);
     float probeCoverage = 0.0;
     if (probeVolumeActive) {
         AtomicProbeVolumeGrid probeGrid = atomic_probe_volume_grid(frame.probeVolumeOrigin, frame.probeVolumeSpacing,
                                                                    frame.probeVolumeCounts, frame.probeVolumeParams);
-        float covered = skyOcclusionActive ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame) : 0.0;
         probeIrradiance = atomic_probe_volume_irradiance(worldPos, N, viewDir,
                                                          skyOcclusionActive ? covered : atomicProbeAnyCover, probeGrid,
                                                          probeIrradianceTexture, probeDepthTexture, probeCoverage);
@@ -1448,14 +1456,16 @@ static float4 shade_surface(ForwardSurface surface,
         diffuseIrradiance = mix(diffuseIrradiance, probeIrradiance, probeCoverage);
     }
 
-    // The lightmap's irradiance, scaled like the probes' for open surfaces and for those under a roof.
+    // The lightmap's irradiance, scaled like the probes' for open surfaces and for those under a roof: the
+    // daylight's (the sky, the sun, glowing surfaces) and the lamps' each by its own scale under a roof.
     float3 lightmapIrradiance = float3(0.0);
     if (lightmapActive) {
         constexpr sampler lightmapSampler(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 atlasUV = surface.lightmapUV * material.lightmap.xy + material.lightmap.zw;
-        lightmapIrradiance = max(sceneLightmapTexture.sample(lightmapSampler, atlasUV).rgb, float3(0.0));
-        float covered = skyOcclusionActive ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame) : 0.0;
-        lightmapIrradiance *= mix(frame.lightmapParams.y, frame.lightmapParams.z, covered);
+        float3 daylight = max(sceneLightmapTexture.sample(lightmapSampler, atlasUV).rgb, float3(0.0));
+        float3 lamps = max(sceneLightmapLampTexture.sample(lightmapSampler, atlasUV).rgb, float3(0.0));
+        lightmapIrradiance = daylight * mix(frame.lightmapParams.y, frame.lightmapParams.z, covered)
+            + lamps * mix(frame.lightmapParams.y, frame.lightmapParams.w, covered);
         diffuseIrradiance = lightmapIrradiance;
     }
 
@@ -1785,6 +1795,10 @@ static float4 shade_surface(ForwardSurface surface,
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         if (!isDirectional && !isSpot) {
             radiance *= point_light_shade(light, -lightDir);
+        }
+        if (isDirectional && sunShelterActive) {
+            // The sun through a window counts as daylight under the roof, scaled as the sky is there.
+            radiance *= mix(1.0, frame.skyOcclusionLight.x, covered);
         }
         float shadowVisibility = 1.0;
         // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples

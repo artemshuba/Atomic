@@ -531,8 +531,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1456 → 1520: where each cascade's lookups can meet a caster.
         // 1520 → 1536: reflection injection.
         // 1536 → 1552: the scene lightmap's parameters.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1552)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1552)
+        // 1552 → 1568: the directional lights' scale under cover.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1568)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1568)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -604,6 +605,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.reflectionOptions), 1520)
         // Scene lightmap, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.lightmapParams), 1536)
+        // Sky occlusion's light, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionLight), 1552)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1061,6 +1064,7 @@ private struct RasterFrameUniformsLayout {
     var shadowCascadeCasterReach3: SIMD4<Float>
     var reflectionOptions: SIMD4<Float>
     var lightmapParams: SIMD4<Float>
+    var skyOcclusionLight: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1115,6 +1119,7 @@ private struct ShaderMaterialFrameLayout {
     var shadowCascadeCasterReach3: SIMD4<Float>
     var reflectionOptions: SIMD4<Float>
     var lightmapParams: SIMD4<Float>
+    var skyOcclusionLight: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

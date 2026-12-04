@@ -390,18 +390,23 @@ kernel void lightmap_reset(constant LightmapBakeUniforms& U [[buffer(0)]],
     }
 }
 
-/// The shown lightmap: every layer that holds light, times its weight (rgb; a = 1 when the layer is shown).
-/// Reads and writes whole atlas texels, so a ray hit can look its texel up in the result as well.
+/// The shown lightmap: every layer that holds light, times its weight (rgb; a = 1 when the layer is shown),
+/// the daylight's layers into `destination` and the lamps' (`lampLayers`, a bit mask) into `lampDestination`,
+/// so the forward shader can scale them apart under a roof. Reads and writes whole atlas texels, so a ray hit
+/// can look its texel up in the result as well.
 kernel void lightmap_composite(constant LightmapBakeUniforms& U [[buffer(0)]],
                                constant float4* weights [[buffer(12)]],
+                               constant uint& lampLayers [[buffer(13)]],
                                texture2d_array<float, access::read> layers [[texture(0)]],
                                texture2d<float, access::write> destination [[texture(1)]],
+                               texture2d<float, access::write> lampDestination [[texture(2)]],
                                uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= destination.get_width() || gid.y >= destination.get_height()) {
         return;
     }
     uint layerCount = min(uint(U.counts.w), lightmapMaxLayers);
-    float3 sum = float3(0.0);
+    float3 daylight = float3(0.0);
+    float3 lamps = float3(0.0);
     float coverage = 0.0;
     for (uint layer = 0; layer < layerCount; ++layer) {
         float4 weight = weights[layer];
@@ -409,8 +414,13 @@ kernel void lightmap_composite(constant LightmapBakeUniforms& U [[buffer(0)]],
             continue;
         }
         float4 value = layers.read(gid, layer);
-        sum += value.rgb * weight.rgb;
+        if ((lampLayers & (1u << layer)) != 0u) {
+            lamps += value.rgb * weight.rgb;
+        } else {
+            daylight += value.rgb * weight.rgb;
+        }
         coverage = max(coverage, value.a);
     }
-    destination.write(float4(sum, coverage), gid);
+    destination.write(float4(daylight, coverage), gid);
+    lampDestination.write(float4(lamps, coverage), gid);
 }

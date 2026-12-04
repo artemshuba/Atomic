@@ -10,8 +10,9 @@ import Foundation
 /// noise, and the map is redrawn only when the casters, ``bounds`` or ``mapSize`` change.
 ///
 /// Off by default: output is unchanged until a host enables it. Direct lights are unaffected — light
-/// that enters through a window has to come from a light. The path tracer computes visibility itself
-/// and ignores this.
+/// that enters through a window has to come from a light — except that a host may scale the directional
+/// lights on surfaces under a roof (``shelteredDirectionalIntensity``). The path tracer computes visibility
+/// itself and ignores this.
 public struct RendererSkyOcclusionSettings: Equatable, Sendable {
     /// Whether the ambient and environment terms are occluded. Default `false`.
     public var isEnabled: Bool
@@ -28,6 +29,12 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
     /// The world region the map covers; `nil` covers every shadow caster. Hosts with a large ground or
     /// backdrop caster pass the region that matters, so the map's texels stay small.
     public var bounds: AxisAlignedBoundingBox?
+    /// Scale of the directional lights (the sun) on surfaces under a roof, by the same test the probes and
+    /// the lightmap use for theirs. A host that exposes rooms up for their daylight through
+    /// ``RendererProbeVolumeSettings/shelteredIntensity`` or ``RendererLightmapSettings/shelteredIntensity``
+    /// sets the same value here, so the sun's patch through a window keeps its share of the light. Clamped
+    /// to `0...64`. Default `1`: the directional lights are left alone.
+    public var shelteredDirectionalIntensity: Float
 
     /// Creates sanitized sky-occlusion settings.
     public init(
@@ -36,7 +43,8 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
         reach: Float = 2,
         softness: Float = 0.15,
         mapSize: Int = 1024,
-        bounds: AxisAlignedBoundingBox? = nil
+        bounds: AxisAlignedBoundingBox? = nil,
+        shelteredDirectionalIntensity: Float = 1
     ) {
         self.isEnabled = isEnabled
         self.strength = strength.isFinite ? min(max(strength, 0), 1) : 1
@@ -44,11 +52,14 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
         self.softness = softness.isFinite ? min(max(softness, 0.001), 2) : 0.15
         self.mapSize = min(max(mapSize, 128), 4096)
         self.bounds = bounds
+        self.shelteredDirectionalIntensity = shelteredDirectionalIntensity.isFinite
+            ? min(max(shelteredDirectionalIntensity, 0), 64) : 1
     }
 
     /// Returns a sanitized copy of these settings.
     public func sanitized() -> RendererSkyOcclusionSettings {
         RendererSkyOcclusionSettings(isEnabled: isEnabled, strength: strength, reach: reach,
-                                     softness: softness, mapSize: mapSize, bounds: bounds)
+                                     softness: softness, mapSize: mapSize, bounds: bounds,
+                                     shelteredDirectionalIntensity: shelteredDirectionalIntensity)
     }
 }
