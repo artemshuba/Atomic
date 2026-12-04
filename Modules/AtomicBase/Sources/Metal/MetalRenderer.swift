@@ -383,6 +383,20 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Test seam: how many times the sky-occlusion height map has been drawn.
     var skyOcclusionDrawCountForTesting: Int { skyOcclusionPass.drawCount }
 
+    /// Test seam: how many times the sky-occlusion ranges have been worked out.
+    var skyOcclusionRangeCountForTesting: Int { skyOcclusionPass.rangeCount }
+
+    /// Test seam: the sky-occlusion ranges (RG32Float per tile), or `nil` without a map.
+    func skyOcclusionRangeTextureForTesting() -> MTLTexture? {
+        skyOcclusionPass.output?.ranges
+    }
+
+    /// Test seam: whether the forward shader gets the sky-occlusion ranges, or taps the map everywhere.
+    var skyOcclusionUsesRangesForTesting: Bool {
+        get { skyOcclusionPass.usesRanges }
+        set { skyOcclusionPass.usesRanges = newValue }
+    }
+
     /// Test seam: probe-volume update cycles run since the renderer was created.
     var probeVolumeCycleCountForTesting: Int { probeVolumePass.totalCycles }
     var lightmapSweepCountForTesting: Int { lightmapPass.totalSweeps }

@@ -1,3 +1,4 @@
+import Metal
 import XCTest
 @testable import AtomicBase
 
@@ -96,7 +97,66 @@ final class SkyOcclusionTests: XCTestCase {
         XCTAssertEqual(scaled.open, plain.open, accuracy: 1, "the open floor keeps its sun")
     }
 
+    /// The ranges settle what the taps would: the same picture with them and with the taps alone, for the ambient
+    /// under the slab, at its edge and in the open, and for the sun scaled under it.
+    func testTheRangesGiveWhatTheTapsGive() async throws {
+        for sunIntensity in [nil, Self.dimSunIntensity] {
+            let skyOcclusion = RendererSkyOcclusionSettings(
+                isEnabled: true, shelteredDirectionalIntensity: sunIntensity == nil ? 1 : Self.shelteredSunScale)
+            let ranged = try await renderSlab(skyOcclusion: skyOcclusion, sunIntensity: sunIntensity, usesRanges: true)
+            let tapped = try await renderSlab(skyOcclusion: skyOcclusion, sunIntensity: sunIntensity, usesRanges: false)
+
+            XCTAssertLessThanOrEqual(largestDifference(ranged, tapped), 1, "sun \(String(describing: sunIntensity))")
+        }
+        for withCeiling in [false, true] {
+            let ranged = try await renderWall(withCeiling: withCeiling, usesRanges: true)
+            let tapped = try await renderWall(withCeiling: withCeiling, usesRanges: false)
+            XCTAssertLessThanOrEqual(largestDifference(ranged, tapped), 1, "wall, ceiling \(withCeiling)")
+        }
+    }
+
+    /// Under the middle of the slab the lowest top round the floor is the slab's: the floor is settled as covered.
+    func testTheRangesSettleTheFloorUnderTheSlab() async throws {
+        let renderer = try MetalRenderer()
+        var settings = renderer.shadowSettings
+        settings.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true)
+        renderer.shadowSettings = settings
+        let (scene, camera) = makeScene()
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32),
+                                       supersampleFactor: 1)
+
+        let ranges = try readRanges(try XCTUnwrap(renderer.skyOcclusionRangeTextureForTesting()))
+        let covered = ranges.filter { $0.x > Self.slabBottom }
+        let open = ranges.filter { $0.y < Self.slabBottom }
+        XCTAssertGreaterThan(covered.count, ranges.count / 8, "much of the floor under the slab settles")
+        XCTAssertGreaterThan(open.count, ranges.count / 8, "the open floor's ranges stay below the slab")
+    }
+
+    func testTheRangesAreWorkedOutOncePerMap() async throws {
+        let renderer = try MetalRenderer()
+        var settings = renderer.shadowSettings
+        settings.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true)
+        renderer.shadowSettings = settings
+        let (scene, camera) = makeScene()
+
+        for _ in 0..<2 {
+            _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32),
+                                           supersampleFactor: 1)
+        }
+        XCTAssertEqual(renderer.skyOcclusionRangeCountForTesting, 1, "an unchanged map keeps its ranges")
+
+        settings.skyOcclusion.reach = 1.5
+        renderer.shadowSettings = settings
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 32, height: 32),
+                                       supersampleFactor: 1)
+        XCTAssertEqual(renderer.skyOcclusionRangeCountForTesting, 2, "a new reach works them out again")
+        XCTAssertEqual(renderer.skyOcclusionDrawCountForTesting, 1, "without redrawing the map")
+    }
+
     // MARK: - Fixture
+
+    /// World height of the slab's underside, metres.
+    private static let slabBottom: Float = 2.5
 
     /// A sun this bright keeps the floor below white, so a scale shows.
     private static let dimSunIntensity: Float = 0.15
@@ -105,8 +165,9 @@ final class SkyOcclusionTests: XCTestCase {
 
     /// A 6 × 2.5 m wall facing +x, seen from +x, lit by ambient light alone under sky occlusion; with a
     /// thin ceiling from the wall to 2 m in front of it, just above the wall's top.
-    private func renderWall(withCeiling: Bool) async throws -> RenderedImage {
+    private func renderWall(withCeiling: Bool, usesRanges: Bool = true) async throws -> RenderedImage {
         let renderer = try MetalRenderer()
+        renderer.skyOcclusionUsesRangesForTesting = usesRanges
         var settings = renderer.shadowSettings
         settings.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
         renderer.shadowSettings = settings
@@ -126,6 +187,57 @@ final class SkyOcclusionTests: XCTestCase {
         let rendered = await renderer.renderImage(scene: scene, camera: camera,
                                                   size: CGSize(width: 64, height: 64), supersampleFactor: 1)
         return try XCTUnwrap(rendered)
+    }
+
+    /// The slab scene seen from above at an angle, so the covered floor, the slab's edge, the open floor and the
+    /// slab's top all show.
+    private func renderSlab(skyOcclusion: RendererSkyOcclusionSettings, sunIntensity: Float?,
+                            usesRanges: Bool) async throws -> RenderedImage {
+        let renderer = try MetalRenderer()
+        renderer.skyOcclusionUsesRangesForTesting = usesRanges
+        var settings = renderer.shadowSettings
+        settings.skyOcclusion = skyOcclusion
+        renderer.shadowSettings = settings
+        let (scene, camera) = makeScene(sunIntensity: sunIntensity)
+        camera.position = Vector3(4, 6, 9)
+        camera.lookAt(target: Vector3(-2, 0, 0))
+
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera,
+            size: CGSize(width: Self.imageWidth * 2, height: Self.imageHeight * 2), supersampleFactor: 1)
+        return try XCTUnwrap(rendered)
+    }
+
+    /// Each tile's range (x lowest near, y highest within the rays' reach): the first block of the RGBA32Float
+    /// `texture`.
+    private func readRanges(_ texture: MTLTexture) throws -> [SIMD2<Float>] {
+        let bytesPerRow = texture.width * MemoryLayout<SIMD4<Float>>.stride
+        let length = bytesPerRow * texture.height
+        let queue = try XCTUnwrap(texture.device.makeCommandQueue())
+        let buffer = try XCTUnwrap(texture.device.makeBuffer(length: length, options: .storageModeShared))
+        let commands = try XCTUnwrap(queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(commands.makeBlitCommandEncoder())
+        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: bytesPerRow,
+                  destinationBytesPerImage: length)
+        blit.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+
+        let values = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: texture.width * texture.height)
+        let tiles = texture.height
+        return (0..<tiles).flatMap { row in
+            (0..<tiles).map { column in
+                let value = values[row * texture.width + column]
+                return SIMD2(value.x, value.y)
+            }
+        }
+    }
+
+    /// The largest difference of any channel of any pixel between two pictures of one size, 0–255.
+    private func largestDifference(_ first: RenderedImage, _ second: RenderedImage) -> Int {
+        zip(first.rgba8Pixels, second.rgba8Pixels).map { abs(Int($0) - Int($1)) }.max() ?? 0
     }
 
     /// Mean green value (0–255) of the middle third of `row`.

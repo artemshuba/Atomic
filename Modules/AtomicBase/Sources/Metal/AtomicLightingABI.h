@@ -182,6 +182,17 @@ struct FrameUniforms {
 };
 
 // =============================================================================
+// Sky occlusion's ranges (`MetalSkyOcclusionPass`, `SkyOcclusion.metal`): per tile of this many height-map
+// texels across, the lowest and the highest caster top around it, read by the forward shader.
+// =============================================================================
+
+/// Height-map texels across one tile of sky occlusion's ranges (`MetalSkyOcclusionPass.tileTexels`).
+constant uint skyOcclusionTileTexels = 8;
+
+/// A top height where the height map does not reach (`sky_occlusion_top_height`).
+constant float skyOcclusionNoHeight = -1.0e6;
+
+// =============================================================================
 // Probe volume: a grid of irradiance probes, each with two octahedral tiles in two
 // atlases — irradiance (rgb, alpha = the probe's state, below) in 8×8 texels and distance moments (mean, mean²) in
 // 16×16 texels, a one-texel border around each tile so bilinear filtering wraps across the octahedron's

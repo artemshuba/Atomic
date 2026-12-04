@@ -1086,6 +1086,19 @@ constant float skyOcclusionEdge = 0.09;
 // How far above a surface what covers it must be, metres.
 constant float skyOcclusionCoverStep = 0.03;
 
+// Sky occlusion's ranges for one tile of its map (texture 40, `MetalSkyOcclusionPass`): the lowest caster top within
+// a surface's near taps and the highest within its rays' reach, and the highest each slanted ray may meet.
+struct SkyOcclusionRanges {
+    float2 range;          // x = lowest near, y = highest within the rays' reach
+    float4 raysTopLow;     // rays 0-3
+    float4 raysTopHigh;    // rays 4-7
+    float4 raysFarTopLow;  // rays 0-3 past their first probe
+    float4 raysFarTopHigh; // rays 4-7 past their first probe
+};
+
+// A top above anything: a ray with it is never taken as open.
+constant float skyOcclusionAnyTop = 1.0e30;
+
 // Sky occlusion (top-down height map, texture 33): the world height of the highest shadow caster
 // above `position`'s ground point, or a very low value where the map holds nothing or does not reach.
 static float sky_occlusion_top_height(float3 position,
@@ -1116,9 +1129,13 @@ static float sky_occlusion_blocked(float3 origin,
 // outside sees the half of the sky in front of it; the ground at a wall's foot loses the half the wall
 // hides. Deterministic and smooth (no sampling noise): the blocking is a soft step of `softness` metres.
 // A surface facing down sees the sky only when nothing is above it.
+//
+// `ranges` hold the highest caster top each ray may meet, all of it and past its first probe: a ray that meets nothing
+// is open without its probes, and one that meets nothing past its first takes that probe alone.
 static float sky_occlusion_visibility(float3 worldPos,
                                       float3 N,
                                       depth2d<float> skyOcclusionTexture,
+                                      thread const SkyOcclusionRanges& ranges,
                                       constant FrameUniforms& frame) {
     if (frame.skyOcclusionParams.x < 0.5) {
         return 1.0;
@@ -1155,12 +1172,23 @@ static float sky_occlusion_visibility(float3 worldPos,
         if (rayWeight <= 0.0) {
             continue;
         }
+        // Nothing along the ray rises to the surface, and the ray only climbs: every probe would find it open.
+        float rayTop = ray < 4 ? ranges.raysTopLow[ray] : ranges.raysTopHigh[ray - 4];
+        if (rayTop - origin.y <= -softness) {
+            visibility += rayWeight;
+            weight += rayWeight;
+            continue;
+        }
+        float farTop = ray < 4 ? ranges.raysFarTopLow[ray] : ranges.raysFarTopHigh[ray - 4];
+        uint probes = farTop - origin.y <= -softness ? 1 : 3;
+
         float blocked = 0.0;
         // Probes crowd near the surface (cubic spacing; at a 2.5 m reach the first is 4 cm out): a ray
         // from just under a thin ceiling must meet it before it climbs past the ceiling's top, or the
         // top of every wall under a ceiling shows a lit strip. Quadratic spacing put the first probe
-        // 16 cm out, past the top of a 10-20 cm ceiling slab.
-        for (uint probe = 1; probe <= 4; ++probe) {
+        // 16 cm out, past the top of a 10-20 cm ceiling slab. A fourth probe, at the reach, would fade to
+        // nothing: the farthest that counts is (3/4)³ of the reach out (`MetalSkyOcclusionPass.rayFarthestProbe`).
+        for (uint probe = 1; probe <= probes; ++probe) {
             float fraction = float(probe) / 4.0;
             float travelled = reach * fraction * fraction * fraction;
             float3 position = origin + float3(across.x, 0.0, across.y) * travelled;
@@ -1226,6 +1254,54 @@ static float sky_occlusion_covered(float3 worldPos,
     return covered;
 }
 
+// The ranges of the tile `origin` falls in; false off the map.
+static bool sky_occlusion_ranges(float3 origin,
+                                 depth2d<float> skyOcclusionTexture,
+                                 texture2d<float> skyOcclusionRangeTexture,
+                                 constant FrameUniforms& frame,
+                                 thread SkyOcclusionRanges& ranges) {
+    float4 clip = frame.skyOcclusionViewProj * float4(origin, 1.0);
+    float2 uv = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    if (any(uv < float2(0.0)) || any(uv >= float2(1.0))) {
+        return false;
+    }
+
+    // The tile holding the height-map texel `origin` falls in; five blocks of tiles side by side.
+    float2 mapTexels = float2(skyOcclusionTexture.get_width(), skyOcclusionTexture.get_height());
+    uint tiles = skyOcclusionRangeTexture.get_height();
+    uint2 tile = min(uint2(uv * mapTexels) / skyOcclusionTileTexels, uint2(tiles - 1));
+    ranges.range = skyOcclusionRangeTexture.read(tile).xy;
+    ranges.raysTopLow = skyOcclusionRangeTexture.read(tile + uint2(tiles, 0));
+    ranges.raysTopHigh = skyOcclusionRangeTexture.read(tile + uint2(tiles * 2, 0));
+    ranges.raysFarTopLow = skyOcclusionRangeTexture.read(tile + uint2(tiles * 3, 0));
+    ranges.raysFarTopHigh = skyOcclusionRangeTexture.read(tile + uint2(tiles * 4, 0));
+    return true;
+}
+
+// What the ranges settle for a surface whose sky-occlusion origin stands at `originY`, the answers
+// `sky_occlusion_visibility` and `sky_occlusion_covered` would give: deep in a room, where every caster top within
+// their near taps stands above it, it sees the ambient's indoor share and is covered; out in the open, where nothing
+// within the rays' reach rises to it, it sees the whole sky and is not. False near openings, roof edges and walls
+// outside: the taps decide there.
+static bool sky_occlusion_settled(float originY,
+                                  float2 range,
+                                  constant FrameUniforms& frame,
+                                  thread float& visibility,
+                                  thread float& covered) {
+    float softness = max(frame.skyOcclusionDepth.w, 0.001);
+    if (range.y - originY <= -softness) {
+        visibility = 1.0;
+        covered = 0.0;
+        return true;
+    }
+    if (range.x - originY >= max(softness, skyOcclusionCoverStep)) {
+        visibility = 1.0 - saturate(frame.skyOcclusionParams.y);
+        covered = 1.0;
+        return true;
+    }
+    return false;
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1253,6 +1329,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> reflectionTexture,
                             texture2d<float> sceneLightmapTexture,
                             texture2d<float> sceneLightmapLampTexture,
+                            texture2d<float> skyOcclusionRangeTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1416,10 +1493,21 @@ static float4 shade_surface(ForwardSurface surface,
 
     // Sky occlusion: the ambient and environment terms stand for the sky, so only the share of it the
     // surface sees reaches it — a room under its ceiling keeps none. Off: visibility is exactly 1.
+    // The ranges settle most surfaces with one lookup (`sky_occlusion_settled`); the rest tap the map.
     bool skyOcclusionActive = (features & forwardFeatureSkyOcclusion) != 0 && frame.skyOcclusionParams.x > 0.5;
-    float skyVisibility = skyOcclusionActive
-        ? sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, frame)
-        : 1.0;
+    float skyVisibility = 1.0;
+    float settledCover = 0.0;
+    SkyOcclusionRanges skyRanges = { float2(-skyOcclusionAnyTop, skyOcclusionAnyTop), float4(skyOcclusionAnyTop),
+                                     float4(skyOcclusionAnyTop), float4(skyOcclusionAnyTop),
+                                     float4(skyOcclusionAnyTop) };
+    bool skyOcclusionSettled = skyOcclusionActive
+        && sky_occlusion_ranges(worldPos + N * frame.skyOcclusionDepth.z, skyOcclusionTexture,
+                                skyOcclusionRangeTexture, frame, skyRanges)
+        && sky_occlusion_settled(worldPos.y + N.y * frame.skyOcclusionDepth.z, skyRanges.range, frame,
+                                 skyVisibility, settledCover);
+    if (skyOcclusionActive && !skyOcclusionSettled) {
+        skyVisibility = sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, skyRanges, frame);
+    }
     if (skyOcclusionActive) {
         diffuseIrradiance *= skyVisibility;
     }
@@ -1440,9 +1528,10 @@ static float4 shade_surface(ForwardSurface surface,
     // Whether the surface stands under a roof, 0...1, for the light scaled by it: the probes', the lightmap's
     // and the directional lights' (`skyOcclusionLight.x`, 1 = alike everywhere).
     bool sunShelterActive = skyOcclusionActive && frame.skyOcclusionLight.x != 1.0;
-    float covered = skyOcclusionActive && (probeVolumeActive || lightmapActive || sunShelterActive)
-        ? sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame)
-        : 0.0;
+    float covered = settledCover;
+    if (skyOcclusionActive && !skyOcclusionSettled && (probeVolumeActive || lightmapActive || sunShelterActive)) {
+        covered = sky_occlusion_covered(worldPos, N, skyOcclusionTexture, frame);
+    }
 
     float3 probeIrradiance = float3(0.0);
     float probeCoverage = 0.0;

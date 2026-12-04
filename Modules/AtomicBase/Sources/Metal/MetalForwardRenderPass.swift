@@ -887,6 +887,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(environment.ssgiDirectionTexture ?? pipelines.placeholderSSGITexture(), index: 36)
             bindTexture(environment.reflectionTexture ?? pipelines.placeholderSSGITexture(), index: 37)
             bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
+            bindTexture(shadows.skyOcclusion?.ranges ?? pipelines.placeholderSSGITexture(), index: 40)
             bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
             bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)
             bindTexture(shadows.lightmap?.texture ?? pipelines.placeholderSSGITexture(), index: 38)
