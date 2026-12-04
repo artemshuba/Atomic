@@ -402,6 +402,8 @@ public final class MetalRenderer: @MainActor Renderer {
     var lightmapSweepCountForTesting: Int { lightmapPass.totalSweeps }
     /// Test seam: atlas layouts the lightmap has made since the renderer was created.
     var lightmapLayoutCountForTesting: Int { lightmapPass.totalLayouts }
+    /// Test seam: triangles the lightmap has packed for its traced scene since the renderer was created.
+    var lightmapPackedTriangleCountForTesting: Int { lightmapPass.totalPackedTriangles }
 
     /// Test seam: the current SSGI injection texture (last completed frame's accumulated,
     /// full-resolution bounce irradiance + confidence), or `nil` when SSGI has produced no output
@@ -3874,10 +3876,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 pointShadowPass.cacheStaticShadows = savedPointShadowCache
                 spotShadowPass.cacheStaticShadows = savedSpotShadowCache
             }
-            // A still runs every pending probe cycle and the whole lightmap bake before it shades.
-            settleLightmapBake(plan: contentPlan, passes: contentPasses)
+            // A still runs every pending probe cycle and the whole lightmap bake before it shades, unless it is
+            // to draw with what they hold (a picture taken while editing).
+            if options.settlesGatheredLight {
+                settleLightmapBake(plan: contentPlan, passes: contentPasses)
+            }
             var forwardShadows = contentPasses.encodeShadows(plan: contentPlan,
-                frameSlot: frameSlot, probeCycles: Int.max, lightmapBudget: .sweeps(0),
+                frameSlot: frameSlot, probeCycles: options.settlesGatheredLight ? Int.max : 0,
+                lightmapBudget: .sweeps(0),
                 commandBuffer: commandBuffer, stats: &stats)
 
             updateShadowDiagnostics(

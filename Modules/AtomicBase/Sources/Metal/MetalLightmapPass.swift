@@ -137,8 +137,11 @@ final class MetalLightmapPass: @unchecked Sendable {
     private var compositeWritten = false
 
     // The traced scene.
-    private var triangleKey: PathTracerAccelerationKey?
+    /// What the packed triangles were made from: each item's key by geometry index, the instances' order and the
+    /// material textures their slots number. A change of material alone packs only its item again.
+    private var packedItems: [PathTracerAccelerationKey.Item] = []
     private var packedInstanceOrder: [Int] = []
+    private var packedReferences: [TextureReference] = []
     private var triangleBuffer: MTLBuffer?
     private var primitiveMapBuffer: MTLBuffer?
     private var triangleCount = 0
@@ -158,6 +161,8 @@ final class MetalLightmapPass: @unchecked Sendable {
     private(set) var totalSweeps = 0
     /// Atlas layouts made since creation.
     private(set) var totalLayouts = 0
+    /// Triangles packed for the traced scene since creation, for tests of what a change packs again.
+    private(set) var totalPackedTriangles = 0
 
     // Speed estimate, written by command-buffer completion handlers.
     private let timingLock = NSLock()
@@ -215,7 +220,7 @@ final class MetalLightmapPass: @unchecked Sendable {
         geometryKey = nil
         environmentKey = nil
         sceneKey = nil
-        triangleKey = nil
+        triangleBuffer = nil
         lightsKey = nil
     }
 
@@ -245,11 +250,6 @@ final class MetalLightmapPass: @unchecked Sendable {
 
         let cube = environment.hasDiffuseIBL ? environment.irradianceTexture : nil
         let skyRadiance = SIMD4<Float>(sky.x, sky.y, sky.z, cube != nil ? environment.intensity : 0)
-        let accelerationKey = PathTracerAccelerationKey(snapshot: scene)
-        if accelerationKey != triangleKey {
-            triangleKey = accelerationKey
-            triangleBuffer = nil
-        }
         let references = MetalPathTracerPass.materialTextureReferences(from: scene)
         let textures = textureAtlas.frame(for: references, byteBudget: Self.materialTextureByteBudget,
                                           allowsSynchronousBuild: isStill(budget))
@@ -267,7 +267,7 @@ final class MetalLightmapPass: @unchecked Sendable {
             return
         }
         guard let textures, let frame = accelerationFrame(),
-              prepareTriangles(scene: scene, frame: frame, references: references),
+              prepareTriangles(scene: scene, frame: frame, references: references, commandBuffer: commandBuffer),
               prepareLights(),
               let environmentCube = cube ?? makeBlackCube() else {
             return
@@ -493,40 +493,106 @@ final class MetalLightmapPass: @unchecked Sendable {
     // MARK: - Traced scene
 
     /// Packs the traced scene's triangles with their material textures, in the acceleration frame's
-    /// primitive order, and marks the lightmapped ones with their place in the atlas.
+    /// primitive order, and marks the lightmapped ones with their place in the atlas. When only materials changed
+    /// since the last packing (a lamp's shade following its brightness), packs those items alone and copies them
+    /// into place on `commandBuffer`, ahead of the bake.
     private func prepareTriangles(scene: SceneRenderSnapshot, frame: MetalRTAccelerationStructureFrame,
-                                  references: [TextureReference]) -> Bool {
-        if triangleBuffer != nil, packedInstanceOrder == frame.instanceGeometryIndices {
+                                  references: [TextureReference], commandBuffer: MTLCommandBuffer) -> Bool {
+        let items = PathTracerAccelerationKey(snapshot: scene).items
+        if let triangleBuffer, packedInstanceOrder == frame.instanceGeometryIndices, packedReferences == references,
+           items.count == packedItems.count, zip(items, packedItems).allSatisfy(Self.sameGeometry) {
+            if items != packedItems {
+                repackMaterials(of: items, scene: scene, frame: frame, references: references, into: triangleBuffer,
+                                commandBuffer: commandBuffer)
+            }
             return true
         }
 
         let slots = MetalPathTracerPass.textureSlotsByReference(references)
-        let identityRows = (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(0, 1, 0, 0), SIMD4<Float>(0, 0, 1, 0))
         var triangles = [GPUPathTracerTriangle](repeating: .empty, count: max(frame.primitiveCount, 1))
-        var start = 0
-        for geometryIndex in frame.instanceGeometryIndices {
-            guard scene.items.indices.contains(geometryIndex) else { continue }
-            let item = scene.items[geometryIndex]
-            let range = start..<(start + item.triangleCount)
-            start += item.triangleCount
-            MetalPathTracerPass.packPrimitiveOrderedTriangles(from: item, into: &triangles, range: range,
-                                                             textureSlotsByReference: slots,
-                                                             motionRows: identityRows)
-            guard item.isLightmapped else { continue }
-            let scaleOffset = charts.scaleOffset(
-                mesh: RenderMeshResourceKey(meshID: item.meshID, contentVersion: item.meshContentVersion),
-                world: item.worldMatrix)
-            for slot in range where triangles.indices.contains(slot) && triangles[slot].lightmapUV2AndCount.z <= 0 {
-                triangles[slot].lightLayerWeights = scaleOffset
-            }
+        for (item, range) in Self.instanceRanges(scene: scene, frame: frame) {
+            pack(item.snapshot, into: &triangles, range: range, slots: slots)
         }
 
         let map = (0..<UInt32(max(frame.primitiveCount, 1))).map { $0 }
         triangleBuffer = makeBuffer(from: triangles, label: "Lightmap Scene Triangles")
         primitiveMapBuffer = makeBuffer(from: map, label: "Lightmap Primitive Map")
         triangleCount = frame.primitiveCount
+        packedItems = items
         packedInstanceOrder = frame.instanceGeometryIndices
+        packedReferences = references
         return triangleBuffer != nil && primitiveMapBuffer != nil
+    }
+
+    /// Packs again the triangles of every item whose material changed since it was packed, each into a buffer of
+    /// its own, and copies them over their place in `buffer`. The queue orders the copy after the bakes already
+    /// reading `buffer`.
+    private func repackMaterials(of items: [PathTracerAccelerationKey.Item], scene: SceneRenderSnapshot,
+                                 frame: MetalRTAccelerationStructureFrame, references: [TextureReference],
+                                 into buffer: MTLBuffer, commandBuffer: MTLCommandBuffer) {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+            triangleBuffer = nil
+            return
+        }
+
+        blit.label = "Lightmap Triangle Repack"
+        let slots = MetalPathTracerPass.textureSlotsByReference(references)
+        let stride = MemoryLayout<GPUPathTracerTriangle>.stride
+        for (item, range) in Self.instanceRanges(scene: scene, frame: frame)
+        where items[item.index] != packedItems[item.index] {
+            var triangles = [GPUPathTracerTriangle](repeating: .empty, count: range.count)
+            pack(item.snapshot, into: &triangles, range: 0..<range.count, slots: slots)
+            guard let staging = makeBuffer(from: triangles, label: "Lightmap Repacked Triangles") else { continue }
+            blit.copy(from: staging, sourceOffset: 0, to: buffer, destinationOffset: range.lowerBound * stride,
+                      size: range.count * stride)
+        }
+        blit.endEncoding()
+        packedItems = items
+    }
+
+    /// Each instance of the acceleration frame with the triangles it takes, in primitive order: only those that
+    /// fit in the frame's primitives.
+    private static func instanceRanges(scene: SceneRenderSnapshot, frame: MetalRTAccelerationStructureFrame)
+        -> [(item: (index: Int, snapshot: RenderGeometrySnapshot), range: Range<Int>)] {
+        var ranges: [(item: (index: Int, snapshot: RenderGeometrySnapshot), range: Range<Int>)] = []
+        let primitives = max(frame.primitiveCount, 1)
+        var start = 0
+        for geometryIndex in frame.instanceGeometryIndices {
+            guard scene.items.indices.contains(geometryIndex) else { continue }
+            let item = scene.items[geometryIndex]
+            let range = start..<(start + item.triangleCount)
+            start += item.triangleCount
+            if range.upperBound <= primitives {
+                ranges.append(((geometryIndex, item), range))
+            }
+        }
+        return ranges
+    }
+
+    /// Packs `snapshot`'s triangles into `range` of `triangles` and, when it is lightmapped, marks the ones without
+    /// a chart of their own with its place in the atlas.
+    private func pack(_ snapshot: RenderGeometrySnapshot, into triangles: inout [GPUPathTracerTriangle],
+                      range: Range<Int>, slots: [TextureReference: Float]) {
+        let identityRows = (SIMD4<Float>(1, 0, 0, 0), SIMD4<Float>(0, 1, 0, 0), SIMD4<Float>(0, 0, 1, 0))
+        MetalPathTracerPass.packPrimitiveOrderedTriangles(from: snapshot, into: &triangles, range: range,
+                                                         textureSlotsByReference: slots, motionRows: identityRows)
+        totalPackedTriangles += range.count
+        guard snapshot.isLightmapped else { return }
+
+        let scaleOffset = charts.scaleOffset(
+            mesh: RenderMeshResourceKey(meshID: snapshot.meshID, contentVersion: snapshot.meshContentVersion),
+            world: snapshot.worldMatrix)
+        for slot in range where triangles.indices.contains(slot) && triangles[slot].lightmapUV2AndCount.z <= 0 {
+            triangles[slot].lightLayerWeights = scaleOffset
+        }
+    }
+
+    /// Whether two keys of one item describe the same triangles, whatever their materials.
+    private static func sameGeometry(_ first: PathTracerAccelerationKey.Item,
+                                     _ second: PathTracerAccelerationKey.Item) -> Bool {
+        first.meshID == second.meshID && first.meshContentVersion == second.meshContentVersion
+            && first.meshTopologyVersion == second.meshTopologyVersion && first.vertexCount == second.vertexCount
+            && first.worldMatrix == second.worldMatrix
     }
 
     /// Packs every layer's lights in turn, with each layer's first light and count, and a light-uniforms

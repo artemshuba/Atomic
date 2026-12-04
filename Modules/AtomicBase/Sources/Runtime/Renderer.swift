@@ -3456,6 +3456,11 @@ public struct RenderImageOptions: Sendable, Equatable {
     /// accumulated clock. A finite override makes dynamic numeric/golden sequences deterministic without
     /// sleeping or mutating the live clock; path-traced stills currently ignore it.
     public var shaderTimeOverride: Float?
+    /// Whether a raster still first finishes the light the renderer gathers over frames: the scene lightmap's bake
+    /// and the probe volume's pending cycles. On by default, for a still a person asked for. A picture taken while
+    /// editing (a document's thumbnail) turns it off and draws with what they hold, as the viewport does, without
+    /// waiting for a bake.
+    public var settlesGatheredLight: Bool
 
     /// Creates offscreen render options.
     public init(
@@ -3465,7 +3470,8 @@ public struct RenderImageOptions: Sendable, Equatable {
         honorsReducedResolutionMaterials: Bool = false,
         toneMappingMode: RendererToneMappingMode? = nil,
         collectStats: Bool = false,
-        shaderTimeOverride: Float? = nil
+        shaderTimeOverride: Float? = nil,
+        settlesGatheredLight: Bool = true
     ) {
         self.supersampleFactor = max(1, min(supersampleFactor, 4))
         self.includesPostProcessing = includesPostProcessing
@@ -3474,6 +3480,7 @@ public struct RenderImageOptions: Sendable, Equatable {
         self.toneMappingMode = toneMappingMode
         self.collectStats = collectStats
         self.shaderTimeOverride = shaderTimeOverride.flatMap { $0.isFinite ? $0 : nil }
+        self.settlesGatheredLight = settlesGatheredLight
     }
 }
 

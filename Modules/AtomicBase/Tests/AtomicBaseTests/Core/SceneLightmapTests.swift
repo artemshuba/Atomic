@@ -22,6 +22,8 @@ final class SceneLightmapTests: XCTestCase {
     /// A sun and a lamp this bright keep the ceiling below white at that scale, so it shows.
     private static let dimSunIntensity: Float = 0.6
     private static let dimLampIntensity: Float = 0.5
+    /// Triangles of a cube: two to each of its six faces.
+    private static let cubeTriangles = 12
 
     override func setUp() async throws {
         guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else {
@@ -170,6 +172,45 @@ final class SceneLightmapTests: XCTestCase {
 
     /// A lamp's bulbs share one layer, so a lamp of two bulbs dimmed as a whole costs no sweeps even when
     /// the layers leave room for one lamp only (the environment's, the sun's and one more).
+    /// A picture taken while editing draws with what the lightmap holds and leaves its bake to the frames; a
+    /// still a person asks for settles it first.
+    func testAStillCanLeaveTheBakeToTheFrames() async throws {
+        let renderer = try makeRenderer(lightmap: true)
+        let (scene, camera, _) = makeRoom(window: true)
+
+        let quick = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
+                                               options: RenderImageOptions(settlesGatheredLight: false))
+        XCTAssertNotNil(quick)
+        XCTAssertEqual(renderer.lightmapSweepCountForTesting, 0, "the quick picture bakes nothing")
+
+        _ = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize, options: RenderImageOptions())
+        XCTAssertGreaterThan(renderer.lightmapSweepCountForTesting, 0, "a still settles the bake")
+    }
+
+    /// A lamp's shade takes a new material at each step of its brightness. While the lamp's layer bakes, only the
+    /// shade's triangles are packed again for the traced scene, not the room's.
+    func testANewMaterialOnOneObjectPacksOnlyItsTriangles() async throws {
+        let renderer = try makeRenderer(lightmap: true)
+        let (scene, camera, _) = makeRoom(window: false)
+        let lamp = scene.addLight(name: "Lamp", type: .point, intensity: 2, range: 6, castsShadows: true,
+                                  position: Vector3(0, 0.6, 0))
+        let shade = scene.addMesh(name: "Shade", mesh: Primitives.cube(size: 0.3), material: Self.white,
+                                  position: Vector3(0, 0.6, 0.6))
+        _ = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+        let packed = renderer.lightmapPackedTriangleCountForTesting
+        let sweeps = renderer.lightmapSweepCountForTesting
+
+        shade.getComponent(MeshComponent.self)?.material = BasicMaterial(
+            color: Vector3(0.9, 0.8, 0.6), colorEncoding: .linear, specularStrength: 0.1, roughness: 0.8)
+        lamp.position = Vector3(0.4, 0.6, 0)
+        _ = try await renderCeiling(renderer: renderer, scene: scene, camera: camera)
+
+        XCTAssertGreaterThan(packed, Self.cubeTriangles, "the first bake packs the whole room")
+        XCTAssertGreaterThan(renderer.lightmapSweepCountForTesting, sweeps, "the moved lamp's layer bakes again")
+        XCTAssertEqual(renderer.lightmapPackedTriangleCountForTesting - packed, Self.cubeTriangles,
+                       "only the shade is packed again")
+    }
+
     func testTheBulbsOfOneLampShareALayer() async throws {
         let renderer = try makeRenderer(lightmap: true, maxLayers: 3)
         let (scene, camera, _) = makeRoom(window: false)
