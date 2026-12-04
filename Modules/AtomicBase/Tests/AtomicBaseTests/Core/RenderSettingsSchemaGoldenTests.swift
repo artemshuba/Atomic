@@ -81,8 +81,8 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
 
     /// Init-time allocation budgets: chosen through `RenderConfiguration` when the renderer is
     /// created, not scene-authored state, so they stay out of the Inspector schema. Sky occlusion is
-    /// set by the host from its own geometry (the region of the building it occludes), not authored
-    /// per scene.
+    /// set by the host from its own geometry (the region of the building it occludes) and its own exposure
+    /// for the rooms, not authored per scene.
     private static let deliberatelyUneditableProperties = [
         "shadow.maxPointShadowLights",
         "shadow.maxSpotShadowLights",
@@ -90,6 +90,7 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
         "shadow.skyOcclusion.isEnabled",
         "shadow.skyOcclusion.mapSize",
         "shadow.skyOcclusion.reach",
+        "shadow.skyOcclusion.shelteredDirectionalIntensity",
         "shadow.skyOcclusion.softness",
         "shadow.skyOcclusion.strength"
     ]
