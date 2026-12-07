@@ -362,6 +362,24 @@ final class HandleInteractionTests: XCTestCase {
         }
     }
 
+    /// A halo rims a dot with dark bands past its edge, drawn under it; a set without one draws as before.
+    func testAHaloRimsADotUnderneath() throws {
+        let camera = try makeCamera()
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 400, height: 400)
+        let size = SIMD2<Float>(400, 400)
+        let dot = Handle(id: 1, worldPosition: .zero, shape: .dot, screenSize: 20)
+        let plain = HandleOverlayGeometry.makeVertices(handles: HandleSet(handles: [dot]), projector: projector,
+                                                       drawableSize: size)
+        let halo = HandleHalo(color: Vector3(0, 0, 0), alpha: 0.4, width: 3)
+        let rimmed = HandleOverlayGeometry.makeVertices(handles: HandleSet(handles: [dot], halo: halo),
+                                                        projector: projector, drawableSize: size)
+        let xs = rimmed.map(\.position.x)
+
+        XCTAssertEqual(Array(rimmed.suffix(plain.count)).map(\.position), plain.map(\.position), "the dot on top")
+        XCTAssertEqual((xs.max()! - xs.min()!) * 200, 26, accuracy: 0.2, "3 px past each side")
+        XCTAssertTrue(rimmed.prefix(rimmed.count - plain.count).allSatisfy { $0.color.w > 0 && $0.color.x == 0 })
+    }
+
     /// A dot stretches along its axis as seen on screen; one seen end on stays a dot.
     func testAStretchedDotIsLongerAlongItsAxis() throws {
         let camera = try makeCamera()

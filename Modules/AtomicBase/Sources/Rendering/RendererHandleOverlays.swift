@@ -237,6 +237,8 @@ public struct HandleSet: Sendable, Equatable {
     public var hoveredID: Int?
     /// The id of the handle being actively dragged, or `nil`.
     public var activeID: Int?
+    /// A dark rim under every dot and ring, or `nil` for none (the default, drawn as before).
+    public var halo: HandleHalo?
 
     /// Creates a handle set.
     public init(
@@ -245,7 +247,8 @@ public struct HandleSet: Sendable, Equatable {
         hoverBrightness: Float = 1.4,
         activeBrightness: Float = 1.8,
         hoveredID: Int? = nil,
-        activeID: Int? = nil
+        activeID: Int? = nil,
+        halo: HandleHalo? = nil
     ) {
         self.isEnabled = isEnabled
         self.handles = handles
@@ -253,6 +256,7 @@ public struct HandleSet: Sendable, Equatable {
         self.activeBrightness = max(1, activeBrightness)
         self.hoveredID = hoveredID
         self.activeID = activeID
+        self.halo = halo
     }
 
     /// The color the renderer draws `handle` with, applying the hover/active brightening policy for the

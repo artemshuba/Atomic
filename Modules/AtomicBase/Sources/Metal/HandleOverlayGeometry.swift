@@ -30,6 +30,10 @@ enum HandleOverlayGeometry {
             // opacity (orthogonal to brightening). `Handle.defaultAlpha` reproduces the previously
             // hardcoded overlay alpha, so a handle built without an explicit alpha is byte-identical.
             let color = SIMD4<Float>(renderColor.x, renderColor.y, renderColor.z, handle.alpha)
+            if let halo = handles.halo {
+                appendHalo(halo, under: handle.shape, center: center, sizeInPixels: handle.screenSize,
+                           opacity: handle.alpha, drawableSize: drawableSize, vertices: &vertices)
+            }
             appendShape(
                 handle.shape,
                 center: center,
@@ -115,6 +119,44 @@ enum HandleOverlayGeometry {
                 drawableSize: drawableSize,
                 vertices: &vertices
             )
+        }
+    }
+
+    /// `halo` under a dot or a ring: two bands past its edges, the outer one half as dark, so the rim fades out.
+    /// Other shapes get none. `opacity` is the handle's own, so a faint handle casts a faint rim.
+    private static func appendHalo(
+        _ halo: HandleHalo,
+        under shape: HandleShape,
+        center: SIMD2<Float>,
+        sizeInPixels: Float,
+        opacity: Float,
+        drawableSize: SIMD2<Float>,
+        vertices: inout [GPUViewportIconVertex]
+    ) {
+        guard halo.width > 0, halo.alpha > 0 else { return }
+
+        let half = max(2, sizeInPixels * 0.5)
+        let inner = SIMD4<Float>(halo.color.x, halo.color.y, halo.color.z, halo.alpha * opacity)
+        let outer = SIMD4<Float>(halo.color.x, halo.color.y, halo.color.z, halo.alpha * opacity * 0.5)
+        let step = halo.width * 0.5
+        switch shape {
+        case .dot:
+            appendRing(center: center, outerRadius: half + halo.width, innerRadius: half + step, color: outer,
+                       drawableSize: drawableSize, vertices: &vertices)
+            appendRing(center: center, outerRadius: half + step, innerRadius: half, color: inner,
+                       drawableSize: drawableSize, vertices: &vertices)
+        case .ring:
+            let hole = max(1, half * 0.6)
+            appendRing(center: center, outerRadius: half + halo.width, innerRadius: half + step, color: outer,
+                       drawableSize: drawableSize, vertices: &vertices)
+            appendRing(center: center, outerRadius: half + step, innerRadius: half, color: inner,
+                       drawableSize: drawableSize, vertices: &vertices)
+            appendRing(center: center, outerRadius: hole, innerRadius: max(0, hole - step), color: inner,
+                       drawableSize: drawableSize, vertices: &vertices)
+            appendRing(center: center, outerRadius: max(0, hole - step), innerRadius: max(0, hole - halo.width),
+                       color: outer, drawableSize: drawableSize, vertices: &vertices)
+        default:
+            break
         }
     }
 
