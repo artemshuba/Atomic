@@ -380,6 +380,31 @@ final class HandleInteractionTests: XCTestCase {
         XCTAssertTrue(rimmed.prefix(rimmed.count - plain.count).allSatisfy { $0.color.w > 0 && $0.color.x == 0 })
     }
 
+    /// A halo rims the arrows a dot and a ring stretch into, as it does the dot, under them.
+    func testAHaloRimsTheArrowsUnderneath() throws {
+        let camera = try makeCamera()
+        let projector = ScreenSpaceProjector(viewProjectionMatrix: camera.viewProjection, width: 400, height: 400)
+        let size = SIMD2<Float>(400, 400)
+        let halo = HandleHalo(color: Vector3(0, 0, 0), alpha: 0.4, width: 3)
+        for shape in [HandleShape.stretchArrow(axis: Vector3(1, 0, 0), amount: 1),
+                      .turnArrow(pivot: Vector3(0, 0, -1), axis: Vector3(0, 1, 0), amount: 1)] {
+            let handle = Handle(id: 1, worldPosition: .zero, shape: shape, screenSize: 20)
+            let plain = HandleOverlayGeometry.makeVertices(handles: HandleSet(handles: [handle]), projector: projector,
+                                                           drawableSize: size)
+            let rimmed = HandleOverlayGeometry.makeVertices(handles: HandleSet(handles: [handle], halo: halo),
+                                                            projector: projector, drawableSize: size)
+            func extent(_ vertices: [GPUViewportIconVertex]) -> SIMD2<Float> {
+                let xs = vertices.map(\.position.x), ys = vertices.map(\.position.y)
+                return SIMD2(xs.max()! - xs.min()!, ys.max()! - ys.min()!) * 200
+            }
+
+            XCTAssertEqual(Array(rimmed.suffix(plain.count)).map(\.position), plain.map(\.position), "\(shape) on top")
+            XCTAssertTrue(rimmed.prefix(rimmed.count - plain.count).allSatisfy { $0.color.x == 0 && $0.color.w > 0 })
+            XCTAssertGreaterThan(extent(rimmed).x, extent(plain).x + 4, "\(shape) rimmed along")
+            XCTAssertGreaterThan(extent(rimmed).y, extent(plain).y + 4, "\(shape) rimmed across")
+        }
+    }
+
     /// A dot stretches along its axis as seen on screen; one seen end on stays a dot.
     func testAStretchedDotIsLongerAlongItsAxis() throws {
         let camera = try makeCamera()

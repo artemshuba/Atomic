@@ -32,7 +32,8 @@ enum HandleOverlayGeometry {
             let color = SIMD4<Float>(renderColor.x, renderColor.y, renderColor.z, handle.alpha)
             if let halo = handles.halo {
                 appendHalo(halo, under: handle.shape, center: center, sizeInPixels: handle.screenSize,
-                           opacity: handle.alpha, drawableSize: drawableSize, vertices: &vertices)
+                           opacity: handle.alpha, projector: projector, anchor: handle.worldPosition,
+                           drawableSize: drawableSize, vertices: &vertices)
             }
             appendShape(
                 handle.shape,
@@ -122,14 +123,17 @@ enum HandleOverlayGeometry {
         }
     }
 
-    /// `halo` under a dot or a ring: two bands past its edges, the outer one half as dark, so the rim fades out.
-    /// Other shapes get none. `opacity` is the handle's own, so a faint handle casts a faint rim.
+    /// `halo` under a dot, a ring or the arrows a dot or a ring stretches into: two bands past its edges, the outer
+    /// one half as dark, so the rim fades out. An arrow's bands lie under the whole of it, its own fill on top.
+    /// An axis arrow or a plane quad gets none. `opacity` is the handle's own, so a faint handle casts a faint rim.
     private static func appendHalo(
         _ halo: HandleHalo,
         under shape: HandleShape,
         center: SIMD2<Float>,
         sizeInPixels: Float,
         opacity: Float,
+        projector: ScreenSpaceProjector,
+        anchor: Vector3,
         drawableSize: SIMD2<Float>,
         vertices: inout [GPUViewportIconVertex]
     ) {
@@ -155,7 +159,19 @@ enum HandleOverlayGeometry {
                        drawableSize: drawableSize, vertices: &vertices)
             appendRing(center: center, outerRadius: max(0, hole - step), innerRadius: max(0, hole - halo.width),
                        color: outer, drawableSize: drawableSize, vertices: &vertices)
-        default:
+        case .stretchArrow(let axis, let amount):
+            for (grow, color) in [(halo.width, outer), (step, inner)] {
+                appendStretchArrow(center: center, sizeInPixels: half * 2, axis: axis, amount: amount, color: color,
+                                   projector: projector, anchor: anchor, drawableSize: drawableSize,
+                                   vertices: &vertices, grow: grow)
+            }
+        case .turnArrow(let pivot, let axis, let amount):
+            for (grow, color) in [(halo.width, outer), (step, inner)] {
+                appendTurnArrow(center: center, radius: half, pivot: pivot, axis: axis, amount: amount, color: color,
+                                projector: projector, anchor: anchor, drawableSize: drawableSize,
+                                vertices: &vertices, grow: grow)
+            }
+        case .axisArrow, .planeQuad:
             break
         }
     }
@@ -260,13 +276,14 @@ enum HandleOverlayGeometry {
         projector: ScreenSpaceProjector,
         anchor: Vector3,
         drawableSize: SIMD2<Float>,
-        vertices: inout [GPUViewportIconVertex]
+        vertices: inout [GPUViewportIconVertex],
+        grow: Float = 0
     ) {
         let across = share(of: axis, acrossViewAt: anchor, center: center, projector: projector)
         let shown = min(max((across - leastAcross) / (wholeAcross - leastAcross), 0), 1)
         let direction = screenDirection(of: axis, at: anchor, center: center, projector: projector)
         let perpendicular = SIMD2<Float>(-direction.y, direction.x)
-        let edge = StretchArrowOutline(amount: amount * shown).upperEdge
+        let edge = grown(StretchArrowOutline(amount: amount * shown).upperEdge, by: grow / sizeInPixels)
         for (first, second) in zip(edge, edge.dropFirst()) {
             let along0 = center + direction * (first.x * sizeInPixels)
             let along1 = center + direction * (second.x * sizeInPixels)
@@ -274,6 +291,17 @@ enum HandleOverlayGeometry {
             appendQuad(along0 - off0, along0 + off0, along1 + off1, along1 - off1,
                        color: color, drawableSize: drawableSize, vertices: &vertices)
         }
+    }
+
+    /// `edge`, the upper edge of a shape mirrored about its axis from its tail to its tip, grown `distance` all round:
+    /// its sides raised, its tail pushed back and its tip, as sharp as it was, pushed on.
+    private static func grown(_ edge: [SIMD2<Float>], by distance: Float) -> [SIMD2<Float>] {
+        guard distance > 0, edge.count > 1, let first = edge.first, let last = edge.last else { return edge }
+
+        let toTip = last - edge[edge.count - 2]
+        let slope = min(simd_length(toTip) / max(abs(toTip.y), 1e-3), maximumHeadSlope)
+        return [SIMD2(first.x - distance, 0)] + edge.map { SIMD2($0.x, $0.y + distance) }
+            + [SIMD2(last.x + distance * slope, 0)]
     }
 
     /// How long a turn arrow's arc is either side of its middle, its shaft's half width, its heads' length and half
@@ -288,6 +316,9 @@ enum HandleOverlayGeometry {
     /// the handle goes round. And how many pieces it is drawn in.
     private static let turnAngle: Float = 0.9
     private static let turnPieceCount = 32
+    /// How far, at most, a grown arrow head reaches past its tip, in what it is grown by: so a head only starting
+    /// to open casts no long spike.
+    private static let maximumHeadSlope: Float = 4
 
     /// A ring opened into an arc, with a head at each end, along the circle the handle goes round.
     private static func appendTurnArrow(
@@ -300,13 +331,14 @@ enum HandleOverlayGeometry {
         projector: ScreenSpaceProjector,
         anchor: Vector3,
         drawableSize: SIMD2<Float>,
-        vertices: inout [GPUViewportIconVertex]
+        vertices: inout [GPUViewportIconVertex],
+        grow: Float = 0
     ) {
         let amount = min(max(amount, 0), 1)
         let arc = turnArc(reach: radius * turnArcReach, pivot: pivot, axis: axis, anchor: anchor, projector: projector)
         guard amount > 0, let arc else {
-            appendRing(center: center, outerRadius: radius, innerRadius: max(1, radius * 0.6), color: color,
-                       drawableSize: drawableSize, vertices: &vertices)
+            appendRing(center: center, outerRadius: radius + grow, innerRadius: max(0, max(1, radius * 0.6) - grow),
+                       color: color, drawableSize: drawableSize, vertices: &vertices)
             return
         }
 
@@ -320,12 +352,17 @@ enum HandleOverlayGeometry {
             let ring = center + (outward * cos(angle) + chord * sin(angle)) * (radius * turnRingRadius)
             return ring + (point - ring) * amount
         }
-        let halfWidth = radius * (turnRingHalfWidth + (turnShaftHalfWidth - turnRingHalfWidth) * amount)
+        let halfWidth = radius * (turnRingHalfWidth + (turnShaftHalfWidth - turnRingHalfWidth) * amount) + grow
         appendLine(line, halfWidth: halfWidth, color: color, drawableSize: drawableSize, vertices: &vertices)
+        // A grown head stands `grow` clear of the head's sides; its tip, as sharp, reaches twice as far.
+        let headLength = radius * turnHeadLength * amount, headHalfWidth = radius * turnHeadHalfWidth * amount
+        let slope = min((headLength * headLength + headHalfWidth * headHalfWidth).squareRoot()
+            / max(headHalfWidth, 1e-3), maximumHeadSlope)
         for (end, before) in [(line[0], line[1]), (line[line.count - 1], line[line.count - 2])] {
             let direction = simd_normalize(end - before)
-            let side = SIMD2<Float>(-direction.y, direction.x) * (radius * turnHeadHalfWidth * amount)
-            appendTriangle(end + direction * (radius * turnHeadLength * amount), end + side, end - side,
+            let base = end - direction * grow
+            let side = SIMD2<Float>(-direction.y, direction.x) * (headHalfWidth + grow * (1 + slope))
+            appendTriangle(end + direction * (headLength + grow * slope), base + side, base - side,
                            color: color, drawableSize: drawableSize, vertices: &vertices)
         }
     }
