@@ -1451,6 +1451,16 @@ public enum RendererSamplingBudget: Equatable, Sendable {
     }
 }
 
+/// How the path tracer lights a path vertex from the analytic (point, spot, directional, area) lights.
+public enum RendererAnalyticLightSampling: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Every light, each with its own shadow ray. The historical behaviour: least noise per sample, and a
+    /// sample costs one shadow ray per light at every vertex.
+    case everyLight
+    /// One light per vertex, picked in proportion to what it would add unshadowed, with one shadow ray.
+    /// Unbiased; a sample is cheaper the more lights the scene has, and somewhat noisier.
+    case oneLight
+}
+
 /// Direct-light sampling strategy for the path tracer.
 public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equatable {
     /// One importance-sampled light per shading vertex (next-event estimation). The default.
@@ -1648,6 +1658,20 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// path tracer as a lighting reference set ``RendererPathTracerAmbientLighting/sky``. Changing it
     /// restarts accumulation.
     public var ambientLighting: RendererPathTracerAmbientLighting = .fill
+    /// How each path vertex samples the analytic lights (``RendererAnalyticLightSampling``). Default
+    /// ``RendererAnalyticLightSampling/everyLight``, the historical behaviour. Changing it restarts accumulation.
+    public var analyticLightSampling: RendererAnalyticLightSampling = .everyLight
+    /// GPU time, milliseconds, the live preview's tracing may take in one frame. With a budget, a still view
+    /// traces its sample in slices of the image over several frames, so each frame stays within it and the
+    /// viewport keeps the display's rate; the image refines by tiles. `nil` (the default) traces the whole
+    /// image every frame, however long that takes. Stills and stats-free offscreen renders ignore it.
+    /// Changing it keeps the samples gathered.
+    public var frameBudgetMilliseconds: Double?
+    /// Whether a moving camera's frames are traced at a lower resolution, chosen so a whole frame fits
+    /// ``frameBudgetMilliseconds`` (no effect without a budget). Once the camera rests the image returns to
+    /// full resolution and refines from the moving frame's picture. Default `false`. Changing it keeps the
+    /// samples gathered.
+    public var reducesResolutionWhileMoving = false
     /// Openings the sky shines through (``RendererSkyPortal``): half of the environment samples aim
     /// at them, which takes most of the noise out of rooms lit through their windows. Empty by
     /// default. They share the analytic-light budget (`MetalRenderer.maxPathTracerAnalyticLights`); the
@@ -1661,6 +1685,10 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// restarts accumulation.
     public var daylightScale: Float = 1
 
+    /// Bounds for ``frameBudgetMilliseconds``: below a millisecond a slice is mostly overhead; past 100 ms the
+    /// budget no longer keeps anything interactive.
+    public static let minimumFrameBudgetMilliseconds = 1.0
+    public static let maximumFrameBudgetMilliseconds = 100.0
     /// Upper bound for `temporalSamplesPerFrame`.
     public static let maximumTemporalSamplesPerFrame = 16
     /// Upper bound for `restirCandidateCount`.
@@ -1753,6 +1781,12 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         )
         sanitizedCopy.debugUniformEmitterSelection = debugUniformEmitterSelection
         sanitizedCopy.ambientLighting = ambientLighting
+        sanitizedCopy.analyticLightSampling = analyticLightSampling
+        sanitizedCopy.frameBudgetMilliseconds = frameBudgetMilliseconds.flatMap {
+            $0.isFinite && $0 > 0 ? min(max($0, RendererPathTracerSettings.minimumFrameBudgetMilliseconds),
+                                        RendererPathTracerSettings.maximumFrameBudgetMilliseconds) : nil
+        }
+        sanitizedCopy.reducesResolutionWhileMoving = reducesResolutionWhileMoving
         sanitizedCopy.skyPortals = skyPortals.filter { $0.width > 0 && $0.height > 0 }
         sanitizedCopy.daylightScale = daylightScale.isFinite
             ? min(max(daylightScale, 0), RendererPathTracerSettings.maximumDaylightScale)
@@ -2959,6 +2993,9 @@ public struct RendererStats: Equatable, Sendable {
     public var pathTracerHeight: Int
     /// Accumulated path-tracer sample count.
     public var pathTracerSampleCount: Int
+    /// Slices the path tracer's sample in progress is cut into (``RendererPathTracerSettings/frameBudgetMilliseconds``):
+    /// 1 traces the whole image each frame.
+    public var pathTracerSliceCount = 1
     /// Upscaler requested by the host for path-tracer presentation.
     public var pathTracerRequestedUpscaler: RendererUpscalerMode
     /// Upscaler that was actually applied this frame; `.native` means no upscaling pass ran.

@@ -937,8 +937,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 448)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 448)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 464)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
         // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
@@ -949,6 +949,8 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraLens), 416)
         // Environment lighting as light transport sees it (appended — GPU-struct append-only).
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.environmentLighting), 432)
+        // Frame slicing and light selection (appended — GPU-struct append-only).
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.frameSlice), 448)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraPosition), 0)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraForward), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.cameraRight), 32)

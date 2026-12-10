@@ -56,6 +56,13 @@ final class MetalPathTracerCoordinator {
         pass.setMaximumDimension(dimension)
     }
 
+    /// Fixes how many slices each sample is cut into while a frame budget is set, in place of the measured
+    /// cost (tests: the measured cost depends on the machine).
+    var sliceCountForTesting: Int? {
+        get { pass.sliceCountForTesting }
+        set { pass.sliceCountForTesting = newValue }
+    }
+
     func setQualitySettings(_ settings: RendererPathTracerSettings) {
         pass.setQualitySettings(settings)
     }

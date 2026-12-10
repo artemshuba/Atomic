@@ -97,3 +97,27 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                              prevReservoir, currentReservoir,
                              tid, width, height);
 }
+
+// Fills a path-traced accumulation with another of a different size, bilinearly: a sliced first sample starts
+// from the picture the last frame showed (a moving frame's, at a lower resolution), so the tiles still to come
+// show that picture instead of nothing.
+kernel void path_tracer_seed_accumulation(texture2d<float, access::read> source [[texture(0)]],
+                                          texture2d<float, access::write> target [[texture(1)]],
+                                          uint2 tid [[thread_position_in_grid]]) {
+    uint width = target.get_width();
+    uint height = target.get_height();
+    if (tid.x >= width || tid.y >= height) {
+        return;
+    }
+
+    float2 sourceSize = float2(source.get_width(), source.get_height());
+    float2 position = (float2(tid) + 0.5) * sourceSize / float2(width, height) - 0.5;
+    float2 base = floor(position);
+    float2 blend = position - base;
+    int2 lastTexel = int2(sourceSize) - 1;
+    uint2 p0 = uint2(clamp(int2(base), int2(0), lastTexel));
+    uint2 p1 = uint2(clamp(int2(base) + 1, int2(0), lastTexel));
+    float4 top = mix(source.read(p0), source.read(uint2(p1.x, p0.y)), blend.x);
+    float4 bottom = mix(source.read(uint2(p0.x, p1.y)), source.read(p1), blend.x);
+    target.write(mix(top, bottom, blend.y), tid);
+}

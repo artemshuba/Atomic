@@ -282,6 +282,11 @@ struct PathTracerUniforms {
     // authored, 0 when the background colour doubles as the environment light (the legacy behaviour).
     // Camera rays that miss still see the background colour; only light transport reads this.
     float4 environmentLighting;
+    // Frame slicing and light selection (appended, GPU-struct append-only). x: this frame's slice of the image,
+    // y: slices per sample (0 or 1 = the whole image every frame), z: slice tile side in pixels, w: analytic
+    // light sampling (0 = every light with its own shadow ray, 1 = one light per vertex, chosen by its
+    // unshadowed contribution).
+    uint4 frameSlice;
 };
 
 // Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already

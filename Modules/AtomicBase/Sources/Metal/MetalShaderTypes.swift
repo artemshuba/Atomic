@@ -649,6 +649,10 @@ struct GPUPathTracerUniforms {
     /// w = 1 when authored. With w = 0 the background colour doubles as the environment light (the legacy
     /// behaviour). Appended — GPU-struct layout is append-only.
     var environmentLighting: SIMD4<Float>
+    /// Frame slicing and light selection (appended — GPU-struct layout is append-only). x = this frame's
+    /// slice of the image, y = slices per sample (0 or 1 traces the whole image every frame), z = slice tile
+    /// side in pixels, w = analytic light sampling (0 = every light, 1 = one light per vertex).
+    var frameSlice: SIMD4<UInt32> = .zero
 }
 
 struct GPUSelectionWireVertex {

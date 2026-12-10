@@ -490,12 +490,26 @@ static inline bool pt_thin_sheet_skips(thread const PreviewHit& hit) {
 
 // Defined as a member of each query (like the cutout closest-hit above): `this` inside a Metal member
 // function carries no address space, so a free template over the query type does not deduce.
+// What a shadow ray's first any-hit query tells: the light is seen (the ray met nothing), it is blocked by an
+// opaque surface, or the ray met glass, a cutout or a thin sheet, which the closest-hit walk must sort out.
+constant int ptQuickVisible = 0;
+constant int ptQuickBlocked = 1;
+constant int ptQuickUnsure = 2;
+
 #define PT_DEFINE_TRANSMISSIVE_VISIBILITY()                                                        \
     float visibility(float3 position, float3 normal, float3 lightDirection, float maxDistance) const { \
         float3 origin = position + lightDirection * 0.001;                                         \
         float limit = max(maxDistance, 0.001);                                                     \
         float minDistance = 0.0001;                                                               \
         float previousDistance = 0.0;                                                 \
+        /* A first any-hit query settles most rays: nothing in the way, or an opaque surface. */  \
+        int quick = quickVisibility(origin, lightDirection, limit, minDistance);                   \
+        if (quick == ptQuickVisible) {                                                             \
+            return 1.0;                                                                            \
+        }                                                                                          \
+        if (quick == ptQuickBlocked) {                                                             \
+            return 0.0;                                                                            \
+        }                                                                                          \
         float visibility = 1.0;                                                                    \
         for (uint pass = 0; pass < ptMaxTransmissiveShadowHits; ++pass) {                          \
             PreviewHit blocker = closestHit(origin, lightDirection, limit, minDistance);                    \
@@ -550,6 +564,11 @@ struct BVHSceneQuery {
         origin, direction, triangles, triangleCount, nodes, nodeCount, rootNodeIndex,
         maxDistance, minDistance, cameraRay))
 
+    // The software BVH has no any-hit traversal: every shadow ray takes the closest-hit walk.
+    int quickVisibility(float3 origin, float3 direction, float maxDistance, float minDistance) const {
+        return ptQuickUnsure;
+    }
+
     PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };
 
@@ -565,6 +584,37 @@ struct RTSceneQuery {
         origin, direction, triangles, triangleCount,
         instancePrimitiveOffsets, primitiveTriangleIndices, accelerationStructure,
         maxDistance, minDistance, cameraRay ? ptSeenInstanceMask : ptAllInstancesMask))
+
+    // One any-hit traversal, which stops at the first triangle it meets instead of searching for the nearest.
+    // Nothing met: the light is seen. An opaque surface (no transmission, no cutout hole at the hit, not the back
+    // of a thin sheet) blocks it whatever lies nearer. Anything else is left to the closest-hit walk.
+    int quickVisibility(float3 origin, float3 direction, float maxDistance, float minDistance) const {
+        ray shadowRay;
+        shadowRay.origin = origin;
+        shadowRay.direction = direction;
+        shadowRay.min_distance = minDistance;
+        shadowRay.max_distance = maxDistance;
+        intersector<triangle_data, instancing> anyHit;
+        anyHit.assume_geometry_type(geometry_type::triangle);
+        anyHit.accept_any_intersection(true);
+        auto result = anyHit.intersect(shadowRay, accelerationStructure, ptAllInstancesMask);
+        if (result.type != intersection_type::triangle) {
+            return ptQuickVisible;
+        }
+
+        uint triangleIndex = primitiveTriangleIndices[instancePrimitiveOffsets[result.instance_id] + result.primitive_id];
+        if (triangleIndex >= triangleCount) {
+            return ptQuickUnsure;
+        }
+
+        PreviewHit hit;
+        hit.didHit = false;
+        preview_accept_triangle_hit(hit, origin, direction, result.distance, result.triangle_barycentric_coord,
+                                    triangles[triangleIndex]);
+        bool opaque = saturate(hit.triangle.transmission.x) <= 0.001 && !pt_thin_sheet_skips(hit)
+            && !pt_cutout_rejects(hit.triangle, hit.uv, cutout);
+        return opaque ? ptQuickBlocked : ptQuickUnsure;
+    }
 
     PT_DEFINE_TRANSMISSIVE_VISIBILITY()
 };

@@ -265,7 +265,8 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
                                       uint materialTextureRegionCount,
                                       sampler materialSampler,
                                       uint sampleIndex,
-                                      uint pixelSeed) {
+                                      uint pixelSeed,
+                                      bool selectsOneLight = false) {
     float3 normal = normalize(surfaceNormal);
     float3 V = normalize(viewDirection);
     float NdotV = max(dot(normal, V), 0.0001);
@@ -299,159 +300,199 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
             float3(1.0)
         ).r);
     }
-    for (uint i = 0; i < lightCount; ++i) {
-        PathTracerLight light = lights[i];
-        float lightType = light.positionAndType.w;
-        bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isSpot = lightType > 1.5 && lightType < 2.5;
-        // PT type encoding: 3 = ambient (never submitted; skipped), 4 = analytic rect area light.
-        bool isAreaRect = lightType > 3.5;
-        if (lightType > 2.5 && !isAreaRect) {
-            continue;
-        }
-
-        float3 L;
-        float attenuation = 1.0;
-        float shadowMaxDistance = 1.0e6;
-        if (isAreaRect) {
-            // Analytic rect emitter, next-event estimation: sample a target uniformly on the rect
-            // (pdf 1/area) and weight by the standard area-to-solid-angle factor
-            // cos(light) * area / d^2 — the same estimator emissive-quad geometry would give this
-            // direct term. Shadow rays toward the sampled point make the penumbra match the rect,
-            // and the raster path's smooth range window is applied for cross-renderer consistency.
-            float3 center = light.positionAndType.xyz;
-            float3 rectNormal = normalize(light.directionAndRange.xyz);
-            float3 tangent = light.areaTangentAndHalfWidth.xyz;
-            float halfWidth = max(light.areaTangentAndHalfWidth.w, 1.0e-4);
-            float halfHeight = max(light.areaData.x, 1.0e-4);
-            bool twoSided = light.areaData.y > 0.5;
-
-            float2 rotation = preview_hash2(pixelSeed + i * 197u);
-            float u = preview_fract(preview_halton(sampleIndex, 5u) + rotation.x) * 2.0 - 1.0;
-            float v = preview_fract(preview_halton(sampleIndex, 7u) + rotation.y) * 2.0 - 1.0;
-            float3 bitangent = cross(tangent, rectNormal);
-            float3 sampledPosition = center + tangent * (u * halfWidth) + bitangent * (v * halfHeight);
-
-            float3 toLight = sampledPosition - hit.position;
-            float distanceToLight = max(length(toLight), 1.0e-4);
-            L = toLight / distanceToLight;
-            float cosLight = dot(rectNormal, -L);
-            if (!twoSided && cosLight <= 0.0) {
-                continue;
+    // One light per vertex (`selectsOneLight`): a first pass weighs every light by what it would add
+    // without its shadow (no rays), a second shades the light picked in proportion to that weight, with its
+    // shadow, divided by the chance of picking it. Unbiased, since a light that adds nothing unshadowed adds
+    // nothing shadowed, and it traces one shadow ray per vertex instead of one per light.
+    bool picksOneLight = selectsOneLight && lightCount > 1u;
+    uint pickedLight = 0u;
+    float pickedWeight = 0.0;
+    float weightSum = 0.0;
+    uint passCount = picksOneLight ? 2u : 1u;
+    for (uint lightPass = 0u; lightPass < passCount; ++lightPass) {
+        bool weighing = picksOneLight && lightPass == 0u;
+        bool traceShadows = !weighing;
+        uint firstLight = 0u;
+        uint endLight = lightCount;
+        if (picksOneLight && lightPass == 1u) {
+            if (weightSum <= 0.0) {
+                break;
             }
-            cosLight = abs(cosLight);
+            firstLight = pickedLight;
+            endLight = pickedLight + 1u;
+        }
+        for (uint i = firstLight; i < endLight; ++i) {
+            float3 lightColor = float3(0.0);
+            // `continue` below leaves this block for the bookkeeping after it.
+            do {
+                PathTracerLight light = lights[i];
+                float lightType = light.positionAndType.w;
+                bool isDirectional = lightType > 0.5 && lightType < 1.5;
+                bool isSpot = lightType > 1.5 && lightType < 2.5;
+                // PT type encoding: 3 = ambient (never submitted; skipped), 4 = analytic rect area light.
+                bool isAreaRect = lightType > 3.5;
+                if (lightType > 2.5 && !isAreaRect) {
+                    continue;
+                }
 
-            float range = max(light.directionAndRange.w, 0.0001);
-            float normalizedDistance = saturate(length(center - hit.position) / range);
-            float window = 1.0 - normalizedDistance * normalizedDistance;
-            window *= window;
+                float3 L;
+                float attenuation = 1.0;
+                float shadowMaxDistance = 1.0e6;
+                if (isAreaRect) {
+                    // Analytic rect emitter, next-event estimation: sample a target uniformly on the rect
+                    // (pdf 1/area) and weight by the standard area-to-solid-angle factor
+                    // cos(light) * area / d^2 — the same estimator emissive-quad geometry would give this
+                    // direct term. Shadow rays toward the sampled point make the penumbra match the rect,
+                    // and the raster path's smooth range window is applied for cross-renderer consistency.
+                    float3 center = light.positionAndType.xyz;
+                    float3 rectNormal = normalize(light.directionAndRange.xyz);
+                    float3 tangent = light.areaTangentAndHalfWidth.xyz;
+                    float halfWidth = max(light.areaTangentAndHalfWidth.w, 1.0e-4);
+                    float halfHeight = max(light.areaData.x, 1.0e-4);
+                    bool twoSided = light.areaData.y > 0.5;
 
-            float rectArea = 4.0 * halfWidth * halfHeight;
-            attenuation = cosLight * rectArea / (distanceToLight * distanceToLight) * window;
-            shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
-        } else if (isDirectional) {
-            L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
-        } else {
-            float3 centerToLight = light.positionAndType.xyz - hit.position;
-            float centerDistance = length(centerToLight);
-            float3 centerDirection = centerDistance > 0.0001 ? centerToLight / centerDistance : float3(0.0, 1.0, 0.0);
-            float3 sampledPosition = preview_sampled_local_light_position(
-                light.positionAndType.xyz,
-                centerDirection,
-                max(light.shadowData.y, 0.0),
-                sampleIndex,
-                pixelSeed + i * 193u
-            );
-            float3 toLight = sampledPosition - hit.position;
-            float distanceToLight = length(toLight);
-            L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
-            // The shadow ray stops at the light's body: geometry within it is the source itself (a
-            // bulb around its light), which must not shadow its own light.
-            float bodyRadius = max(light.shadowData.y, 0.0) * ptLightBodyScale;
-            shadowMaxDistance = max(distanceToLight - bodyRadius - 0.002, 0.001);
-            attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
-                                                           light.volumetricData.z);
-            if (isSpot) {
-                float3 spotAxis = normalize(light.directionAndRange.xyz);
-                float cosAngle = dot(spotAxis, -L);
-                attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+                    float2 rotation = preview_hash2(pixelSeed + i * 197u);
+                    float u = preview_fract(preview_halton(sampleIndex, 5u) + rotation.x) * 2.0 - 1.0;
+                    float v = preview_fract(preview_halton(sampleIndex, 7u) + rotation.y) * 2.0 - 1.0;
+                    float3 bitangent = cross(tangent, rectNormal);
+                    float3 sampledPosition = center + tangent * (u * halfWidth) + bitangent * (v * halfHeight);
+
+                    float3 toLight = sampledPosition - hit.position;
+                    float distanceToLight = max(length(toLight), 1.0e-4);
+                    L = toLight / distanceToLight;
+                    float cosLight = dot(rectNormal, -L);
+                    if (!twoSided && cosLight <= 0.0) {
+                        continue;
+                    }
+                    cosLight = abs(cosLight);
+
+                    float range = max(light.directionAndRange.w, 0.0001);
+                    float normalizedDistance = saturate(length(center - hit.position) / range);
+                    float window = 1.0 - normalizedDistance * normalizedDistance;
+                    window *= window;
+
+                    float rectArea = 4.0 * halfWidth * halfHeight;
+                    attenuation = cosLight * rectArea / (distanceToLight * distanceToLight) * window;
+                    shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
+                } else if (isDirectional) {
+                    L = preview_sampled_directional_light_direction(-light.directionAndRange.xyz, sampleIndex, pixelSeed + i * 131u);
+                } else {
+                    float3 centerToLight = light.positionAndType.xyz - hit.position;
+                    float centerDistance = length(centerToLight);
+                    float3 centerDirection = centerDistance > 0.0001 ? centerToLight / centerDistance : float3(0.0, 1.0, 0.0);
+                    float3 sampledPosition = preview_sampled_local_light_position(
+                        light.positionAndType.xyz,
+                        centerDirection,
+                        max(light.shadowData.y, 0.0),
+                        sampleIndex,
+                        pixelSeed + i * 193u
+                    );
+                    float3 toLight = sampledPosition - hit.position;
+                    float distanceToLight = length(toLight);
+                    L = distanceToLight > 0.0001 ? toLight / distanceToLight : centerDirection;
+                    // The shadow ray stops at the light's body: geometry within it is the source itself (a
+                    // bulb around its light), which must not shadow its own light.
+                    float bodyRadius = max(light.shadowData.y, 0.0) * ptLightBodyScale;
+                    shadowMaxDistance = max(distanceToLight - bodyRadius - 0.002, 0.001);
+                    attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
+                                                                   light.volumetricData.z);
+                    if (isSpot) {
+                        float3 spotAxis = normalize(light.directionAndRange.xyz);
+                        float cosAngle = dot(spotAxis, -L);
+                        attenuation *= smoothstep(light.shadowData.w, light.shadowData.z, cosAngle);
+                    }
+                }
+
+                // Approximate subsurface translucency, evaluated before the front-facing early-out so a
+                // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
+                float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w) * subsurfaceMask;
+                if (includeSpecular && sssAmount > 0.0) {
+                    float signedNdotL = dot(normal, L);
+                    float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);
+                    float backFacing = max(-signedNdotL, 0.0);
+                    float scatter = (wrappedFront * 0.25 + backFacing * 0.5) * sssAmount * (1.0 - metallic);
+                    float3 sssColor = max(hit.triangle.subsurfaceColorAndRadius.rgb, float3(0.0));
+                    float3 unshadowedRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
+                    lightColor += sssColor * unshadowedRadiance * scatter;
+                }
+
+                float NdotL = max(dot(normal, L), 0.0);
+                if (diffuseTransmission > 0.0 && NdotL <= 0.0 && attenuation > 0.0) {
+                    // The light is behind the sheet: what passes it scatters out of this side. The shadow ray leaves
+                    // from the far side, so the sheet itself does not block it.
+                    float farVisibility = traceShadows && light.shadowData.x > 0.5
+                        ? scene.visibility(hit.position, -normal, L, shadowMaxDistance)
+                        : 1.0;
+                    float3 farRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * farVisibility;
+                    lightColor += diffuseTransmission * baseColor / pi * farRadiance * max(-dot(normal, L), 0.0);
+                }
+                if (NdotL <= 0.0 || attenuation <= 0.0) {
+                    continue;
+                }
+
+                // Shadow rays leave from the smooth surface the vertex normals describe (see
+                // `PreviewHit.shadingPosition`): from the facet itself, a light the shading normal sees but
+                // the facet's plane does not would be blocked by the neighbouring facet — the shadow
+                // terminator that drew hard dark wedges on coarse smooth-shaded meshes.
+                float visibility = traceShadows && light.shadowData.x > 0.5
+                    ? scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, L, shadowMaxDistance)
+                    : 1.0;
+                float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
+                float3 H = normalize(L + V);
+                float HdotV = max(dot(H, V), 0.0);
+                float3 F = includeSpecular
+                    ? fresnel_schlick(HdotV, F0)
+                    : float3(0.0);
+                float3 kD = includeSpecular
+                    ? (1.0 - F) * (1.0 - metallic)
+                    : float3(1.0 - metallic);
+                float3 diffuseBRDF = kD * baseColor / pi * (1.0 - diffuseTransmission);
+                lightColor += diffuseBRDF * radiance * NdotL;
+
+                if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
+                    float NdotH = max(dot(normal, H), 0.0);
+                    float D = anisotropyAmount > 0.0
+                        ? preview_distribution_ggx_anisotropic(
+                            normal,
+                            H,
+                            anisotropicTangent,
+                            anisotropicBitangent,
+                            roughness,
+                            anisotropyAmount
+                        )
+                        : distribution_ggx(NdotH, roughness);
+                    float G = geometry_smith(NdotV, NdotL, roughness);
+                    float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
+                    lightColor += specularBRDF * radiance * NdotL;
+                }
+
+                if (includeSpecular && clearcoatAmount > 0.0) {
+                    float NdotH = max(dot(normal, H), 0.0);
+                    float Dcc = distribution_ggx(NdotH, resolvedClearcoatRoughness);
+                    float Gcc = geometry_smith(NdotV, NdotL, resolvedClearcoatRoughness);
+                    float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
+                    float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
+                    lightColor += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
+                }
+
+                if (includeSpecular && sheen > 0.0) {
+                    lightColor += preview_sheen_brdf(sheen, sheenTint, sheenRoughness, HdotV, metallic) * radiance * NdotL;
+                }
+            } while (false);
+
+            if (weighing) {
+                // Weighted reservoir sampling over the stream of lights: keeps light i with chance w_i / sum.
+                float weight = dot(lightColor, float3(0.2126, 0.7152, 0.0722));
+                if (weight > 0.0) {
+                    weightSum += weight;
+                    if (preview_hash_unit(pixelSeed * 747796405u + i * 2891336453u + 1013u) * weightSum < weight) {
+                        pickedLight = i;
+                        pickedWeight = weight;
+                    }
+                }
+            } else {
+                color += picksOneLight ? lightColor * (weightSum / pickedWeight) : lightColor;
             }
-        }
-
-        // Approximate subsurface translucency, evaluated before the front-facing early-out so a
-        // back light still bleeds through. Uses unshadowed radiance so thin objects transmit light.
-        float sssAmount = saturate(hit.triangle.attenuationAndSubsurface.w) * subsurfaceMask;
-        if (includeSpecular && sssAmount > 0.0) {
-            float signedNdotL = dot(normal, L);
-            float wrappedFront = max((signedNdotL + 0.5) / 1.5, 0.0);
-            float backFacing = max(-signedNdotL, 0.0);
-            float scatter = (wrappedFront * 0.25 + backFacing * 0.5) * sssAmount * (1.0 - metallic);
-            float3 sssColor = max(hit.triangle.subsurfaceColorAndRadius.rgb, float3(0.0));
-            float3 unshadowedRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
-            color += sssColor * unshadowedRadiance * scatter;
-        }
-
-        float NdotL = max(dot(normal, L), 0.0);
-        if (diffuseTransmission > 0.0 && NdotL <= 0.0 && attenuation > 0.0) {
-            // The light is behind the sheet: what passes it scatters out of this side. The shadow ray leaves
-            // from the far side, so the sheet itself does not block it.
-            float farVisibility = light.shadowData.x > 0.5
-                ? scene.visibility(hit.position, -normal, L, shadowMaxDistance)
-                : 1.0;
-            float3 farRadiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * farVisibility;
-            color += diffuseTransmission * baseColor / pi * farRadiance * max(-dot(normal, L), 0.0);
-        }
-        if (NdotL <= 0.0 || attenuation <= 0.0) {
-            continue;
-        }
-
-        // Shadow rays leave from the smooth surface the vertex normals describe (see
-        // `PreviewHit.shadingPosition`): from the facet itself, a light the shading normal sees but
-        // the facet's plane does not would be blocked by the neighbouring facet — the shadow
-        // terminator that drew hard dark wedges on coarse smooth-shaded meshes.
-        float visibility = light.shadowData.x > 0.5
-            ? scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, L, shadowMaxDistance)
-            : 1.0;
-        float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation * visibility;
-        float3 H = normalize(L + V);
-        float HdotV = max(dot(H, V), 0.0);
-        float3 F = includeSpecular
-            ? fresnel_schlick(HdotV, F0)
-            : float3(0.0);
-        float3 kD = includeSpecular
-            ? (1.0 - F) * (1.0 - metallic)
-            : float3(1.0 - metallic);
-        float3 diffuseBRDF = kD * baseColor / pi * (1.0 - diffuseTransmission);
-        color += diffuseBRDF * radiance * NdotL;
-
-        if (includeSpecular && (specularStrength > 0.0 || metallic > 0.0)) {
-            float NdotH = max(dot(normal, H), 0.0);
-            float D = anisotropyAmount > 0.0
-                ? preview_distribution_ggx_anisotropic(
-                    normal,
-                    H,
-                    anisotropicTangent,
-                    anisotropicBitangent,
-                    roughness,
-                    anisotropyAmount
-                )
-                : distribution_ggx(NdotH, roughness);
-            float G = geometry_smith(NdotV, NdotL, roughness);
-            float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
-            color += specularBRDF * radiance * NdotL;
-        }
-
-        if (includeSpecular && clearcoatAmount > 0.0) {
-            float NdotH = max(dot(normal, H), 0.0);
-            float Dcc = distribution_ggx(NdotH, resolvedClearcoatRoughness);
-            float Gcc = geometry_smith(NdotV, NdotL, resolvedClearcoatRoughness);
-            float3 Fcc = fresnel_schlick(HdotV, float3(0.04));
-            float3 clearcoatBRDF = (Dcc * Gcc * Fcc) / max(4.0 * NdotV * NdotL, 0.0001);
-            color += clearcoatBRDF * radiance * NdotL * clearcoatAmount;
-        }
-
-        if (includeSpecular && sheen > 0.0) {
-            color += preview_sheen_brdf(sheen, sheenTint, sheenRoughness, HdotV, metallic) * radiance * NdotL;
         }
     }
 

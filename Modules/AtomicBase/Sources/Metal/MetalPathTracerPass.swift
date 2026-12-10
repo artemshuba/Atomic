@@ -53,6 +53,9 @@ private struct MetalPathTracerSamplingKey: Equatable {
         sampling.samplingBudget = .convergeTo(samples: 256)
         sampling.temporalSamplesPerFrame = 1
         sampling.pathTracerDisplayTransform = nil
+        // Pacing, not sampling: a budget slices the same samples over frames and keeps them.
+        sampling.frameBudgetMilliseconds = nil
+        sampling.reducesResolutionWhileMoving = false
         self.settings = sampling
     }
 }
@@ -166,6 +169,15 @@ final class MetalPathTracerPass {
     private var accumulationKey: MetalPathTracerAccumulationKey?
     private var presentationKey: MetalPathTracerPresentationKey?
     private var accumulationSampleCount: UInt32 = 0
+    /// Frame budget (``RendererPathTracerSettings/frameBudgetMilliseconds``): the measured cost per traced
+    /// pixel, the slicing and moving-resolution state, and the accumulation the last frame showed, which seeds
+    /// a resized accumulation so a sliced first sample starts from the moving frame's picture.
+    private let frameCost = MetalPathTracerFrameCost()
+    private var frameSlicing = MetalPathTracerFrameSlicing()
+    /// Fixes the slice count of a budgeted resting view (tests); nil uses the measured cost.
+    var sliceCountForTesting: Int?
+    private var lastResolvedAccumulation: MTLTexture?
+    private var seedPipeline: MTLComputePipelineState?
     /// Monotonic per-render counter (never reset). In temporal mode it drives the jitter + RNG seed so they
     /// vary on every frame even while the accumulation blend resets to 1 spp on camera motion — which is
     /// exactly what the MetalFX temporal denoiser needs to reconstruct from.
@@ -324,6 +336,11 @@ final class MetalPathTracerPass {
             library: library,
             function: "path_tracer_resolve"
         )
+        seedPipeline = try MetalPipelineFactory.makeComputePipelineState(
+            device: device,
+            library: library,
+            function: "path_tracer_seed_accumulation"
+        )
         denoiseTemporalPipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device,
             library: library,
@@ -396,6 +413,7 @@ final class MetalPathTracerPass {
         pipeline = nil
         metalRTPipeline = nil
         resolvePipeline = nil
+        seedPipeline = nil
         denoiseTemporalPipeline = nil
         denoiseAtrousPipeline = nil
         materialSamplerState = nil
@@ -413,6 +431,9 @@ final class MetalPathTracerPass {
         accumulationKey = nil
         presentationKey = nil
         accumulationSampleCount = 0
+        frameSlicing.reset()
+        frameCost.reset()
+        lastResolvedAccumulation = nil
         invalidateGeometryCaches()
         geometryBuildMode = nil
         lightsBuffer = nil
@@ -587,7 +608,10 @@ final class MetalPathTracerPass {
     ) -> MetalPathTracerFrame? {
         guard let resolvePipeline else { return nil }
 
-        let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight)
+        frameSlicing.noteCamera(viewProjection: snapshot.camera.viewProjectionMatrix.metalSIMD)
+        let size = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight,
+                              maximumDimension: frameMaximumDimension(requestedWidth: requestedWidth,
+                                                                      requestedHeight: requestedHeight))
         guard let output = outputTexture(width: size.width, height: size.height, frameSlot: frameSlot),
               let attributes = attributeTexture(width: size.width, height: size.height),
               let motion = motionTexture(width: size.width, height: size.height),
@@ -613,6 +637,7 @@ final class MetalPathTracerPass {
         // (reprojection handles it) but reset on a real discontinuity — a scene/geometry/material/light
         // or lens change. The continuity comparison preserves camera pose/projection reprojection.
         let historyContentChanged = isContentDiscontinuity(previous: accumulationKey, next: nextAccumulationKey)
+        let accumulationRestarts = accumulationKey != nextAccumulationKey
         resetAccumulationIfNeeded(nextAccumulationKey)
         var transportHistoryDidReset = historyContentChanged
         var historyDidReset = historyContentChanged || presentationChanged
@@ -692,6 +717,27 @@ final class MetalPathTracerPass {
         guard let prevReservoir = reservoirPair?[1 - reservoirWriteIndex] ?? reservoirDummy(),
               let currentReservoir = reservoirPair?[reservoirWriteIndex] ?? reservoirDummy() else { return nil }
 
+        // A resting camera's sample in slices, within the frame budget. Before its first slice, the
+        // accumulation it writes takes the whole picture, so the tiles still to come show what was there.
+        let wantedSliceCount = sliceCount(pixels: size.width * size.height, samplesPerFrame: samplesPerFrame)
+        if frameSlicing.beginSample(sampleIndex, restarts: accumulationRestarts, sliceCount: wantedSliceCount),
+           frameSlicing.isSlicing,
+           !prepareSlicedSample(sampleIndex: sampleIndex, accumulation: accumulation, commandBuffer: commandBuffer) {
+            frameSlicing.traceWholeSample()
+        }
+        let frameSlice = SIMD4<UInt32>(
+            UInt32(frameSlicing.nextSlice),
+            UInt32(frameSlicing.sliceCount),
+            UInt32(MetalPathTracerFrameSlicing.tileSide),
+            qualitySettings.analyticLightSampling == .oneLight ? 1 : 0)
+        let tracedPixels = size.width * size.height / frameSlicing.sliceCount
+        stats.pathTracerSliceCount = frameSlicing.sliceCount
+        if qualitySettings.frameBudgetMilliseconds != nil {
+            commandBuffer.addCompletedHandler { [frameCost] buffer in
+                frameCost.record(milliseconds: (buffer.gpuEndTime - buffer.gpuStartTime) * 1000, pixels: tracedPixels)
+            }
+        }
+
         var savedUniforms: GPUPathTracerUniforms?
         var resolveAccumulationIndex = Int(sampleIndex % 2)
         // ONE compute encoder carries every inner sample. Per-sample encoders
@@ -770,6 +816,7 @@ final class MetalPathTracerPass {
                 materialTextureRegionCount: textureAtlasFrame.regionCount,
                 reservoirState: reservoirState
             )
+            uniforms.frameSlice = frameSlice
             encoder.setTexture(previousAccumulation, index: 0)
             encoder.setTexture(nextAccumulation, index: 1)
             encoder.setBytes(&uniforms, length: MemoryLayout<GPUPathTracerUniforms>.stride, index: 2)
@@ -822,7 +869,15 @@ final class MetalPathTracerPass {
         )
         resolveEncoder.endEncoding()
 
-        accumulationSampleCount = accumulationSampleCount &+ UInt32(samplesPerFrame)
+        // A sliced sample counts once its last slice is in. Until then the stats report the samples done (at
+        // least one, which keeps the renderer driving frames toward its target).
+        if frameSlicing.finishSlice() {
+            accumulationSampleCount = accumulationSampleCount &+ UInt32(samplesPerFrame)
+            stats.pathTracerSampleCount = Int(accumulationSampleCount)
+        } else {
+            stats.pathTracerSampleCount = max(1, Int(accumulationSampleCount))
+        }
+        lastResolvedAccumulation = resolveAccumulation
         // Advance the free-running counter past the seeds this frame consumed (one per inner sample) so the
         // next frame uses fresh seeds. The +1 already applied above covers the first inner sample.
         frameJitterCounter &+= UInt32(samplesPerFrame - 1)
@@ -862,7 +917,8 @@ final class MetalPathTracerPass {
         )
     }
 
-    private func renderSize(requestedWidth: Int, requestedHeight: Int) -> (width: Int, height: Int) {
+    private func renderSize(requestedWidth: Int, requestedHeight: Int,
+                            maximumDimension: Int) -> (width: Int, height: Int) {
         let width = max(1, requestedWidth)
         let height = max(1, requestedHeight)
         let maxSide = max(width, height)
@@ -875,6 +931,83 @@ final class MetalPathTracerPass {
             max(1, Int((Float(width) * scale).rounded())),
             max(1, Int((Float(height) * scale).rounded()))
         )
+    }
+
+    /// The long side this frame is traced at: the configured one, or, while the camera moves and the budget
+    /// asks for it (``RendererPathTracerSettings/reducesResolutionWhileMoving``), the one whose whole frame
+    /// fits the budget. The temporal scalers reconstruct moving frames themselves and keep the full size.
+    private func frameMaximumDimension(requestedWidth: Int, requestedHeight: Int) -> Int {
+        guard qualitySettings.reducesResolutionWhileMoving,
+              let budget = qualitySettings.frameBudgetMilliseconds,
+              !qualitySettings.upscalerMode.usesTemporalReconstruction,
+              frameSlicing.isCameraMoving else {
+            return maximumDimension
+        }
+
+        let full = renderSize(requestedWidth: requestedWidth, requestedHeight: requestedHeight,
+                              maximumDimension: maximumDimension)
+        return MetalPathTracerFrameSlicing.movingDimension(
+            fullDimension: max(full.width, full.height), fullPixels: full.width * full.height, budget: budget,
+            millisecondsPerPixel: frameCost.millisecondsPerPixel)
+    }
+
+    /// How many slices the sample about to start is cut into: one, unless a budget is set, the camera rests
+    /// and nothing that keeps a per-frame history of the whole image (the temporal scalers, ReSTIR
+    /// reservoirs, the SVGF-class denoiser, several samples per frame) is in use.
+    private func sliceCount(pixels: Int, samplesPerFrame: Int) -> Int {
+        guard let budget = qualitySettings.frameBudgetMilliseconds,
+              !frameSlicing.isCameraMoving,
+              samplesPerFrame == 1,
+              !qualitySettings.upscalerMode.usesTemporalReconstruction,
+              qualitySettings.lightSampling != .restir,
+              qualitySettings.denoiser != .svgfFallback,
+              qualitySettings.samplingBudget.sampleTarget > 1 else {
+            return 1
+        }
+
+        if let sliceCountForTesting {
+            return min(max(sliceCountForTesting, 1), MetalPathTracerFrameSlicing.maximumSliceCount)
+        }
+
+        return MetalPathTracerFrameSlicing.sliceCount(pixels: pixels, budget: budget,
+                                                      millisecondsPerPixel: frameCost.millisecondsPerPixel)
+    }
+
+    /// Fills the accumulation the sliced sample `sampleIndex` writes with the picture so far: the previous
+    /// sample's accumulation, or for a first sample the one the last frame showed, scaled when its size
+    /// differs (a moving frame's). Returns false when there is nothing to start from, and the sample is then
+    /// traced whole.
+    private func prepareSlicedSample(sampleIndex: UInt32, accumulation: [MTLTexture?],
+                                     commandBuffer: MTLCommandBuffer) -> Bool {
+        let writeIndex = Int(sampleIndex % 2)
+        let readIndex = sampleIndex == 0 ? 1 : Int((sampleIndex - 1) % 2)
+        guard let target = accumulation[writeIndex],
+              let source = sampleIndex > 0 ? accumulation[readIndex] : lastResolvedAccumulation else {
+            return false
+        }
+        guard source !== target else { return true }
+
+        if source.width == target.width, source.height == target.height, source.pixelFormat == target.pixelFormat {
+            guard let blit = commandBuffer.makeBlitCommandEncoder() else { return false }
+
+            blit.label = "Path Tracer Slice Copy"
+            blit.copy(from: source, to: target)
+            blit.endEncoding()
+            return true
+        }
+
+        guard let seedPipeline, let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+
+        encoder.label = "Path Tracer Slice Seed"
+        encoder.setComputePipelineState(seedPipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(target, index: 1)
+        let threadsWide = seedPipeline.threadExecutionWidth
+        let threadsHigh = max(1, seedPipeline.maxTotalThreadsPerThreadgroup / max(threadsWide, 1))
+        encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: threadsWide, height: threadsHigh, depth: 1))
+        encoder.endEncoding()
+        return true
     }
 
     private func resetAccumulationIfNeeded(_ nextKey: MetalPathTracerAccumulationKey) {

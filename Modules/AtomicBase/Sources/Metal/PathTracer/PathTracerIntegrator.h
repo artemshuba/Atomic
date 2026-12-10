@@ -311,7 +311,7 @@ static inline float3 pt_trace_path(float3 origin,
             material.normal, viewDir, true,
             scene, lights, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
-            sampleIndex, vertexSeed);
+            sampleIndex, vertexSeed, uniforms.frameSlice.w == 1u);
 
         // Ambient light: a uniform fill (aggregated ambient-light nodes + environment ambient, packed
         // into uniforms.ambient by the host). Raster and the CPU path tracer both apply it as a flat
@@ -878,6 +878,19 @@ static inline void preview_accumulate_pixel(thread const Scene& scene,
                                      uint2 tid,
                                      uint width,
                                      uint height) {
+    // A sliced sample traces one share of the image's tiles per frame; the host has copied the rest of the
+    // accumulation forward, so pixels outside this frame's slice keep what they had. Whole tiles leave
+    // together (a threadgroup never spans two tiles), so the skipped work costs nothing.
+    uint sliceCount = uniforms.frameSlice.y;
+    if (sliceCount > 1u) {
+        uint tileSide = max(uniforms.frameSlice.z, 1u);
+        uint2 tile = tid / tileSide;
+        // Tiles are scattered over the slices by a hash, so each frame refreshes tiles all over the image.
+        if (((tile.x * 73856093u) ^ (tile.y * 19349663u)) % sliceCount != uniforms.frameSlice.x) {
+            return;
+        }
+    }
+
     uint sampleIndex = uniforms.accumulation.x;       // accumulation blend weight (resets on camera move)
     uint frameIndex = uniforms.acceleration.z;          // free-running jitter + RNG seed (varies every frame)
     float2 pixel = float2(tid) + 0.5 + preview_pixel_jitter(frameIndex);

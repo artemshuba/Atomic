@@ -157,11 +157,17 @@ final class PathTracerStillSession {
         let renderWidth = max(1, targetWidth) * factor
         let renderHeight = max(1, targetHeight) * factor
 
+        // A still traces whole samples with every light, whatever the live preview's pacing and light
+        // sampling: it is timed by its sample count, not by the display.
+        var stillSettings = qualitySettings
+        stillSettings.frameBudgetMilliseconds = nil
+        stillSettings.reducesResolutionWhileMoving = false
+        stillSettings.analyticLightSampling = .everyLight
         let pass = MetalPathTracerPass(
             device: device,
             maximumDimension: max(renderWidth, renderHeight),
             frameSlotCount: 1,
-            qualitySettings: qualitySettings,
+            qualitySettings: stillSettings,
             buildsMaterialTextureAtlasSynchronously: true,
             keepsResolveDenoiseAfterEarlySamples: true
         )
