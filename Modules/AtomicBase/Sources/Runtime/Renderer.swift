@@ -1661,7 +1661,9 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// How each path vertex samples the analytic lights (``RendererAnalyticLightSampling``). Default
     /// ``RendererAnalyticLightSampling/everyLight``, the historical behaviour. Changing it restarts accumulation.
     public var analyticLightSampling: RendererAnalyticLightSampling = .everyLight
-    /// GPU time, milliseconds, the live preview's tracing may take in one frame. With a budget, a still view
+    /// GPU time, milliseconds, the live preview's tracing may take in one frame: the trace dispatch alone,
+    /// timed by its encoder's timestamps, so leave the rest of the frame (resolve, composite, the host's own
+    /// passes) room beside it. With a budget, a still view
     /// traces its sample in slices of the image over several frames, so each frame stays within it and the
     /// viewport keeps the display's rate; the image refines by tiles. `nil` (the default) traces the whole
     /// image every frame, however long that takes. Stills and stats-free offscreen renders ignore it.
@@ -2996,6 +2998,9 @@ public struct RendererStats: Equatable, Sendable {
     /// Slices the path tracer's sample in progress is cut into (``RendererPathTracerSettings/frameBudgetMilliseconds``):
     /// 1 traces the whole image each frame.
     public var pathTracerSliceCount = 1
+    /// GPU milliseconds the path tracer's trace of one whole sample costs at this frame's size, as measured
+    /// while a frame budget is set; nil before anything is measured or without a budget.
+    public var pathTracerSampleMilliseconds: Double?
     /// Upscaler requested by the host for path-tracer presentation.
     public var pathTracerRequestedUpscaler: RendererUpscalerMode
     /// Upscaler that was actually applied this frame; `.native` means no upscaling pass ran.

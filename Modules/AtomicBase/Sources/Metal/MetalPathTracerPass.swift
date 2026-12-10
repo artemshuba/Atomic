@@ -172,7 +172,7 @@ final class MetalPathTracerPass {
     /// Frame budget (``RendererPathTracerSettings/frameBudgetMilliseconds``): the measured cost per traced
     /// pixel, the slicing and moving-resolution state, and the accumulation the last frame showed, which seeds
     /// a resized accumulation so a sliced first sample starts from the moving frame's picture.
-    private let frameCost = MetalPathTracerFrameCost()
+    private let frameCost: MetalPathTracerFrameCost
     private var frameSlicing = MetalPathTracerFrameSlicing()
     /// Fixes the slice count of a budgeted resting view (tests); nil uses the measured cost.
     var sliceCountForTesting: Int?
@@ -261,6 +261,7 @@ final class MetalPathTracerPass {
         traceThreadgroupLimit: Int? = nil
     ) {
         self.device = device
+        frameCost = MetalPathTracerFrameCost(device: device)
         self.maximumDimension = max(32, maximumDimension)
         self.outputTextures = Array(repeating: nil, count: max(1, frameSlotCount))
         self.qualitySettings = qualitySettings.sanitized()
@@ -732,11 +733,7 @@ final class MetalPathTracerPass {
             qualitySettings.analyticLightSampling == .oneLight ? 1 : 0)
         let tracedPixels = size.width * size.height / frameSlicing.sliceCount
         stats.pathTracerSliceCount = frameSlicing.sliceCount
-        if qualitySettings.frameBudgetMilliseconds != nil {
-            commandBuffer.addCompletedHandler { [frameCost] buffer in
-                frameCost.record(milliseconds: (buffer.gpuEndTime - buffer.gpuStartTime) * 1000, pixels: tracedPixels)
-            }
-        }
+        stats.pathTracerSampleMilliseconds = frameCost.millisecondsPerPixel.map { $0 * Double(size.width * size.height) }
 
         var savedUniforms: GPUPathTracerUniforms?
         var resolveAccumulationIndex = Int(sampleIndex % 2)
@@ -747,7 +744,10 @@ final class MetalPathTracerPass {
         // swapped accumulation ping-pong textures, and one dispatch. Metal's default hazard tracking
         // orders the dispatches on the shared accumulation/reservoir resources, which preserves the exact
         // sequential blend semantics the per-encoder path had.
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        let traceEncoder = qualitySettings.frameBudgetMilliseconds == nil
+            ? commandBuffer.makeComputeCommandEncoder()
+            : frameCost.makeTimedEncoder(commandBuffer: commandBuffer, pixels: tracedPixels)
+        guard let encoder = traceEncoder else { return nil }
         stats.pathTracerTraceEncoderCount = 1
         encoder.setComputePipelineState(firstHitPipeline)
         encoder.setTexture(attributes, index: 2)
