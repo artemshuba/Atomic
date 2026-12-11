@@ -741,7 +741,7 @@ final class MetalLightmapPass: @unchecked Sendable {
     private func encodeResolve(layer: Int, encoder: LightmapComputeEncoder, uniforms: inout BakeUniforms,
                                layout: LightmapAtlasLayout) {
         guard let resolvePipeline, let denoisePipeline, let dilatePipeline, let resolvedTexture, let filterTexture,
-              let dilateTexture, let layerTexture, let positionTexture, let normalTexture,
+              let dilateTexture, let positionTexture, let normalTexture,
               layerSlices.indices.contains(layer) else { return }
 
         let texelCount = layout.texels.count
