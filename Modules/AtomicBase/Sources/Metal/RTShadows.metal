@@ -177,7 +177,10 @@ static bool rt_shadow_occluded(float3 origin,
     shadowIntersector.assume_geometry_type(geometry_type::triangle);
     // Any hit is enough for a shadow ray; stop at the first intersection.
     shadowIntersector.accept_any_intersection(true);
-    auto result = shadowIntersector.intersect(shadowRay, accelerationStructure);
+    // MetalRTAccelerationStructureBuilder.rasterShadowMask. The receiver query above
+    // remains unfiltered: a non-casting surface can still receive a shadow.
+    constexpr uint rasterShadowMask = 4u;
+    auto result = shadowIntersector.intersect(shadowRay, accelerationStructure, rasterShadowMask);
     return result.type != intersection_type::none;
 }
 

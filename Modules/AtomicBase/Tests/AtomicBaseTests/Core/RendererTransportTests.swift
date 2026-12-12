@@ -67,4 +67,36 @@ final class RendererTransportTests: XCTestCase {
         XCTAssertGreaterThan(glass, matched + 2)
         XCTAssertLessThan(glass, matched + 12)
     }
+
+    func testRayTracedShadowFollowsCasterToggleWithoutRemovingGeometry() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("Hardware RT required") }
+        let scene = blackScene()
+        let floor = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8), material: floor, castsShadows: false)
+        let blocker = scene.addMesh(name: "Blocker", mesh: Primitives.cube(size: 0.6), material: floor,
+                                    position: Vector3(0, 1, 0), castsShadows: true, contributesToPathTracing: true)
+        let component = try XCTUnwrap(blocker.getComponent(MeshComponent.self))
+        scene.addLight(type: .directional, intensity: 1.5, castsShadows: true, shadowTechnique: .rayTraced,
+                       rotation: Vector3(-.pi / 2, 0, 0))
+        let camera = scene.addCamera(position: Vector3(0, 1.5, 3), lookAt: .zero, fov: 35, near: 0.01, far: 20)
+        let renderer = try renderer()
+        defer { renderer.teardown() }
+        renderer.shadowSettings.strength = 1
+        func centerRed() async throws -> Int {
+            let frame = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+                                                               size: CGSize(width: 96, height: 96), frames: 2)
+            let image = try XCTUnwrap(frame)
+            XCTAssertEqual(renderer.stats.rayTracedShadowLightCount, 1)
+            return Int(image.rgba8Pixels[(48 * image.width + 48) * 4])
+        }
+        let shadow = try await centerRed()
+        component.castsShadows = false
+        let lit = try await centerRed()
+        XCTAssertTrue(component.contributesToPathTracing)
+        component.castsShadows = true
+        let restored = try await centerRed()
+        XCTAssertGreaterThan(lit, 120)
+        XCTAssertLessThan(shadow, lit / 3)
+        XCTAssertEqual(restored, shadow, accuracy: 3)
+    }
 }

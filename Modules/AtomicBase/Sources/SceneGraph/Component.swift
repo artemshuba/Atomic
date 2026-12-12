@@ -126,7 +126,8 @@ public class MeshComponent: Component {
             Node.bumpContentRevision(for: node)
         }
     }
-    /// Whether this mesh casts shadows. Receivers that never cast — large ground planes, floor
+    /// Whether this mesh casts raster shadows, including ray-traced ones. Disabling shadow casting
+    /// keeps the mesh available to reflections and path tracing. Receivers that never cast — large ground planes, floor
     /// slabs — should set this `false`: they still *receive* shadows (the forward pass samples the
     /// shadow map for every fragment), but excluding them from the caster set keeps the directional
     /// shadow fit tight to the real occluders, so a given bias stays small in world space instead

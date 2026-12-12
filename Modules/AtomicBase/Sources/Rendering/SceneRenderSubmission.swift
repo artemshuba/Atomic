@@ -92,6 +92,8 @@ public struct RenderItem {
     /// (``MeshComponent/isShadowOnly``). Ray tracing keeps it in the scene for shadows and bounces;
     /// the path tracer's camera rays pass through it.
     public var isHiddenFromCamera = false
+    /// Raster shadow visibility is independent of membership in the shared traced scene.
+    var castsRasterShadows = true
     /// Dense identity of the resolved material within this collector invocation (0 means no
     /// material). Kept outside the packed sort key so the raster snapshot can build exact instance
     /// compatibility keys without retaining the live material object.
@@ -973,6 +975,7 @@ public final class SceneRenderCollector {
             )
             item.lightingChannels = entry.lightingChannels
             item.isHiddenFromCamera = entry.isShadowOnly
+            item.castsRasterShadows = entry.castsShadows && materialCanCastShadows(material)
             item.instances = entry.instances
             item.instanceRange = entry.instanceRange
             item.instanceCluster = entry.instanceCluster
@@ -996,7 +999,7 @@ public final class SceneRenderCollector {
             item.renderSortKey = key
             sortKeys.append(key)
             cache.items.append(item)
-            cache.castsShadowItem.append(entry.castsShadows && materialCanCastShadows(material))
+            cache.castsShadowItem.append(item.castsRasterShadows)
             // A shadow-only mesh stays in the traced scene, hidden from camera rays only: light must
             // still meet it, or a room under a shadow-only slab opens to the sky in the path tracer.
             cache.contributesToPathTracing.append(entry.contributesToPathTracing)
@@ -1169,7 +1172,13 @@ public final class SceneRenderCollector {
         if collectsSceneItems {
             submission.sceneItems.reserveCapacity(count)
             for entryIndex in 0..<count where cache.contributesToPathTracing[entryIndex] {
-                appendSceneItems(cache.items[entryIndex], to: &submission.sceneItems)
+                var item = cache.items[entryIndex]
+                if usesDistance, let lod = cache.distance[entryIndex] {
+                    let distance = entryCameraDistances[entryIndex]
+                    item.castsRasterShadows = item.castsRasterShadows
+                        && distance <= lod.shadowDistance && distance >= lod.minimumDistance
+                }
+                appendSceneItems(item, to: &submission.sceneItems)
             }
         }
         // Shadow casters are emitted in render-state order, not entry order. The shadow passes write
@@ -1413,6 +1422,7 @@ public final class SceneRenderCollector {
         )
         renderItem.lightingChannels = lightingChannels
         renderItem.isHiddenFromCamera = isShadowOnly
+        renderItem.castsRasterShadows = castsShadows && materialCanCastShadows(material)
         renderItem.instances = instances
         renderItem.instanceRange = instanceRange
         renderItem.instanceCluster = instanceCluster
@@ -1445,7 +1455,7 @@ public final class SceneRenderCollector {
         // Only shadow casters go in shadowItems — receivers (ground planes, floor slabs) and
         // portal backdrop masks are excluded so they don't stretch the directional shadow fit /
         // depth range. They still draw via the forward pass.
-        if castsShadows && materialCanCastShadows(material) {
+        if renderItem.castsRasterShadows {
             submission.shadowItems.append(renderItem)
         }
         // A shadow-only mesh never draws in the view.

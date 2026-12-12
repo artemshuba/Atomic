@@ -108,6 +108,8 @@ final class MetalRTAccelerationStructureBuilder {
     /// camera rays tell them apart, every other ray meets both.
     private static let seenInstanceMask: UInt32 = 1
     private static let hiddenInstanceMask: UInt32 = 2
+    /// Bit 2 belongs only to raster shadow rays (RTShadows.metal). PT still sees the same geometry.
+    private static let rasterShadowMask: UInt32 = 4
 
     private let device: MTLDevice
     /// Immutable experiment seam; changing a cached generation's build policy requires a new builder.
@@ -500,7 +502,8 @@ final class MetalRTAccelerationStructureBuilder {
             var descriptor = MTLAccelerationStructureInstanceDescriptor()
             descriptor.transformationMatrix = packedTransform(item.worldMatrix)
             descriptor.options = [.opaque]
-            descriptor.mask = item.isHiddenFromCamera ? Self.hiddenInstanceMask : Self.seenInstanceMask
+            let visibility = item.isHiddenFromCamera ? Self.hiddenInstanceMask : Self.seenInstanceMask
+            descriptor.mask = visibility | (item.castsRasterShadows ? Self.rasterShadowMask : 0)
             descriptor.intersectionFunctionTableOffset = 0
             descriptor.accelerationStructureIndex = UInt32(clamping: index)
             instances.append(descriptor)

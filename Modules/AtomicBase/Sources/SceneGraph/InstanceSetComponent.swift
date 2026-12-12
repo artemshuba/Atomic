@@ -58,7 +58,7 @@ public final class InstanceSetComponent: Component {
         }
     }
 
-    /// Whether the instances cast shadows.
+    /// Whether the instances cast raster shadows, including ray-traced ones. Other rays still see them.
     public var castsShadows: Bool {
         didSet { Node.bumpContentRevision(for: node) }
     }
