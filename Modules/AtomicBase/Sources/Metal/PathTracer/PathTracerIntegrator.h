@@ -160,6 +160,36 @@ struct PathTracerEmitters {
 
 /// Radiance the emitter `index` sends from barycentric (`su`, `b1`) toward `shadingPoint` — what a ray
 /// from there would gather on hitting it (`pt_trace_path`'s emissive and self-emission terms).
+/// Where a shadow ray toward a point on an emitter starts, and how far it may go.
+///
+/// A front-facing hit leaves from the smooth surface its vertex normals describe (`shadingPosition`), which
+/// on a coarse mesh lies up to a quarter of a triangle off the facet. The ray's direction and length are
+/// measured from that start, not from the facet: measured from the facet, the ray ran on past the sampled
+/// point by the lift, met the emitter's own surface and counted the emitter as shadowing itself — dark
+/// dots in every triangle of a smooth sphere lit by an emissive mesh.
+struct PathTracerEmitterShadowRay {
+    float3 origin;
+    float3 direction;
+    float maxDistance;
+};
+
+static inline PathTracerEmitterShadowRay pt_emitter_shadow_ray(PreviewHit hit, float3 lightPoint) {
+    /// Distance the ray stops short of the emitter, so it never meets the sampled surface itself.
+    constexpr float emitterClearance = 0.002;
+    PathTracerEmitterShadowRay ray;
+    ray.origin = hit.frontFacing ? hit.shadingPosition : hit.position;
+    float3 toLight = lightPoint - ray.origin;
+    float distance = max(length(toLight), 1e-6);
+    ray.direction = toLight / distance;
+    ray.maxDistance = distance - emitterClearance;
+    return ray;
+}
+
+/// The point the barycentric pair `su`/`b1` names on an emissive triangle (uniform area sampling).
+static inline float3 pt_emitter_point(PathTracerEmissiveLight light, float su, float b1) {
+    return light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+}
+
 static inline float3 pt_emitter_radiance(PathTracerEmitters emitters, uint index, float su, float b1,
                                          float3 shadingPoint,
                                          PathTracerTextureAtlas materialTextureAtlas,
@@ -455,7 +485,7 @@ static inline float3 pt_trace_path(float3 origin,
                 float2 bu = preview_hash2(cseed * 2654435789u + 37u);
                 float su = sqrt(bu.x);
                 float b1 = bu.y * su;
-                float3 lightPoint = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+                float3 lightPoint = pt_emitter_point(light, su, b1);
                 float3 toLight = lightPoint - hit.position;
                 float dist2 = max(dot(toLight, toLight), 1e-8);
                 float dist = sqrt(dist2);
@@ -578,7 +608,9 @@ static inline float3 pt_trace_path(float3 origin,
             float reservoirW = 0.0;
             if (wSum > 0.0 && selectedTarget > 0.0) {
                 reservoirW = (wSum / reservoirM) / selectedTarget;
-                if (scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
+                PathTracerEmitterShadowRay shadow = pt_emitter_shadow_ray(
+                    hit, pt_emitter_point(emissiveLights[selectedLight], selectedSu, selectedB1));
+                if (scene.visibility(shadow.origin, normal, shadow.direction, shadow.maxDistance) > 0.5) {
                     float3 emitted = pt_emitter_radiance(emitters, selectedLight, selectedSu, selectedB1,
                         hit.position, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
                         materialSampler, int(uniforms.cameraLens.w));
@@ -616,7 +648,7 @@ static inline float3 pt_trace_path(float3 origin,
             float2 bu = preview_hash2(vertexSeed * 2654435789u + 37u);
             float su = sqrt(bu.x);
             float b1 = bu.y * su;
-            float3 lightPoint = light.v0.xyz * (1.0 - su) + light.v1.xyz * b1 + light.v2.xyz * (su - b1);
+            float3 lightPoint = pt_emitter_point(light, su, b1);
             float3 toLight = lightPoint - hit.position;
             float dist2 = max(dot(toLight, toLight), 1e-8);
             float dist = sqrt(dist2);
@@ -625,8 +657,9 @@ static inline float3 pt_trace_path(float3 origin,
             float3 lightNormal = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
             float cosLight = abs(dot(lightNormal, wi)); // two-sided emission
             float area = max(light.emissionAndArea.w, 1e-8);
+            PathTracerEmitterShadowRay shadow = pt_emitter_shadow_ray(hit, lightPoint);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&
-                scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, wi, dist - 0.002) > 0.5) {
+                scene.visibility(shadow.origin, normal, shadow.direction, shadow.maxDistance) > 0.5) {
                 // Area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
                 float pdfLight = selectionPdfChosen * dist2 / (cosLight * area);
                 // MIS weight for this NEE sample. Balance heuristic: w_nee = p_light / (p_light + p_bsdf),

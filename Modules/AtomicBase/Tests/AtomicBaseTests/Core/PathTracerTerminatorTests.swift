@@ -90,6 +90,38 @@ final class PathTracerTerminatorTests: XCTestCase {
         }
     }
 
+    /// A coarse smooth sphere lit only by an emissive panel behind the camera. Light sampling aims a shadow ray
+    /// at a point on the panel from the smooth surface, which stands up to a quarter of a triangle off the facet;
+    /// the ray's length was measured from the facet, so it ran on past the point, met the panel itself and took it
+    /// for a blocker: a dark dot in the middle of every triangle. The coarse sphere must take as much light from
+    /// the panel as a finely tessellated one, whose smooth surface hardly leaves its facets.
+    func testCoarseSmoothSphereSeesAnEmissiveMeshWithoutFalseShadow() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let coarse = try emitterLitSphereLuminance(latitudeSegments: 8)
+        let fine = try emitterLitSphereLuminance(latitudeSegments: 96)
+        // Measured: coarse 0.997 of fine with the ray measured from its start; 0.18 from the facet.
+        XCTAssertEqual(coarse, fine, accuracy: 0.03 * fine,
+                       "the coarse sphere lost light to its emitter's own surface (coarse \(coarse), fine \(fine))")
+    }
+
+    /// Mean luminance of the middle of a 0.6 m smooth sphere lit only by an emissive panel behind the camera.
+    private func emitterLitSphereLuminance(latitudeSegments: Int) throws -> Float {
+        let scene = Scene(environment: .init(background: .color(Vector3(0, 0, 0)), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 30)
+        camera.getComponent(CameraComponent.self)?.aspect = 1
+        scene.addMesh(name: "Sphere",
+                      mesh: Primitives.sphere(radius: 0.6, latitudeSegments: latitudeSegments,
+                                              longitudeSegments: latitudeSegments * 2),
+                      material: BasicMaterial(color: Vector3(0.8, 0.8, 0.8), roughness: 1), position: .zero)
+        let panel = BasicMaterial(color: Vector3(1, 1, 1), emissionColor: Vector3(1, 1, 1), emissionStrength: 4)
+        scene.addMesh(name: "Panel", mesh: Primitives.cube(size: 1), material: panel, position: Vector3(0, 0, 10),
+                      scale: Vector3(3, 3, 0.05))
+
+        let luminances = Self.hollowLuminances(of: try pathTracedStill(of: scene, from: camera, backend: .compute),
+                                               radius: 0.15)
+        return luminances.reduce(0, +) / Float(luminances.count)
+    }
+
     /// The luminances of the pixels within `radius` (a share of the image's width) of its middle, darkest first.
     fileprivate static func hollowLuminances(of image: RenderedImage, radius: Float) -> [Float] {
         let pixels = image.rgba8Pixels
