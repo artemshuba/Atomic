@@ -1,0 +1,40 @@
+import CoreGraphics
+import Metal
+import XCTest
+@testable import AtomicBase
+
+@MainActor
+final class RendererTransportTests: XCTestCase {
+    private func blackScene() -> Scene {
+        Scene(environment: SceneEnvironment(background: .color(.zero, colorEncoding: .linear), ambientLight: .none))
+    }
+
+    private func renderer() throws -> MetalRenderer {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let renderer = try MetalRenderer()
+        renderer.toneMappingMode = .none
+        renderer.exposure = 0
+        renderer.bloom = RendererBloomSettings(isEnabled: false)
+        return renderer
+    }
+
+    func testObliqueRectHighlightPeaksInMirrorDirection() async throws {
+        let scene = blackScene()
+        let metal = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        metal.surface.metallic = 1
+        metal.surface.roughness = 0.04
+        scene.addMesh(name: "Mirror", mesh: Primitives.plane(width: 20, depth: 20), material: metal)
+        scene.addLight(type: .area, intensity: 1, castsShadows: false, areaWidth: 0.36, areaHeight: 0.36,
+                       isTwoSided: true, position: Vector3(0, 2, -3)).lookAt(target: .zero)
+        let camera = scene.addCamera(position: Vector3(0, 2, 3), lookAt: .zero, fov: 40, near: 0.01, far: 50)
+        let renderer = try renderer()
+        defer { renderer.teardown() }
+        let result = await renderer.renderImage(scene: scene, camera: camera, size: CGSize(width: 96, height: 96),
+                                                supersampleFactor: 1)
+        let image = try XCTUnwrap(result)
+        func red(_ y: Int) -> Int { Int(image.rgba8Pixels[(y * image.width + 48) * 4]) }
+        XCTAssertGreaterThan(red(48), 110)
+        XCTAssertLessThan(red(35), red(48) / 2)
+        XCTAssertLessThan(red(61), red(48) / 2)
+    }
+}

@@ -703,8 +703,8 @@ static float ltc_evaluate(float3 N,
 // LTC LUT coordinates for (perceptual roughness, view angle), with the 63/64 + half-texel
 // correction so cell centers are sampled exactly.
 static inline float2 ltc_lut_coords(float roughness, float NdotV) {
-    float theta = acos(clamp(NdotV, 0.0, 1.0));
-    float2 coords = float2(clamp(roughness, 0.0, 1.0), theta / (0.5 * pi));
+    float angleCoordinate = sqrt(1.0 - saturate(NdotV));
+    float2 coords = float2(clamp(roughness, 0.0, 1.0), angleCoordinate);
     return coords * (63.0 / 64.0) + (0.5 / 64.0);
 }
 
@@ -1847,12 +1847,12 @@ static float4 shade_surface(ForwardSurface surface,
             float2 lutUV = ltc_lut_coords(sqrt(specularRoughness), NdotV);
             float4 t1 = ltcMatrixLUT.sample(ltcSampler, lutUV);
             float ltcMagnitude = ltcMagnitudeLUT.sample(ltcSampler, lutUV).x;
-            // Minv columns from the packed (m00, m02, m11, m20) texel — sparse
+            // Minv columns from the packed (m00, m20, m11, m02) texel — sparse
             // [[m00, 0, m02], [0, m11, 0], [m20, 0, 1]].
             float3x3 ltcMinv = float3x3(
-                float3(t1.x, 0.0, t1.w),
+                float3(t1.x, 0.0, t1.y),
                 float3(0.0, t1.z, 0.0),
-                float3(t1.y, 0.0, 1.0));
+                float3(t1.w, 0.0, 1.0));
             float ltcSpecular = ltc_evaluate(N, viewDir, worldPos, ltcMinv, rectCorners, rectTwoSided);
 
             float3 F = fresnel_schlick(NdotV, F0);

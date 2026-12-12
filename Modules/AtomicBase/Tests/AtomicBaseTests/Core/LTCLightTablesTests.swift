@@ -44,7 +44,7 @@ final class LTCLightTablesTests: XCTestCase {
     }
 
     /// The matrix LUT must carry the canonical Heitz `tabMinv` coefficients packed as
-    /// `(m00, m02, m11, m20)`, with `x = roughness`, `y = view angle`. Spot-check two known
+    /// `(m00, m20, m11, m02)`, with `x = roughness`, `y = view angle`. Spot-check two known
     /// cells: the near-mirror smooth cell (0,0) is the isotropic scale ≈50000 with zero skew,
     /// and cell (0,1) — smooth roughness, second view-angle row — is the first fitted entry
     /// with a non-zero skew column. Wrong packing order or a transposed upload fails these.
@@ -53,15 +53,15 @@ final class LTCLightTablesTests: XCTestCase {
 
         let smooth = readTexel(tables.matrixTexture, x: 0, y: 0)
         XCTAssertEqual(smooth.x, 50000.0039, accuracy: 0.5)   // m00
-        XCTAssertEqual(smooth.y, 0.0, accuracy: 1e-5)         // m02
+        XCTAssertEqual(smooth.y, 0.0, accuracy: 1e-5)         // m20
         XCTAssertEqual(smooth.z, 50000.0039, accuracy: 0.5)   // m11
-        XCTAssertEqual(smooth.w, 0.0, accuracy: 1e-5)         // m20
+        XCTAssertEqual(smooth.w, 0.0, accuracy: 1e-5)         // m02
 
         let fitted = readTexel(tables.matrixTexture, x: 0, y: 1)
         XCTAssertEqual(fitted.x, 49989.301, accuracy: 1.0)    // m00 row 1
-        XCTAssertEqual(fitted.y, -0.0224460, accuracy: 1e-4)  // m02 row 1 (skew, negative)
+        XCTAssertEqual(fitted.y, -0.0224460, accuracy: 1e-4)  // m20 row 1 (skew, negative)
         XCTAssertEqual(fitted.z, 50011.961, accuracy: 1.0)    // m11 row 1
-        XCTAssertEqual(fitted.w, 1122.3552, accuracy: 0.5)    // m20 row 1
+        XCTAssertEqual(fitted.w, 1122.3552, accuracy: 0.5)    // m02 row 1
     }
 
     /// The magnitude LUT stores the fitted BRDF norm in `.r` (1.0 at the smooth/normal-incidence

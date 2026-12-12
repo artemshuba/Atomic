@@ -569,9 +569,9 @@ final class GoldenImageRegressionTests: XCTestCase {
 
     /// The studio-softbox look: a wide rect area light hovering above-behind a sphere on a glossy
     /// floor, camera low across the floor. The LTC signature this pins: soft wrap lighting around
-    /// the sphere's terminator (no hard point-light falloff) and the rect's *stretched* specular
-    /// streak along the glossy floor toward the camera — exactly what a point/spot light cannot
-    /// produce. Deterministic (analytic light, procedural geometry, no post).
+    /// the sphere's terminator (no hard point-light falloff) and the lit
+    /// pool on the glossy floor. The mirror image of the lamp falls below the visible
+    /// frame at this camera angle. Deterministic (analytic light, procedural geometry, no post).
     private func makeAreaLightSoftboxScene() -> (Scene, Node) {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.015, 0.018, 0.024)),
@@ -579,8 +579,8 @@ final class GoldenImageRegressionTests: XCTestCase {
         ))
         let camera = scene.addCamera(position: Vector3(0, 0.75, 4.4), lookAt: Vector3(0, 0.45, 0), fov: 50)
         // Wide softbox hanging overhead, slightly camera-side of the sphere, facing straight down:
-        // the subject gets soft top-front wrap and the glossy floor reflects the rect as a long
-        // streak toward the low camera.
+        // the subject gets soft top-front wrap and the glossy floor catches its diffuse
+        // contribution and the tails of the specular lobe.
         scene.addLight(
             type: .area,
             color: Vector3(1.0, 0.97, 0.92),

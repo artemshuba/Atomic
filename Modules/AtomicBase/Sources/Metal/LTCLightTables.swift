@@ -15,10 +15,10 @@ import Metal
 /// with Linearly Transformed Cosines* (SIGGRAPH 2016), committed as small binary assets
 /// (`Metal/Resources/ltc_matrix.f32`, `Metal/Resources/ltc_magnitude.f32`). Each is a 64×64 RGBA
 /// float32 image parameterised by `x = perceptual roughness in [0, 1]`, `y = view angle
-/// theta/(pi/2)` (the Heitz fit's native indexing; sample with a half-texel offset):
+/// sqrt(1 - NdotV)` (the Heitz fit's native indexing; sample with a half-texel offset):
 ///
 /// - **matrix LUT** (`matrixTexture`): the per-cell inverse transform `Minv` packed as
-///   `(m00, m02, m11, m20)`. The shader reconstructs the sparse 3×3
+///   `(m00, m20, m11, m02)`. The shader reconstructs the sparse 3×3
 ///   `[[m00, 0, m02], [0, m11, 0], [m20, 0, 1]]` and transforms the clamped-cosine domain into the
 ///   GGX specular lobe.
 /// - **magnitude LUT** (`magnitudeTexture`): `.r` = the fitted BRDF norm/magnitude term; other
@@ -30,7 +30,7 @@ import Metal
 struct LTCLightTables {
     private static let logger = AtomicLog.logger("LTCLightTables")
 
-    /// LTC size along each axis (roughness × cos viewing angle). Matches the baked asset dimensions.
+    /// LTC size along each axis (roughness × sqrt(1 - NdotV)). Matches the baked asset dimensions.
     static let size = 64
 
     /// Inverse-transform matrix LUT (`Minv` components), `rgba32Float`, 64×64. Bound at fragment
