@@ -328,8 +328,11 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         int3 offset = int3(corner & 1u, (corner >> 1) & 1u, (corner >> 2) & 1u);
         int3 c = min(base + offset, grid.counts - 1);
         uint index = atomic_probe_index(c, grid.counts);
-        uint2 tile = atomic_probe_tile_origin(index, grid.columns, atomicProbeIrradianceTile);
-        float state = irradianceAtlas.read(tile + 1u).a;
+        // The update writes identical state to the entire tile, including the replicated
+        // octahedral border. Filtering never crosses tiles, so one fetch supplies RGB and state.
+        float4 probeSample = irradianceAtlas.sample(atlasSampler,
+            atomic_probe_atlas_uv(index, N, grid.columns, atomicProbeIrradianceTile, irradianceSize));
+        float state = probeSample.a;
         if (state < 0.5) {
             continue;
         }
@@ -369,8 +372,7 @@ static inline float3 atomic_probe_volume_irradiance(float3 position,
         weight *= trilinear.x * trilinear.y * trilinear.z;
         unseenWeight *= trilinear.x * trilinear.y * trilinear.z;
 
-        float3 irradiance = irradianceAtlas.sample(atlasSampler,
-            atomic_probe_atlas_uv(index, N, grid.columns, atomicProbeIrradianceTile, irradianceSize)).rgb;
+        float3 irradiance = probeSample.rgb;
         // Blend in square-root space: smoother gradients between a lit and a dark probe.
         float3 root = sqrt(max(irradiance, float3(0.0)));
         sum += weight * root;
