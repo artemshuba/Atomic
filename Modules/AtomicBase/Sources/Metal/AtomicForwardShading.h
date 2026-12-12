@@ -1333,7 +1333,7 @@ static float4 shade_surface(ForwardSurface surface,
                             constant uint4* lightTileHeaders,
                             constant uint* lightTileIndices,
                             uint features,
-                            thread float* indirectShare = nullptr) {
+                            thread float3* indirectShare = nullptr) {
     // `indirectShare` receives the share of the shaded radiance that is ambient / environment / baked
     // light, the only part screen-space AO may darken: direct light carries its own shadows and emission
     // is light leaving the surface. Paths that light nothing (unlit, emissive, debug views) leave it 0.
@@ -2026,9 +2026,8 @@ static float4 shade_surface(ForwardSurface surface,
         return float4(max(lightingOnlyColor, float3(0.0)), baseColor.a);
     }
     if (indirectShare != nullptr) {
-        constexpr float3 lumaWeights = float3(0.2126, 0.7152, 0.0722);
-        float total = dot(max(litColor + explicitEmission, float3(0.0)), lumaWeights);
-        *indirectShare = total > 1e-6 ? saturate(dot(max(indirectLit, float3(0.0)), lumaWeights) / total) : 0.0;
+        float3 total = max(litColor + explicitEmission, float3(1e-6));
+        *indirectShare = saturate(indirectLit / total);
     }
     // Fog the surface's own lit radiance in linear HDR before tone mapping; the refracted scene
     // behind glass is sampled from an already-fogged scene texture, so it needs no extra fog here.

@@ -994,9 +994,10 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
         descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        // Source alpha is revealage for RGB blending only. Keep the opaque AO code for post.
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .zero
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .sourceAlpha
-        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .zero
+        descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 

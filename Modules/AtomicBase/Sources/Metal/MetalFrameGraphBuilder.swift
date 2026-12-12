@@ -1237,6 +1237,10 @@ struct MetalFrameGraphBuilder {
                 var aoWorldParams = rasterFrameSnapshot.settings.ambientOcclusion.gpuWorldParams(
                     projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
                 aoWorldParams.w = ssgiOcclusionTexture != nil ? 1 : 0
+                let separateForeground = context.oitComposedIntoScene && ambientOcclusionSettings.isEnabled
+                var depthParams = ambientOcclusionSettings.gpuDepthParams(
+                    projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
+                depthParams.w = separateForeground ? 1 : 0
                 let postUniforms = GPURasterPostUniforms(
                     tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
@@ -1244,8 +1248,7 @@ struct MetalFrameGraphBuilder {
                     bloomParams: rasterFrameSnapshot.settings.bloom.gpuParams,
                     bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions,
                     aoWorldParams: aoWorldParams,
-                    aoDepthParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuDepthParams(
-                        projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix),
+                    aoDepthParams: depthParams,
                     // Dedicated AO texture active this frame (reduced estimate and/or denoise) →
                     // composite reads/upsamples it; otherwise mode 0 keeps the inline full-resolution
                     // estimate. At resolutionScale 1 the "upsample" is a texel-aligned identity read.
@@ -1267,8 +1270,8 @@ struct MetalFrameGraphBuilder {
                     vignette: rasterFrameSnapshot.settings.colorGrading.gpuVignette
                 )
                 // With HDR ordering, OIT was already composed into the scene color before the TAA
-                // resolve — hand the composite no OIT targets (it then samples inert placeholders)
-                // so the transparent layer is not composed twice. The display-referred path (and
+                // resolve. Bloom must not add the layer twice. AO still reads it to isolate the
+                // opaque contribution for occlusion. The display-referred path (and
                 // the fallback when the compose pass could not encode) keeps the classic compose.
                 let postOITTargets = usesWeightedOIT && !context.oitComposedIntoScene
                     ? context.oitTargets
@@ -1284,7 +1287,7 @@ struct MetalFrameGraphBuilder {
                 if !rasterPostProcessPass.render(
                     sceneColorTexture: graphSceneColor,
                     drawableTexture: postTarget,
-                    weightedOITTargets: postOITTargets,
+                    weightedOITTargets: separateForeground ? context.oitTargets : postOITTargets,
                     depthTexture: rasterPostDepthTexture,
                     bloomTexture: bloomTexture,
                     ambientOcclusionTexture: usesDedicatedAO

@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "IndirectShare.h"
 using namespace metal;
 
 struct RasterPostOut {
@@ -15,7 +16,7 @@ struct RasterPostUniforms {
     float4 bloomOptions;      // x = soft knee, yzw = reserved
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = SSGI occlusion handoff (0/1, composite only)
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)),
-                              // z = scene alpha holds the indirect share AO darkens (0/1), w = reserved
+                              // z = RGB share encoded in scene alpha, w = OIT already in HDR colour
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
     float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES / 3 ACES normalized-white), w = output dither amplitude in sRGB-encoded units (0 = off)
@@ -715,7 +716,21 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
     float4 sceneSample = sceneColor.sample(colorSampler, in.uv);
     float3 centerColor = max(sceneSample.rgb, float3(0.0));
-    centerColor = max(composite_weighted_oit(centerColor, in.uv, oitAccumulation, oitRevealage), float3(0.0));
+    bool composed = post.aoDepthParams.w > 0.5;
+    float3 foreground = float3(0.0);
+    if (oitAccumulation.get_width() > 1) {
+        // Separate the transmitted/emissive foreground even when HDR already combined it
+        // before TAA. Only the remaining opaque radiance carries the forward AO shares.
+        constexpr sampler oitSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+        float4 accum = oitAccumulation.sample(oitSampler, in.uv);
+        float reveal = saturate(oitRevealage.sample(oitSampler, in.uv).r);
+        if (accum.a > 0.00001 && reveal < 0.9999) {
+            foreground = (accum.rgb / accum.a) * (1.0 - reveal);
+            if (!composed) {
+                centerColor = max(centerColor * reveal + foreground, float3(0.0));
+            }
+        }
+    }
     // aoUpsampleParams.x > 0 selects the reduced-resolution AO pass (bilinear/bilateral upsample);
     // otherwise the estimator runs inline here at full resolution (the historical path).
     float ao = post.aoUpsampleParams.x > 0.5
@@ -729,10 +744,11 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         float ssgiConfidence = saturate(ssgiTexture.sample(colorSampler, in.uv).a);
         ao = mix(ao, 1.0, ssgiConfidence);
     }
-    // Indirect share (aoDepthParams.z): the forward pass stored in alpha how much of each pixel is ambient /
-    // environment light, the only part AO stands for; direct light and emission keep their value.
+    float3 occluded = centerColor;
     if (post.aoDepthParams.z > 0.5) {
-        ao = mix(1.0, ao, saturate(sceneSample.a));
+        constexpr sampler point(coord::normalized, address::clamp_to_edge, filter::nearest);
+        float3 share = decode_indirect_share(sceneColor.sample(point, in.uv).a);
+        occluded -= max(centerColor - foreground, float3(0.0)) * share * (1.0 - ao);
     }
 
     float3 bloom;
@@ -767,7 +783,9 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
         for (uint i = 0; i < 8; ++i) {
             float2 sampleUV = in.uv + offsets[i] * texelSize * post.bloomParams.w;
             float3 sampleColor = max(sceneColor.sample(colorSampler, sampleUV).rgb, float3(0.0));
-            sampleColor = max(composite_weighted_oit(sampleColor, sampleUV, oitAccumulation, oitRevealage), float3(0.0));
+            if (!composed) {
+                sampleColor = max(composite_weighted_oit(sampleColor, sampleUV, oitAccumulation, oitRevealage), float3(0.0));
+            }
             bloom += raster_bloom_extract(sampleColor, post) * weights[i];
         }
     }
@@ -778,9 +796,9 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     // inactive (`viewTransformParams.x == 0`, every display-referred caller) the classic clamp is byte-identical.
     float3 composited;
     if (post.viewTransformParams.x >= 0.5) {
-        composited = raster_post_apply_view_transform(centerColor * ao + bloom, post);
+        composited = raster_post_apply_view_transform(occluded + bloom, post);
     } else {
-        composited = min(centerColor * ao + bloom, float3(1.0));
+        composited = min(occluded + bloom, float3(1.0));
     }
     if (post.gradeParams.x > 0.5) {
         composited = apply_color_grade(composited, post);

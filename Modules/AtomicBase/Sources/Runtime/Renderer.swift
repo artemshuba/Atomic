@@ -1260,9 +1260,9 @@ extension RendererAmbientOcclusionSettings {
     /// `GPURasterPostUniforms.aoDepthParams`: x/y = the perspective projection's depth terms
     /// `A = P[2][2]` and `B = P[2][3]`, which reconstruct positive view distance from sampled
     /// device depth as `viewDistance = B / (depth + A)` (right-handed projection, NDC depth
-    /// 0 = near … 1 = far). z = the scene colour's alpha holds the share of each pixel that is indirect
+    /// 0 = near … 1 = far). z = the scene colour's alpha encodes each RGB channel’s share of indirect
     /// light, the only part AO darkens (the forward pass writes it whenever AO is on, see
-    /// ``gpuWritesIndirectShare``). w = reserved.
+    /// ``gpuWritesIndirectShare``). The frame graph sets w when OIT already contributed to HDR colour.
     func gpuDepthParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
         SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], gpuWritesIndirectShare, 0)
     }

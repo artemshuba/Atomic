@@ -6,6 +6,7 @@
 //
 
 #include "ShaderCommon.h"
+#include "IndirectShare.h"
 
 // Forward raster pass for regular scene meshes. This file owns material evaluation, PBR direct
 // lighting, IBL, debug views, and material-backed procedural grids. Keep host/editor-only helpers
@@ -724,7 +725,7 @@ static float4 shade_forward_main(VSOut in,
                                  bool clipped,
                                  thread bool& rejected,
                                  uint features,
-                                 thread float* indirectShare = nullptr) {
+                                 thread float3* indirectShare = nullptr) {
     rejected = clipped;
     if (clipped) {
         return float4(0.0);
@@ -1170,7 +1171,8 @@ fragment float4 f_main(VSOut in [[stage_in]],
     // (no-cut) forward output is unchanged. Opted-out and background draws bind a zeroed clip plane on
     // the CPU, so they are never cut here. The cut and the alpha cutout share the single discard below
     // (see the discard contract on `shade_forward_main`).
-    float indirectShare = 1.0;
+    float3 indirectShare = float3(1.0);
+    bool writeShare = forwardWritesIndirectShare && frame.viewTransformOptions.w > 0.5;
     bool rejected;
     float4 shaded = shade_forward_main(
         in,
@@ -1225,13 +1227,13 @@ fragment float4 f_main(VSOut in [[stage_in]],
         clip_plane_signed_distance(in.worldPos, frame) < 0.0,
         rejected,
         forwardFeatures,
-        &indirectShare
+        writeShare ? &indirectShare : nullptr
     );
     if (forwardMayDiscard && rejected) {
         discard_fragment();
     }
-    if (forwardWritesIndirectShare && frame.viewTransformOptions.w > 0.5) {
-        shaded.a = indirectShare;
+    if (writeShare) {
+        shaded.a = encode_indirect_share(indirectShare);
     }
     return shaded;
 }

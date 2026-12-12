@@ -32,19 +32,31 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
         XCTAssertLessThan(on, off - 5, "a floor lit by the environment darkens in a crease")
     }
 
+    func testColoredIndirectLightDoesNotOccludeAnotherEmissionChannel() async throws {
+        for live in [false, true] {
+            let off = try await creaseRed(floor: .mixed, technique: .gtao, aoEnabled: false, live: live)
+            let on = try await creaseRed(floor: .mixed, technique: .gtao, aoEnabled: true, live: live)
+            let green = try await creaseRed(floor: .mixed, technique: .gtao, aoEnabled: true, live: live, channel: 1)
+            XCTAssertEqual(off, 188, accuracy: 2)
+            XCTAssertEqual(on, off, accuracy: 1, "red comes only from emission")
+            XCTAssertLessThan(green, off - 3, "green comes only from the environment")
+        }
+    }
+
     // MARK: - Scene
 
     private enum FloorLighting {
         case emissive
+        case mixed
         case sunlit
         case ambient
     }
 
     /// Mean red of the floor strip beside a block, rendered with post processing (where AO applies).
     private func creaseRed(floor lighting: FloorLighting, technique: RendererAmbientOcclusionTechnique,
-                           aoEnabled: Bool) async throws -> Double {
+                           aoEnabled: Bool, live: Bool = false, channel: Int = 0) async throws -> Double {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
-        let ambient: SceneAmbientLight = lighting == .ambient ? .color(Vector3(0.5, 0.5, 0.5)) : .none
+        let ambient: SceneAmbientLight = lighting == .ambient || lighting == .mixed ? .color(Vector3(0.5, 0.5, 0.5)) : .none
         let scene = Scene(environment: SceneEnvironment(
             background: .color(.zero, colorEncoding: .linear), ambientLight: ambient))
         let floor = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
@@ -54,6 +66,10 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
         case .emissive:
             floor.lightingEnabled = false
             floor.color = Vector3(0.5, 0.5, 0.5)
+        case .mixed:
+            floor.color = Vector3(0, 1, 0)
+            floor.emissionColor = Vector3(1, 0, 0)
+            floor.emissionStrength = 0.5
         case .sunlit:
             scene.addLight(name: "Sun", type: .directional, intensity: 0.5, rotation: Vector3(-.pi / 2, 0, 0))
         case .ambient:
@@ -75,14 +91,20 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
         renderer.ambientOcclusion = RendererAmbientOcclusionSettings(
             isEnabled: aoEnabled, intensity: 1.5, radius: 12, technique: technique)
         let options = RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true)
-        let rendered = await renderer.renderImage(
-            scene: scene, camera: camera, size: CGSize(width: Self.side, height: Self.side), options: options)
+        let size = CGSize(width: Self.side, height: Self.side)
+        let rendered: RenderedImage?
+        if live {
+            renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+            rendered = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 8)
+        } else {
+            rendered = await renderer.renderImage(scene: scene, camera: camera, size: size, options: options)
+        }
         let image = try XCTUnwrap(rendered)
 
         var sum = 0.0
         for row in Self.crease.rows {
             for column in Self.crease.columns {
-                sum += Double(image.rgba8Pixels[(row * image.width + column) * 4])
+                sum += Double(image.rgba8Pixels[(row * image.width + column) * 4 + channel])
             }
         }
         return sum / Double(Self.crease.rows.count * Self.crease.columns.count)

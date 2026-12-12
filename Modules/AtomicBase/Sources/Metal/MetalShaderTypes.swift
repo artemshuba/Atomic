@@ -176,8 +176,8 @@ struct GPURasterPostUniforms {
     /// ``RendererAmbientOcclusionSettings/gpuWorldParams(projectionMatrix:)``. Appended slot —
     /// never reorder (shared GPU-layout rule).
     var aoWorldParams: SIMD4<Float> = SIMD4<Float>(0, 0.5, 1, 0)
-    /// x/y = perspective depth→view-distance terms A/B (`viewDistance = B / (depth + A)`), zw =
-    /// reserved. Packed by ``RendererAmbientOcclusionSettings/gpuDepthParams(projectionMatrix:)``.
+    /// x/y = perspective depth→view-distance terms A/B (`viewDistance = B / (depth + A)`).
+    /// z enables per-channel AO shares, w marks OIT composed into HDR before post. Packed by ``RendererAmbientOcclusionSettings/gpuDepthParams(projectionMatrix:)``.
     /// Appended slot — never reorder.
     var aoDepthParams: SIMD4<Float> = .zero
     /// x = post-composite AO source mode (`0` inline full-resolution estimate, `1` reduced-resolution
