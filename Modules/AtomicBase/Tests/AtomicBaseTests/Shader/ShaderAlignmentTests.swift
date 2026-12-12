@@ -266,9 +266,10 @@ final class ShaderAlignmentTests: XCTestCase {
 
         XCTAssertTrue(source.contains("texture2d<float> refractiveSceneTexture [[texture(16)]]"))
         XCTAssertTrue(source.contains("sample_refracted_scene_color"))
-        XCTAssertTrue(source.contains("frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0)"))
+        XCTAssertTrue(source.contains("refract(-viewDir, normal, 1.0 / ior)"))
+        XCTAssertTrue(source.contains("frame.viewProj * float4(transmitted * distance, 0.0)"))
         XCTAssertTrue(source.contains("refractiveSceneTexture.get_width() > 1"))
-        XCTAssertTrue(source.contains("outputColor = mix(outputColor, refractedColor, refractionWeight)"))
+        XCTAssertTrue(source.contains("outputColor += refractedColor * refractionWeight"))
     }
 
     func testForwardShaderExposesShaderMaterialABI() throws {
@@ -372,7 +373,7 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("f_raster_bloom_composite"))
         XCTAssertTrue(metalSource.contains("smoothstep(threshold, threshold + softKnee, luminance)"))
         XCTAssertTrue(metalSource.contains("post.bloomParams.z"))
-        XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
+        XCTAssertTrue(metalSource.contains("min(occluded + bloom, float3(1.0))"))
 
         // The post + editor-chrome graph passes moved into MetalFrameGraphBuilder;
         // the invariant is unchanged — the `post` node is added before the `editorChrome`
@@ -469,8 +470,12 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertTrue(metalSource.contains("float raster_gtao_factor("))
         XCTAssertTrue(metalSource.contains("float3 apply_color_grade("))
         XCTAssertTrue(metalSource.contains("post.gradeParams.x > 0.5"))
-        // AO is applied before the bloom-composited color is optionally graded.
-        XCTAssertTrue(metalSource.contains("min(centerColor * ao + bloom, float3(1.0))"))
+        // AO affects only the opaque indirect contribution, before bloom and the colour grade.
+        let occlusion = try XCTUnwrap(metalSource.range(of: "occluded -= max(centerColor - foreground"))
+        let bloom = try XCTUnwrap(metalSource.range(of: "min(occluded + bloom, float3(1.0))"))
+        let grade = try XCTUnwrap(metalSource.range(of: "composited = apply_color_grade("))
+        XCTAssertLessThan(occlusion.lowerBound, bloom.lowerBound)
+        XCTAssertLessThan(bloom.lowerBound, grade.lowerBound)
         // Reduced-resolution AO: the composite upsamples the reduced factor when aoUpsampleParams
         // selects it (mode > 0), otherwise it estimates AO inline at full resolution.
         XCTAssertTrue(metalSource.contains("kernel void k_raster_ao_reduced("))
