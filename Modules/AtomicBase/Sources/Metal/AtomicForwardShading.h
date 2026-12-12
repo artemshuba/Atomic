@@ -411,30 +411,25 @@ static float3 sample_refracted_scene_color(texture2d<float> sceneColor,
                                            float4 fragmentPosition,
                                            float3 worldPosition,
                                            float3 normal,
-                                           float transmission,
-                                           float roughness,
+                                           float3 viewDir,
+                                           float ior,
                                            float thickness,
                                            constant FrameUniforms& frame) {
     constexpr sampler refractionSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 sceneSize = float2(sceneColor.get_width(), sceneColor.get_height());
-    if (sceneSize.x <= 1.0 || sceneSize.y <= 1.0 || transmission <= 0.0) {
-        return float3(0.0);
-    }
-
-    float fallbackThickness = mix(0.025, 0.18, saturate(transmission));
-    float opticalThickness = thickness > 0.0 ? thickness : fallbackThickness;
-    float distortionScale = saturate(transmission)
-        * (1.0 - saturate(roughness) * 0.75)
-        * clamp(opticalThickness, 0.01, 0.55);
-
-    float4 currentClip = frame.viewProj * float4(worldPosition, 1.0);
-    float4 offsetClip = frame.viewProj * float4(worldPosition + normal * distortionScale, 1.0);
+    // Approximate a parallel slab: trace from the visible interface to the exit plane and
+    // project its position into the opaque scene. At equal indices the ray stays on the pixel.
+    // The transparent pass has no second depth layer, so zero thickness uses a nominal slab.
     float2 screenOffset = float2(0.0);
-    if (abs(currentClip.w) > 0.0001 && abs(offsetClip.w) > 0.0001) {
-        float2 currentNDC = currentClip.xy / currentClip.w;
-        float2 offsetNDC = offsetClip.xy / offsetClip.w;
-        float2 ndcOffset = clamp(offsetNDC - currentNDC, float2(-0.08), float2(0.08));
-        screenOffset = float2(ndcOffset.x * 0.5, -ndcOffset.y * 0.5);
+    if (ior > 1.0 && dot(normal, viewDir) > 0.0) {
+        float3 transmitted = refract(-viewDir, normal, 1.0 / ior);
+        float distance = (thickness > 0.0 ? thickness : 0.18) / max(-dot(normal, transmitted), 0.1);
+        float4 currentClip = frame.viewProj * float4(worldPosition, 1.0);
+        float4 exitClip = currentClip + frame.viewProj * float4(transmitted * distance, 0.0);
+        if (min(currentClip.w, exitClip.w) > 0.0001) {
+            float2 shift = exitClip.xy / exitClip.w - currentClip.xy / currentClip.w;
+            screenOffset = clamp(shift * float2(0.5, -0.5), float2(-0.08), float2(0.08));
+        }
     }
 
     float2 screenUV = fragmentPosition.xy / sceneSize;
@@ -1420,7 +1415,16 @@ static float4 shade_surface(ForwardSurface surface,
     if (hasSpecular) {
         specularIntensity *= specularTexture.sample(textureSampler, materialUV).r;
     }
+    bool refracting = transmission > 0.0 && refractiveSceneTexture.get_width() > 1
+        && refractiveSceneTexture.get_height() > 1;
     float3 dielectricF0 = float3(0.08 * specularIntensity);
+    float refractionWeight = 0.0;
+    if (refracting) {
+        float eta = (ior - 1.0) / (ior + 1.0);
+        dielectricF0 = mix(dielectricF0, float3(eta * eta), transmission);
+        float fresnel = ior > 1.0 ? fresnel_schlick(NdotV, float3(eta * eta)).x : 0.0;
+        refractionWeight = transmission * (1.0 - fresnel) * (1.0 - metallic);
+    }
     float3 F0 = mix(dielectricF0, baseColor.rgb, metallic);
 
     if (debugViewMode == debugViewRoughness) {
@@ -1473,6 +1477,11 @@ static float4 shade_surface(ForwardSurface surface,
         return float4(apply_view_transform(emissiveShaded, frame), baseColor.a);
     }
 
+    // Only the diffuse substrate loses its energy to transmission. Reflections already
+    // include Fresnel. Multiplying the entire shaded surface by Fresnel again erases highlights.
+    if (refracting) {
+        baseColor.rgb *= 1.0 - transmission;
+    }
     float3 anisotropicTangent = float3(1.0, 0.0, 0.0);
     float3 anisotropicBitangent = float3(0.0, 1.0, 0.0);
     if (anisotropyAmount > 0.0) {
@@ -2050,23 +2059,18 @@ static float4 shade_surface(ForwardSurface surface,
         shaded = shaded * apTransmittance + apInscatter;
     }
     float3 outputColor = apply_view_transform(shaded, frame);
-    if (transmission > 0.0
-        && refractiveSceneTexture.get_width() > 1
-        && refractiveSceneTexture.get_height() > 1) {
-        float eta = (ior - 1.0) / max(ior + 1.0, 0.0001);
-        float fresnel = fresnel_schlick(NdotV, float3(eta * eta)).x;
-        float refractionWeight = saturate(transmission * (1.0 - fresnel) * (1.0 - metallic) * (1.0 - roughness * 0.5));
+    if (refracting) {
         float3 refractedColor = sample_refracted_scene_color(
             refractiveSceneTexture,
             fragCoord,
             worldPos,
             N,
-            transmission,
-            roughness,
+            viewDir,
+            ior,
             thickness,
             frame
         ) * transmissionTint;
-        outputColor = mix(outputColor, refractedColor, refractionWeight);
+        outputColor += refractedColor * refractionWeight;
         baseColor.a = max(baseColor.a, refractionWeight);
         if (indirectShare != nullptr) {
             *indirectShare *= 1.0 - refractionWeight; // the scene seen through glass was occluded where it lies

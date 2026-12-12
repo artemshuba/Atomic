@@ -37,4 +37,34 @@ final class RendererTransportTests: XCTestCase {
         XCTAssertLessThan(red(35), red(48) / 2)
         XCTAssertLessThan(red(61), red(48) / 2)
     }
+
+    func testRefractedEdgeFollowsSnellDirectionAndIndex() async throws {
+        let scene = blackScene()
+        let white = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
+        white.lightingEnabled = false
+        scene.addMesh(name: "White half", mesh: Primitives.plane(width: 4, depth: 6),
+                      material: white, position: Vector3(2, -1, 0))
+        let pane = BasicMaterial(color: .zero, colorEncoding: .linear, roughness: 0.04)
+        pane.transmission = 1
+        pane.thickness = 0.45
+        scene.addMesh(name: "Glass", mesh: Primitives.plane(width: 8, depth: 8),
+                      material: pane, rotation: Vector3(0, 0, -0.65))
+        let camera = scene.addCamera(position: Vector3(0, 3, 0.001), lookAt: .zero, fov: 36, near: 0.01, far: 20)
+        let renderer = try renderer()
+        defer { renderer.teardown() }
+        func edge(_ index: Float) async throws -> Int {
+            pane.ior = index
+            let rendered = await renderer.renderAccumulatedImage(scene: scene, camera: camera,
+                                                       size: CGSize(width: 128, height: 128),
+                                                       frames: 2)
+            let image = try XCTUnwrap(rendered)
+            return try XCTUnwrap((0..<128).first { image.rgba8Pixels[(64 * 128 + $0) * 4] > 128 })
+        }
+        let matched = try await edge(1)
+        let glass = try await edge(1.5)
+        // The normal tips right, so the transmitted ray bends left and the edge moves right.
+        XCTAssertEqual(matched, 64, accuracy: 1)
+        XCTAssertGreaterThan(glass, matched + 2)
+        XCTAssertLessThan(glass, matched + 12)
+    }
 }

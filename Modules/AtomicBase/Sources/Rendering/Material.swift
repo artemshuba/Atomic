@@ -217,7 +217,8 @@ public struct SurfaceProperties: Sendable, Equatable {
     public var ior: Float {
         didSet { ior = max(1, ior) }
     }
-    /// Non-negative transmission thickness.
+    /// Non-negative transmission thickness in world units. The live raster refraction split
+    /// projects a parallel slab through the opaque scene, using 0.18 units when thickness is zero.
     public var thickness: Float {
         didSet { thickness = Self.nonNegative(thickness) }
     }
