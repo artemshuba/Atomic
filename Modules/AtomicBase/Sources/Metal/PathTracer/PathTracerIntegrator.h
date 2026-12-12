@@ -241,11 +241,9 @@ static inline float3 pt_trace_path(float3 origin,
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
     bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
-    // Balance-heuristic MIS: the solid-angle pdf (at the previous shading point, INCLUDING the diffuse
-    // lobe-selection probability pDiffuse) of having sampled the continuation direction that reached the
-    // current hit. Cosine-weighted diffuse gives p_bsdf(wi) = pDiffuse * cos(theta_out) / pi. Only the
-    // diffuse lobe is next-event-sampled, so only its pdf enters the MIS weight; other lobes carry 0.
-    float prevDiffuseBsdfPdf = 0.0;
+    // A nonzero PDF pairs this continuation with emitter NEE. Each lobe balances its own
+    // integrand against the lamp, including the probability of choosing that lobe.
+    float prevBsdfPdf = 0.0;
     // The raw cosine pdf cos(theta_out)/pi of the diffuse continuation (WITHOUT the lobe-selection factor).
     // This equals the environment-sampling pdf for the same direction, so a diffuse continuation that
     // misses into the background is MIS-combined with the environment NEE using this as p_env.
@@ -295,8 +293,8 @@ static inline float3 pt_trace_path(float3 origin,
                         ? prevDiffuseCosinePdf
                         : (1.0 - ptPortalSampleShare) * prevDiffuseCosinePdf
                             + ptPortalSampleShare * pt_portal_pdf(rayOrigin, rayDir, lights, uniforms);
-                    float denom = prevDiffuseBsdfPdf + pEnv;
-                    envMisWeight = denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
+                    float denom = prevBsdfPdf + pEnv;
+                    envMisWeight = denom > 1e-8 ? (prevBsdfPdf / denom) : 1.0;
                 } else {
                     // Binary lobe-split: environment NEE owns the diffuse env term; suppress the BSDF miss.
                     envMisWeight = 0.0;
@@ -341,46 +339,23 @@ static inline float3 pt_trace_path(float3 origin,
             }
         }
 
-        // Emissive or unlit surfaces act as light sources / backdrops; terminate the path here. Emissive
-        // surfaces are also sampled by NEE (P2), so a hit reached via a diffuse continuation is suppressed
-        // to avoid double counting (matches the additive-emission path below). Non-emissive unlit backdrops
-        // are not in the NEE list, so they are never suppressed; the camera ray (bounce 0) always counts.
+        uint emissiveCount = uniforms.accumulation.w;
+        uint risCandidates = uniforms.acceleration.w;
+        bool balanceMisEnabled = uniforms.samplingParams.x > 0.5;
+        bool balanceEmitters = balanceMisEnabled && risCandidates == 0u && emissiveCount > 0u;
+        // A reflective emitter and a terminating emitter share the same BSDF-hit weight.
+        // ReSTIR and binary splitting own only diffuse hits. The other lobes keep full weight.
+        float emissiveMisWeight = 1.0;
+        if (prevBsdfPdf > 0.0 && emissiveCount > 0u && !bsdfOnlySampling &&
+            (isEmissive || (lightingEnabled && any(material.emission > 0.0)))) {
+            emissiveMisWeight = balanceEmitters
+                ? pt_emitter_bsdf_mis_weight(preview_explicit_emission(hit.triangle),
+                    hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
+                    hit.position, rayOrigin, prevBsdfPdf, uniforms.samplingParams.y,
+                    uniforms.samplingParams.w > 0.5 ? emissiveCount : 0u)
+                : 0.0;
+        }
         if (isEmissive || !lightingEnabled) {
-            // A diffuse continuation that hits an emitter is the BSDF-sampling partner of the explicit
-            // next-event estimate on that emitter; the two must be combined by MIS to avoid double counting.
-            // The camera ray (bounce 0), specular continuations, non-emissive unlit backdrops, the
-            // no-NEE-emitter-list case, and the `.bsdfOnly` diagnostic (NEE disabled) always keep full
-            // emission (no NEE partner exists for them).
-            uint emissiveCountForMis = uniforms.accumulation.w;
-            uint risCandidatesForMis = uniforms.acceleration.w;
-            // MIS applies only to the single-sample-NEE path (risCandidates == 0). ReSTIR (RIS, > 0) keeps
-            // the binary lobe-split: its reservoir derivation assumes NEE takes the whole diffuse direct
-            // term, so it fully suppresses this partner (see the RIS block below). BSDF-only (0xFFFFFFFF)
-            // has no NEE and keeps full emission.
-            bool singleSampleNee = emissiveCountForMis > 0u && risCandidatesForMis == 0u;
-            bool restirNee = emissiveCountForMis > 0u && risCandidatesForMis > 0u &&
-                             risCandidatesForMis != 0xFFFFFFFFu;
-
-            float emissiveMisWeight = 1.0;
-            if (isEmissive && prevBounceWasDiffuse) {
-                if (restirNee) {
-                    // Binary lobe-split for ReSTIR: NEE owns the diffuse direct-emissive term.
-                    emissiveMisWeight = 0.0;
-                } else if (singleSampleNee) {
-                    bool balanceMis = uniforms.samplingParams.x > 0.5;
-                    if (!balanceMis) {
-                        // Binary lobe-split (legacy / probe A/B baseline): suppress the BSDF partner.
-                        emissiveMisWeight = 0.0;
-                    } else {
-                        // Balance-heuristic MIS: the diffuse continuation is the light path's BSDF-sampling
-                        // partner of the explicit NEE on this emitter — combine them (see the helper).
-                        emissiveMisWeight = pt_emitter_bsdf_mis_weight(
-                            preview_explicit_emission(hit.triangle),
-                            hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
-                            hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y);
-                    }
-                }
-            }
             radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
                 hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
                 materialSampler, int(uniforms.cameraLens.w));
@@ -397,36 +372,7 @@ static inline float3 pt_trace_path(float3 origin,
         // per pixel across samples and that Monte Carlo dimension never converges.
         uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
 
-        // NEE mode for this vertex (also reused by the explicit light sampling below). A reflective
-        // surface that carries emission is *also* in the NEE emitter list (packEmissiveLights includes any
-        // radiant surface, not just those flagged `isEmissive`), so its self-emission reached via a diffuse
-        // continuation is the BSDF-sampling partner of that NEE sample and must be MIS-combined too.
-        uint neeEmissiveCount = uniforms.accumulation.w;
-        uint neeRisCandidates = uniforms.acceleration.w;
-        bool singleSampleNeeVertex = neeEmissiveCount > 0u && neeRisCandidates == 0u;
-        bool restirNeeVertex = neeEmissiveCount > 0u && neeRisCandidates > 0u &&
-                               neeRisCandidates != 0xFFFFFFFFu;
-
-        // Surface self-emission, then analytic direct lighting (with shadow rays). The transmissive
-        // fraction passes through instead of reflecting, so scale reflected direct light by
-        // (1 - transmission); the transmitted radiance arrives via the continuation ray below.
-        // Emission reached via a diffuse continuation is combined with its NEE partner (balance heuristic)
-        // or suppressed (binary lobe-split / ReSTIR). The camera ray (bounce 0) and specular continuations
-        // keep full emission (no NEE partner exists for them).
-        float selfEmissionMisWeight = 1.0;
-        if (prevBounceWasDiffuse) {
-            if (restirNeeVertex) {
-                selfEmissionMisWeight = 0.0; // binary lobe-split (ReSTIR owns the diffuse direct term)
-            } else if (singleSampleNeeVertex) {
-                selfEmissionMisWeight = (uniforms.samplingParams.x > 0.5)
-                    ? pt_emitter_bsdf_mis_weight(
-                        preview_explicit_emission(hit.triangle),
-                        hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
-                        hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y)
-                    : 0.0; // binary lobe-split
-            }
-        }
-        radiance += throughput * material.emission * selfEmissionMisWeight;
+        radiance += throughput * material.emission * emissiveMisWeight;
         radiance += throughput * (1.0 - transmission) * preview_direct_lighting(
             hit,
             material.baseColor, material.roughness, material.metallic, material.specularStrength,
@@ -449,21 +395,14 @@ static inline float3 pt_trace_path(float3 origin,
         radiance += throughput * material.baseColor * (1.0 - material.metallic) * (1.0 - transmission)
             * uniforms.ambient.rgb * material.ambientOcclusion;
 
-        // Next-event estimation (P2): explicitly sample the emissive geometry for the diffuse lobe, so
-        // diffuse surfaces lit by small emitters converge without waiting for a continuation ray to hit
-        // them. Specular emissive reflections stay with the continuation ray; the diffuse continuation's
-        // emission is suppressed above to avoid double counting (lobe-split MIS).
-        uint emissiveCount = neeEmissiveCount;
-        uint risCandidates = neeRisCandidates; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
-        bool bsdfOnly = risCandidates == 0xFFFFFFFFu;
-        // The surface's lobes, shared by the light samples below and the continuation: NEE estimates the
-        // diffuse reflection the continuation would otherwise carry, with the same BRDF and, for balance MIS,
-        // the continuation's density p_bsdf = pDiffuse * cos / pi.
+        // A single emitter draw and visibility query serve both diffuse and glossy estimates.
         PathTracerLobes lobes = pt_surface_lobes(material, normal, viewDir, transmission, diffuseTransmission);
         float3 diffuseBRDF = lobes.diffuseReflectance * (1.0 / 3.14159265);
-        bool balanceMisEnabled = uniforms.samplingParams.x > 0.5;
         float pDiffuseSelect = lobes.pDiffuse;
-        if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnly) {
+        float NdotV = max(dot(normal, viewDir), 1e-4);
+        float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
+        bool sampleGlossy = balanceEmitters && lobes.pSpecular > 0.0;
+        if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnlySampling) {
             // ReSTIR DI (RIS): stream `risCandidates` emissive samples and resample one with probability
             // proportional to its unshadowed contribution (weighted reservoir sampling), then shade the
             // winner with a single shadow ray. Unbiased — only the variance drops. The diffuse
@@ -628,7 +567,7 @@ static inline float3 pt_trace_path(float3 origin,
                 outReservoir.geometry = float4(normal, hit.distance);
                 currentReservoir[pixelCoord.y * frameWidth + pixelCoord.x] = outReservoir;
             }
-        } else if (emissiveCount > 0u && risCandidates == 0u) {
+        } else if (emissiveCount > 0u && risCandidates == 0u && (pDiffuseSelect > 0.0 || sampleGlossy)) {
             // Emitter selection. Default: O(1) power-weighted Walker alias table (variance-identical to the
             // O(n) CDF scan in v0.w, retained as a documented fallback), so brighter/larger emitters are
             // chosen more often and selection scales to many-emitter scenes. The `samplingParams.w`
@@ -662,21 +601,23 @@ static inline float3 pt_trace_path(float3 origin,
                 scene.visibility(shadow.origin, normal, shadow.direction, shadow.maxDistance) > 0.5) {
                 // Area sampling -> solid-angle pdf: selectionPdf * dist^2 / (cosLight * area).
                 float pdfLight = selectionPdfChosen * dist2 / (cosLight * area);
-                // MIS weight for this NEE sample. Balance heuristic: w_nee = p_light / (p_light + p_bsdf),
-                // where p_bsdf is the diffuse BSDF-sampling pdf for the same direction (cosine lobe scaled
-                // by the diffuse lobe-selection probability), both in the solid-angle measure. Binary
-                // lobe-split (legacy): NEE takes the whole term (w_nee = 1) and the BSDF partner is
-                // suppressed at the emissive hit — provably unbiased, matches RIS.
-                float neeMisWeight = 1.0;
-                if (balanceMisEnabled && !lastVertex) {
-                    float pBsdf = pDiffuseSelect * cosSurface * (1.0 / 3.14159265);
-                    float denom = pdfLight + pBsdf;
-                    neeMisWeight = denom > 1e-8 ? (pdfLight / denom) : 1.0;
+                // Weight each integrand separately, using the same PDFs as its continuation.
+                // The last vertex has no continuation, so the lamp always gets weight one there.
+                float pDiffuse = balanceMisEnabled && !lastVertex ? pDiffuseSelect * cosSurface / pi : 0.0;
+                float3 estimate = diffuseBRDF * cosSurface / max(pdfLight + pDiffuse, 1e-8);
+                if (sampleGlossy) {
+                    float3 H = normalize(viewDir + wi);
+                    float alpha = pt_reflection_alpha(material.roughness);
+                    float d = pt_ggx_d_over_4nv(dot(normal, H), NdotV, alpha);
+                    float pGlossy = lastVertex ? 0.0 : lobes.pSpecular * d * pt_ggx_g1(NdotV, alpha);
+                    float3 F = fresnel_schlick(saturate(dot(viewDir, H)), F0);
+                    estimate += F * (lobes.baseAtten * (1.0 - transmission) * d *
+                        pt_ggx_g2(NdotV, cosSurface, alpha) / max(pdfLight + pGlossy, 1e-8));
                 }
                 float3 emitted = pt_emitter_radiance(emitters, li, su, b1, hit.position,
                     materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
                     int(uniforms.cameraLens.w));
-                radiance += throughput * neeMisWeight * diffuseBRDF * cosSurface * emitted / max(pdfLight, 1e-6);
+                radiance += throughput * estimate * emitted;
             }
         }
 
@@ -684,7 +625,7 @@ static inline float3 pt_trace_path(float3 origin,
         // (cosine-importance-sampled — the right strategy for the smooth gradient environment; see
         // pt_sample_environment_direction). MIS-combined with the background-miss BSDF partner above so the
         // two are not double counted. Skipped for the BSDF-only diagnostic (no NEE).
-        if (envImportanceSampling && !bsdfOnly) {
+        if (envImportanceSampling && pDiffuseSelect > 0.0) {
             float3 envOrigin = hit.frontFacing ? hit.shadingPosition : hit.position;
             float pdfEnv = 0.0;
             float3 wiEnv = pt_sample_environment_direction(normal, sampleIndex, vertexSeed * 6151u + 71u, pdfEnv);
@@ -735,8 +676,6 @@ static inline float3 pt_trace_path(float3 origin,
         if (lobes.pDiffuse + lobes.pSpecular + lobes.pClearcoat + lobes.pDiffuseTransmit + lobes.pTransmit <= 0.0) {
             break; // fully absorbed
         }
-        float NdotV = max(dot(normal, viewDir), 1e-4);
-        float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
         float baseAtten = lobes.baseAtten;
         float pDiffuse = lobes.pDiffuse;
         float pSpecular = lobes.pSpecular;
@@ -761,10 +700,8 @@ static inline float3 pt_trace_path(float3 origin,
         float3 exteriorOrigin = hit.frontFacing ? hit.shadingPosition : hit.position;
         prevBounceWasDiffuse = (lobeXi < pDiffuse); // lobe-split MIS bookkeeping for the next vertex's emission
 
-        // Balance-heuristic MIS bookkeeping: only the diffuse lobe is next-event-sampled (emitters + env),
-        // so only a diffuse continuation has a light-sampling partner. Reset the carried pdfs; the diffuse
-        // branch sets them to the chosen direction's solid-angle pdf.
-        prevDiffuseBsdfPdf = 0.0;
+        // Only diffuse paths also have an environment partner.
+        prevBsdfPdf = 0.0;
         prevDiffuseCosinePdf = 0.0;
 
         if (lobeXi < pDiffuse) {
@@ -784,7 +721,7 @@ static inline float3 pt_trace_path(float3 origin,
             // pdfs the next vertex's emissive hit / background miss use for their balance weights.
             float cosNext = max(dot(normal, nextDir), 0.0);
             prevDiffuseCosinePdf = cosNext * (1.0 / 3.14159265);
-            prevDiffuseBsdfPdf = pDiffuse * prevDiffuseCosinePdf;
+            prevBsdfPdf = pDiffuse * prevDiffuseCosinePdf;
         } else if (lobeXi < pDiffuse + pSpecular) {
             // GGX microfacet reflection via VNDF importance sampling: sample a visible half-vector,
             // reflect the ray about it; the BRDF*cos/pdf weight reduces to F * G2(V,L) / G1(V).
@@ -801,7 +738,11 @@ static inline float3 pt_trace_path(float3 origin,
                 break; // reflected below the surface: this path sample contributes nothing further
             }
             float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
-            float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
+            float g1 = pt_ggx_g1(NdotV, alpha);
+            if (sampleGlossy) {
+                prevBsdfPdf = pSpecular * g1 * pt_ggx_d_over_4nv(dot(normal, H), NdotV, alpha);
+            }
+            float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(g1, 1e-4);
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             // The opaque base holds (1 - transmission) of what the clearcoat passes on.
             throughput *= microFresnel * specWeight * baseAtten * (1.0 - transmission) / max(pSpecular, 1e-4);

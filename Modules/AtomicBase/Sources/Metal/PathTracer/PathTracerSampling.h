@@ -145,6 +145,16 @@ static inline float pt_ggx_g2(float NdotV, float NdotL, float alpha) {
     return 1.0 / (1.0 + pt_ggx_lambda(NdotV, alpha) + pt_ggx_lambda(NdotL, alpha));
 }
 
+// GGX reflection in solid angle. VNDF sampling contributes D * G1(V) * (V.H) / (N.V)
+// in half-vector space. The reflection Jacobian cancels V.H, leaving D * G1(V) / (4 N.V).
+// Keep the PT mirror alpha here: the raster distribution clamps to 0.04.
+static inline float pt_ggx_d_over_4nv(float NdotH, float NdotV, float alpha) {
+    float a2 = alpha * alpha;
+    float c2 = saturate(NdotH * NdotH);
+    float d = (1.0 - c2) + a2 * c2;
+    return a2 / (4.0 * pi * NdotV * d * d);
+}
+
 // Sample a visible microfacet normal in the tangent frame (+Z = surface normal).
 static inline float3 pt_sample_ggx_vndf(float3 Ve, float alpha, float u1, float u2) {
     float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));

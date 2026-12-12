@@ -563,8 +563,7 @@ static inline uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, 
 // forward light path (BSDF sampling) and the explicit next-event estimate sample this same emitter, so
 // their contributions are combined by the balance heuristic: w_bsdf = p_bsdf / (p_bsdf + p_light), with
 // both pdfs in the solid-angle measure at the PREVIOUS shading point.
-//   p_bsdf  — the diffuse continuation pdf carried forward (already scaled by the diffuse lobe-selection
-//             probability): pDiffuse * cos(theta_out) / pi. Passed in `prevDiffuseBsdfPdf`.
+//   p_bsdf  — the selected continuation lobe’s solid-angle PDF times its selection probability.
 //   p_light — the NEE pdf for THIS emitter triangle as it would have been sampled from the previous
 //             point: selectionPdf * dist^2 / (cosLight * area), where selectionPdf = power / totalPower
 //             is reconstructed from the hit triangle's luminance*area (matching the CPU-built CDF).
@@ -576,20 +575,21 @@ static inline float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,
                                         float3 triV0, float3 triV1, float3 triV2,
                                         float3 hitPosition,
                                         float3 prevShadingPoint,
-                                        float prevDiffuseBsdfPdf,
-                                        float totalEmissivePower) {
+                                        float prevBsdfPdf,
+                                        float totalEmissivePower, uint uniformCount) {
     float3 lightCross = cross(triV1 - triV0, triV2 - triV0);
     float area = max(0.5 * length(lightCross), 1e-8);
     float totalPower = max(totalEmissivePower, 1e-8);
-    float selectionPdf = clamp(preview_luminance(emitterRadiance) * area / totalPower, 0.0, 1.0);
+    float selectionPdf = uniformCount > 0u ? 1.0 / float(uniformCount)
+        : clamp(preview_luminance(emitterRadiance) * area / totalPower, 0.0, 1.0);
     float3 toLight = hitPosition - prevShadingPoint;
     float dist2 = max(dot(toLight, toLight), 1e-8);
     float3 wi = toLight * rsqrt(dist2);
     float3 lightNormal = normalize(lightCross);
     float cosLight = abs(dot(lightNormal, wi));
     float pLight = (cosLight > 1e-4) ? selectionPdf * dist2 / (cosLight * area) : 0.0;
-    float denom = prevDiffuseBsdfPdf + pLight;
-    return denom > 1e-8 ? (prevDiffuseBsdfPdf / denom) : 1.0;
+    float denom = prevBsdfPdf + pLight;
+    return denom > 1e-8 ? (prevBsdfPdf / denom) : 1.0;
 }
 
 // Re-evaluation of a neighbour/history reservoir's stored light sample at the CURRENT shading point — the

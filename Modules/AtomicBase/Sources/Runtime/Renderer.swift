@@ -1486,14 +1486,14 @@ public enum RendererLightSampling: String, Codable, CaseIterable, Sendable, Equa
 }
 
 /// Multiple-importance-sampling weighting for the path tracer's single-sample next-event estimation and
-/// its BSDF-sampling partner (a diffuse continuation that hits an emitter). Applies only to
+/// its BSDF-sampling partner (a diffuse or base GGX continuation that hits an emitter). Applies only to
 /// ``RendererLightSampling/nee``; ReSTIR keeps the binary lobe-split its reservoir derivation assumes.
 public enum RendererMISMode: String, Codable, CaseIterable, Sendable, Equatable {
     /// Binary lobe-split: NEE takes the whole diffuse direct-emissive term and the BSDF-sampled emissive
     /// hit is fully suppressed. Provably unbiased, but higher variance on glossy/emissive interplay.
     case binaryLobeSplit
     /// Balance heuristic: NEE and the BSDF-sampled emissive hit are combined with weights
-    /// `p_i / (p_nee + p_bsdf)` in the solid-angle measure. Lower glossy-emissive variance. The default.
+    /// `p_i / (p_nee + p_bsdf)` in the solid-angle measure. Balance each diffuse and base GGX lobe separately using its selection probability. The default.
     case balance
 }
 

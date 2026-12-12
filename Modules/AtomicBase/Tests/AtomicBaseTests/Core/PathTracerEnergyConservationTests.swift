@@ -117,13 +117,30 @@ final class PathTracerEnergyConservationTests: XCTestCase {
         return meanLinearRed(image, in: 8..<40)
     }
 
+    /// With a single vertex the continuation cannot find the lamp. The glossy NEE estimate must
+    /// still agree with an independent two-vertex BSDF estimate, also when the partner is enabled.
+    func testGlossyEmitterEnergyWithAndWithoutContinuation() async throws {
+        for metallic: Float in [0.5, 1] {
+            let reference = try await floorUnderPanel(emissionMap: 255, lightSampling: .bsdfOnly,
+                                                       metallic: metallic, depth: 2)
+            XCTAssertGreaterThan(reference, 0.02)
+            for depth in [1, 2] {
+                let sampled = try await floorUnderPanel(emissionMap: 255, lightSampling: .nee,
+                                                        metallic: metallic, depth: depth)
+                XCTAssertEqual(sampled, reference, accuracy: reference * 0.1, "metal=\(metallic), depth=\(depth)")
+            }
+        }
+    }
+
     /// Mean linear red of a white floor under a 0.6 m emissive panel whose emission map is `emissionMap` grey,
     /// in an otherwise black scene.
-    private func floorUnderPanel(emissionMap: UInt8, lightSampling: RendererLightSampling) async throws -> Double {
+    private func floorUnderPanel(emissionMap: UInt8, lightSampling: RendererLightSampling,
+                                 metallic: Float = 0, depth: Int = 3) async throws -> Double {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(.zero, colorEncoding: .linear), ambientLight: .none))
         let floor = BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear)
-        floor.surface.roughness = 1
+        floor.surface.metallic = metallic
+        floor.surface.roughness = metallic > 0 ? 0.35 : 1
         floor.surface.specularStrength = 0
         scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 10, depth: 10), material: floor)
 
@@ -139,7 +156,7 @@ final class PathTracerEnergyConservationTests: XCTestCase {
         let camera = scene.addCamera(position: Vector3(0, 3, 0.001), lookAt: .zero, fov: 25, near: 0.01, far: 50)
 
         let settings = RendererPathTracerSettings(
-            maxBounces: 3,
+            maxBounces: depth,
             denoiseStrength: 0,
             upscalerMode: .native,
             samplingBudget: .fixedSamples(256),
