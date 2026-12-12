@@ -363,6 +363,9 @@ struct MetalFrameGraphBuilder {
                     0
                 )
             }
+            // AO darkens only indirect light: opaque forward draws store its share in the scene colour's alpha.
+            context.frameUniforms.viewTransformOptions.w = rasterFrameSnapshot.settings.ambientOcclusion
+                .gpuWritesIndirectShare
             // Animated dither: slide the volumetric march's and the shadow PCF rotation's
             // gradient-noise patterns per frame so the TAA history averages them out (a static
             // pattern converges to the same noise — the viewport shimmer). Zero when TAA is off,
@@ -1135,6 +1138,7 @@ struct MetalFrameGraphBuilder {
                               height: graphHeight,
                               feedback: inputs.taaFeedback,
                               hdrResolve: hdrOrderingActive,
+                              passesAlpha: rasterFrameSnapshot.settings.ambientOcclusion.isEnabled,
                               commandBuffer: cmd
                           ) else {
                         // No resolve this frame (allocation failure): post reads the unresolved

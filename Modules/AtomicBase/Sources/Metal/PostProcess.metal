@@ -14,7 +14,8 @@ struct RasterPostUniforms {
     float4 bloomParams;       // x = enabled (0/1), y = threshold, z = intensity, w = radius multiplier
     float4 bloomOptions;      // x = soft knee, yzw = reserved
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = SSGI occlusion handoff (0/1, composite only)
-    float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)), zw = reserved
+    float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)),
+                              // z = scene alpha holds the indirect share AO darkens (0/1), w = reserved
     float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
     float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES / 3 ACES normalized-white), w = output dither amplitude in sRGB-encoded units (0 = off)
@@ -712,7 +713,8 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
                                          constant RasterPostUniforms& post [[buffer(0)]]) {
     constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texelSize = 1.0 / float2(sceneColor.get_width(), sceneColor.get_height());
-    float3 centerColor = max(sceneColor.sample(colorSampler, in.uv).rgb, float3(0.0));
+    float4 sceneSample = sceneColor.sample(colorSampler, in.uv);
+    float3 centerColor = max(sceneSample.rgb, float3(0.0));
     centerColor = max(composite_weighted_oit(centerColor, in.uv, oitAccumulation, oitRevealage), float3(0.0));
     // aoUpsampleParams.x > 0 selects the reduced-resolution AO pass (bilinear/bilateral upsample);
     // otherwise the estimator runs inline here at full resolution (the historical path).
@@ -726,6 +728,11 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     if (post.aoWorldParams.w > 0.5) {
         float ssgiConfidence = saturate(ssgiTexture.sample(colorSampler, in.uv).a);
         ao = mix(ao, 1.0, ssgiConfidence);
+    }
+    // Indirect share (aoDepthParams.z): the forward pass stored in alpha how much of each pixel is ambient /
+    // environment light, the only part AO stands for; direct light and emission keep their value.
+    if (post.aoDepthParams.z > 0.5) {
+        ao = mix(1.0, ao, saturate(sceneSample.a));
     }
 
     float3 bloom;

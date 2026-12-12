@@ -46,13 +46,42 @@ static inline float3 preview_background(float3 direction, constant PathTracerUni
     return mix(uniforms.backgroundHorizon.rgb, uniforms.backgroundGround.rgb, t);
 }
 
+// The host's environment cube (texture 11), shown and gathered in place of the background colours behind a
+// procedural-sky or cubemap background (`backgroundZenith.w == 2`), as the raster sky and IBL use it.
+struct PathTracerEnvironment {
+    texturecube<float> cube;
+};
+
+static inline bool preview_uses_environment_cube(constant PathTracerUniforms& uniforms) {
+    return uniforms.backgroundZenith.w > 1.5;
+}
+
+static inline float3 preview_environment_cube_radiance(float3 direction, constant PathTracerUniforms& uniforms,
+                                                       PathTracerEnvironment environment) {
+    constexpr sampler cubeSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+    return max(environment.cube.sample(cubeSampler, direction, level(0.0)).rgb, float3(0.0))
+        * max(uniforms.backgroundGround.w, 0.0);
+}
+
+static inline float3 preview_background(float3 direction, constant PathTracerUniforms& uniforms,
+                                        PathTracerEnvironment environment) {
+    return preview_uses_environment_cube(uniforms)
+        ? preview_environment_cube_radiance(direction, uniforms, environment)
+        : preview_background(direction, uniforms);
+}
+
 // Radiance the surroundings send *onto* the scene — what a continuation ray or an environment NEE
 // sample gathers when it escapes. The raster path lights every surface with the same constant
 // (`frame.environmentLighting`, its stand-in for image-based lighting), so with this the two paths
 // agree on an unoccluded surface exactly (radiance L over the hemisphere → outgoing albedo × L) and the
 // path tracer additionally occludes it where the raster path relies on AO. Without an authored term
 // the background colour keeps acting as the environment light, as before.
-static inline float3 preview_environment_radiance(float3 direction, constant PathTracerUniforms& uniforms) {
+static inline float3 preview_environment_radiance(float3 direction, constant PathTracerUniforms& uniforms,
+                                                  PathTracerEnvironment environment) {
+    // An environment cube lights the scene itself, as the raster path's IBL built from it does.
+    if (preview_uses_environment_cube(uniforms)) {
+        return preview_environment_cube_radiance(direction, uniforms, environment);
+    }
     if (uniforms.environmentLighting.w > 0.5) {
         return max(uniforms.environmentLighting.rgb, float3(0.0));
     }
@@ -539,6 +568,8 @@ static inline uint2 preview_clamped_coord(uint2 coord, int2 offset, uint width, 
 //   p_light — the NEE pdf for THIS emitter triangle as it would have been sampled from the previous
 //             point: selectionPdf * dist^2 / (cosLight * area), where selectionPdf = power / totalPower
 //             is reconstructed from the hit triangle's luminance*area (matching the CPU-built CDF).
+//             `emitterRadiance` must be the triangle's CONSTANT radiance (`preview_explicit_emission`), the
+//             one the CPU weighed it by, not the textured radiance at the hit point.
 // Folding the lobe-selection probability into p_bsdf is exactly what an earlier attempt omitted, which
 // under-counted emissive energy. `prevShadingPoint` is the previous vertex's position (the ray origin).
 static inline float pt_emitter_bsdf_mis_weight(float3 emitterRadiance,

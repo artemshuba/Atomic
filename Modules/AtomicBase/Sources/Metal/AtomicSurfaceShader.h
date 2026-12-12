@@ -138,10 +138,14 @@ static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& f
 }
 
 static float distribution_ggx(float NdotH, float roughness) {
+    // Written as (1 - cos²) + α²·cos² so the peak keeps its precision: with the 0.04 alpha floor, D at
+    // N·H = 1 is 1 / (π α²) ≈ 199, and the denominator never drops below α² > 0, so no clamp is needed
+    // (an earlier 1e-4 clamp on π·denom² cut that peak to 16 for every alpha under ≈ 0.075).
     float alpha = max(roughness, 0.04);
     float alpha2 = alpha * alpha;
-    float denom = (NdotH * NdotH) * (alpha2 - 1.0) + 1.0;
-    return alpha2 / max(pi * denom * denom, 0.0001);
+    float cos2 = saturate(NdotH * NdotH);
+    float denom = (1.0 - cos2) + alpha2 * cos2;
+    return alpha2 / (pi * denom * denom);
 }
 
 static float geometry_schlick_ggx(float NdotV, float roughness) {

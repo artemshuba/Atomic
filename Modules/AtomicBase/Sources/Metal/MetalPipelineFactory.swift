@@ -117,6 +117,10 @@ enum MetalPipelineFactory {
         // `kForwardFeatures` compiles out the shading this pipeline's draws cannot need.
         var featureMask = features.rawValue
         constants.setConstantValue(&featureMask, type: .uint, index: 3)
+        // `kForwardBlended`: a blended pipeline's alpha is coverage; an opaque one may carry the indirect
+        // share the post composite's AO reads instead.
+        var blended = isBlendingEnabled
+        constants.setConstantValue(&blended, type: .bool, index: 4)
         descriptor.fragmentFunction = try library.makeFunction(name: "f_main", constantValues: constants)
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
@@ -324,7 +328,8 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
         descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        // The scene colour's alpha is the forward pass's indirect share (post AO); reflections leave it be.
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .zero
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
         return try device.makeRenderPipelineState(descriptor: descriptor)
@@ -377,7 +382,8 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
         descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        // The scene colour's alpha is the forward pass's indirect share (post AO); reflections leave it be.
+        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .zero
         descriptor.colorAttachments[0].destinationRGBBlendFactor = .one
         descriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
         return try device.makeRenderPipelineState(descriptor: descriptor)

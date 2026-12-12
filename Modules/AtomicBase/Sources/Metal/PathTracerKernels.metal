@@ -22,10 +22,12 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
                                         texture2d<float> materialTextureAtlasSRGB8 [[texture(3)]],
                                         texture2d<float> materialTextureAtlasLinear8 [[texture(9)]],
                                         texture2d<float> materialTextureAtlasHDR [[texture(10)]],
+                                        texturecube<float> environmentCube [[texture(11)]],
                                         constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                         constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                         const device PathTracerReservoir* prevReservoir [[buffer(9)]],
                                         device PathTracerReservoir* currentReservoir [[buffer(10)]],
+                                        constant PathTracerTriangle* emissiveTriangles [[buffer(11)]],
                                         sampler materialSampler [[sampler(0)]],
                                         uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -43,7 +45,10 @@ kernel void path_tracer_first_hit(texture2d<float, access::read> previousAccumul
     PathTracerCutoutContext cutout{materialTextureAtlas, materialTextureRegions,
                                    (uint)uniforms.accumulation.y, materialSampler};
     BVHSceneQuery scene{triangles, triangleCount, nodes, nodeCount, rootNodeIndex, cutout};
-    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
+    PathTracerEmitters emitters{emissiveLights, emissiveTriangles, uniforms.accumulation.w};
+    PathTracerEnvironment environment{environmentCube};
+    preview_accumulate_pixel(scene, lights, emitters, environment, uniforms,
+                             materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
                              prevReservoir, currentReservoir,
@@ -73,10 +78,12 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                                  texture2d<float> materialTextureAtlasSRGB8 [[texture(3)]],
                                                  texture2d<float> materialTextureAtlasLinear8 [[texture(9)]],
                                                  texture2d<float> materialTextureAtlasHDR [[texture(10)]],
+                                                 texturecube<float> environmentCube [[texture(11)]],
                                                  constant PathTracerTextureRegion* materialTextureRegions [[buffer(7)]],
                                                  constant PathTracerEmissiveLight* emissiveLights [[buffer(8)]],
                                                  const device PathTracerReservoir* prevReservoir [[buffer(9)]],
                                                  device PathTracerReservoir* currentReservoir [[buffer(10)]],
+                                                 constant PathTracerTriangle* emissiveTriangles [[buffer(11)]],
                                                  sampler materialSampler [[sampler(0)]],
                                                  uint2 tid [[thread_position_in_grid]]) {
     uint width = nextAccumulation.get_width();
@@ -91,7 +98,10 @@ kernel void path_tracer_metal_rt_first_hit(texture2d<float, access::read> previo
                                    (uint)uniforms.accumulation.y, materialSampler};
     RTSceneQuery scene{triangles, triangleCount, instancePrimitiveOffsets, primitiveTriangleIndices,
                        accelerationStructure, cutout};
-    preview_accumulate_pixel(scene, lights, emissiveLights, uniforms, materialTextureAtlas, materialTextureRegions,
+    PathTracerEmitters emitters{emissiveLights, emissiveTriangles, uniforms.accumulation.w};
+    PathTracerEnvironment environment{environmentCube};
+    preview_accumulate_pixel(scene, lights, emitters, environment, uniforms,
+                             materialTextureAtlas, materialTextureRegions,
                              materialSampler, previousAccumulation, nextAccumulation, attributes, motion, depth,
                              diffuseAlbedo, specularAlbedo, roughness,
                              prevReservoir, currentReservoir,

@@ -67,6 +67,10 @@ final class MetalPathTracerCoordinator {
         pass.setQualitySettings(settings)
     }
 
+    func setEnvironmentCube(_ cube: MetalPathTracerPass.EnvironmentCube?) {
+        pass.setEnvironmentCube(cube)
+    }
+
     func reset() {
         pass.reset()
         metalRTBuilder.reset()

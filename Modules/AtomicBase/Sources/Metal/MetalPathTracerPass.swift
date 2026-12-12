@@ -76,9 +76,12 @@ private struct MetalPathTracerAccumulationKey: Equatable {
     var height: Int
     var backend: RayTracingBackend
     var sampling: MetalPathTracerSamplingKey
+    /// The environment cube shown and gathered, by identity and intensity (`nil` = none).
+    var environmentCube: MetalPathTracerPass.EnvironmentCubeKey?
 
     init(snapshot: SceneRenderSnapshot, width: Int, height: Int, backend: RayTracingBackend,
-         settings: RendererPathTracerSettings) {
+         settings: RendererPathTracerSettings, environmentCube: MetalPathTracerPass.EnvironmentCubeKey? = nil) {
+        self.environmentCube = environmentCube
         self.frameKey = PathTracerFrameKey(snapshot: snapshot)
         self.width = width
         self.height = height
@@ -219,6 +222,15 @@ final class MetalPathTracerPass {
     private var portalsBufferKey: [RendererSkyPortal] = []
     private var daylightScaleBufferKey: Float = 1
     private var emissiveLightsBuffer: MTLBuffer?
+    /// The host's environment cube (``setEnvironmentCube(_:)``).
+    private var environmentCube: EnvironmentCube?
+    /// A 1×1 black cube bound in its place when there is none, so the kernels' binding stays satisfied.
+    private var placeholderEnvironmentCube: MTLTexture?
+    /// Each emitter's packed triangle, at its index in `emissiveLightsBuffer`: next-event estimation reads
+    /// the radiance at a sampled point through it (UVs, map layout, emission texture) as a hit would.
+    private var emissiveTrianglesBuffer: MTLBuffer?
+    /// The texture references `emissiveTrianglesBuffer`'s slots were packed against.
+    private var emissiveTrianglesTextureReferences: [TextureReference] = []
     private var emissiveLightsCount = 0
     /// Sum of `luminance(radiance) * area` over all emitters (the emitter-selection CDF's normalizer).
     /// Broadcast into every emitter's `v2.w`, but also needed as a uniform so a BSDF continuation that hits
@@ -385,6 +397,12 @@ final class MetalPathTracerPass {
         resetSizeDependentTextures()
     }
 
+    /// Sets the environment cube the tracer shows and gathers behind a procedural-sky or cubemap background,
+    /// as the raster sky and IBL do. A change of cube or intensity restarts accumulation (through its key).
+    func setEnvironmentCube(_ cube: EnvironmentCube?) {
+        environmentCube = cube
+    }
+
     func setQualitySettings(_ settings: RendererPathTracerSettings) {
         let sanitizedSettings = settings.sanitized()
         guard sanitizedSettings != qualitySettings else { return }
@@ -440,6 +458,8 @@ final class MetalPathTracerPass {
         lightsBuffer = nil
         lightsBufferKey = nil
         emissiveLightsBuffer = nil
+        emissiveTrianglesBuffer = nil
+        emissiveTrianglesTextureReferences = []
         emissiveLightsCount = 0
         totalEmissivePower = 0
         emissiveLightsRevision = nil
@@ -628,7 +648,8 @@ final class MetalPathTracerPass {
             width: size.width,
             height: size.height,
             backend: backend,
-            settings: qualitySettings
+            settings: qualitySettings,
+            environmentCube: activeEnvironmentCube(for: snapshot).map(EnvironmentCubeKey.init)
         )
         let nextPresentationKey = MetalPathTracerPresentationKey(
             exposure: exposure, toneMapping: toneMappingMode, denoiser: qualitySettings.denoiser,
@@ -782,8 +803,12 @@ final class MetalPathTracerPass {
         encoder.setTexture(textureAtlasFrame.srgb8, index: 3)
         encoder.setTexture(textureAtlasFrame.linear8, index: 9)
         encoder.setTexture(textureAtlasFrame.half, index: 10)
+        let environmentCubeTexture = activeEnvironmentCube(for: snapshot)?.texture
+            ?? placeholderEnvironmentCubeTexture()
+        encoder.setTexture(environmentCubeTexture, index: 11)
         encoder.setBuffer(textureAtlasFrame.regionsBuffer, offset: 0, index: 7)
         encoder.setBuffer(emissiveLightsBuffer, offset: 0, index: 8)
+        encoder.setBuffer(emissiveTrianglesBuffer, offset: 0, index: 11)
         encoder.setBuffer(prevReservoir, offset: 0, index: 9)    // ReSTIR DI: previous-frame reservoir (read)
         encoder.setBuffer(currentReservoir, offset: 0, index: 10) // ReSTIR DI: current reservoir (write)
         if let materialSamplerState {
@@ -1025,7 +1050,7 @@ final class MetalPathTracerPass {
     ) -> Bool {
         guard let previous else { return false }
         if previous.width != next.width || previous.height != next.height || previous.backend != next.backend
-            || previous.sampling != next.sampling {
+            || previous.sampling != next.sampling || previous.environmentCube != next.environmentCube {
             return true
         }
         // Lens changes alter blur and cannot be recovered by rigid camera reprojection.
@@ -1536,10 +1561,16 @@ final class MetalPathTracerPass {
     @discardableResult
     private func updateEmissiveLights(_ snapshot: SceneRenderSnapshot) -> Bool {
         let revision = Self.emissiveContentHash(from: snapshot)
-        if emissiveLightsRevision == revision, emissiveLightsBuffer != nil {
+        if emissiveLightsRevision == revision, emissiveTrianglesTextureReferences == textureReferences,
+           emissiveLightsBuffer != nil, emissiveTrianglesBuffer != nil {
             return false
         }
-        let lights = Self.packEmissiveLights(from: snapshot)
+        let (lights, sources) = Self.packEmissiveLightsAndSources(from: snapshot)
+        let triangles = Self.packEmissiveTriangles(
+            from: snapshot,
+            sources: sources,
+            textureSlotsByReference: Self.textureSlotsByReference(textureReferences)
+        )
         emissiveLightsCount = lights.count
         // `v2.w` is the total emissive power broadcast to every emitter (see assignEmissiveImportanceSampling).
         totalEmissivePower = lights.first?.v2.w ?? 0
@@ -1547,6 +1578,8 @@ final class MetalPathTracerPass {
             ? [GPUPathTracerEmissiveLight(v0: .zero, v1: .zero, v2: .zero, emissionAndArea: .zero)]
             : lights
         emissiveLightsBuffer = makeBuffer(from: payload)
+        emissiveTrianglesBuffer = makeBuffer(from: triangles.isEmpty ? [GPUPathTracerTriangle.empty] : triangles)
+        emissiveTrianglesTextureReferences = textureReferences
         emissiveLightsRevision = revision
         return true
     }
@@ -1697,7 +1730,13 @@ final class MetalPathTracerPass {
     ) -> GPUPathTracerUniforms {
         let camera = snapshot.camera
         let daylightScale = qualitySettings.daylightScale
-        let background = Self.backgroundUniforms(for: snapshot.environment.background)
+        var background = Self.backgroundUniforms(for: snapshot.environment.background)
+        if let cube = activeEnvironmentCube(for: snapshot) {
+            // Kind 2: the cube replaces the gradient; its intensity rides in the ground colour's spare lane and
+            // takes the daylight scale as the background colours do (`scaledColor` keeps `w`).
+            background.zenith.w = 2
+            background.ground.w = cube.intensity * daylightScale
+        }
         // ReSTIR DI (RIS): number of emissive light candidates resampled per shading vertex; 0 selects the
         // single-sample NEE path; the sentinel 0xFFFFFFFF selects the BSDF-only diagnostic (no NEE). Packed
         // into the spare `acceleration.w` uniform slot.
@@ -1791,6 +1830,41 @@ final class MetalPathTracerPass {
     }
 
     /// `color`'s rgb times `scale`, its w kept.
+    /// The environment cube this frame uses: the host's, behind the backgrounds the raster sky pass replaces
+    /// with it (`MetalSkyRenderer`: a procedural sky or a cubemap; a colour background stays a colour).
+    private func activeEnvironmentCube(for snapshot: SceneRenderSnapshot) -> EnvironmentCube? {
+        guard let environmentCube, environmentCube.texture.textureType == .typeCube else {
+            return nil
+        }
+        switch snapshot.environment.background {
+        case .proceduralSky, .cubemap:
+            return environmentCube
+        case .rendererDefault, .color:
+            return nil
+        }
+    }
+
+    private func placeholderEnvironmentCubeTexture() -> MTLTexture? {
+        if let placeholderEnvironmentCube {
+            return placeholderEnvironmentCube
+        }
+        let descriptor = MTLTextureDescriptor.textureCubeDescriptor(
+            pixelFormat: .rgba16Float, size: 1, mipmapped: false)
+        descriptor.usage = .shaderRead
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        let black = [Float16](repeating: 0, count: 4)
+        for face in 0..<6 {
+            black.withUnsafeBytes { bytes in
+                texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: face,
+                                withBytes: bytes.baseAddress!, bytesPerRow: 8, bytesPerImage: 8)
+            }
+        }
+        texture.label = "Path Tracer Placeholder Environment Cube"
+        placeholderEnvironmentCube = texture
+        return texture
+    }
+
     private static func scaledColor(_ color: SIMD4<Float>, by scale: Float) -> SIMD4<Float> {
         SIMD4<Float>(color.x * scale, color.y * scale, color.z * scale, color.w)
     }
@@ -2023,19 +2097,33 @@ final class MetalPathTracerPass {
         return triangles
     }
 
+    /// Where an emitter's triangle comes from: its snapshot item and the triangle's ordinal within it.
+    struct EmissiveTriangleSource: Equatable {
+        var item: Int
+        var triangle: Int
+    }
+
     /// Collects the scene's emissive triangles (world-space) into a light list for path-tracer NEE.
     /// Self-contained (positions + radiance + area), so it is independent of acceleration-structure
     /// triangle ordering and works for both the compute and hardware backends.
     static func packEmissiveLights(from snapshot: SceneRenderSnapshot) -> [GPUPathTracerEmissiveLight] {
+        packEmissiveLightsAndSources(from: snapshot).lights
+    }
+
+    /// The emissive light list and, at each index, where its triangle comes from.
+    static func packEmissiveLightsAndSources(
+        from snapshot: SceneRenderSnapshot
+    ) -> (lights: [GPUPathTracerEmissiveLight], sources: [EmissiveTriangleSource]) {
         var lights: [GPUPathTracerEmissiveLight] = []
-        for item in snapshot.items {
+        var sources: [EmissiveTriangleSource] = []
+        for (itemIndex, item) in snapshot.items.enumerated() {
             let emission = emissionColorAndStrength(for: item.material)
             let radiance = SIMD3<Float>(emission.x, emission.y, emission.z) * emission.w
             guard max(radiance.x, max(radiance.y, radiance.z)) > 1e-4 else { continue }
             let vertices = item.vertices
             guard vertices.count >= 3 else { continue }
 
-            func emit(_ i0: Int, _ i1: Int, _ i2: Int) {
+            func emit(_ i0: Int, _ i1: Int, _ i2: Int, ordinal: Int) {
                 guard vertices.indices.contains(i0),
                       vertices.indices.contains(i1),
                       vertices.indices.contains(i2) else { return }
@@ -2050,22 +2138,49 @@ final class MetalPathTracerPass {
                     v2: SIMD4<Float>(p2.x, p2.y, p2.z, 0),
                     emissionAndArea: SIMD4<Float>(radiance.x, radiance.y, radiance.z, area)
                 ))
+                sources.append(EmissiveTriangleSource(item: itemIndex, triangle: ordinal))
             }
 
             if item.indices.isEmpty {
                 var v = 0
-                while v + 2 < vertices.count { emit(v, v + 1, v + 2); v += 3 }
+                while v + 2 < vertices.count { emit(v, v + 1, v + 2, ordinal: v / 3); v += 3 }
             } else {
                 var i = 0
                 while i + 2 < item.indices.count {
-                    emit(Int(item.indices[i]), Int(item.indices[i + 1]), Int(item.indices[i + 2]))
+                    emit(Int(item.indices[i]), Int(item.indices[i + 1]), Int(item.indices[i + 2]), ordinal: i / 3)
                     i += 3
                 }
             }
         }
 
         assignEmissiveImportanceSampling(to: &lights)
-        return lights
+        return (lights, sources)
+    }
+
+    /// Packs each emitter's triangle as the scene's triangle buffer packs it (same UVs, map layout, material
+    /// lanes and texture slots), in light-list order, so NEE evaluates a sampled point as a hit on it would.
+    static func packEmissiveTriangles(
+        from snapshot: SceneRenderSnapshot,
+        sources: [EmissiveTriangleSource],
+        textureSlotsByReference: [TextureReference: Float]
+    ) -> [GPUPathTracerTriangle] {
+        var packedItems: [Int: [GPUPathTracerTriangle]] = [:]
+        return sources.map { source in
+            if packedItems[source.item] == nil {
+                let item = snapshot.items[source.item]
+                var triangles = Array(repeating: GPUPathTracerTriangle.empty, count: item.triangleCount)
+                packPrimitiveOrderedTriangles(
+                    from: item,
+                    into: &triangles,
+                    range: 0..<item.triangleCount,
+                    textureSlotsByReference: textureSlotsByReference,
+                    motionRows: motionDeltaRows(nil)
+                )
+                packedItems[source.item] = triangles
+            }
+            let triangles = packedItems[source.item] ?? []
+            return triangles.indices.contains(source.triangle) ? triangles[source.triangle] : .empty
+        }
     }
 
     /// Emissive importance sampling: weight emitter selection by power (luminance(radiance) * area)
@@ -3074,4 +3189,24 @@ private func transformedUV(
         uv.x * transform.scale.x + transform.offset.x,
         uv.y * transform.scale.y + transform.offset.y
     )
+}
+
+extension MetalPathTracerPass {
+    /// The host's environment cube and the intensity it is shown and gathered at. Unchecked `Sendable`: the
+    /// tracer only reads the texture, which the environment coordinator never writes once loaded.
+    struct EnvironmentCube: @unchecked Sendable {
+        var texture: MTLTexture
+        var intensity: Float
+    }
+
+    /// An ``EnvironmentCube`` by identity, for the accumulation key.
+    struct EnvironmentCubeKey: Equatable {
+        var texture: ObjectIdentifier
+        var intensity: Float
+
+        init(_ cube: EnvironmentCube) {
+            texture = ObjectIdentifier(cube.texture)
+            intensity = cube.intensity
+        }
+    }
 }

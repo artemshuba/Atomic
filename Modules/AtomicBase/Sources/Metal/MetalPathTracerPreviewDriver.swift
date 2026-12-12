@@ -83,6 +83,8 @@ final class MetalPathTracerPreviewDriver {
         var requestedHeight: Int
         var frameSlot: Int
         var clearColor: MTLClearColor
+        /// The host's environment cube, shown and gathered behind a procedural-sky or cubemap background.
+        var environmentCube: MetalPathTracerPass.EnvironmentCube? = nil
     }
 
     /// Ray-traces `snapshot`, upscales, and blits the composited color into `targetTexture` using
@@ -109,6 +111,7 @@ final class MetalPathTracerPreviewDriver {
             plainTemporalSupported: MetalTemporalUpscaler.supportsDevice(device)
         )
         coordinator.setQualitySettings(passSettings)
+        coordinator.setEnvironmentCube(input.environmentCube)
         resetTemporalHistoriesIfModeChanged(to: input.pathTracerSettings.upscalerMode)
         stats.pathTracerRequestedUpscaler = input.pathTracerSettings.upscalerMode
         stats.pathTracerAppliedUpscaler = .native

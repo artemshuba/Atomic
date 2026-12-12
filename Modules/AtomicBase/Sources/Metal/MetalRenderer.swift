@@ -1637,6 +1637,15 @@ public final class MetalRenderer: @MainActor Renderer {
         }
     }
 
+    /// The environment cube the path tracer shows and gathers behind a procedural-sky or cubemap background:
+    /// the one the raster sky samples, at the same intensity.
+    private var pathTracerEnvironmentCube: MetalPathTracerPass.EnvironmentCube? {
+        guard let texture = environmentCoordinator.environmentTexture, texture.textureType == .typeCube else {
+            return nil
+        }
+        return MetalPathTracerPass.EnvironmentCube(texture: texture, intensity: environmentCoordinator.intensity)
+    }
+
     private func prepareEnvironmentIBLIfNeeded() {
         environmentCoordinator.prepareIBLIfNeeded(commandQueue: queue)
     }
@@ -3131,7 +3140,8 @@ public final class MetalRenderer: @MainActor Renderer {
             requestedWidth: requestedWidth,
             requestedHeight: requestedHeight,
             frameSlot: frameSlot,
-            clearColor: clearColor(for: submission.environment.background)
+            clearColor: clearColor(for: submission.environment.background),
+            environmentCube: pathTracerEnvironmentCube
         )
 
         let chromePasses = rasterPasses
@@ -3957,6 +3967,10 @@ public final class MetalRenderer: @MainActor Renderer {
                     0
                 )
             }
+            // AO darkens only indirect light: with the composite to apply it, opaque forward draws store its
+            // share in the scene colour's alpha.
+            frameU.viewTransformOptions.w = options.includesPostProcessing
+                ? rasterFrameSnapshot.settings.ambientOcclusion.gpuWritesIndirectShare : 0
             if rtShadowPlan.isActive, let rtResult = contentPasses.encodeRayTracedShadowMask(
                 plan: rtShadowPlan,
                 snapshot: rasterFrameSnapshot,
@@ -4319,6 +4333,9 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         camera.aspect = savedAspect
 
+        // A `.cubemap` background loads its cube here too: a still may be the first frame that needs it.
+        applySceneBackgroundEnvironment(scene.environment.background)
+        let environmentCube = pathTracerEnvironmentCube
         let backend = pathTracerBackend
         let exposure = self.exposure
         let quality = pathTracerSettings
@@ -4347,6 +4364,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 library: library,
                 resourceCache: cache,
                 postProcess: postProcess,
+                environmentCube: environmentCube,
                 completionPolicy: completionPolicy
             )
         }
@@ -4426,7 +4444,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 requestedWidth: target.renderWidth,
                 requestedHeight: target.renderHeight,
                 frameSlot: 0,
-                clearColor: clearColor(for: submission.environment.background)
+                clearColor: clearColor(for: submission.environment.background),
+                environmentCube: pathTracerEnvironmentCube
             )
             var stats = RendererStats()
             let encoded = pathTracerPreviewDriver.encode(

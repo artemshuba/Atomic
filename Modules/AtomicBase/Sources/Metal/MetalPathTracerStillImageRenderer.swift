@@ -151,6 +151,7 @@ final class PathTracerStillSession {
         library: MTLLibrary,
         resourceCache: MetalResourceCache,
         postProcess: PathTracerStillPostProcess? = nil,
+        environmentCube: MetalPathTracerPass.EnvironmentCube? = nil,
         completionPolicy: MetalCommandCompletionPolicy = .init()
     ) {
         let factor = max(1, min(supersampleFactor, 4))
@@ -176,6 +177,7 @@ final class PathTracerStillSession {
         } catch {
             return nil
         }
+        pass.setEnvironmentCube(environmentCube)
 
         self.device = device
         self.queue = queue

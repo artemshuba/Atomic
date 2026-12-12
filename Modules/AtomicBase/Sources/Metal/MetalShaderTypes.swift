@@ -275,7 +275,8 @@ struct GPUVelocityDrawUniforms {
 struct GPUTemporalAAUniforms {
     /// x = history feedback (`RendererAntiAliasingSettings/temporalFeedback`), y = history valid
     /// (0 = output the current frame unblended and restart accumulation), z = HDR resolve
-    /// (scene-referred inputs, Karis luminance-weighted blend — HDR ordering), w = reserved.
+    /// (scene-referred inputs, Karis luminance-weighted blend — HDR ordering), w = carry the current
+    /// frame's alpha (the indirect share the post AO reads) instead of writing 1.
     var params: SIMD4<Float>
 }
 

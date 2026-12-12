@@ -36,7 +36,8 @@ struct TAAVertexOut {
 // Uniform layout mirrors the Swift `GPUTemporalAAUniforms`.
 struct TAAUniforms {
     // x = history feedback (0.5...0.98), y = history valid (0/1),
-    // z = HDR resolve (scene-referred inputs, luminance-weighted blend), w = reserved.
+    // z = HDR resolve (scene-referred inputs, luminance-weighted blend), w = pass the current frame's
+    // alpha through (it carries the forward pass's indirect share for the post AO) instead of writing 1.
     float4 params;
 };
 
@@ -82,9 +83,12 @@ fragment float4 f_taa_resolve(TAAVertexOut in [[stage_in]],
     float2 texel = 1.0 / dims;
     float2 uv = in.uv;
 
-    float3 current = currentColor.sample(pointSampler, uv).rgb;
+    float4 currentSample = currentColor.sample(pointSampler, uv);
+    float3 current = currentSample.rgb;
+    // The indirect share belongs to this frame's surface at this pixel; it is not accumulated.
+    float alpha = taa.params.w > 0.5 ? currentSample.a : 1.0;
     if (taa.params.y < 0.5) {
-        return float4(current, 1.0);
+        return float4(current, alpha);
     }
 
     // One 3x3 sweep gathers both rectification bounds (YCoCg min/max of the current
@@ -113,7 +117,7 @@ fragment float4 f_taa_resolve(TAAVertexOut in [[stage_in]],
     float2 historyUV = uv + motion * texel;
     if (any(historyUV < float2(0.0)) || any(historyUV > float2(1.0))) {
         // Reprojected off-screen (includes the camera-cut case): no usable history.
-        return float4(current, 1.0);
+        return float4(current, alpha);
     }
 
     float3 history = historyColor.sample(linearSampler, historyUV).rgb;
@@ -136,5 +140,5 @@ fragment float4 f_taa_resolve(TAAVertexOut in [[stage_in]],
         // Display-referred resolve (the original behavior, byte-identical).
         resolved = mix(current, history, feedback);
     }
-    return float4(resolved, 1.0);
+    return float4(resolved, alpha);
 }

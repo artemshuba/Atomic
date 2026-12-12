@@ -1260,9 +1260,18 @@ extension RendererAmbientOcclusionSettings {
     /// `GPURasterPostUniforms.aoDepthParams`: x/y = the perspective projection's depth terms
     /// `A = P[2][2]` and `B = P[2][3]`, which reconstruct positive view distance from sampled
     /// device depth as `viewDistance = B / (depth + A)` (right-handed projection, NDC depth
-    /// 0 = near … 1 = far). zw = reserved.
+    /// 0 = near … 1 = far). z = the scene colour's alpha holds the share of each pixel that is indirect
+    /// light, the only part AO darkens (the forward pass writes it whenever AO is on, see
+    /// ``gpuWritesIndirectShare``). w = reserved.
     func gpuDepthParams(projectionMatrix: Matrix4x4) -> SIMD4<Float> {
-        SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], 0, 0)
+        SIMD4<Float>(projectionMatrix[2, 2], projectionMatrix[2, 3], gpuWritesIndirectShare, 0)
+    }
+
+    /// `FrameUniforms.viewTransformOptions.w` and `aoDepthParams.z`: whether opaque forward draws store
+    /// their indirect share in the scene colour's alpha for the post composite's AO. On exactly when AO
+    /// is, so the composite reads that alpha only on frames that wrote it.
+    var gpuWritesIndirectShare: Float {
+        isEnabled ? 1 : 0
     }
 
     /// `GPURasterPostUniforms.aoUpsampleParams`: x = post-composite AO source mode

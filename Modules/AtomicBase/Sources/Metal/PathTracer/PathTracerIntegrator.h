@@ -94,12 +94,101 @@ static inline float pt_environment_pdf(float3 origin, float3 normal, float3 dire
         + ptPortalSampleShare * pt_portal_pdf(origin, direction, lights, uniforms);
 }
 
+// --- BSDF lobes ---------------------------------------------------------------------------------
+// The layered surface the integrator samples: a clearcoat reflects `ccReflect` of the light and passes
+// `baseAtten` on; of that, `transmission` goes to the dielectric (glass) lobe and the rest to the opaque
+// base, whose Fresnel `fresnel` feeds the specular lobe and whose remainder is diffuse, split between
+// reflection and a thin sheet's diffuse transmission.
+//
+// One vertex picks ONE lobe with probability w_lobe / wTotal and weights it by its physical share over that
+// probability, so every lobe's share must appear in its weight: the probabilities only decide variance.
+// Next-event estimation samples the diffuse reflection directly, so it uses the same `diffuseReflectance`
+// as the diffuse continuation; balance MIS combines the two only when they estimate the same integrand.
+struct PathTracerLobes {
+    float3 fresnel;            // the opaque base's view Fresnel (approximate: at N·V, not per microfacet)
+    float ccReflect;           // share the clearcoat reflects
+    float baseAtten;           // share the clearcoat passes to the base
+    float3 diffuseReflectance; // diffuse-reflection albedo after every layer above it (BRDF = this / π)
+    float3 diffuseTransmittance; // a thin sheet's diffuse transmission, likewise
+    float pDiffuse;
+    float pSpecular;
+    float pClearcoat;
+    float pDiffuseTransmit;
+    float pTransmit;
+};
+
+static inline PathTracerLobes pt_surface_lobes(PreviewMaterialSample material, float3 normal, float3 viewDir,
+                                               float transmission, float diffuseTransmission) {
+    PathTracerLobes lobes;
+    float NdotV = max(dot(normal, viewDir), 1e-4);
+    float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
+    lobes.fresnel = fresnel_schlick(NdotV, F0);
+    lobes.ccReflect = material.clearcoat > 0.0 ? fresnel_schlick(NdotV, float3(0.04)).x * material.clearcoat : 0.0;
+    lobes.baseAtten = 1.0 - lobes.ccReflect;
+
+    float3 diffuseAlbedo = material.baseColor * (1.0 - material.metallic);
+    float3 diffuseBase = diffuseAlbedo * (float3(1.0) - lobes.fresnel) * lobes.baseAtten * (1.0 - transmission);
+    lobes.diffuseReflectance = diffuseBase * (1.0 - diffuseTransmission);
+    lobes.diffuseTransmittance = diffuseBase * diffuseTransmission;
+
+    // Selection weights: roughly each lobe's energy, cheap to compute. Any positive weight is unbiased.
+    float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * (1.0 - diffuseTransmission);
+    float wDiffuseTransmit = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * diffuseTransmission;
+    // Transmissive surfaces reflect through the dielectric lobe, so the opaque GGX specular lobe holds only
+    // the non-transmissive share (avoids reflecting twice).
+    float wSpecular = preview_luminance(lobes.fresnel) * (1.0 - transmission);
+    float wTotal = wDiffuse + wDiffuseTransmit + wSpecular + transmission + lobes.ccReflect;
+    float inverseTotal = wTotal > 1e-4 ? 1.0 / wTotal : 0.0;
+    lobes.pDiffuse = wDiffuse * inverseTotal;
+    lobes.pSpecular = wSpecular * inverseTotal;
+    lobes.pClearcoat = lobes.ccReflect * inverseTotal;
+    lobes.pDiffuseTransmit = wDiffuseTransmit * inverseTotal;
+    lobes.pTransmit = transmission * inverseTotal;
+    return lobes;
+}
+
+// --- Emitters -------------------------------------------------------------------------------------
+// Emissive triangles are sampled by next-event estimation from the list in `emissiveLights`, and each has
+// its packed triangle at the same index in `emissiveTriangles`, so a sampled point reads its radiance
+// exactly as a ray that hits it does: through the triangle's UVs, map layout and emission texture.
+
+struct PathTracerEmitters {
+    constant PathTracerEmissiveLight* lights;
+    constant PathTracerTriangle* triangles;
+    uint count;
+};
+
+/// Radiance the emitter `index` sends from barycentric (`su`, `b1`) toward `shadingPoint` — what a ray
+/// from there would gather on hitting it (`pt_trace_path`'s emissive and self-emission terms).
+static inline float3 pt_emitter_radiance(PathTracerEmitters emitters, uint index, float su, float b1,
+                                         float3 shadingPoint,
+                                         PathTracerTextureAtlas materialTextureAtlas,
+                                         constant PathTracerTextureRegion* materialTextureRegions,
+                                         uint materialTextureRegionCount,
+                                         sampler materialSampler,
+                                         int bakedLightingMode) {
+    PathTracerTriangle triangle = emitters.triangles[index];
+    float3 point = triangle.v0.xyz * (1.0 - su) + triangle.v1.xyz * b1 + triangle.v2.xyz * (su - b1);
+    float3 toPoint = point - shadingPoint;
+    float distance = length(toPoint);
+    float3 direction = distance > 1e-6 ? toPoint / distance : float3(0.0, 1.0, 0.0);
+    PreviewHit hit;
+    preview_accept_triangle_hit(hit, shadingPoint, direction, distance, float2(b1, su - b1), triangle);
+    bool unlit = triangle.material.z > 0.5 || triangle.normalAndLighting.w <= 0.5;
+    return unlit
+        ? preview_unlit_surface_radiance(hit, direction, materialTextureAtlas, materialTextureRegions,
+                                         materialTextureRegionCount, materialSampler, bakedLightingMode)
+        : preview_emission(hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+                           materialSampler);
+}
+
 template<typename Scene>
 static inline float3 pt_trace_path(float3 origin,
                             float3 direction,
                             thread const Scene& scene,
                             constant PathTracerLight* lights,
-                            constant PathTracerEmissiveLight* emissiveLights,
+                            PathTracerEmitters emitters,
+                            PathTracerEnvironment environment,
                             constant PathTracerUniforms& uniforms,
                             PathTracerTextureAtlas materialTextureAtlas,
                             constant PathTracerTextureRegion* materialTextureRegions,
@@ -118,6 +207,7 @@ static inline float3 pt_trace_path(float3 origin,
                             uint2 pixelCoord,
                             uint frameWidth,
                             uint frameHeight) {
+    constant PathTracerEmissiveLight* emissiveLights = emitters.lights;
     float3 throughput = float3(1.0);
     float3 radiance = float3(0.0);
     bool prevBounceWasDiffuse = false; // lobe-split MIS: was the previous continuation the diffuse lobe?
@@ -152,8 +242,14 @@ static inline float3 pt_trace_path(float3 origin,
         russianRouletteStart = 2u;
     }
 
-    bool envImportanceSampling = uniforms.samplingParams.z > 0.5;
+    // The `.bsdfOnly` diagnostic turns every light-sampling strategy off, the environment's included: a
+    // continuation that escapes then has no partner and keeps its whole weight.
+    bool bsdfOnlySampling = uniforms.acceleration.w == 0xFFFFFFFFu;
+    bool envImportanceSampling = uniforms.samplingParams.z > 0.5 && !bsdfOnlySampling;
     for (uint bounce = 0u; bounce < maxBounces; ++bounce) {
+        // The last vertex's continuation is never traced, so its light samples have no partner to share
+        // their weight with: they take all of it, and the vertex picks no continuation.
+        bool lastVertex = bounce + 1u >= maxBounces;
         // The camera ray sees what the raster camera draws; every later ray meets all geometry.
         PreviewHit hit = scene.closestHit(rayOrigin, rayDir, INFINITY, 0.0001, bounce == 0u);
         if (!hit.didHit) {
@@ -177,8 +273,8 @@ static inline float3 pt_trace_path(float3 origin,
                 }
             }
             // The camera ray shows the backdrop; anything after it gathers the environment *light*.
-            float3 escaped = bounce == 0u ? preview_background(rayDir, uniforms)
-                                          : preview_environment_radiance(rayDir, uniforms);
+            float3 escaped = bounce == 0u ? preview_background(rayDir, uniforms, environment)
+                                          : preview_environment_radiance(rayDir, uniforms, environment);
             radiance += throughput * envMisWeight * escaped;
             break;
         }
@@ -248,11 +344,9 @@ static inline float3 pt_trace_path(float3 origin,
                     } else {
                         // Balance-heuristic MIS: the diffuse continuation is the light path's BSDF-sampling
                         // partner of the explicit NEE on this emitter — combine them (see the helper).
-                        float3 emitterRadiance = preview_unlit_surface_radiance(
-                            hit, rayDir, materialTextureAtlas, materialTextureRegions,
-                            materialTextureRegionCount, materialSampler, int(uniforms.cameraLens.w));
                         emissiveMisWeight = pt_emitter_bsdf_mis_weight(
-                            emitterRadiance, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
+                            preview_explicit_emission(hit.triangle),
+                            hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
                             hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y);
                     }
                 }
@@ -296,7 +390,8 @@ static inline float3 pt_trace_path(float3 origin,
             } else if (singleSampleNeeVertex) {
                 selfEmissionMisWeight = (uniforms.samplingParams.x > 0.5)
                     ? pt_emitter_bsdf_mis_weight(
-                        material.emission, hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
+                        preview_explicit_emission(hit.triangle),
+                        hit.triangle.v0.xyz, hit.triangle.v1.xyz, hit.triangle.v2.xyz,
                         hit.position, rayOrigin, prevDiffuseBsdfPdf, uniforms.samplingParams.y)
                     : 0.0; // binary lobe-split
             }
@@ -331,37 +426,19 @@ static inline float3 pt_trace_path(float3 origin,
         uint emissiveCount = neeEmissiveCount;
         uint risCandidates = neeRisCandidates; // 0 -> single-sample NEE; 0xFFFFFFFF -> BSDF-only (no NEE)
         bool bsdfOnly = risCandidates == 0xFFFFFFFFu;
-        float3 diffuseBRDF = material.baseColor * (1.0 - material.metallic) * (1.0 - diffuseTransmission)
-            * (1.0 / 3.14159265);
-
-        // Diffuse lobe-selection probability, computed here (before NEE) so both the balance-heuristic NEE
-        // weight and the continuation-lobe pick below share ONE value. It must match the lobe weighting
-        // used for continuation selection further down (kept in sync by construction). Balance MIS folds
-        // this factor into the BSDF-sampling pdf p_bsdf = pDiffuseSelect * cosSurface / pi.
+        // The surface's lobes, shared by the light samples below and the continuation: NEE estimates the
+        // diffuse reflection the continuation would otherwise carry, with the same BRDF and, for balance MIS,
+        // the continuation's density p_bsdf = pDiffuse * cos / pi.
+        PathTracerLobes lobes = pt_surface_lobes(material, normal, viewDir, transmission, diffuseTransmission);
+        float3 diffuseBRDF = lobes.diffuseReflectance * (1.0 / 3.14159265);
         bool balanceMisEnabled = uniforms.samplingParams.x > 0.5;
-        float pDiffuseSelect;
-        {
-            float3 nDiff = normalize(material.normal);
-            float NdotVsel = max(dot(nDiff, viewDir), 1e-4);
-            float3 F0sel = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
-            float3 fresnelSel = fresnel_schlick(NdotVsel, F0sel);
-            float ccAmountSel = material.clearcoat;
-            float ccReflectSel = ccAmountSel > 0.0
-                ? fresnel_schlick(NdotVsel, float3(0.04)).x * ccAmountSel : 0.0;
-            float3 diffuseAlbedoSel = material.baseColor * (1.0 - material.metallic);
-            float wDiffuseSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission) * (1.0 - diffuseTransmission);
-            float wDiffuseTransmitSel = preview_luminance(diffuseAlbedoSel) * (1.0 - transmission) * diffuseTransmission;
-            float wSpecularSel = preview_luminance(fresnelSel) * (1.0 - transmission);
-            float wTotalSel = wDiffuseSel + wDiffuseTransmitSel + wSpecularSel + transmission + ccReflectSel;
-            pDiffuseSelect = wTotalSel > 1e-4 ? (wDiffuseSel / wTotalSel) : 0.0;
-        }
+        float pDiffuseSelect = lobes.pDiffuse;
         if (emissiveCount > 0u && risCandidates > 0u && !bsdfOnly) {
             // ReSTIR DI (RIS): stream `risCandidates` emissive samples and resample one with probability
             // proportional to its unshadowed contribution (weighted reservoir sampling), then shade the
             // winner with a single shadow ray. Unbiased — only the variance drops. The diffuse
             // BSDF->emissive-hit partner is fully suppressed under RIS (NEE takes the whole diffuse term).
             float wSum = 0.0;
-            float3 selectedIntegrand = float3(0.0); // f(X) = diffuseBRDF * cosSurface * Le (unshadowed)
             float selectedTarget = 0.0;             // p̂(X) = luminance(f(X))
             float3 selectedWi = float3(0.0);
             float selectedDist = 0.0;
@@ -390,13 +467,12 @@ static inline float3 pt_trace_path(float3 origin,
                 if (cosLight <= 1e-4) { continue; }
                 float area = max(light.emissionAndArea.w, 1e-8);
                 float sourcePdf = selectionPdf * dist2 / (cosLight * area); // q(x), solid angle
-                float3 integrand = diffuseBRDF * cosSurface * light.emissionAndArea.rgb; // f(x)
-                float target = preview_luminance(integrand); // p̂(x)
+                // p̂(x): the unshadowed contribution with the emitter's constant radiance.
+                float target = preview_luminance(diffuseBRDF * cosSurface * light.emissionAndArea.rgb);
                 if (target <= 0.0) { continue; }
                 float w = target / max(sourcePdf, 1e-8);
                 wSum += w;
                 if (preview_hash_unit(cseed * 2654435761u + 7u) * wSum < w) { // replace with prob w/wSum
-                    selectedIntegrand = integrand;
                     selectedTarget = target;
                     selectedWi = wi;
                     selectedDist = dist;
@@ -437,7 +513,7 @@ static inline float3 pt_trace_path(float3 origin,
                             wSum += prevContribution;
                             reservoirM += prevM;
                             if (preview_hash_unit(vertexSeed * 40543u + 101u) * wSum < prevContribution) {
-                                selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                                selectedTarget = ev.target;
                                 selectedWi = ev.wi; selectedDist = ev.dist;
                                 selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                             }
@@ -488,19 +564,26 @@ static inline float3 pt_trace_path(float3 origin,
                     wSum += contribution;
                     reservoirM += nbM;
                     if (preview_hash_unit(tseed * 2654435761u + 97u) * wSum < contribution) {
-                        selectedIntegrand = ev.integrand; selectedTarget = ev.target;
+                        selectedTarget = ev.target;
                         selectedWi = ev.wi; selectedDist = ev.dist;
                         selectedLight = ev.light; selectedSu = ev.su; selectedB1 = ev.b1;
                     }
                 }
             }
 
-            // Unbiased contribution weight W = (wSum / M) / p̂(selected); shade with one shadow ray.
+            // Unbiased contribution weight W = (wSum / M) / p̂(selected); shade with one shadow ray. The
+            // target p̂ uses each emitter's constant radiance (cheap, positive wherever it emits); the winner
+            // is shaded with what it really sends from its point, emission texture included, which RIS
+            // allows: f(Y) · W stays unbiased for any target that covers f.
             float reservoirW = 0.0;
             if (wSum > 0.0 && selectedTarget > 0.0) {
                 reservoirW = (wSum / reservoirM) / selectedTarget;
                 if (scene.visibility(hit.frontFacing ? hit.shadingPosition : hit.position, normal, selectedWi, selectedDist - 0.002) > 0.5) {
-                    radiance += throughput * selectedIntegrand * reservoirW;
+                    float3 emitted = pt_emitter_radiance(emitters, selectedLight, selectedSu, selectedB1,
+                        hit.position, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+                        materialSampler, int(uniforms.cameraLens.w));
+                    float selectedCos = max(dot(normal, selectedWi), 0.0);
+                    radiance += throughput * diffuseBRDF * selectedCos * emitted * reservoirW;
                 }
             }
 
@@ -552,13 +635,15 @@ static inline float3 pt_trace_path(float3 origin,
                 // lobe-split (legacy): NEE takes the whole term (w_nee = 1) and the BSDF partner is
                 // suppressed at the emissive hit — provably unbiased, matches RIS.
                 float neeMisWeight = 1.0;
-                if (balanceMisEnabled) {
+                if (balanceMisEnabled && !lastVertex) {
                     float pBsdf = pDiffuseSelect * cosSurface * (1.0 / 3.14159265);
                     float denom = pdfLight + pBsdf;
                     neeMisWeight = denom > 1e-8 ? (pdfLight / denom) : 1.0;
                 }
-                radiance += throughput * neeMisWeight * diffuseBRDF * cosSurface * light.emissionAndArea.rgb
-                    / max(pdfLight, 1e-6);
+                float3 emitted = pt_emitter_radiance(emitters, li, su, b1, hit.position,
+                    materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
+                    int(uniforms.cameraLens.w));
+                radiance += throughput * neeMisWeight * diffuseBRDF * cosSurface * emitted / max(pdfLight, 1e-6);
             }
         }
 
@@ -584,18 +669,22 @@ static inline float3 pt_trace_path(float3 origin,
             float cosEnv = dot(normal, wiEnv);
             if (cosEnv > 1e-4 && pdfEnv > 1e-6 &&
                 scene.visibility(envOrigin, normal, wiEnv, 1e16) > 0.5) {
-                float3 envRadiance = preview_environment_radiance(wiEnv, uniforms);
+                float3 envRadiance = preview_environment_radiance(wiEnv, uniforms, environment);
                 // Balance MIS: w_env = p_env / (p_env + p_bsdf), p_bsdf = pDiffuseSelect * p_env for the
                 // sampled direction (both solid-angle). Binary lobe-split takes the full env term (w = 1)
                 // and the background-miss partner is suppressed (envImportanceSampling gates that path too).
                 float envNeeMisWeight = 1.0;
-                if (balanceMisEnabled) {
+                if (balanceMisEnabled && !lastVertex) {
                     float pBsdfEnv = pDiffuseSelect * cosEnv * (1.0 / 3.14159265);
                     float denom = pdfEnv + pBsdfEnv;
                     envNeeMisWeight = denom > 1e-8 ? (pdfEnv / denom) : 1.0;
                 }
                 radiance += throughput * envNeeMisWeight * diffuseBRDF * cosEnv * envRadiance / pdfEnv;
             }
+        }
+
+        if (lastVertex) {
+            break;
         }
 
         // Russian roulette: unbiased termination of low-throughput paths.
@@ -607,35 +696,19 @@ static inline float3 pt_trace_path(float3 origin,
             throughput /= survive;
         }
 
-        // Pick ONE continuation lobe (diffuse / specular / transmission) by approximate per-lobe
-        // importance — the selection probability only affects variance, not bias. Specular is now
-        // GGX VNDF importance-sampled (P1); diffuse is cosine-sampled; transmission stays approximate.
-        float3 diffuseAlbedo = material.baseColor * (1.0 - material.metallic);
-        float NdotV = max(dot(normal, viewDir), 1e-4);
-        float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
-        float3 fresnel = fresnel_schlick(NdotV, F0);
-
-        // Clearcoat: a thin clear-dielectric (F0=0.04) layer on top. It reflects `ccReflect` of the
-        // incoming energy through its own GGX lobe; the remainder (`baseAtten`) reaches the base lobes.
-        float ccAmount = material.clearcoat;
-        float ccReflect = ccAmount > 0.0 ? fresnel_schlick(NdotV, float3(0.04)).x * ccAmount : 0.0;
-        float baseAtten = 1.0 - ccReflect;
-
-        float wDiffuse = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * (1.0 - diffuseTransmission);
-        float wDiffuseTransmit = preview_luminance(diffuseAlbedo) * (1.0 - transmission) * diffuseTransmission;
-        // Transmissive surfaces reflect through the dielectric lobe below, so keep the opaque GGX
-        // specular lobe weighted only by the non-transmissive fraction (avoids double reflection).
-        float wSpecular = preview_luminance(fresnel) * (1.0 - transmission);
-        float wTransmit = transmission;
-        float wClearcoat = ccReflect;
-        float wTotal = wDiffuse + wSpecular + wTransmit + wClearcoat + wDiffuseTransmit;
-        if (wTotal < 1e-4) {
+        // Pick ONE continuation lobe by the selection weights `pt_surface_lobes` gives (they only decide
+        // variance) and weight it by its physical share over that probability. Specular is GGX VNDF
+        // importance-sampled (P1); diffuse is cosine-sampled.
+        if (lobes.pDiffuse + lobes.pSpecular + lobes.pClearcoat + lobes.pDiffuseTransmit + lobes.pTransmit <= 0.0) {
             break; // fully absorbed
         }
-        float pDiffuse = wDiffuse / wTotal;
-        float pSpecular = wSpecular / wTotal;
-        float pClearcoat = wClearcoat / wTotal;
-        float pDiffuseTransmit = wDiffuseTransmit / wTotal;
+        float NdotV = max(dot(normal, viewDir), 1e-4);
+        float3 F0 = mix(float3(0.08 * material.specularStrength), material.baseColor, material.metallic);
+        float baseAtten = lobes.baseAtten;
+        float pDiffuse = lobes.pDiffuse;
+        float pSpecular = lobes.pSpecular;
+        float pClearcoat = lobes.pClearcoat;
+        float pDiffuseTransmit = lobes.pDiffuseTransmit;
 
         float lobeXi = preview_hash_unit(vertexSeed * 40503u + 7u);
         float3 nextDir;
@@ -672,8 +745,7 @@ static inline float3 pt_trace_path(float3 origin,
                 break; // below the surface: absorbed, not re-hit
             }
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
-            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten * (1.0 - diffuseTransmission)
-                / max(pDiffuse, 1e-4);
+            throughput *= lobes.diffuseReflectance / max(pDiffuse, 1e-4);
             // p_bsdf(nextDir) = pDiffuse * cos(theta_next) / pi; p_env(nextDir) = cos(theta_next) / pi (the
             // env NEE cosine-samples the same distribution). Both in the solid-angle measure — the partner
             // pdfs the next vertex's emissive hit / background miss use for their balance weights.
@@ -698,7 +770,8 @@ static inline float3 pt_trace_path(float3 origin,
             float3 microFresnel = fresnel_schlick(max(dot(H, viewDir), 1e-4), F0);
             float specWeight = pt_ggx_g2(NdotV, NdotL, alpha) / max(pt_ggx_g1(NdotV, alpha), 1e-4);
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
-            throughput *= microFresnel * specWeight * baseAtten / max(pSpecular, 1e-4);
+            // The opaque base holds (1 - transmission) of what the clearcoat passes on.
+            throughput *= microFresnel * specWeight * baseAtten * (1.0 - transmission) / max(pSpecular, 1e-4);
         } else if (lobeXi < pDiffuse + pSpecular + pClearcoat) {
             // Clearcoat GGX lobe: the same VNDF reflection as specular, but a clear-dielectric F0=0.04 and
             // the clearcoat roughness. It sits on top of the base, so it is not attenuated by baseAtten.
@@ -714,7 +787,7 @@ static inline float3 pt_trace_path(float3 origin,
             if (ccNdotL <= 1e-4) {
                 break; // reflected below the surface
             }
-            float ccFresnelMicro = fresnel_schlick(max(dot(ccH, viewDir), 1e-4), float3(0.04)).x * ccAmount;
+            float ccFresnelMicro = fresnel_schlick(max(dot(ccH, viewDir), 1e-4), float3(0.04)).x * material.clearcoat;
             float ccWeight = pt_ggx_g2(NdotV, ccNdotL, ccAlpha) / max(pt_ggx_g1(NdotV, ccAlpha), 1e-4);
             nextOrigin = exteriorOrigin + geometricNormal * surfaceBias;
             throughput *= ccFresnelMicro * ccWeight / max(pClearcoat, 1e-4);
@@ -728,8 +801,7 @@ static inline float3 pt_trace_path(float3 origin,
                 break;
             }
             nextOrigin = hit.position - geometricNormal * surfaceBias;
-            throughput *= diffuseAlbedo * (float3(1.0) - fresnel) * baseAtten * diffuseTransmission
-                / max(pDiffuseTransmit, 1e-4);
+            throughput *= lobes.diffuseTransmittance / max(pDiffuseTransmit, 1e-4);
         } else {
             // Rough dielectric (glass): a GGX microfacet normal sampled from the visible distribution
             // stands in for the surface normal, exact Fresnel at that microfacet picks reflection vs
@@ -802,8 +874,8 @@ static inline float3 pt_trace_path(float3 origin,
                     throughput *= max(material.baseColor, float3(0.02)); // approximate single-pass glass tint
                 }
             }
-            float pTransmit = max(1.0 - pDiffuse - pSpecular - pClearcoat - pDiffuseTransmit, 1e-4);
-            throughput *= baseAtten / pTransmit;
+            // The dielectric holds `transmission` of what the clearcoat passes on.
+            throughput *= baseAtten * transmission / max(lobes.pTransmit, 1e-4);
         }
 
         if (dot(nextDir, nextDir) < 1e-6 ||
@@ -860,7 +932,8 @@ static inline void pt_generate_primary_ray(constant PathTracerUniforms& uniforms
 template<typename Scene>
 static inline void preview_accumulate_pixel(thread const Scene& scene,
                                      constant PathTracerLight* lights,
-                                     constant PathTracerEmissiveLight* emissiveLights,
+                                     PathTracerEmitters emitters,
+                                     PathTracerEnvironment environment,
                                      constant PathTracerUniforms& uniforms,
                                      PathTracerTextureAtlas materialTextureAtlas,
                                      constant PathTracerTextureRegion* materialTextureRegions,
@@ -915,10 +988,10 @@ static inline void preview_accumulate_pixel(thread const Scene& scene,
     float primaryRoughness = 1.0;
     float3 color;
     if (triangleCount == 0) {
-        color = preview_background(direction, uniforms);
+        color = preview_background(direction, uniforms, environment);
     } else {
         color = pt_trace_path(
-            origin, direction, scene, lights, emissiveLights, uniforms,
+            origin, direction, scene, lights, emitters, environment, uniforms,
             materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
             frameIndex, tid.x + tid.y * width,
             hitNormal, hitDistance, hitPrevPosition, primaryDiffuseAlbedo, primarySpecularAlbedo, primaryRoughness,

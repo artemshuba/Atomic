@@ -175,14 +175,12 @@ static inline float pt_dielectric_fresnel(float cosThetaI, float etaI, float eta
     return 0.5 * (Rs * Rs + Rp * Rp);
 }
 
-// Environment (analytic-gradient background) importance sampling for a diffuse surface. The PT background
-// is the zenith/horizon/ground gradient (`preview_background`), not an HDR texture, so a diffuse surface's
-// best importance strategy for it is cosine-weighted hemisphere sampling: the sampling pdf `cos/pi` already
-// matches the diffuse BRDF*cos integrand, so a full luminance alias table over such a smooth analytic
-// gradient adds no meaningful variance reduction for diffuse shading (an HDR environment map — not yet
-// bound to the PT kernel — is where an alias table pays off; see the GI design doc's env-IS note).
-// Returns the sampled direction and its solid-angle pdf; the caller evaluates `preview_background(wi)`,
-// shadow-checks, and MIS-combines with the background-miss BSDF partner.
+// Environment importance sampling for a diffuse surface: cosine-weighted hemisphere sampling, whose pdf
+// `cos/pi` matches the diffuse BRDF*cos integrand. That is all a smooth environment (the zenith/horizon/ground
+// gradient) needs; the host's environment cube (`preview_environment_cube_radiance`) is gathered the same way,
+// unbiased, and a luminance alias table over it is where further variance reduction lies (see the GI design
+// doc's env-IS note). Returns the sampled direction and its solid-angle pdf; the caller evaluates
+// `preview_environment_radiance(wi)`, shadow-checks, and MIS-combines with the background-miss BSDF partner.
 static inline float3 pt_sample_environment_direction(float3 normal, uint sampleIndex, uint seed, thread float& pdf) {
     float3 wi = preview_cosine_weighted_hemisphere_direction(normal, sampleIndex, seed);
     pdf = max(dot(normal, wi), 0.0) * (1.0 / 3.14159265);

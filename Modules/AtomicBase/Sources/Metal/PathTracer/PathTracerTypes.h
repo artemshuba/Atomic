@@ -251,9 +251,9 @@ struct PathTracerUniforms {
     float4 viewport;
     float4 principalPointAndCounts;
     float4 ambient;
-    float4 backgroundZenith;
+    float4 backgroundZenith;    // rgb = zenith colour, w = background kind (0 constant, 1 gradient, 2 environment cube)
     float4 backgroundHorizon;
-    float4 backgroundGround;
+    float4 backgroundGround;    // rgb = ground colour, w = environment cube intensity (kind 2)
     float4 viewOptions;
     uint4 acceleration;
     uint4 accumulation;
