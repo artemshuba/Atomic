@@ -5,27 +5,39 @@ import Foundation
 ///
 /// - **Sky on surfaces** (``tracesSkyOnSurfaces``): with
 ///   ``RendererShadowSettings/cachesRayTracedShadowsOnSurfaces``, the surface atlas gains a layer of sky
-///   visibility. Each texel traces cosine-weighted rays over its hemisphere; a ray that leaves the scene, or ends
-///   outside every room of ``rooms``, sees the sky. The ambient and environment terms are scaled by it. Like the
-///   lights' layers it is traced once, in slices, and again only where moved casters change it.
+///   visibility. A texel in a room aims its rays at the openings (``portals``), weighted by how much of its
+///   hemisphere each covers; any other texel traces cosine-weighted rays over its hemisphere, and a ray that
+///   leaves the scene, or ends outside every room of ``rooms``, sees the sky. The ambient and environment terms
+///   are scaled by it. Like the lights' layers it is traced once, in slices, and again only where moved casters
+///   change it.
 /// - **Rooms** (``rooms``): what each room adds to the ambient term (the light its surfaces bounce) and how much
 ///   sky a surface without a place in the atlas sees there. A surface looks the room up a short step in front of
 ///   it, so each face of a wall reads its own room.
+/// - **Gain** (``daylightGain``): inside a room the sky, the bounce and the directional lights are scaled by it,
+///   as a camera exposed for the rooms; lamps keep their light.
 ///
-/// Off by default: output is unchanged until a host enables it. Direct lights are unaffected. The path tracer
-/// computes this light itself and ignores these settings.
+/// Off by default: output is unchanged until a host enables it. The path tracer computes this light itself and
+/// ignores these settings.
 public struct RendererInteriorDaylightSettings: Equatable, Sendable {
     /// Whether the surface atlas traces sky visibility. Needs cached surface shadows. Default `false`.
     public var tracesSkyOnSurfaces: Bool
     /// The rooms' bounced light and sky; `nil` adds none.
     public var rooms: RendererRoomLightGrid?
+    /// The openings the sky shines in through, for the atlas's rays from inside the rooms. Without them those
+    /// rays spread over the hemisphere, and a room that sees a little sky comes out noisy.
+    public var portals: [RendererSkyPortal]
+    /// The gain on the daylight inside the rooms, 1 as outside. Needs ``rooms``.
+    public var daylightGain: Float
 
     /// Creates interior daylight settings.
-    public init(tracesSkyOnSurfaces: Bool = false, rooms: RendererRoomLightGrid? = nil) {
+    public init(tracesSkyOnSurfaces: Bool = false, rooms: RendererRoomLightGrid? = nil,
+                portals: [RendererSkyPortal] = [], daylightGain: Float = 1) {
         self.tracesSkyOnSurfaces = tracesSkyOnSurfaces
         self.rooms = rooms
+        self.portals = portals
+        self.daylightGain = daylightGain
     }
 
     /// Whether any of it changes the picture.
-    var isEnabled: Bool { tracesSkyOnSurfaces || rooms != nil }
+    public var isEnabled: Bool { tracesSkyOnSurfaces || rooms != nil }
 }

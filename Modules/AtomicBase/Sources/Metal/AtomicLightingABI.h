@@ -189,7 +189,7 @@ struct FrameUniforms {
     float4 interiorDaylightParams;    // x = surface atlas layer of sky visibility (-1 none), y = room grid bound (0/1),
                                       // z = room lookup offset in front of a surface (m), w = grid cell size (m)
     float4 interiorDaylightGrid;      // xy = world (x, z) of the grid's origin, z = columns, w = rows
-    float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling
+    float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling, z = daylight gain in a room
 };
 
 // =============================================================================

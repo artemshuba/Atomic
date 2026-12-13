@@ -354,8 +354,16 @@ kernel void rt_shadow_bake_listed(texture2d_array<float, access::write> mask [[t
 // The rooms a sky ray may end in (`RendererRoomLightGrid`): a ray that ends in one stays in the house, a ray that
 // ends anywhere else (the ground, the garden, above the storey) or nowhere sees the sky.
 struct RTSkyRooms {
-    float4 grid;   // xy = world (x, z) of the grid's origin, z = columns, w = rows
-    float4 params; // x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = grid bound (0/1)
+    float4 grid;    // xy = world (x, z) of the grid's origin, z = columns, w = rows
+    float4 params;  // x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = grid bound (0/1)
+    float4 portals; // x = portal count, y = samples along each side of a portal, z = room lookup offset (m)
+};
+
+// An opening the sky shines in through (`RendererSkyPortal`), for the rays from inside the rooms.
+struct RTSkyPortal {
+    float4 centerAndHalfWidth;   // xyz = centre, w = half its width (m)
+    float4 normalAndHalfHeight;  // xyz = unit plane normal, w = half its height (m)
+    float4 widthAxis;            // xyz = unit axis its width runs along
 };
 
 // How far before a ray's hit the room is looked up, so a hit on a wall reads the side the ray came from.
@@ -374,12 +382,61 @@ static bool rt_sky_point_in_room(float3 position, texture2d<float> rooms, consta
     return rooms.read(uint2(cell)).a >= 0.0;
 }
 
-// The share of the sky `position` sees over the hemisphere of `normal`, cosine-weighted: `samples` rays on a
-// golden-angle spiral, turned by `seed` per texel, so neighbouring texels do not share one pattern.
+// The share of the sky a point in a room sees through `portals`: each opening's share of the cosine-weighted
+// hemisphere, `cos θ · cos θ' · dA / (π d²)` over a jittered grid of points on it, where the way to the point is
+// clear. What lies past an opening counts as sky, the ground as well, as for the hemisphere's rays.
+static float rt_sky_through_portals(float3 origin, float3 normal, uint seed,
+                                    constant RTSkyPortal* portals, constant RTSkyRooms& grid,
+                                    instance_acceleration_structure accelerationStructure) {
+    uint side = max(uint(grid.portals.y), 1u);
+    float cellShare = 1.0 / float(side * side);
+    uint state = seed;
+    float seen = 0.0;
+    for (uint p = 0; p < uint(grid.portals.x); ++p) {
+        RTSkyPortal portal = portals[p];
+        float3 center = portal.centerAndHalfWidth.xyz;
+        float3 planeNormal = portal.normalAndHalfHeight.xyz;
+        float3 widthAxis = portal.widthAxis.xyz;
+        float3 heightAxis = cross(planeNormal, widthAxis);
+        float halfWidth = portal.centerAndHalfWidth.w;
+        float halfHeight = portal.normalAndHalfHeight.w;
+        // A point in the opening's plane sees none of it; one facing away from it neither.
+        if (abs(dot(origin - center, planeNormal)) < 1.0e-3) continue;
+        if (dot(normal, center - origin) + halfWidth + halfHeight <= 0.0) continue;
+
+        float area = 4.0 * halfWidth * halfHeight;
+        for (uint i = 0; i < side * side; ++i) {
+            float2 jitter = float2(rt_shadow_rand(state), rt_shadow_rand(state));
+            float2 cell = (float2(float(i % side), float(i / side)) + jitter) / float(side) * 2.0 - 1.0;
+            float3 target = center + widthAxis * (cell.x * halfWidth) + heightAxis * (cell.y * halfHeight);
+            float3 toTarget = target - origin;
+            float distance = length(toTarget);
+            float3 direction = toTarget / max(distance, 1.0e-4);
+            float cosReceiver = dot(normal, direction);
+            if (cosReceiver <= 0.0) continue;
+            float cosOpening = abs(dot(planeNormal, direction));
+            if (rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0), accelerationStructure)) {
+                continue;
+            }
+            seen += cosReceiver * cosOpening * area * cellShare / (M_PI_F * max(distance * distance, 1.0e-4));
+        }
+    }
+    return saturate(seen);
+}
+
+// The share of the sky `position` sees over the hemisphere of `normal`, cosine-weighted. In a room with openings
+// it aims at them (`rt_sky_through_portals`); elsewhere `samples` rays on a golden-angle spiral, turned by `seed`
+// per texel, so neighbouring texels do not share one pattern.
 static float rt_sky_visibility(float3 position, float3 normal, uint samples, uint seed,
                                instance_acceleration_structure accelerationStructure,
-                               texture2d<float> rooms, constant RTSkyRooms& grid) {
+                               texture2d<float> rooms, constant RTSkyRooms& grid,
+                               constant RTSkyPortal* portals) {
     if (dot(normal, normal) < 0.25) return 1.0;
+    if (grid.portals.x > 0.5 && grid.params.w > 0.5
+        && rt_sky_point_in_room(position + normal * grid.portals.z, rooms, grid)) {
+        return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, seed, portals, grid,
+                                      accelerationStructure);
+    }
     float3 tangent;
     float3 bitangent;
     rt_shadow_basis(normal, tangent, bitangent);
@@ -422,13 +479,14 @@ kernel void rt_sky_bake(texture2d_array<float, access::write> mask [[texture(0)]
                         instance_acceleration_structure accelerationStructure [[buffer(2)]],
                         constant uint& samples [[buffer(3)]],
                         constant RTSkyRooms& grid [[buffer(5)]],
+                        constant RTSkyPortal* portals [[buffer(6)]],
                         uint gid [[thread_position_in_grid]]) {
     float4 position = texels[2 * gid];
     float3 normal = texels[2 * gid + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
-                                         accelerationStructure, rooms, grid);
+                                         accelerationStructure, rooms, grid, portals);
     mask.write(float4(visibility), coord, uint(sky.params.z));
 }
 
@@ -441,13 +499,14 @@ kernel void rt_sky_bake_listed(texture2d_array<float, access::write> mask [[text
                                constant uint& samples [[buffer(3)]],
                                device const uint* indices [[buffer(4)]],
                                constant RTSkyRooms& grid [[buffer(5)]],
+                               constant RTSkyPortal* portals [[buffer(6)]],
                                uint gid [[thread_position_in_grid]]) {
     float4 position = texels[2 * indices[gid]];
     float3 normal = texels[2 * indices[gid] + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
-                                         accelerationStructure, rooms, grid);
+                                         accelerationStructure, rooms, grid, portals);
     mask.write(float4(visibility), coord, uint(sky.params.z));
 }
 

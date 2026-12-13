@@ -84,10 +84,13 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
     /// set by the host from its own geometry (the region of the building it occludes) and its own exposure
     /// for the rooms, not authored per scene. The surface shadow cache, its fades and the light-preview
     /// flag follow the host's own interaction state (a slider drag, a blocker edit), not the scene. Interior
-    /// daylight follows the host's view (rooms shown closed) and its room grid comes from the host's plan.
+    /// daylight follows the host's view (rooms shown closed); its room grid and openings come from the host's plan,
+    /// its gain from the host's exposure for the rooms.
     private static let deliberatelyUneditableProperties = [
         "shadow.cachesRayTracedShadowsOnSurfaces",
         "shadow.fadesSurfaceShadows",
+        "shadow.interiorDaylight.daylightGain",
+        "shadow.interiorDaylight.portals",
         "shadow.interiorDaylight.rooms",
         "shadow.interiorDaylight.tracesSkyOnSurfaces",
         "shadow.isPreviewingLightChange",

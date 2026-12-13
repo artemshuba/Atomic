@@ -1624,6 +1624,9 @@ static float4 shade_surface(ForwardSurface surface,
     // openings it sees — traced on the surface atlas, else the room's mean — and the room adds the light its
     // surfaces bounce. A surface with a place in the atlas outside every room still sees only the sky it traced.
     bool interiorSky = false;
+    // The daylight's gain in a room (`daylightGain`): the sky, the bounce and the directional lights, as a camera
+    // exposed for the rooms.
+    float interiorGain = 1.0;
     if ((features & forwardFeatureInteriorDaylight) != 0) {
         float4 room = interior_room_light(frame, roomLightTexture, worldPos, N);
         int skyLayer = int(frame.interiorDaylightParams.x);
@@ -1639,7 +1642,8 @@ static float4 shade_surface(ForwardSurface surface,
             diffuseIrradiance = openSky * skyVisibility;
         }
         if (room.a >= 0.0) {
-            diffuseIrradiance += room.rgb;
+            interiorGain = frame.interiorDaylightHeights.z;
+            diffuseIrradiance = (diffuseIrradiance + room.rgb) * interiorGain;
         }
     }
 
@@ -2036,6 +2040,9 @@ static float4 shade_surface(ForwardSurface surface,
         float3 radiance = light.colorAndIntensity.rgb * light.colorAndIntensity.w * attenuation;
         if (!isDirectional && !isSpot) {
             radiance *= point_light_shade(light, -lightDir);
+        }
+        if (isDirectional) {
+            radiance *= interiorGain;
         }
         if (isDirectional && sunShelterActive) {
             // The sun through a window counts as daylight under the roof, scaled as the sky is there.

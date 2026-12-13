@@ -81,10 +81,17 @@ final class MetalSurfaceShadowCache {
     }
 
     /// The sky's layer (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`): traced like a light's, after
-    /// them, by its own kernels, with the rooms its rays may end in.
-    struct Sky {
+    /// them, by its own kernels, with the rooms its rays may end in and the openings they aim at.
+    struct Sky: Equatable {
         /// The rooms a sky ray may end in; nil: every hit stays in the house.
         let rooms: RendererRoomLightGrid?
+        /// The openings the rays from inside a room aim at, at most ``maximumPortalCount``.
+        let portals: [RendererSkyPortal]
+
+        init(rooms: RendererRoomLightGrid?, portals: [RendererSkyPortal] = []) {
+            self.rooms = rooms
+            self.portals = Array(portals.prefix(MetalSurfaceShadowCache.maximumPortalCount))
+        }
     }
 
     /// Switches a pass between the lights' kernel and the sky's as it moves from one layer to the next, binding
@@ -210,8 +217,11 @@ final class MetalSurfaceShadowCache {
     private static let sampleCount = 16
     /// Sky rays per texel: the sky's visibility changes slowly across a surface, but a coarse count bands it.
     private static let skySampleCount = 64
-    /// A sky texel's share of the per-frame budget, in lights' texels: its rays are as many more.
-    private static let skyTexelCost = skySampleCount / sampleCount
+    /// The most openings the sky's rays aim at: their uniforms are set inline, within Metal's 4 KB.
+    static let maximumPortalCount = 64
+    /// Points along each side of an opening the sky's rays aim at: 36 per opening. Fewer leave a room lit through a
+    /// doorway mottled.
+    private static let portalSamplesPerSide = 6
 
     private lazy var skyPipeline = try? MetalPipelineFactory.makeComputePipelineState(
         device: device, library: library, function: "rt_sky_bake")
@@ -219,8 +229,14 @@ final class MetalSurfaceShadowCache {
         device: device, library: library, function: "rt_sky_bake_listed")
     /// The rooms of the sky's rays, as `rt_sky_bake` reads them.
     private lazy var skyRoomTexture = MetalRoomLightGridTexture(device: device)
-    /// The rooms the sky was last keyed with, and their key: what decides whether a ray stays in the house.
-    private var skyRoomsKey: (rooms: RendererRoomLightGrid?, key: Float)?
+    /// The sky the layer was last keyed with, and its key: what decides where its rays go and end.
+    private var skyKey: (sky: Sky, key: Float)?
+
+    /// A sky texel's share of the per-frame budget, in lights' texels: its rays are as many more.
+    private var skyTexelCost: Int {
+        let portalRays = (skyKey?.sky.portals.count ?? 0) * Self.portalSamplesPerSide * Self.portalSamplesPerSide
+        return max(Self.skySampleCount, portalRays) / Self.sampleCount
+    }
     /// A one-texel stand-in for no rooms: `rt_sky_bake` reads none, but its texture must be bound.
     private lazy var emptyRoomTexture: MTLTexture? = {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1,
@@ -258,7 +274,7 @@ final class MetalSurfaceShadowCache {
                 accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
                 commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
         let skyLayer = sky.map { _ in lights.count }
-        let lights = sky.map { lights + [skyLight(layer: lights.count, rooms: $0.rooms)] } ?? lights
+        let lights = sky.map { lights + [skyLight(layer: lights.count, sky: $0)] } ?? lights
         let output = encodeLayers(scene: scene, settings: settings, incremental: incremental, preview: preview,
                                   fade: fade, sharedOrder: sharedOrder, lights: lights,
                                   casterGeneration: casterGeneration, accelerationFrame: accelerationFrame,
@@ -360,7 +376,7 @@ final class MetalSurfaceShadowCache {
         for index in dirty where budget > 0 {
             var light = lights[index]
             guard let state = kernels.bind(for: light) else { break }
-            let cost = light.isSky ? Self.skyTexelCost : 1
+            let cost = light.isSky ? skyTexelCost : 1
             let count = min(grid.count - cursor, budget / cost)
             guard count > 0 else { break }
             let offset = cursor * MemoryLayout<LightmapAtlasLayout.Texel>.stride
@@ -552,7 +568,7 @@ final class MetalSurfaceShadowCache {
         while budget > 0, update.light < lists.count {
             let list = lists[update.light]
             var light = lights[update.light]
-            let cost = light.isSky ? Self.skyTexelCost : 1
+            let cost = light.isSky ? skyTexelCost : 1
             if let indices = list.indices, update.cursor < list.count {
                 guard let state = kernels.bind(for: light) else { break }
                 let count = min(list.count - update.cursor, budget / cost)
@@ -583,47 +599,67 @@ final class MetalSurfaceShadowCache {
         light.isSky ? skySampleCount : sampleCount
     }
 
-    /// The sky's entry among the lights, at `layer`. Keyed by what decides where its rays end (the rooms' shape,
-    /// not their light), so a change of the rooms' light alone traces nothing again.
-    private func skyLight(layer: Int, rooms: RendererRoomLightGrid?) -> GPURTShadowLight {
-        if skyRoomsKey == nil || skyRoomsKey?.rooms != rooms {
-            skyRoomsKey = (rooms, Self.shapeKey(of: rooms))
-            skyRoomTexture.update(to: rooms)
+    /// The sky's entry among the lights, at `layer`. Keyed by what decides where its rays go and end (the rooms'
+    /// shape and the openings, not the rooms' light), so a change of the rooms' light alone traces nothing again.
+    private func skyLight(layer: Int, sky: Sky) -> GPURTShadowLight {
+        if skyKey?.sky != sky {
+            skyKey = (sky, Self.shapeKey(of: sky))
+            skyRoomTexture.update(to: sky.rooms)
         }
         return GPURTShadowLight(positionOrDirectionAndType: SIMD4<Float>(0, 1, 0, GPURTShadowLight.skyType),
-                                params: SIMD4<Float>(0, 0, Float(layer), skyRoomsKey?.key ?? 0))
+                                params: SIMD4<Float>(0, 0, Float(layer), skyKey?.key ?? 0))
     }
 
-    /// A key of where `rooms` lie, exact as a `Float` (24 bits): the grid and which cells are in a room.
-    private static func shapeKey(of rooms: RendererRoomLightGrid?) -> Float {
-        guard let rooms else { return 0 }
-
+    /// A key of where `sky`'s rooms lie and its openings, exact as a `Float` (24 bits).
+    private static func shapeKey(of sky: Sky) -> Float {
         var hasher = Hasher()
-        hasher.combine(rooms.origin.x)
-        hasher.combine(rooms.origin.y)
-        hasher.combine(rooms.cellSize)
-        hasher.combine(rooms.columns)
-        hasher.combine(rooms.rows)
-        hasher.combine(rooms.floorHeight)
-        hasher.combine(rooms.ceilingHeight)
-        for cell in rooms.cells {
-            hasher.combine(cell.skyShare != nil)
+        for portal in sky.portals {
+            hasher.combine(portal.center.x)
+            hasher.combine(portal.center.y)
+            hasher.combine(portal.center.z)
+            hasher.combine(portal.normal.x)
+            hasher.combine(portal.normal.z)
+            hasher.combine(portal.width)
+            hasher.combine(portal.height)
+        }
+        if let rooms = sky.rooms {
+            hasher.combine(rooms.origin.x)
+            hasher.combine(rooms.origin.y)
+            hasher.combine(rooms.cellSize)
+            hasher.combine(rooms.columns)
+            hasher.combine(rooms.rows)
+            hasher.combine(rooms.floorHeight)
+            hasher.combine(rooms.ceilingHeight)
+            hasher.combine(rooms.faceOffset)
+            for cell in rooms.cells {
+                hasher.combine(cell.skyShare != nil)
+            }
         }
         let exactFloatMask: UInt32 = 0xFF_FFFF
         return Float(UInt32(truncatingIfNeeded: hasher.finalize()) & exactFloatMask) + 1
     }
 
-    /// Binds the rooms the sky's rays may end in (`texture(1)`, `buffer(5)`).
+    /// Binds the rooms the sky's rays may end in and the openings they aim at (`texture(1)`, `buffer(5)`,
+    /// `buffer(6)`).
     fileprivate func bindSkyRooms(on encoder: MTLComputeCommandEncoder) {
         var uniforms = GPURTSkyRooms()
-        if let rooms = skyRoomsKey?.rooms, let roomTexture = skyRoomTexture.texture {
+        if let rooms = skyKey?.sky.rooms, let roomTexture = skyRoomTexture.texture {
             uniforms.grid = SIMD4<Float>(rooms.origin.x, rooms.origin.y, Float(rooms.columns), Float(rooms.rows))
             uniforms.params = SIMD4<Float>(rooms.cellSize, rooms.floorHeight, rooms.ceilingHeight, 1)
             encoder.setTexture(roomTexture, index: 1)
         } else {
             encoder.setTexture(emptyRoomTexture, index: 1)
         }
+        var portals = (skyKey?.sky.portals ?? []).map(GPURTSkyPortal.init)
+        uniforms.portals = SIMD4<Float>(Float(portals.count), Float(Self.portalSamplesPerSide),
+                                        skyKey?.sky.rooms?.faceOffset ?? 0, 0)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURTSkyRooms>.stride, index: 5)
+        if portals.isEmpty {
+            portals.append(GPURTSkyPortal())
+        }
+        portals.withUnsafeBytes { bytes in
+            encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 6)
+        }
     }
 
     // MARK: - Abandoning

@@ -55,6 +55,37 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertEqual(Double(covered), Double(open), accuracy: 6, "The slab lies outside every room: not a roof")
     }
 
+    func testPortalsLightTheRoomAsTheHemisphereDoesWithLessNoise() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let scene = makeRoomScene()
+        let rooms = roomGrid { x in
+            x > -2 && x < 2 ? RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.1) : .outside
+        }
+        let opening = RendererSkyPortal(center: Vector3(2, 1.25, 0), normal: Vector3(-1, 0, 0),
+                                        widthAxis: Vector3(0, 0, 1), width: 4, height: 2.5)
+        func render(portals: [RendererSkyPortal]) async throws -> [UInt8] {
+            let renderer = try MetalRenderer()
+            renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+            renderer.shadowSettings.interiorDaylight = RendererInteriorDaylightSettings(
+                tracesSkyOnSurfaces: true, rooms: rooms, portals: portals)
+            let camera = try XCTUnwrap(scene.activeCamera)
+            let size = CGSize(width: Self.imageSize, height: Self.imageSize)
+            _ = await renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+            let frame = await renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+            return try XCTUnwrap(frame).rgba8Pixels
+        }
+
+        let aimed = try await render(portals: [opening])
+        let spread = try await render(portals: [])
+        let near = pixel(aimed, column: Self.openColumn).y
+        let far = pixel(aimed, column: Self.coveredColumn).y
+        XCTAssertGreaterThan(near, far + 10, "Brighter by the opening")
+        let (aimedMean, aimedNoise) = rowStatistics(aimed)
+        let (spreadMean, spreadNoise) = rowStatistics(spread)
+        XCTAssertEqual(aimedMean, spreadMean, accuracy: spreadMean * 0.15, "The same light on average")
+        XCTAssertLessThan(aimedNoise, spreadNoise, "Less noise")
+    }
+
     func testRoomGridSetsSkyShareAndAddsBounceInsideRoomsOnly() async throws {
         let renderer = try MetalRenderer()
         let scene = makeScene(withSlab: false)
@@ -76,6 +107,26 @@ final class InteriorDaylightTests: XCTestCase {
     }
 
     // MARK: - Scene
+
+    /// A room 4 m square and 2.5 m high around the origin, open along its x = 2 side: a grey charted floor and
+    /// shadow-only walls and ceiling under a white ambient, seen from above.
+    private func makeRoomScene() -> Scene {
+        let scene = makeScene(withSlab: false)
+        let grey = BasicMaterial(color: Vector3(0.7, 0.7, 0.7))
+        let thickness: Float = 0.1
+        let parts: [(position: Vector3, scale: Vector3)] = [
+            (Vector3(0, 2.5 + thickness / 2, 0), Vector3(4.2, thickness, 4.2)),
+            (Vector3(-2 - thickness / 2, 1.25, 0), Vector3(thickness, 2.5, 4.2)),
+            (Vector3(0, 1.25, -2 - thickness / 2), Vector3(4.2, 2.5, thickness)),
+            (Vector3(0, 1.25, 2 + thickness / 2), Vector3(4.2, 2.5, thickness))
+        ]
+        for (index, part) in parts.enumerated() {
+            let node = scene.addMesh(name: "Shell \(index)", mesh: Primitives.cube(size: 1), material: grey,
+                                     position: part.position, scale: part.scale)
+            node.getComponent(MeshComponent.self)?.isShadowOnly = true
+        }
+        return scene
+    }
 
     /// A grey charted floor under a white ambient, seen from above; with `withSlab`, a shadow-only slab a metre
     /// over the floor's x < 0 half.
@@ -126,6 +177,17 @@ final class InteriorDaylightTests: XCTestCase {
     private func settledFloor(renderer: MetalRenderer, scene: Scene) async throws -> (covered: Int, open: Int) {
         _ = try await floor(renderer: renderer, scene: scene)
         return try await floor(renderer: renderer, scene: scene)
+    }
+
+    /// The mean of the floor's green channel along the middle row, between the two columns the tests read, and how
+    /// far each pixel strays from its neighbours' mean: the noise, not the gradient toward the opening.
+    private func rowStatistics(_ pixels: [UInt8]) -> (mean: Double, noise: Double) {
+        let values = (Self.coveredColumn...Self.openColumn).map { Double(pixel(pixels, column: $0).y) }
+        let mean = values.reduce(0, +) / Double(values.count)
+        let strays = values.indices.dropFirst().dropLast().map { index in
+            abs(values[index] - (values[index - 1] + values[index + 1]) / 2)
+        }
+        return (mean, strays.reduce(0, +) / Double(strays.count))
     }
 
     private func pixel(_ pixels: [UInt8], column: Int) -> SIMD3<Int> {

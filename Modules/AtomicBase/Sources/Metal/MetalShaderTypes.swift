@@ -167,7 +167,7 @@ struct GPUFrameUniforms {
     var interiorDaylightParams = SIMD4<Float>(-1, 0, 0, 0)
     /// The room grid's world (x, z) origin, then its columns and rows. Appended slot.
     var interiorDaylightGrid: SIMD4<Float> = .zero
-    /// The room grid's world Y range: x = floor, y = ceiling. Appended slot.
+    /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room. Appended slot.
     var interiorDaylightHeights: SIMD4<Float> = .zero
 }
 
@@ -801,6 +801,28 @@ struct GPURTSkyRooms {
     var grid: SIMD4<Float> = .zero
     /// x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = grid bound (0/1).
     var params: SIMD4<Float> = .zero
+    /// x = portal count, y = samples along each side of a portal, z = room lookup offset (m).
+    var portals: SIMD4<Float> = .zero
+}
+
+/// An opening the sky's rays aim at, for `rt_sky_bake` — mirrors the MSL `RTSkyPortal`.
+struct GPURTSkyPortal {
+    /// xyz = centre, w = half the width (m).
+    var centerAndHalfWidth: SIMD4<Float> = .zero
+    /// xyz = unit plane normal, w = half the height (m).
+    var normalAndHalfHeight: SIMD4<Float> = .zero
+    /// xyz = unit axis the width runs along.
+    var widthAxis: SIMD4<Float> = .zero
+
+    init() {}
+
+    init(_ portal: RendererSkyPortal) {
+        let normal = simd_normalize(portal.normal.simd)
+        let widthAxis = simd_normalize(portal.widthAxis.simd)
+        centerAndHalfWidth = SIMD4(portal.center.simd, max(portal.width, 0) / 2)
+        normalAndHalfHeight = SIMD4(normal, max(portal.height, 0) / 2)
+        self.widthAxis = SIMD4(widthAxis, 0)
+    }
 }
 
 /// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.
