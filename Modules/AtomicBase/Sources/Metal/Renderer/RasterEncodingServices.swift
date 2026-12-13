@@ -323,6 +323,9 @@ extension RasterPassBundle {
                        lightmapBudget: MetalLightmapPass.Budget? = nil,
                        commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
         -> MetalForwardRenderPass.ShadowBindings {
+        if !plan.rayTracedShadows.isActive || !plan.snapshot.settings.shadowSettings.cachesRayTracedShadowsOnSurfaces {
+            rtShadowPass?.surfaceCache.invalidate()
+        }
         encodeShadows(snapshot: plan.snapshot, shadowFrame: plan.shadowFrame,
                       shadowStage: plan.shadowStage, frameSlot: frameSlot,
                       commandBuffer: commandBuffer, stats: &stats)
@@ -409,7 +412,7 @@ extension RasterPassBundle {
         let shadowSettings = shadowStage.settings
         let cachesShadows = shadowStage.cacheStaticShadows
         let needsCasterGeneration = (cachesShadows && !shadowStage.spotLights.isEmpty)
-            || shadowSettings.skyOcclusion.isEnabled
+            || (shadowSettings.skyOcclusion.isEnabled && shadowSettings.skyOcclusion.shelteredChannels == nil)
         let casterGeneration = needsCasterGeneration ? shadowCasterGeneration(snapshot) : 0
         spotShadowPass.cacheStaticShadows = cachesShadows
         spotShadowPass.render(snapshot: snapshot, lights: shadowStage.spotLights,
@@ -563,6 +566,7 @@ extension RasterPassBundle {
     /// the documented shadow-map fallback. All bindings and light decisions belong to this frame.
     func encodeRayTracedShadowMask(
         plan: RasterRTShadowPlan,
+        incremental: Bool = false,
         snapshot: RenderFrameSnapshot,
         environment: MetalForwardRenderPass.EnvironmentBindings,
         shadows: MetalForwardRenderPass.ShadowBindings,
@@ -573,10 +577,24 @@ extension RasterPassBundle {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
-    ) -> (mask: MTLTexture, layerCount: Int)? {
+    ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?)? {
         guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0,
               let sceneSnapshot = snapshot.rayTracedSceneSnapshot else {
             return nil
+        }
+
+        if snapshot.settings.shadowSettings.cachesRayTracedShadowsOnSurfaces {
+            let coordinator = pathTracerCoordinator
+            guard let cached = rtShadowPass.surfaceCache.encode(
+                scene: sceneSnapshot, settings: snapshot.settings.lightmap, incremental: incremental,
+                sharedOrder: lightmapPass.activeChartOrder,
+                lights: plan.lights, casterGeneration: shadowCasterGeneration(snapshot),
+                accelerationFrame: {
+                    coordinator.prepareRasterRTAccelerationFrameIfNeeded(
+                        snapshot: sceneSnapshot, commandBuffer: commandBuffer)
+                }, commandBuffer: commandBuffer, stats: &stats
+            ) else { return nil }
+            return (cached.mask, plan.lights.count, cached.charts)
         }
 
         // Shared acceleration structure (same builder as the path tracer). No RT lights → never called.
@@ -644,6 +662,6 @@ extension RasterPassBundle {
         let dispatchTiming = rtShadowPass.lastDispatchMilliseconds
         stats.rayTracedShadowTraceMilliseconds = dispatchTiming.trace
         stats.rayTracedShadowDenoiseMilliseconds = dispatchTiming.denoise
-        return (mask, plan.lights.count)
+        return (mask, plan.lights.count, nil)
     }
 }

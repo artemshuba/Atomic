@@ -2023,6 +2023,10 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// shading samples it. Default `true`. Temporal accumulation is the documented upgrade path once a
     /// history/TAA path exists; this slice is spatial-only.
     public var rayTracedShadowDenoise: Bool
+
+    /// Cache RT visibility on lightmap UVs, independent of indirect lighting. Other receivers
+    /// use regular shadow maps. Off by default. Camera motion alone does not retrace the atlas.
+    public var cachesRayTracedShadowsOnSurfaces = false
     /// The sky's shadow on the ambient and environment terms (``RendererSkyOcclusionSettings``). Off by
     /// default.
     public var skyOcclusion = RendererSkyOcclusionSettings()
@@ -2166,6 +2170,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
             rayTracedShadowSamplesPerLight: rayTracedShadowSamplesPerLight,
             rayTracedShadowDenoise: rayTracedShadowDenoise
         )
+        sanitized.cachesRayTracedShadowsOnSurfaces = cachesRayTracedShadowsOnSurfaces
         sanitized.skyOcclusion = skyOcclusion.sanitized()
         return sanitized
     }
@@ -3123,6 +3128,10 @@ public struct RendererStats: Equatable, Sendable {
     /// Times this frame redrew the sky-occlusion height map (``RendererSkyOcclusionSettings``): 1 when
     /// the casters, the region or the size changed, 0 while the cached map is reused.
     public var skyOcclusionRedrawCount: Int = 0
+    /// The viewport needs more frames to prepare or trace the current shadow atlas.
+    public var surfaceShadowBakePending = false
+    /// Number of direct shadow atlas layers completed this frame. Zero on a cache hit.
+    public var surfaceShadowLayerBakeCount: Int = 0
     /// Probe-volume update cycles this frame ran (``RendererProbeVolumeSettings``): 0 once the probes
     /// have settled and nothing changed.
     public var probeVolumeUpdateCycleCount: Int = 0
@@ -3203,8 +3212,8 @@ public struct RendererStats: Equatable, Sendable {
     /// emit, their transforms, mesh versions, and emission. A frame in which no geometry or material
     /// revision changed must stay at `0` — a scene lit by a hundred emissive fixtures is then free to hold.
     public var pathTracerEmissiveRebuildCount: Int = 0
-    /// Shadow rays the ray-traced shadow pass issued this frame — `pixels x lights x samplesPerLight`,
-    /// `0` when no light traces. The pass's own GPU cost is not separately attributable: per-pass
+    /// Upper bound on shadow rays this frame, before background and range rejection.
+    /// Counts screen pixels or surface texels times updated layers times samples. Zero on a cache hit. The pass's own GPU cost is not separately attributable: per-pass
     /// timing stamps *encoder stage boundaries*, and a compute dispatch that runs asynchronously
     /// retires its work inside whichever bucket is open when the GPU finishes, so `rtShadows` reads
     /// near-zero while its cost lands on a neighbouring pass. Divide the frame-over-frame

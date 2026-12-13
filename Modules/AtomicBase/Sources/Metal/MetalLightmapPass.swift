@@ -374,6 +374,26 @@ final class MetalLightmapPass: @unchecked Sendable {
 
     // MARK: - Layout
 
+    /// A denser direct visibility grid sharing the indirect atlas's normalized coordinates.
+    /// No indirect textures or accumulation buffers are required for shadow-only use.
+    static func shadowLayout(items: [RenderGeometrySnapshot], settings: RendererLightmapSettings,
+                             preferredOrder: [LightmapAtlasLayout.ChartKey]?)
+        -> (LightmapAtlasLayout, Charts)? {
+        // This runs on the layout queue. Never reach into the indirect pass's mutable caches.
+        let keys = items.map {
+            LightmapAtlasLayout.ChartKey(content: LightmapAtlasLayout.contentKey(of: $0),
+                                          world: LightmapAtlasLayout.worldKey($0.worldMatrix))
+        }
+        guard let grid = LightmapAtlasLayout.make(items: items, keys: keys, texelSize: settings.texelSize,
+                                                  maxSize: settings.maxAtlasSize, refineForShadows: true,
+                                                  preferredOrder: preferredOrder),
+              !grid.texels.isEmpty,
+              preferredOrder == nil || grid.orderedKeys == preferredOrder else { return nil }
+        return (grid, Self.charts(items: items, keys: keys, layout: grid))
+    }
+
+    var activeChartOrder: [LightmapAtlasLayout.ChartKey]? { output == nil ? nil : layout?.orderedKeys }
+
     /// Lays the atlas out again when the lightmapped geometry or the texel size changed. Returns whether a
     /// layout with texels exists.
     private func prepareLayout(scene: SceneRenderSnapshot, settings: RendererLightmapSettings) -> Bool {

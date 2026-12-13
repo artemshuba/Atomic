@@ -703,6 +703,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
                 || (lightmapTraceActive && stats.lightmapBakePending)
+                || (shadowSettings.cachesRayTracedShadowsOnSurfaces && stats.surfaceShadowBakePending)
         }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
@@ -2656,6 +2657,7 @@ public final class MetalRenderer: @MainActor Renderer {
             statsBox.stats.cpuRasterContentPlanTimeSeconds = CACurrentMediaTime() - contentPlanStart
         }
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
+            incrementalShadows: accumulatedStillTarget == nil,
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
             content: contentPlan,
@@ -2853,6 +2855,7 @@ public final class MetalRenderer: @MainActor Renderer {
         skyOcclusionPass.invalidateCachedContents()
         probeVolumePass.invalidateCachedContents()
         lightmapPass.invalidateCachedContents()
+        rtShadowPass?.surfaceCache.invalidate()
         lastRenderFailure = failure
     }
 
@@ -3985,7 +3988,8 @@ public final class MetalRenderer: @MainActor Renderer {
                 stats: &stats
             ) {
                 forwardShadows.rtShadowMaskTexture = rtResult.mask
-                frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), 0, 0)
+                forwardShadows.rtShadowCharts = rtResult.charts
+                frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), rtResult.charts == nil ? 0 : 1, 0)
                 stats.rayTracedShadowLightCount = rtResult.layerCount
             }
 

@@ -105,6 +105,57 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Static-scene settle contract (live raster path)
 
+    func testSurfaceShadowAnimationUsesMapsThenSettlesInBoundedSlices() throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 3, 5), lookAt: .zero)
+        let floor = scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 6, depth: 6).withLightmapCharts(),
+                                  material: BasicMaterial())
+        scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
+                       rotation: Vector3(-1, 0, 0))
+        scene.addLight(type: .point, intensity: 1, range: 6, castsShadows: true,
+                       shadowTechnique: .rayTraced, position: Vector3(1, 2, 0))
+        func frame() -> RendererStats {
+            renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+        for step in 0..<8 {
+            floor.position.y = Float(step) / 100
+            let stats = frame()
+            XCTAssertTrue(stats.surfaceShadowBakePending)
+            XCTAssertTrue(renderer.wantsContinuousRendering)
+            XCTAssertEqual(stats.rayTracedShadowRayCount, 0)
+            XCTAssertEqual(stats.rayTracedShadowLightCount, 0)
+        }
+        var slices = 0
+        var changed = false
+        for _ in 0..<180 {
+            let stats = frame()
+            XCTAssertLessThanOrEqual(stats.rayTracedShadowRayCount, MetalSurfaceShadowCache.texelsPerFrame * 16)
+            if stats.rayTracedShadowRayCount > 0 {
+                slices += 1
+                if !changed {
+                    floor.position.y += 0.1
+                    changed = true
+                }
+            }
+            if !stats.surfaceShadowBakePending { break }
+            XCTAssertEqual(stats.rayTracedShadowLightCount, 0)
+        }
+        XCTAssertGreaterThan(slices, 2)
+        let settled = frame()
+        XCTAssertFalse(settled.surfaceShadowBakePending)
+        XCTAssertEqual(settled.rayTracedShadowRayCount, 0)
+        XCTAssertEqual(settled.rayTracedShadowLightCount, 2)
+    }
+
     func testLiveGPUOverflowHasExactFrameIdentityAndTeardownOwnership() throws {
         let view = try makeHostedView(size: 128)
         let renderer = try MetalRenderer()

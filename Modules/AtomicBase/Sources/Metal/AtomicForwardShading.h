@@ -732,7 +732,7 @@ static float3 additive_light_overlay(float3 albedo,
                                      float surfaceChannels,
                                      thread float3& overlayLighting) {
     uint submittedLightCount = min((uint)frame.ambientColorAndLightCount.w, maxForwardLights);
-    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5;
+    bool rtShadowsActive = frame.rtShadowOptions.x > 0.5 && frame.rtShadowOptions.z < 0.5;
 
     bool hasTileGrid = frame.forwardTileOptions.x > 0.5
         && frame.forwardTileOptions.y > 0.5
@@ -1297,6 +1297,13 @@ static bool sky_occlusion_settled(float originY,
     return false;
 }
 
+static float rt_shadow_visibility(texture2d_array<float> mask, uint layer, bool cached,
+                                  float2 uv, float4 chart, float2 pixel) {
+    if (!cached) return mask.read(uint2(pixel), layer).r;
+    constexpr sampler atlas(coord::normalized, address::clamp_to_edge, filter::linear);
+    return mask.sample(atlas, uv * chart.xy + chart.zw, layer, level(0)).r;
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1341,7 +1348,9 @@ static float4 shade_surface(ForwardSurface surface,
         *indirectShare = 0.0;
     }
     float4 baseColor = surface.baseColor;
-    bool rtShadowsActive = (features & forwardFeatureRayTracedShadows) != 0 && frame.rtShadowOptions.x > 0.5;
+    bool surfaceShadows = frame.rtShadowOptions.z > 0.5;
+    bool rtShadowsActive = (features & forwardFeatureRayTracedShadows) != 0 && frame.rtShadowOptions.x > 0.5
+        && (!surfaceShadows || material.lightmap.x > 0.0);
     float3 N = surface.N;
     float3 viewDir = surface.viewDir;
     float NdotV = surface.NdotV;
@@ -1510,17 +1519,25 @@ static float4 shade_surface(ForwardSurface surface,
     // Sky occlusion: the ambient and environment terms stand for the sky, so only the share of it the
     // surface sees reaches it — a room under its ceiling keeps none. Off: visibility is exactly 1.
     // The ranges settle most surfaces with one lookup (`sky_occlusion_settled`); the rest tap the map.
-    bool skyOcclusionActive = (features & forwardFeatureSkyOcclusion) != 0 && frame.skyOcclusionParams.x > 0.5;
+    bool classifiedSky = frame.skyOcclusionLight.y > 0.5;
+    bool skyOcclusionActive = classifiedSky
+        || ((features & forwardFeatureSkyOcclusion) != 0 && frame.skyOcclusionParams.x > 0.5);
     float skyVisibility = 1.0;
     float settledCover = 0.0;
     SkyOcclusionRanges skyRanges = { float2(-skyOcclusionAnyTop, skyOcclusionAnyTop), float4(skyOcclusionAnyTop),
                                      float4(skyOcclusionAnyTop), float4(skyOcclusionAnyTop),
                                      float4(skyOcclusionAnyTop) };
-    bool skyOcclusionSettled = skyOcclusionActive
+    bool skyOcclusionSettled = (features & forwardFeatureSkyOcclusion) != 0 && !classifiedSky && skyOcclusionActive
         && sky_occlusion_ranges(worldPos + N * frame.skyOcclusionDepth.z, skyOcclusionTexture,
                                 skyOcclusionRangeTexture, frame, skyRanges)
         && sky_occlusion_settled(worldPos.y + N.y * frame.skyOcclusionDepth.z, skyRanges.range, frame,
                                  skyVisibility, settledCover);
+    if (classifiedSky) {
+        bool indoors = (uint(material.attenuation.w) & uint(frame.skyOcclusionLight.z)) != 0u;
+        settledCover = indoors && worldPos.y < frame.skyOcclusionLight.w ? 1.0 : 0.0;
+        skyVisibility = 1.0 - settledCover * frame.skyOcclusionParams.y;
+        skyOcclusionSettled = true;
+    }
     if (skyOcclusionActive && !skyOcclusionSettled) {
         skyVisibility = sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, skyRanges, frame);
     }
@@ -1822,7 +1839,8 @@ static float4 shade_surface(ForwardSurface surface,
             float rectShadowVisibility = 1.0;
             int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
             if (rectRTLayer >= 0) {
-                rectShadowVisibility = rtShadowMask.read(uint2(fragCoord.xy), uint(rectRTLayer)).r;
+                rectShadowVisibility = rt_shadow_visibility(rtShadowMask, uint(rectRTLayer), surfaceShadows,
+                                                             surface.lightmapUV, material.lightmap, fragCoord.xy);
             } else if (light.shadowData.y >= 0.0) {
                 uint spotSlice = uint(light.shadowData.y);
                 float3 toRectCenter = normalize(rectCenter - worldPos);
@@ -1913,12 +1931,12 @@ static float4 shade_surface(ForwardSurface surface,
         }
         float shadowVisibility = 1.0;
         // Ray-traced shadows (Hybrid RT-on-raster): a light with a valid RT mask-layer index samples
-        // the traced mask (r8Unorm visibility) at this pixel instead of its shadow map. Every other
-        // light — and every light when RT shadows are inactive — keeps the shadow-map path unchanged.
+        // the traced visibility at this pixel or surface UV. Uncharted receivers in surface
+        // mode keep the normal shadow-map path.
         int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
         if (rtLayer >= 0) {
-            uint2 maskCoord = uint2(fragCoord.xy);
-            shadowVisibility = rtShadowMask.read(maskCoord, uint(rtLayer)).r;
+            shadowVisibility = rt_shadow_visibility(rtShadowMask, uint(rtLayer), surfaceShadows,
+                                                      surface.lightmapUV, material.lightmap, fragCoord.xy);
         } else if (isDirectional) {
             if (lightIndex == shadowedLightIndex) {
                 // The shadow's strength softens it in the open; under a roof, as sky occlusion tells, it is whole, or

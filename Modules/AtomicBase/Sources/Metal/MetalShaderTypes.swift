@@ -65,7 +65,7 @@ struct GPUFrameUniforms {
     /// 0 otherwise). Used by the cap draw to shade flattened back-faces. Appended slot.
     var clipCapColorAndEnabled: SIMD4<Float> = .zero
     /// Ray-traced shadows: x = RT shadow mask active (0/1), y = mask layer
-    /// count, zw = reserved. When x == 0 the forward path samples no RT mask and is byte-identical to
+    /// count, z = surface atlas, w = reserved. When x == 0 the forward path samples no RT mask and matches
     /// the shadow-map-only build. Appended slot — never reorder (shared GPU-layout rule).
     var rtShadowOptions: SIMD4<Float> = .zero
     /// HDR render-space ordering: x = defer view transform (0/1). When x >= 0.5 the
@@ -151,7 +151,7 @@ struct GPUFrameUniforms {
     /// lamps) instead of the ambient, the probes and SSGI. Appended slot.
     var lightmapParams: SIMD4<Float> = .zero
     /// Sky occlusion's light (``RendererSkyOcclusionSettings/shelteredDirectionalIntensity``): x = scale of
-    /// the directional lights on surfaces under cover, 1 = none; yzw reserved. Appended slot.
+    /// the directional lights on surfaces under cover, 1 = none; y = classified, z = sheltered channels, w = roof Y. Appended slot.
     var skyOcclusionLight = SIMD4<Float>(1, 0, 0, 0)
 }
 
@@ -757,7 +757,7 @@ struct GPULight {
 }
 
 /// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
-struct GPURTShadowLight {
+struct GPURTShadowLight: Equatable {
     /// xyz = world position (point/spot/area rect center) or unit direction toward the light
     /// (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect).
     var positionOrDirectionAndType: SIMD4<Float>

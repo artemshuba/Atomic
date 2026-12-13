@@ -126,7 +126,7 @@ final class MetalSkyOcclusionPass: @unchecked Sendable {
         resourceCache: MetalResourceCache,
         stats: inout RendererStats
     ) {
-        guard settings.isEnabled, let pipeline, let depthState,
+        guard settings.isEnabled, settings.shelteredChannels == nil, let pipeline, let depthState,
               let region = settings.bounds ?? casterBounds(snapshot) else {
             output = nil
             return

@@ -184,6 +184,99 @@ static bool rt_shadow_occluded(float3 origin,
     return result.type != intersection_type::none;
 }
 
+// The forward falloff of a point or spot is exactly zero outside its radius.
+static bool rt_shadow_in_range(RTShadowLight light, float3 position) {
+    float type = light.positionOrDirectionAndType.w;
+    if (type != 0.0 && type != 2.0) return true;
+    float3 delta = light.positionOrDirectionAndType.xyz - position;
+    return dot(delta, delta) < light.params.y * light.params.y;
+}
+
+static float rt_shadow_sample(RTShadowLight light, float3 worldPos, uint samples, uint baseSeed,
+                              instance_acceleration_structure accelerationStructure) {
+    float lightType = light.positionOrDirectionAndType.w;
+    bool isDirectional = lightType > 0.5 && lightType < 1.5;
+    bool isArea = lightType > 2.5 && lightType < 3.5;
+
+    if (isArea) {
+        // Rect area light: aim each shadow ray at a uniformly sampled point ON the rect, so
+        // the penumbra footprint matches the LTC shading's anisotropic softbox (a wide rect
+        // gives a wide penumbra along its width). Falls out of the same any-hit occlusion
+        // trace the cone-sampled lights use.
+        float3 center = light.positionOrDirectionAndType.xyz;
+        float3 du = light.areaTangentAndHalfWidth.xyz * light.areaTangentAndHalfWidth.w;
+        float3 dv = light.areaBitangentAndHalfHeight.xyz * light.areaBitangentAndHalfHeight.w;
+        uint state = baseSeed + uint(light.params.z) * 0x9e3779b9u;
+        float visible = 0.0;
+        for (uint s = 0; s < samples; ++s) {
+            float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
+            float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
+            float3 target = center + du * u1 + dv * u2;
+            float3 toTarget = target - worldPos;
+            float dist = length(toTarget);
+            if (dist <= 1.0e-4) {
+                visible += 1.0;
+                continue;
+            }
+            float3 dir = toTarget / dist;
+            float3 origin = worldPos + dir * 0.01;
+            bool occluded = rt_shadow_occluded(origin, dir, dist - 0.02, accelerationStructure);
+            visible += occluded ? 0.0 : 1.0;
+        }
+        return visible / float(samples);
+    }
+
+    float3 toLightDir;
+    float maxDistance;
+    float coneAngle;
+    if (isDirectional) {
+        toLightDir = normalize(light.positionOrDirectionAndType.xyz);
+        maxDistance = 1.0e5;
+        coneAngle = max(0.0, light.params.x); // angular radius (radians)
+    } else {
+        float3 toLight = light.positionOrDirectionAndType.xyz - worldPos;
+        float dist = length(toLight);
+        if (dist <= 1.0e-4) {
+            return 1.0;
+        }
+        toLightDir = toLight / dist;
+        maxDistance = dist;
+        // Approximate the source-radius penumbra by an angular half-angle at the shading point.
+        float sourceRadius = max(0.0, light.params.x);
+        coneAngle = atan(sourceRadius / max(dist, 1.0e-3));
+    }
+
+    float3 originOffset = worldPos + toLightDir * 0.01;
+    uint state = baseSeed + uint(light.params.z) * 0x9e3779b9u;
+    float visible = 0.0;
+    for (uint s = 0; s < samples; ++s) {
+        float u1 = rt_shadow_rand(state);
+        float u2 = rt_shadow_rand(state);
+        float3 dir = rt_shadow_cone_sample(toLightDir, coneAngle, u1, u2);
+        bool occluded = rt_shadow_occluded(originOffset, dir, maxDistance, accelerationStructure);
+        visible += occluded ? 0.0 : 1.0;
+    }
+    return visible / float(samples);
+}
+
+// LightmapAtlasLayout.Texel.position, including the packed atlas coordinate.
+kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(0)]],
+                           device const float4* texels [[buffer(0)]],
+                           constant RTShadowLight* lights [[buffer(1)]],
+                           instance_acceleration_structure accelerationStructure [[buffer(2)]],
+                           constant uint& samples [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    float4 position = texels[gid.x];
+    uint packed = as_type<uint>(position.w);
+    uint2 coord = uint2(packed & 65535u, packed >> 16u);
+    RTShadowLight light = lights[gid.y];
+    float visibility = 1.0;
+    if (rt_shadow_in_range(light, position.xyz)) {
+        visibility = rt_shadow_sample(light, position.xyz, samples, rt_shadow_hash(packed), accelerationStructure);
+    }
+    mask.write(float4(visibility), coord, uint(light.params.z));
+}
+
 // Trace the shadow mask. One thread per pixel; loops over ray-traced lights and writes one visibility
 // value per light into the corresponding mask-array layer.
 kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(0)]],
@@ -215,8 +308,9 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     float4 clip = float4(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
     float4 worldH = uniforms.invViewProj * clip;
     float3 worldPos = worldH.xyz / worldH.w;
-    // Shadow rays leave from the smooth surface, not the facet (see `rt_shadow_ray_origin`).
-    worldPos = rt_shadow_ray_origin(uniforms.cameraAndCounts.xyz, worldPos, accelerationStructure);
+    // Test the actual receiver before paying for smooth-surface correction.
+    bool corrected = false;
+    float3 origin = worldPos;
 
     uint samples = max(1u, uint(uniforms.traceOptions.x));
     uint baseSeed = rt_shadow_hash(gid.x * 1973u + gid.y * 9277u + uint(uniforms.traceOptions.w) * 26699u);
@@ -224,71 +318,15 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     for (uint i = 0; i < lightCount; ++i) {
         RTShadowLight light = lights[i];
         uint layer = uint(light.params.z);
-        float lightType = light.positionOrDirectionAndType.w;
-        bool isDirectional = lightType > 0.5 && lightType < 1.5;
-        bool isArea = lightType > 2.5 && lightType < 3.5;
-
-        if (isArea) {
-            // Rect area light: aim each shadow ray at a uniformly sampled point ON the rect, so
-            // the penumbra footprint matches the LTC shading's anisotropic softbox (a wide rect
-            // gives a wide penumbra along its width). Falls out of the same any-hit occlusion
-            // trace the cone-sampled lights use.
-            float3 center = light.positionOrDirectionAndType.xyz;
-            float3 du = light.areaTangentAndHalfWidth.xyz * light.areaTangentAndHalfWidth.w;
-            float3 dv = light.areaBitangentAndHalfHeight.xyz * light.areaBitangentAndHalfHeight.w;
-            uint state = baseSeed + i * 0x9e3779b9u;
-            float visible = 0.0;
-            for (uint s = 0; s < samples; ++s) {
-                float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
-                float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
-                float3 target = center + du * u1 + dv * u2;
-                float3 toTarget = target - worldPos;
-                float dist = length(toTarget);
-                if (dist <= 1.0e-4) {
-                    visible += 1.0;
-                    continue;
-                }
-                float3 dir = toTarget / dist;
-                float3 origin = worldPos + dir * 0.01;
-                bool occluded = rt_shadow_occluded(origin, dir, dist - 0.02, accelerationStructure);
-                visible += occluded ? 0.0 : 1.0;
+        float visibility = 1.0;
+        if (rt_shadow_in_range(light, worldPos)) {
+            if (!corrected) {
+                origin = rt_shadow_ray_origin(uniforms.cameraAndCounts.xyz, worldPos, accelerationStructure);
+                corrected = true;
             }
-            shadowMask.write(float4(visible / float(samples)), gid, layer);
-            continue;
+            visibility = rt_shadow_sample(light, origin, samples, baseSeed, accelerationStructure);
         }
-
-        float3 toLightDir;
-        float maxDistance;
-        float coneAngle;
-        if (isDirectional) {
-            toLightDir = normalize(light.positionOrDirectionAndType.xyz);
-            maxDistance = 1.0e5;
-            coneAngle = max(0.0, light.params.x); // angular radius (radians)
-        } else {
-            float3 toLight = light.positionOrDirectionAndType.xyz - worldPos;
-            float dist = length(toLight);
-            if (dist <= 1.0e-4) {
-                shadowMask.write(float4(1.0), gid, layer);
-                continue;
-            }
-            toLightDir = toLight / dist;
-            maxDistance = dist;
-            // Approximate the source-radius penumbra by an angular half-angle at the shading point.
-            float sourceRadius = max(0.0, light.params.x);
-            coneAngle = atan(sourceRadius / max(dist, 1.0e-3));
-        }
-
-        float3 originOffset = worldPos + toLightDir * 0.01;
-        uint state = baseSeed + i * 0x9e3779b9u;
-        float visible = 0.0;
-        for (uint s = 0; s < samples; ++s) {
-            float u1 = rt_shadow_rand(state);
-            float u2 = rt_shadow_rand(state);
-            float3 dir = rt_shadow_cone_sample(toLightDir, coneAngle, u1, u2);
-            bool occluded = rt_shadow_occluded(originOffset, dir, maxDistance, accelerationStructure);
-            visible += occluded ? 0.0 : 1.0;
-        }
-        shadowMask.write(float4(visible / float(samples)), gid, layer);
+        shadowMask.write(float4(visibility), gid, layer);
     }
 }
 

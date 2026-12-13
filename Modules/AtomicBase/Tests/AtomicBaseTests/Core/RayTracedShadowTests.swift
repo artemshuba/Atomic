@@ -230,6 +230,71 @@ final class RayTracedShadowTests: XCTestCase {
                 + "(denoised \(denoised), undenoised \(undenoised))")
     }
 
+    func testLampStillShadowsReceiversInsideItsRange() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let renderer = try MetalRenderer()
+        renderer.shadowSettings.rayTracedShadowDenoise = false
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 2, 4), lookAt: .zero, fov: 50)
+        let white = BasicMaterial(color: Vector3(0.7, 0.7, 0.7))
+        scene.addMesh(name: "Ground", mesh: Primitives.plane(width: 6, depth: 6).withLightmapCharts(),
+                      material: white)
+        let box = scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1), material: white,
+                                position: Vector3(0, 1.3, 0))
+        box.getComponent(MeshComponent.self)?.isShadowOnly = true
+        scene.addLight(type: .point, intensity: 30, range: 5, castsShadows: true,
+                       shadowTechnique: .rayTraced, position: Vector3(0, 3, 0))
+        func center() async throws -> Int {
+            let frame = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: 96, height: 96), supersampleFactor: 1)
+            return Int(try XCTUnwrap(frame).rgba8Pixels[(48 * 96 + 48) * 4])
+        }
+        for cached in [false, true] {
+            renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = cached
+            box.position.x = 0
+            let dark = try await center()
+            box.position.x = 2
+            let lit = try await center()
+            XCTAssertGreaterThan(lit, 50)
+            XCTAssertLessThan(dark, lit / 3)
+        }
+    }
+
+    func testSurfaceCacheFollowsBlockersAndLightsButIgnoresTheCamera() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let renderer = try MetalRenderer()
+        XCTAssertFalse(renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces)
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 3.5, 6), lookAt: Vector3(0, 0.3, 0), fov: 55)
+        let white = BasicMaterial(color: Vector3(0.7, 0.7, 0.7))
+        scene.addMesh(name: "Ground", mesh: Primitives.plane(width: 6, depth: 6).withLightmapCharts(),
+                      material: white)
+        let box = scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1), material: white,
+                                position: Vector3(0, 0.5, 0))
+        scene.addLight(type: .directional, intensity: 3, castsShadows: true, shadowTechnique: .rayTraced,
+                       rotation: Vector3(-0.9, 0.6, 0))
+        let lamp = scene.addLight(type: .point, intensity: 2, range: 5, castsShadows: true,
+                                  shadowTechnique: .rayTraced, position: Vector3(0, 2, 1))
+        func bakeCount() async throws -> Int {
+            let frame = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: 96, height: 96), supersampleFactor: 1)
+            XCTAssertNotNil(frame)
+            return try XCTUnwrap(renderer.rtShadowPass?.surfaceCache.totalBakedLayers)
+        }
+        let initial = try await bakeCount()
+        XCTAssertEqual(initial, 2)
+        camera.position.x += 0.5
+        let turned = try await bakeCount()
+        XCTAssertEqual(turned, initial)
+        lamp.position.x += 1
+        let movedLamp = try await bakeCount()
+        XCTAssertEqual(movedLamp, initial + 1)
+        box.position.z += 1
+        let movedCaster = try await bakeCount()
+        XCTAssertEqual(movedCaster, movedLamp + 2)
+    }
+
     // MARK: - Scene-wide technique
 
     /// `.inherit` resolves to ``RendererShadowSettings/technique`` when the scene is collected, so

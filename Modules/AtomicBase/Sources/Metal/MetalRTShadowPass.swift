@@ -21,6 +21,7 @@ import simd
 ///   uses). A scene with zero ray-traced lights never invokes it, so it costs nothing.
 final class MetalRTShadowPass {
     private let device: MTLDevice
+    let surfaceCache: MetalSurfaceShadowCache
     private let tracePipeline: MTLComputePipelineState
     private let denoisePipeline: MTLComputePipelineState
 
@@ -53,6 +54,7 @@ final class MetalRTShadowPass {
 
     init(device: MTLDevice, library: MTLLibrary) throws {
         self.device = device
+        surfaceCache = MetalSurfaceShadowCache(device: device, library: library)
         tracePipeline = try MetalPipelineFactory.makeComputePipelineState(
             device: device, library: library, function: "rt_shadow_trace"
         )

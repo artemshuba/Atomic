@@ -36,6 +36,14 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
     /// to `0...64`. Default `1`: the directional lights are left alone.
     public var shelteredDirectionalIntensity: Float
 
+    /// Optional binary sky classification for hosts with room data. Meshes with an explicit
+    /// channel overlapping this mask are sheltered. Untagged meshes stay open. Skips both maps.
+    public var shelteredChannels: LightingChannels?
+
+    /// Optional upper edge of the sheltered storey in world Y. Exposes the cut tops of walls.
+    /// Used only with ``shelteredChannels``.
+    public var shelteredBelow: Float?
+
     /// Creates sanitized sky-occlusion settings.
     public init(
         isEnabled: Bool = false,
@@ -44,9 +52,13 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
         softness: Float = 0.15,
         mapSize: Int = 1024,
         bounds: AxisAlignedBoundingBox? = nil,
-        shelteredDirectionalIntensity: Float = 1
+        shelteredDirectionalIntensity: Float = 1,
+        shelteredChannels: LightingChannels? = nil,
+        shelteredBelow: Float? = nil
     ) {
         self.isEnabled = isEnabled
+        self.shelteredChannels = shelteredChannels
+        self.shelteredBelow = shelteredBelow?.isFinite == true ? shelteredBelow : nil
         self.strength = strength.isFinite ? min(max(strength, 0), 1) : 1
         self.reach = reach.isFinite ? min(max(reach, 0.05), 50) : 2
         self.softness = softness.isFinite ? min(max(softness, 0.001), 2) : 0.15
@@ -60,6 +72,7 @@ public struct RendererSkyOcclusionSettings: Equatable, Sendable {
     public func sanitized() -> RendererSkyOcclusionSettings {
         RendererSkyOcclusionSettings(isEnabled: isEnabled, strength: strength, reach: reach,
                                      softness: softness, mapSize: mapSize, bounds: bounds,
-                                     shelteredDirectionalIntensity: shelteredDirectionalIntensity)
+                                     shelteredDirectionalIntensity: shelteredDirectionalIntensity,
+                                     shelteredChannels: shelteredChannels, shelteredBelow: shelteredBelow)
     }
 }

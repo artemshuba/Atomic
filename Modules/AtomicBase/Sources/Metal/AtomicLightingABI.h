@@ -142,7 +142,7 @@ struct FrameUniforms {
     float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), y=TAA dither frame (else 0; march + shadow PCF noise), zw=reserved
     float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
-    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, zw=reserved
+    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, z=surface atlas, w=reserved
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap),
                                      // yz=that transform's exposure stops and tone-map mode,
                                      // w=opaque forward draws write their indirect share to alpha (post AO)
@@ -180,7 +180,7 @@ struct FrameUniforms {
     float4 lightmapParams;           // x = active (0/1): texture(38)/(39) = baked indirect irradiance, the daylight's/the lamps',
                                      // y = intensity open to the sky, z = the daylight's under cover, w = the lamps' under cover
     // --- Sky occlusion's light (append-only) ---
-    float4 skyOcclusionLight;        // x = directional lights' scale under cover (1 = none), yzw = reserved
+    float4 skyOcclusionLight;        // x = directional scale under cover, y = classified, z = sheltered channels, w = roof Y
 };
 
 // =============================================================================

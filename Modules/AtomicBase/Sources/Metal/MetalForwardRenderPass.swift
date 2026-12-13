@@ -68,6 +68,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         /// Ray-traced shadow-mask layer per light index (-1 = this light uses its shadow map). Empty
         /// (default) when ray-traced shadows are inactive, keeping every light on the shadow-map path.
         var rtShadowLayers: [Int] = []
+        /// Surface-space visibility uses the same normalized UVs as the optional indirect atlas.
+        var rtShadowCharts: MetalLightmapPass.Charts?
         /// Ray-traced shadow-mask texture array (one r8Unorm layer per ray-traced light), or `nil` when
         /// inactive. Bound at fragment `texture(23)`; a placeholder is bound in its place when `nil`.
         var rtShadowMaskTexture: MTLTexture? = nil
@@ -504,8 +506,13 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // The section cut's bound: zero without one, so single-plane cuts are unchanged.
         uniforms.clipBound = snapshot.clipPlane?.boundEquation ?? .zero
 
-        // Sky occlusion: zero parameters (off) unless this frame drew or reused the height map.
-        if let sky = shadows.skyOcclusion {
+        // Channel classification leaves the expensive height-map shader feature disabled.
+        let skySettings = shadowSettings.skyOcclusion
+        if skySettings.isEnabled, let channels = skySettings.shelteredChannels {
+            uniforms.skyOcclusionParams.y = skySettings.strength
+            uniforms.skyOcclusionLight = SIMD4(skySettings.shelteredDirectionalIntensity, 1, Float(channels.rawValue),
+                                               skySettings.shelteredBelow ?? .greatestFiniteMagnitude)
+        } else if let sky = shadows.skyOcclusion {
             let settings = shadowSettings.skyOcclusion
             uniforms.skyOcclusionViewProj = sky.viewProjection.metalSIMD
             uniforms.skyOcclusionParams = SIMD4<Float>(1, settings.strength, settings.reach, sky.top)
@@ -828,7 +835,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // Shader materials that read the scene depth bind it per draw (`bindSceneDepth`).
         drawEncoder.sceneDepthTexture = sceneDepthTexture
         defer { drawEncoder.sceneDepthTexture = nil }
-        drawEncoder.lightmapCharts = shadows.lightmap?.charts
+        drawEncoder.lightmapCharts = shadows.lightmap?.charts ?? shadows.rtShadowCharts
         defer { drawEncoder.lightmapCharts = nil }
 
         let lightBuffer = bindsFragmentResources

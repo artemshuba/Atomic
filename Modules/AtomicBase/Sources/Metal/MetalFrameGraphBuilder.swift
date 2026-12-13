@@ -12,6 +12,7 @@ struct MetalFrameGraphBuilder {
     /// worker frame plan booleans, the resolved MSAA/render-scale sizes and depth targets, and the
     /// shadow-stage plan. Bundling them keeps the builder's `build` free of renderer plumbing.
     struct FrameGraphInputs {
+        let incrementalShadows: Bool
         let commandBuffer: MTLCommandBuffer
         let renderPassDescriptor: MTLRenderPassDescriptor
         let content: RasterContentPlan
@@ -394,6 +395,7 @@ struct MetalFrameGraphBuilder {
             guard context.pipelineFailure == nil, context.rtShadowPlan.isActive else { return }
             guard let result = passes.encodeRayTracedShadowMask(
                 plan: context.rtShadowPlan,
+                incremental: inputs.incrementalShadows,
                 snapshot: rasterFrameSnapshot,
                 environment: context.forwardEnvironment,
                 shadows: context.forwardShadows,
@@ -411,7 +413,8 @@ struct MetalFrameGraphBuilder {
                 return
             }
             context.forwardShadows.rtShadowMaskTexture = result.mask
-            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), 0, 0)
+            context.forwardShadows.rtShadowCharts = result.charts
+            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), result.charts == nil ? 0 : 1, 0)
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 

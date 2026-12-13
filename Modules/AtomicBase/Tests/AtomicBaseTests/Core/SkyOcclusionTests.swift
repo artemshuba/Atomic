@@ -29,6 +29,30 @@ final class SkyOcclusionTests: XCTestCase {
         XCTAssertGreaterThan(half.covered, full.covered * 1.5)
     }
 
+    func testHostClassificationBypassesBothMaps() async throws {
+        let renderer = try MetalRenderer()
+        let (scene, camera) = makeScene()
+        renderer.shadowSettings.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true,
+                                                                            shelteredChannels: .channel(0))
+        let floor = try XCTUnwrap(scene.root.children.first { $0.name == "Floor" }?.getComponent(MeshComponent.self))
+        func brightness() async throws -> Float {
+            let image = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: Self.imageWidth, height: Self.imageHeight),
+                                                   supersampleFactor: 1)
+            return floorBrightness(try XCTUnwrap(image)).open
+        }
+        let untagged = try await brightness()
+        floor.lightingChannels = .channel(0)
+        let covered = try await brightness()
+        floor.lightingChannels = .channel(23)
+        let outside = try await brightness()
+        XCTAssertGreaterThan(untagged, 50)
+        XCTAssertLessThan(covered, 2)
+        XCTAssertEqual(outside, untagged, accuracy: 1)
+        XCTAssertEqual(renderer.skyOcclusionDrawCountForTesting, 0)
+        XCTAssertEqual(renderer.skyOcclusionRangeCountForTesting, 0)
+    }
+
     func testTheMapIsReusedWhileTheCastersStayPut() async throws {
         let renderer = try MetalRenderer()
         var settings = renderer.shadowSettings

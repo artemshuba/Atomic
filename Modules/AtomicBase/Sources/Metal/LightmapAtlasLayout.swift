@@ -35,13 +35,15 @@ struct LightmapAtlasLayout {
     var height: Int
     var texelSize: Float
     var texels: [Texel]
+    var orderedKeys: [ChartKey] = []
     /// Each placed mesh's `uv1` scale (xy) and offset (zw) into atlas uv.
     var scaleOffsets: [ChartKey: SIMD4<Float>]
 
     /// The layout for `items`, keyed by `keys` (one per item), or `nil` when none has triangles. The texel
     /// size grows until the charts fit `maxSize`.
     static func make(items: [RenderGeometrySnapshot], keys: [ChartKey], texelSize: Float,
-                     maxSize: Int) -> LightmapAtlasLayout? {
+                     maxSize: Int, refineForShadows: Bool = false,
+                     preferredOrder: [ChartKey]? = nil) -> LightmapAtlasLayout? {
         var placed: [ChartKey: RenderGeometrySnapshot] = [:]
         var order: [ChartKey] = []
         for (item, key) in zip(items, keys) where item.triangleCount > 0 && placed[key] == nil {
@@ -50,12 +52,13 @@ struct LightmapAtlasLayout {
         }
         guard !order.isEmpty else { return nil }
 
+        if let preferredOrder, Set(order) == Set(preferredOrder) { order = preferredOrder }
         let bounds = order.map { chartBounds(of: placed[$0]!) }
         var texel = texelSize
         for _ in 0..<32 {
             if let packing = pack(bounds, texelSize: texel, maxSize: maxSize) {
                 return rasterize(order.map { placed[$0]! }, keys: order, bounds: bounds, packing: packing,
-                                 texelSize: texel)
+                                 texelSize: texel, refineForShadows: refineForShadows)
             }
             texel *= texelGrowth
         }
@@ -156,7 +159,11 @@ struct LightmapAtlasLayout {
 
     private static func rasterize(_ items: [RenderGeometrySnapshot], keys: [ChartKey],
                                   bounds: [(lower: SIMD2<Float>, upper: SIMD2<Float>)], packing: Packing,
-                                  texelSize: Float) -> LightmapAtlasLayout {
+                                  texelSize: Float, refineForShadows: Bool) -> LightmapAtlasLayout? {
+        // Preserve normalized UVs so indirect and direct lighting can share the draw binding.
+        let side = max(packing.width, packing.height)
+        if refineForShadows && side > 2048 { return nil }
+        let factor = refineForShadows && side <= 1024 ? 2 : 1
         let atlasSize = SIMD2<Float>(Float(packing.width), Float(packing.height))
         var texels: [Texel] = []
         var scaleOffsets: [ChartKey: SIMD4<Float>] = [:]
@@ -168,17 +175,21 @@ struct LightmapAtlasLayout {
             let scale = SIMD2<Float>(repeating: 1 / texelSize) / atlasSize
             let offset = (origin - lower / texelSize) / atlasSize
             scaleOffsets[keys[index]] = SIMD4<Float>(scale.x, scale.y, offset.x, offset.y)
-            appendTexels(of: item, chartOrigin: packing.origins[index], chartSize: packing.sizes[index],
-                         toTexel: { uv in (uv - lower) / texelSize + origin }, into: &texels)
+            appendTexels(of: item, chartOrigin: packing.origins[index] &* factor,
+                         chartSize: packing.sizes[index] &* factor,
+                         // Every bilinear tap needs a value, including diagonal taps at corners.
+                         edgeReach: refineForShadows ? 1.42 : edgeReach,
+                         toTexel: { uv in ((uv - lower) / texelSize + origin) * Float(factor) }, into: &texels)
         }
-        return LightmapAtlasLayout(width: packing.width, height: packing.height, texelSize: texelSize,
-                                   texels: texels, scaleOffsets: scaleOffsets)
+        return LightmapAtlasLayout(width: packing.width * factor, height: packing.height * factor,
+                                   texelSize: texelSize / Float(factor), texels: texels,
+                                   orderedKeys: keys, scaleOffsets: scaleOffsets)
     }
 
     /// Finds, for every texel of one chart, the nearest of the item's triangles, and keeps the texels on
     /// or just beside one.
     private static func appendTexels(of item: RenderGeometrySnapshot, chartOrigin: SIMD2<Int>, chartSize: SIMD2<Int>,
-                                     toTexel: (SIMD2<Float>) -> SIMD2<Float>, into texels: inout [Texel]) {
+                                     edgeReach: Float, toTexel: (SIMD2<Float>) -> SIMD2<Float>, into texels: inout [Texel]) {
         var candidates = [Candidate](repeating: Candidate(), count: chartSize.x * chartSize.y)
         let vertices = item.vertices
         let indices = item.indices
@@ -199,7 +210,7 @@ struct LightmapAtlasLayout {
 
             let normal = simd_normalize(cross)
             rasterizeTriangle(flat: flat, world: world, normal: normal, chartOrigin: chartOrigin,
-                              chartSize: chartSize, candidates: &candidates)
+                              chartSize: chartSize, edgeReach: edgeReach, candidates: &candidates)
         }
 
         for y in 0..<chartSize.y {
@@ -216,7 +227,7 @@ struct LightmapAtlasLayout {
     }
 
     private static func rasterizeTriangle(flat: [SIMD2<Float>], world: [SIMD3<Float>], normal: SIMD3<Float>,
-                                          chartOrigin: SIMD2<Int>, chartSize: SIMD2<Int>,
+                                          chartOrigin: SIMD2<Int>, chartSize: SIMD2<Int>, edgeReach: Float,
                                           candidates: inout [Candidate]) {
         let lower = simd_min(simd_min(flat[0], flat[1]), flat[2])
         let upper = simd_max(simd_max(flat[0], flat[1]), flat[2])
