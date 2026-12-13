@@ -207,9 +207,16 @@ float geometry_smith(float NdotV, float NdotL, float roughness) {
     return geometry_schlick_ggx(NdotV, roughness) * geometry_schlick_ggx(NdotL, roughness);
 }
 
+// Schlick Fresnel with a reflectance at grazing angles of `fresnel_f90(F0)`: a surface reflecting under 2% at
+// normal incidence (specularStrength below 0.25) reflects proportionally less at grazing too, so
+// specularStrength 0 is Lambert rather than a black rim of mirror. Same rule as UE and Filament.
+float fresnel_f90(float3 F0) {
+    return saturate(50.0 * dot(F0, float3(1.0 / 3.0)));
+}
+
 float3 fresnel_schlick(float cosTheta, float3 F0) {
     float clamped = saturate(1.0 - cosTheta);
-    return F0 + (1.0 - F0) * pow(clamped, 5.0);
+    return F0 + (fresnel_f90(F0) - F0) * pow(clamped, 5.0);
 }
 
 

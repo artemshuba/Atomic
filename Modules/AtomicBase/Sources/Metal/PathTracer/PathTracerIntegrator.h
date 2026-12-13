@@ -127,7 +127,10 @@ static inline PathTracerLobes pt_surface_lobes(PreviewMaterialSample material, f
     lobes.baseAtten = 1.0 - lobes.ccReflect;
 
     float3 diffuseAlbedo = material.baseColor * (1.0 - material.metallic);
-    float3 diffuseBase = diffuseAlbedo * (float3(1.0) - lobes.fresnel) * lobes.baseAtten * (1.0 - transmission);
+    // The diffuse sits under the dielectric layer only (glTF): (1 - metallic) already removes the metal's
+    // share, so the mixed F0's Fresnel must not dim it again.
+    float3 dielectricFresnel = fresnel_schlick(NdotV, float3(0.08 * material.specularStrength));
+    float3 diffuseBase = diffuseAlbedo * (float3(1.0) - dielectricFresnel) * lobes.baseAtten * (1.0 - transmission);
     lobes.diffuseReflectance = diffuseBase * (1.0 - diffuseTransmission);
     lobes.diffuseTransmittance = diffuseBase * diffuseTransmission;
 

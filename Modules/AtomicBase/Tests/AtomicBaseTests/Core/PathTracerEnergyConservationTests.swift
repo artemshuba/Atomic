@@ -73,6 +73,35 @@ final class PathTracerEnergyConservationTests: XCTestCase {
 
     // MARK: - Scenes
 
+    /// specularStrength 0 is Lambert: in the furnace a grey matte plane sends back exactly its albedo times the
+    /// environment, at a grazing view too. Schlick's rise to a mirror at grazing (f90 = 1 for F0 = 0) dimmed
+    /// it there by a fifth at 75° (and made matte walls in the reference Cornell box 5% dark).
+    func testMatteIsLambertAtGrazingViews() async throws {
+        let albedo: Float = 0.5
+        for viewAngle: Float in [0, 75] {
+            let radiance = try await furnacePlane(albedo: albedo, metallic: 0, specularStrength: 0, roughness: 1,
+                                                  viewAngleDegrees: viewAngle)
+            let expected = Double(albedo * Self.environmentRadiance)
+            XCTAssertEqual(radiance, expected, accuracy: expected * Self.tolerance, "view \(viewAngle)°")
+        }
+    }
+
+    /// glTF's metallic mixes a dielectric and a metal BRDF, so the light a surface sends back is linear in
+    /// metallic: half metal is the mean of the two ends. Dimming the diffuse by the mixed F0's Fresnel made
+    /// half metal ~15% darker than that.
+    func testHalfMetalIsTheMeanOfDielectricAndMetal() async throws {
+        func plane(_ metallic: Float) async throws -> Double {
+            try await furnacePlane(albedo: 0.6, metallic: metallic, specularStrength: 0.5, roughness: 0.36,
+                                   viewAngleDegrees: 30)
+        }
+        let dielectric = try await plane(0)
+        let metal = try await plane(1)
+        let half = try await plane(0.5)
+        let mean = (dielectric + metal) / 2
+
+        XCTAssertEqual(half, mean, accuracy: mean * Self.tolerance)
+    }
+
     private func assertSeesTheEnvironment(_ radiance: Double, _ message: String,
                                           file: StaticString = #filePath, line: UInt = #line) {
         let expected = Double(Self.environmentRadiance)
@@ -115,6 +144,37 @@ final class PathTracerEnergyConservationTests: XCTestCase {
         )
         let image = try await render(scene: scene, camera: camera, settings: settings, backend: backend)
         return meanLinearRed(image, in: 8..<40)
+    }
+
+    /// Mean linear red of an opaque plane's middle in the furnace, seen `viewAngleDegrees` from its normal.
+    private func furnacePlane(albedo: Float, metallic: Float, specularStrength: Float, roughness: Float,
+                              viewAngleDegrees: Float) async throws -> Double {
+        let level = Self.environmentRadiance
+        let scene = Scene(environment: SceneEnvironment(
+            background: .color(Vector3(level, level, level), colorEncoding: .linear),
+            ambientLight: .none,
+            lighting: SceneEnvironmentLighting(color: Vector3(1, 1, 1), colorEncoding: .linear,
+                                               intensity: level)))
+        let material = BasicMaterial(color: Vector3(albedo, albedo, albedo), colorEncoding: .linear)
+        material.surface.roughness = roughness
+        material.surface.metallic = metallic
+        material.surface.specularStrength = specularStrength
+        // Large enough that a narrow grazing view meets only the plane.
+        scene.addMesh(name: "Plane", mesh: Primitives.plane(width: 400, depth: 400), material: material)
+        let angle = viewAngleDegrees * .pi / 180
+        let distance: Float = 3
+        let camera = scene.addCamera(position: Vector3(0, distance * cos(angle), distance * sin(angle) + 0.001),
+                                     lookAt: .zero, fov: 10, near: 0.01, far: 500)
+
+        let settings = RendererPathTracerSettings(
+            maxBounces: 2,
+            denoiseStrength: 0,
+            upscalerMode: .native,
+            samplingBudget: .fixedSamples(128),
+            pathTracerDisplayTransform: RendererToneMappingMode.none
+        )
+        let image = try await render(scene: scene, camera: camera, settings: settings, backend: .compute)
+        return meanLinearRed(image, in: 16..<32)
     }
 
     /// With a single vertex the continuation cannot find the lamp. The glossy NEE estimate must

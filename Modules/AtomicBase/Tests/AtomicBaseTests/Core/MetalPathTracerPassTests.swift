@@ -2756,7 +2756,9 @@ final class MetalPathTracerPassTests: XCTestCase {
                         XCTAssertNil(command.error)
                         let value = unpackRGBA16FloatPixels(from: readback, width: 33, height: 33)[16 * 33 + 16]
                         let f0 = metallic == 1 ? base : SIMD3<Float>(repeating: 0.08 * strength)
-                        let expected = f0 + (SIMD3<Float>(repeating: 1) - f0) * pow(1 - cos(angle), 5)
+                        // Grazing reflectance f90 = saturate(50 · mean F0): specularStrength 0 reflects nothing.
+                        let f90 = min(50 * (f0.x + f0.y + f0.z) / 3, 1)
+                        let expected = f0 + (SIMD3<Float>(repeating: f90) - f0) * pow(1 - cos(angle), 5)
                         for channel in 0..<3 {
                             XCTAssertEqual(value[channel], expected[channel], accuracy: 0.001,
                                 "hardware=\(hardware), metallic=\(metallic), strength=\(strength), angle=\(angle)")
