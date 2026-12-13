@@ -2027,6 +2027,11 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// Cache RT visibility on lightmap UVs, independent of indirect lighting. Other receivers
     /// use regular shadow maps. Off by default. Camera motion alone does not retrace the atlas.
     public var cachesRayTracedShadowsOnSurfaces = false
+    /// During a light-only drag keep geometry and indirect settings fixed. Reuse indirect light
+    /// and defer tracing until the host clears this flag and requests a frame. Live raster only.
+    public var isPreviewingLightChange = false
+    /// Briefly blend complete surface visibility with regular maps on live blocker edits.
+    public var fadesSurfaceShadows = false
     /// The sky's shadow on the ambient and environment terms (``RendererSkyOcclusionSettings``). Off by
     /// default.
     public var skyOcclusion = RendererSkyOcclusionSettings()
@@ -2171,6 +2176,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
             rayTracedShadowDenoise: rayTracedShadowDenoise
         )
         sanitized.cachesRayTracedShadowsOnSurfaces = cachesRayTracedShadowsOnSurfaces
+        sanitized.isPreviewingLightChange = isPreviewingLightChange
+        sanitized.fadesSurfaceShadows = fadesSurfaceShadows
         sanitized.skyOcclusion = skyOcclusion.sanitized()
         return sanitized
     }
@@ -3130,6 +3137,8 @@ public struct RendererStats: Equatable, Sendable {
     public var skyOcclusionRedrawCount: Int = 0
     /// The viewport needs more frames to prepare or trace the current shadow atlas.
     public var surfaceShadowBakePending = false
+    /// Weight of the regular shadow map during a live atlas transition. Zero outside a fade.
+    public var surfaceShadowMapWeight: Float = 0
     /// Number of direct shadow atlas layers completed this frame. Zero on a cache hit.
     public var surfaceShadowLayerBakeCount: Int = 0
     /// Probe-volume update cycles this frame ran (``RendererProbeVolumeSettings``): 0 once the probes

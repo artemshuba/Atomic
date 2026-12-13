@@ -1,5 +1,6 @@
 import Foundation
 import Metal
+import QuartzCore
 import simd
 
 /// One R8 layer per traced light. Render-worker owned, ordered with forward reads on the
@@ -71,6 +72,49 @@ final class MetalSurfaceShadowCache {
     private var job: LayoutJob?
     private var requested: Request?
     private var cursor = 0
+    private var transition = Transition()
+
+    /// The previous atlas is readable only until the first write. A compatible blocker edit
+    /// gets a fade out before any overwrite. The new atlas fades in only when complete. Both run
+    /// on a smoothstep, so the change reads as a dissolve rather than a cut.
+    struct Transition {
+        /// Seconds the last atlas takes to give way to the maps once a blocker moves. Longer leaves
+        /// a longer trail of the old shadow behind a moving blocker.
+        static let fadeOutDuration: CFTimeInterval = 0.25
+        /// Seconds a complete atlas takes to come in over the maps.
+        static let fadeInDuration: CFTimeInterval = 0.4
+
+        private var start: CFTimeInterval?
+        /// The atlas's share before easing, 0...1; a reversal continues from it.
+        private var level: Float = 0
+        private var leavingFrom: Float?
+
+        /// The atlas's eased share at `now` while it fades out.
+        mutating func fadeOut(at now: CFTimeInterval) -> Float {
+            if leavingFrom == nil {
+                start = now
+                leavingFrom = level
+            }
+            let progress = Float((now - (start ?? now)) / Self.fadeOutDuration)
+            level = (leavingFrom ?? 0) * max(0, 1 - progress)
+            return Self.eased(level)
+        }
+
+        /// The atlas's eased share at `now` while it fades in.
+        mutating func fadeIn(at now: CFTimeInterval) -> Float {
+            if leavingFrom != nil || start == nil {
+                start = now - Double(level) * Self.fadeInDuration
+                leavingFrom = nil
+            }
+            level = min(1, max(0, Float((now - (start ?? now)) / Self.fadeInDuration)))
+            return Self.eased(level)
+        }
+
+        private static func eased(_ level: Float) -> Float {
+            level * level * (3 - 2 * level)
+        }
+    }
+
     // Limit live frames to 262,144 candidate rays, independent of resolution and lamp count.
     static let texelsPerFrame = 16_384
 
@@ -95,6 +139,7 @@ final class MetalSurfaceShadowCache {
     func invalidate() {
         guard requested != nil || grid != nil || job != nil || unavailable != nil else { return }
         job = nil
+        transition = Transition()
         requested = nil
         cursor = 0
         generation = nil
@@ -107,7 +152,7 @@ final class MetalSurfaceShadowCache {
     /// Regular shadow maps cover a changing scene and all partially written atlas layers.
     /// Stills bypass the queue and finish all outstanding work in their own command buffer.
     func encode(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
-                sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
+                preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
                 casterGeneration: UInt64, accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
                 commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
         -> (mask: MTLTexture, charts: MetalLightmapPass.Charts)? {
@@ -123,7 +168,28 @@ final class MetalSurfaceShadowCache {
 
         // Wait for two matching snapshots. Animated cutaways can replace every wall each tick.
         let request = Request(layout: key, generation: casterGeneration, lights: lights)
+        let now = fade ? CACurrentMediaTime() : 0
+        if !fade { transition = Transition() }
+        if preview {
+            // Intensity edits leave the visibility key intact. Never resume a partial bake here.
+            guard let grid, let texture, grid.key == key, generation == casterGeneration,
+                  baked.elementsEqual(lights, by: { $0 == $1 }) else {
+                transition = Transition()
+                return nil
+            }
+            return (texture, grid.charts)
+        }
+        if fade, generation != casterGeneration, let grid, grid.key == key, let texture,
+           baked.elementsEqual(lights, by: { $0 == $1 }) {
+            let weight = transition.fadeOut(at: now)
+            if weight > 0 {
+                stats.surfaceShadowMapWeight = 1 - weight
+                stats.surfaceShadowBakePending = true
+                return (texture, grid.charts)
+            }
+        }
         if request != requested {
+            transition = Transition()
             requested = request
             cursor = 0
             if incremental {
@@ -176,7 +242,10 @@ final class MetalSurfaceShadowCache {
             cursor = 0
         }
         let dirty = lights.indices.filter { baked[$0] != lights[$0] }
-        guard !dirty.isEmpty else { return (texture, grid.charts) }
+        guard !dirty.isEmpty else {
+            if fade { stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now) }
+            return (texture, grid.charts)
+        }
         guard let frame = accelerationFrame(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.label = "Bake surface RT visibility"
@@ -212,6 +281,8 @@ final class MetalSurfaceShadowCache {
         totalBakedLayers += completed
         stats.surfaceShadowLayerBakeCount = completed
         stats.surfaceShadowBakePending = completed < dirty.count
-        return stats.surfaceShadowBakePending ? nil : (texture, grid.charts)
+        guard !stats.surfaceShadowBakePending else { return nil }
+        if fade { stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now) }
+        return (texture, grid.charts)
     }
 }

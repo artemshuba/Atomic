@@ -703,7 +703,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
                 || (lightmapTraceActive && stats.lightmapBakePending)
-                || (shadowSettings.cachesRayTracedShadowsOnSurfaces && stats.surfaceShadowBakePending)
+                || (shadowSettings.cachesRayTracedShadowsOnSurfaces && (stats.surfaceShadowBakePending || stats.surfaceShadowMapWeight > 0))
         }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`

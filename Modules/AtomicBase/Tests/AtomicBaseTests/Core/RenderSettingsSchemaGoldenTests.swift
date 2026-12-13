@@ -82,8 +82,12 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
     /// Init-time allocation budgets: chosen through `RenderConfiguration` when the renderer is
     /// created, not scene-authored state, so they stay out of the Inspector schema. Sky occlusion is
     /// set by the host from its own geometry (the region of the building it occludes) and its own exposure
-    /// for the rooms, not authored per scene.
+    /// for the rooms, not authored per scene. The surface shadow cache, its fades and the light-preview
+    /// flag follow the host's own interaction state (a slider drag, a blocker edit), not the scene.
     private static let deliberatelyUneditableProperties = [
+        "shadow.cachesRayTracedShadowsOnSurfaces",
+        "shadow.fadesSurfaceShadows",
+        "shadow.isPreviewingLightChange",
         "shadow.maxPointShadowLights",
         "shadow.maxSpotShadowLights",
         "shadow.pointShadowCubeSize",
@@ -91,6 +95,8 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
         "shadow.skyOcclusion.isEnabled",
         "shadow.skyOcclusion.mapSize",
         "shadow.skyOcclusion.reach",
+        "shadow.skyOcclusion.shelteredBelow",
+        "shadow.skyOcclusion.shelteredChannels",
         "shadow.skyOcclusion.shelteredDirectionalIntensity",
         "shadow.skyOcclusion.softness",
         "shadow.skyOcclusion.strength"

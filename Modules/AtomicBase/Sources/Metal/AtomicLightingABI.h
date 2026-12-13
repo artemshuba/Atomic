@@ -142,7 +142,7 @@ struct FrameUniforms {
     float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), y=TAA dither frame (else 0; march + shadow PCF noise), zw=reserved
     float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
-    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, z=surface atlas, w=reserved
+    float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, z=surface atlas, w=map weight during fade
     float4 viewTransformOptions;     // x=defer view transform to post (1=write scene-referred HDR, skip exposure+tonemap),
                                      // yz=that transform's exposure stops and tone-map mode,
                                      // w=opaque forward draws write their indirect share to alpha (post AO)

@@ -25,6 +25,8 @@ final class RendererFeatureDefaultsTests: XCTestCase {
         XCTAssertFalse(renderer.fog.isEnabled)
         XCTAssertFalse(renderer.atmosphere.isEnabled)
         XCTAssertFalse(renderer.shadowSettings.skyOcclusion.isEnabled)
+        XCTAssertFalse(renderer.shadowSettings.isPreviewingLightChange)
+        XCTAssertFalse(renderer.shadowSettings.fadesSurfaceShadows)
         XCTAssertFalse(renderer.lightVisual.isEnabled)
         XCTAssertFalse(renderer.colorGrading.isEnabled)
         XCTAssertFalse(renderer.outputDithering)

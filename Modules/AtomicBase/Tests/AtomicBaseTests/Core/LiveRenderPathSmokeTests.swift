@@ -105,6 +105,22 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
     // MARK: - Static-scene settle contract (live raster path)
 
+    func testSurfaceShadowFadeReversesAndFinishes() {
+        typealias Transition = MetalSurfaceShadowCache.Transition
+        var fade = Transition()
+        let fadeIn = Transition.fadeInDuration
+        let fadeOut = Transition.fadeOutDuration
+        XCTAssertEqual(fade.fadeIn(at: 1), 0)
+        // Halfway in, the smoothstep is at its midpoint too.
+        XCTAssertEqual(fade.fadeIn(at: 1 + fadeIn / 2), 0.5, accuracy: 0.001)
+        // A reversal starts from where the fade in stood, then halves that level: 0.25 eases to 0.15625.
+        XCTAssertEqual(fade.fadeOut(at: 2), 0.5, accuracy: 0.001)
+        XCTAssertEqual(fade.fadeOut(at: 2 + fadeOut / 2), 0.15625, accuracy: 0.001)
+        XCTAssertEqual(fade.fadeOut(at: 2 + fadeOut), 0)
+        XCTAssertEqual(fade.fadeIn(at: 3), 0)
+        XCTAssertEqual(fade.fadeIn(at: 3 + fadeIn + 0.01), 1)
+    }
+
     func testSurfaceShadowAnimationUsesMapsThenSettlesInBoundedSlices() throws {
         guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
         let view = try makeHostedView(size: 128)
@@ -119,7 +135,8 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         scene.addCamera(position: Vector3(0, 3, 5), lookAt: .zero)
         let floor = scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 6, depth: 6).withLightmapCharts(),
                                   material: BasicMaterial())
-        scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
+        let box = scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1), material: BasicMaterial())
+        let sun = scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
                        rotation: Vector3(-1, 0, 0))
         scene.addLight(type: .point, intensity: 1, range: 6, castsShadows: true,
                        shadowTechnique: .rayTraced, position: Vector3(1, 2, 0))
@@ -154,6 +171,36 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertFalse(settled.surfaceShadowBakePending)
         XCTAssertEqual(settled.rayTracedShadowRayCount, 0)
         XCTAssertEqual(settled.rayTracedShadowLightCount, 2)
+
+        renderer.shadowSettings.isPreviewingLightChange = true
+        renderer.shadowSettings.fadesSurfaceShadows = true
+        sun.rotation.y += 0.35
+        for _ in 0..<8 {
+            let stats = frame()
+            XCTAssertFalse(stats.surfaceShadowBakePending)
+            XCTAssertEqual(stats.rayTracedShadowRayCount, 0)
+        }
+        renderer.shadowSettings.isPreviewingLightChange = false
+        var completed = 0
+        var blending = false
+        for _ in 0..<180 {
+            let stats = frame()
+            completed += stats.surfaceShadowLayerBakeCount
+            if stats.surfaceShadowMapWeight > 0 {
+                blending = true
+                XCTAssertTrue(renderer.wantsContinuousRendering)
+            } else if !stats.surfaceShadowBakePending { break }
+        }
+        XCTAssertEqual(completed, 1)
+        XCTAssertTrue(blending)
+        XCTAssertEqual(frame().surfaceShadowMapWeight, 0)
+        box.position.x += 0.1
+        let moving = frame()
+        XCTAssertTrue(moving.surfaceShadowBakePending)
+        XCTAssertEqual(moving.rayTracedShadowLightCount, 2)
+        XCTAssertEqual(moving.rayTracedShadowRayCount, 0)
+        floor.position.y += 0.2
+        XCTAssertEqual(frame().rayTracedShadowLightCount, 0)
     }
 
     func testLiveGPUOverflowHasExactFrameIdentityAndTeardownOwnership() throws {

@@ -1349,6 +1349,7 @@ static float4 shade_surface(ForwardSurface surface,
     }
     float4 baseColor = surface.baseColor;
     bool surfaceShadows = frame.rtShadowOptions.z > 0.5;
+    float mapWeight = frame.rtShadowOptions.w;
     bool rtShadowsActive = (features & forwardFeatureRayTracedShadows) != 0 && frame.rtShadowOptions.x > 0.5
         && (!surfaceShadows || material.lightmap.x > 0.0);
     float3 N = surface.N;
@@ -1838,15 +1839,17 @@ static float4 shade_surface(ForwardSurface surface,
             // approximation). No slice assigned = unshadowed, like other light types.
             float rectShadowVisibility = 1.0;
             int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
-            if (rectRTLayer >= 0) {
-                rectShadowVisibility = rt_shadow_visibility(rtShadowMask, uint(rectRTLayer), surfaceShadows,
-                                                             surface.lightmapUV, material.lightmap, fragCoord.xy);
-            } else if (light.shadowData.y >= 0.0) {
+            if ((rectRTLayer < 0 || mapWeight > 0.0) && light.shadowData.y >= 0.0) {
                 uint spotSlice = uint(light.shadowData.y);
                 float3 toRectCenter = normalize(rectCenter - worldPos);
                 rectShadowVisibility = sample_spot_shadow_pcss(
                     worldPos, N, toRectCenter, spotShadowTexture, shadowSampler, frame, spotSlice,
                     frame.spotShadowAreaRadii[spotSlice], fragCoord.xy);
+            }
+            if (rectRTLayer >= 0) {
+                float traced = rt_shadow_visibility(rtShadowMask, uint(rectRTLayer), surfaceShadows,
+                                                    surface.lightmapUV, material.lightmap, fragCoord.xy);
+                rectShadowVisibility = mix(traced, rectShadowVisibility, mapWeight);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;
@@ -1934,31 +1937,35 @@ static float4 shade_surface(ForwardSurface surface,
         // the traced visibility at this pixel or surface UV. Uncharted receivers in surface
         // mode keep the normal shadow-map path.
         int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
-        if (rtLayer >= 0) {
-            shadowVisibility = rt_shadow_visibility(rtShadowMask, uint(rtLayer), surfaceShadows,
-                                                      surface.lightmapUV, material.lightmap, fragCoord.xy);
-        } else if (isDirectional) {
-            if (lightIndex == shadowedLightIndex) {
-                // The shadow's strength softens it in the open; under a roof, as sky occlusion tells, it is whole, or
-                // the sun shines through ceilings, walls and furniture into a closed room.
-                float strength = saturate(frame.shadowParameters.x);
-                if (sunShadowCoverActive) {
-                    strength = mix(strength, 1.0, covered);
+        if (rtLayer < 0 || mapWeight > 0.0) {
+            if (isDirectional) {
+                if (lightIndex == shadowedLightIndex) {
+                    // The shadow's strength softens it in the open; under a roof, as sky occlusion tells, it is whole, or
+                    // the sun shines through ceilings, walls and furniture into a closed room.
+                    float strength = saturate(frame.shadowParameters.x);
+                    if (sunShadowCoverActive) {
+                        strength = mix(strength, 1.0, covered);
+                    }
+                    shadowVisibility = mix(1.0 - strength, 1.0,
+                                           directional_shadow_visibility(worldPos, shadowTexture, shadowSampler, frame, N,
+                                                                         lightDir, fragCoord.xy));
                 }
-                shadowVisibility = mix(1.0 - strength, 1.0,
-                                       directional_shadow_visibility(worldPos, shadowTexture, shadowSampler, frame, N,
-                                                                     lightDir, fragCoord.xy));
+            } else if (isSpot) {
+                if (light.shadowData.y >= 0.0) {
+                    shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
+                                                          shadowSampler, frame, uint(light.shadowData.y),
+                                                          fragCoord.xy);
+                }
+            } else if (light.shadowData.x >= 0.0) {
+                shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
+                                                       light.directionAndRange.w, uint(light.shadowData.x),
+                                                       frame, pointShadowTexture, textureSampler, fragCoord.xy);
             }
-        } else if (isSpot) {
-            if (light.shadowData.y >= 0.0) {
-                shadowVisibility = sample_spot_shadow(worldPos, N, lightDir, spotShadowTexture,
-                                                      shadowSampler, frame, uint(light.shadowData.y),
-                                                      fragCoord.xy);
-            }
-        } else if (light.shadowData.x >= 0.0) {
-            shadowVisibility = sample_point_shadow(worldPos, N, light.positionAndType.xyz,
-                                                   light.directionAndRange.w, uint(light.shadowData.x),
-                                                   frame, pointShadowTexture, textureSampler, fragCoord.xy);
+        }
+        if (rtLayer >= 0) {
+            float traced = rt_shadow_visibility(rtShadowMask, uint(rtLayer), surfaceShadows,
+                                                surface.lightmapUV, material.lightmap, fragCoord.xy);
+            shadowVisibility = mix(traced, shadowVisibility, mapWeight);
         }
         float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility * forward_micro_shadow(NdotL, ambientOcclusion);

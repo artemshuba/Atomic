@@ -319,7 +319,7 @@ extension RasterPassBundle {
     /// spot matrices and textures. Consumers cannot accidentally snapshot last frame's output.
     /// `probeCycles` bounds this frame's probe-volume update cycles: one per live frame keeps the
     /// viewport responsive, the offscreen still runs them all.
-    func encodeShadows(plan: RasterContentPlan, frameSlot: Int, probeCycles: Int = 1,
+    func encodeShadows(plan: RasterContentPlan, live: Bool = false, frameSlot: Int, probeCycles: Int = 1,
                        lightmapBudget: MetalLightmapPass.Budget? = nil,
                        commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
         -> MetalForwardRenderPass.ShadowBindings {
@@ -329,12 +329,16 @@ extension RasterPassBundle {
         encodeShadows(snapshot: plan.snapshot, shadowFrame: plan.shadowFrame,
                       shadowStage: plan.shadowStage, frameSlot: frameSlot,
                       commandBuffer: commandBuffer, stats: &stats)
-        encodeProbeVolume(snapshot: plan.snapshot, environment: plan.environment, maxCycles: probeCycles,
-                          commandBuffer: commandBuffer, stats: &stats)
-        let lightmapSettings = plan.snapshot.settings.lightmap
-        encodeLightmap(snapshot: plan.snapshot, environment: plan.environment,
-                       budget: lightmapBudget ?? .milliseconds(lightmapSettings.frameBudgetMilliseconds),
-                       commandBuffer: commandBuffer, stats: &stats)
+        // A live light scrub changes neither the receivers nor the GI settings. Keep the last
+        // indirect bindings while direct illumination follows the gesture.
+        if !live || !plan.snapshot.settings.shadowSettings.isPreviewingLightChange {
+            encodeProbeVolume(snapshot: plan.snapshot, environment: plan.environment, maxCycles: probeCycles,
+                              commandBuffer: commandBuffer, stats: &stats)
+            let lightmapSettings = plan.snapshot.settings.lightmap
+            encodeLightmap(snapshot: plan.snapshot, environment: plan.environment,
+                           budget: lightmapBudget ?? .milliseconds(lightmapSettings.frameBudgetMilliseconds),
+                           commandBuffer: commandBuffer, stats: &stats)
+        }
         return forwardShadowBindings(for: plan.shadowStage,
                                      rtShadowLayers: plan.rayTracedShadows.layerForLightIndex)
     }
@@ -583,10 +587,12 @@ extension RasterPassBundle {
             return nil
         }
 
+        let preview = incremental && snapshot.settings.shadowSettings.isPreviewingLightChange
         if snapshot.settings.shadowSettings.cachesRayTracedShadowsOnSurfaces {
             let coordinator = pathTracerCoordinator
             guard let cached = rtShadowPass.surfaceCache.encode(
                 scene: sceneSnapshot, settings: snapshot.settings.lightmap, incremental: incremental,
+                preview: preview, fade: incremental && snapshot.settings.shadowSettings.fadesSurfaceShadows,
                 sharedOrder: lightmapPass.activeChartOrder,
                 lights: plan.lights, casterGeneration: shadowCasterGeneration(snapshot),
                 accelerationFrame: {
@@ -597,6 +603,7 @@ extension RasterPassBundle {
             return (cached.mask, plan.lights.count, cached.charts)
         }
 
+        guard !preview else { return nil }
         // Shared acceleration structure (same builder as the path tracer). No RT lights → never called.
         guard let accelerationFrame = pathTracerCoordinator.prepareRasterRTAccelerationIfNeeded(
             snapshot: sceneSnapshot, commandBuffer: commandBuffer, stats: &stats

@@ -335,7 +335,7 @@ struct MetalFrameGraphBuilder {
         let rtShadowMaskResource = graph.declareTransient("rtShadowMask")
         graph.addPass("shadows", writes: [shadowMapsResource]) {
             guard context.pipelineFailure == nil else { return }
-            context.forwardShadows = passes.encodeShadows(plan: inputs.content,
+            context.forwardShadows = passes.encodeShadows(plan: inputs.content, live: inputs.incrementalShadows,
                 frameSlot: frameSlot, commandBuffer: cmd, stats: &statsBox.stats)
             context.rtShadowPlan = inputs.content.rayTracedShadows
             context.forwardEnvironment = inputs.content.environment
@@ -414,7 +414,8 @@ struct MetalFrameGraphBuilder {
             }
             context.forwardShadows.rtShadowMaskTexture = result.mask
             context.forwardShadows.rtShadowCharts = result.charts
-            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), result.charts == nil ? 0 : 1, 0)
+            context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), result.charts == nil ? 0 : 1,
+                                                               statsBox.stats.surfaceShadowMapWeight)
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 
