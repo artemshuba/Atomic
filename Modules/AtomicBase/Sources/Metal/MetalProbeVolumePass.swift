@@ -63,8 +63,14 @@ final class MetalProbeVolumePass: @unchecked Sendable {
     /// does not test visibility against itself.
     private static let normalBiasInSpacings: Float = 0.2
     private static let viewBiasInSpacings: Float = 0.3
-    /// Blend weight floor once the running mean has ~16 cycles: later cycles still refine the bounce.
-    private static let minimumBlend: Float = 1.0 / 16.0
+    /// Blend weight floor once the running mean has ~8 cycles. Each cycle adds one bounce through the
+    /// previous atlases, so a low floor lags the bounces of a bright room by many cycles (1/16 left a white
+    /// room 23% dark after the default 32); 1/8 keeps refining while still averaging the ray noise.
+    private static let minimumBlend: Float = 1.0 / 8.0
+    /// Cycles of a fresh solve that replace the atlases outright (weight 1) before the running mean starts:
+    /// each adds a full bounce instead of a fraction of one. Capped at half of
+    /// ``RendererProbeVolumeSettings/updateCycles`` so the rest still averages.
+    private static let bounceWarmupCycles = 16
     /// The cycle a change restarts from: the old light is a good start, so the first cycles after a
     /// change move a third of the way, not all of it.
     private static let restartCycle = 2
@@ -80,6 +86,8 @@ final class MetalProbeVolumePass: @unchecked Sendable {
     private var contentKey: ContentKey?
     /// Cycles run since the last change.
     private var cycle = 0
+    /// The cycle at which the running mean starts: cycles before it are bounce warm-up (weight 1).
+    private var averagingStart = 0
     /// Cycles run since creation; also seeds each cycle's ray rotation.
     private(set) var totalCycles = 0
     /// Whether the atlases hold at least one cycle.
@@ -112,6 +120,7 @@ final class MetalProbeVolumePass: @unchecked Sendable {
         contentKey = nil
         atlasesHoldLight = false
         cycle = 0
+        averagingStart = 0
     }
 
     /// The probe layout for `settings`, widening the spacing until the probes fit the budget.
@@ -195,7 +204,14 @@ final class MetalProbeVolumePass: @unchecked Sendable {
             if contentKey?.layout != layout {
                 atlasesHoldLight = false
             }
-            cycle = atlasesHoldLight ? min(Self.restartCycle, settings.updateCycles) : 0
+            if atlasesHoldLight {
+                // The old light is a good start: no warm-up, the running mean resumes a few cycles in.
+                cycle = min(Self.restartCycle, settings.updateCycles)
+                averagingStart = 0
+            } else {
+                cycle = 0
+                averagingStart = min(Self.bounceWarmupCycles, settings.updateCycles / 2)
+            }
             contentKey = key
         }
         targetCycles = settings.updateCycles
@@ -262,11 +278,15 @@ final class MetalProbeVolumePass: @unchecked Sendable {
         stats.probeVolumeUpdatePending = isUpdatePending
     }
 
-    /// This cycle's weight against what the atlases hold: a running mean for the first cycles, then a
-    /// fixed floor so later bounces keep refining.
+    /// This cycle's weight against what the atlases hold: 1 through a fresh solve's bounce warm-up, then a
+    /// running mean, then a fixed floor so later bounces keep refining.
     private func blendWeight() -> Float {
-        guard atlasesHoldLight else { return 1 }
-        return max(1 / Float(cycle + 1), Self.minimumBlend)
+        Self.blendWeight(cycle: cycle, averagingStart: averagingStart, atlasesHoldLight: atlasesHoldLight)
+    }
+
+    static func blendWeight(cycle: Int, averagingStart: Int, atlasesHoldLight: Bool) -> Float {
+        guard atlasesHoldLight, cycle >= averagingStart else { return 1 }
+        return max(1 / Float(cycle - averagingStart + 1), minimumBlend)
     }
 
     /// A deterministic pseudo-random rotation per cycle, so successive cycles cover new directions.

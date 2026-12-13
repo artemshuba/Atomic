@@ -473,7 +473,7 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
                     ? fresnel_schlick(HdotV, F0)
                     : float3(0.0);
                 float3 kD = includeSpecular
-                    ? (1.0 - F) * (1.0 - metallic)
+                    ? (1.0 - fresnel_schlick(HdotV, float3(0.08 * specularStrength))) * (1.0 - metallic)
                     : float3(1.0 - metallic);
                 float3 diffuseBRDF = kD * baseColor / pi * (1.0 - diffuseTransmission);
                 lightColor += diffuseBRDF * radiance * NdotL;

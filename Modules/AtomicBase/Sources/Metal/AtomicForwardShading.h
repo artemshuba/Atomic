@@ -323,9 +323,19 @@ float distribution_ggx_anisotropic(float3 N, float3 H, float3 T, float3 B, float
     return 1.0 / max(pi * alphaX * alphaY * denominator * denominator, 0.0001);
 }
 
+// Karis's analytic fit of the split-sum GGX terms (A, B) for `perceptualRoughness` (alpha = r²): the
+// directional albedo is F0·A + f90·B. Used where the precomputed LUT may not be bound.
+float2 env_brdf_approx(float NdotV, float perceptualRoughness) {
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = perceptualRoughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+    return float2(-1.04, 1.04) * a004 + r.zw;
+}
+
 // Roughness-aware Fresnel for IBL: rough surfaces keep less grazing reflectance.
 float3 fresnel_schlick_roughness(float cosTheta, float3 F0, float roughness) {
-    float3 Fr = max(float3(1.0 - roughness), F0);
+    float3 Fr = max(float3((1.0 - roughness) * fresnel_f90(F0)), F0);
     return F0 + (Fr - F0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
@@ -1634,9 +1644,11 @@ static float4 shade_surface(ForwardSurface surface,
         float3 reflection = reflect(-viewDir, N);
         float3 prefiltered = prefilteredTexture.sample(iblSampler, reflection, level(specularRoughness * frame.iblParameters.z)).rgb * frame.iblParameters.w;
         float2 brdf = brdfLUT.sample(iblSampler, float2(NdotV, specularRoughness)).rg;
-        specularLobeWeight = fresnelIBL * brdf.x + brdf.y;
+        specularLobeWeight = fresnelIBL * brdf.x + fresnel_f90(F0) * brdf.y;
         indirectSpecular = prefiltered * specularLobeWeight;
-        specularReflectance = fresnelIBL;
+        // What the diffuse loses is the dielectric layer's reflection (glTF's mix of a dielectric and a
+        // metal): the metallic share is removed by (1 - metallic) below, not again through F0.
+        specularReflectance = fresnel_schlick_roughness(NdotV, dielectricF0, specularRoughness);
 
         if (clearcoatAmount > 0.0) {
             float3 clearcoatFresnel = fresnel_schlick_roughness(NdotV, float3(0.04), clearcoatSpecularRoughness);
@@ -1885,8 +1897,12 @@ static float4 shade_surface(ForwardSurface surface,
                 float3(t1.w, 0.0, 1.0));
             float ltcSpecular = ltc_evaluate(N, viewDir, worldPos, ltcMinv, rectCorners, rectTwoSided);
 
-            float3 F = fresnel_schlick(NdotV, F0);
-            float3 kD = (1.0 - F) * (1.0 - metallic);
+            // Fresnel averaged over the lobe's microfacets (F0·A + f90·B over A + B, Karis's analytic
+            // split-sum fit) rather than at N·V: at grazing views F(N·V) overstated a glossy rect
+            // highlight by up to 40%. The diffuse keeps the dielectric's view Fresnel, as the path tracer.
+            float2 dfg = env_brdf_approx(NdotV, sqrt(specularRoughness));
+            float3 F = (F0 * dfg.x + fresnel_f90(F0) * dfg.y) / max(dfg.x + dfg.y, 1.0e-4);
+            float3 kD = (1.0 - fresnel_schlick(NdotV, dielectricF0)) * (1.0 - metallic);
             float3 contribution = kD * baseColor.rgb * rectRadiance * ltcDiffuse
                 + F * rectRadiance * (ltcSpecular * ltcMagnitude);
 
@@ -2016,7 +2032,7 @@ static float4 shade_surface(ForwardSurface surface,
             float3 F = fresnel_schlick(HdotV, F0);
 
             float3 specularBRDF = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
-            float3 kD = (1.0 - F) * (1.0 - metallic);
+            float3 kD = (1.0 - fresnel_schlick(HdotV, dielectricF0)) * (1.0 - metallic);
             float3 diffuseBRDF = diffuseRoughness > 0.0
                 ? kD * eon_diffuse(baseColor.rgb, diffuseRoughness, NdotL, NdotV, dot(lightDir, viewDir))
                 : kD * baseColor.rgb / pi;

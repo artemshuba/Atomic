@@ -2470,12 +2470,19 @@ final class MetalPathTracerPass {
         return SIMD4<Float>(transform.offset.x, transform.offset.y, transform.scale.x, transform.scale.y)
     }
 
-    /// The mean of a material's base-colour map, white for one that has none or does not know it.
+    /// The mean of a material's base-colour map: the material's own ``TextureMaterial/meanDiffuseColor``,
+    /// else the mean read from a file-backed map (``TextureMeanColorCache``), else white (no map, or one
+    /// whose pixels the CPU cannot read).
     private static func meanMapColor(for material: RenderMaterialSnapshot) -> SIMD3<Float> {
-        guard case .texture(let texture) = material, let mean = texture.meanDiffuseColor else {
-            return SIMD3<Float>(1, 1, 1)
+        let white = SIMD3<Float>(1, 1, 1)
+        guard case .texture(let texture) = material else { return white }
+
+        if let mean = texture.meanDiffuseColor {
+            return SIMD3<Float>(mean.x, mean.y, mean.z)
         }
-        return SIMD3<Float>(mean.x, mean.y, mean.z)
+        guard let map = texture.diffuseTexture else { return white }
+
+        return TextureMeanColorCache.shared.mean(of: map) ?? white
     }
 
     /// Alpha-cutout threshold for a material, or `0` when it does not alpha-test. Portal backdrops and

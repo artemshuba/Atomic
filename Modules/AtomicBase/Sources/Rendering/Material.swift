@@ -2622,7 +2622,9 @@ public class TextureMaterial: Material {
     }
     /// The linear mean of ``diffuseTexture``, where it is known (a bake knows it): what stands for the map in
     /// tracers that sample none — light probes, the reflections' ray-traced fallback — and in the path tracer
-    /// until the map is resident. Nil leaves those the surface's colour alone.
+    /// until the map is resident. Nil lets the renderer read the mean from a file-backed map itself (a small
+    /// thumbnail, once per file); other sources (generated, dynamic, animated, external) then fall back to the
+    /// surface's colour alone. Set it when the mean is known or the map is not a file.
     public var meanDiffuseColor: Vector3? {
         didSet { captureRevision &+= 1 }
     }

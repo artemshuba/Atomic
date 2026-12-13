@@ -172,6 +172,7 @@ struct ShaderMaterialParameters {
 // Defined in Shaders.metal (forward pass); reused by the IBL prefilter and path tracer.
 float distribution_ggx(float NdotH, float roughness);
 float geometry_smith(float NdotV, float NdotL, float roughness);
+float fresnel_f90(float3 F0);
 float3 fresnel_schlick(float cosTheta, float3 F0);
 
 // Exposure + tone mapping for final shaded output. Defined in Shaders.metal; reused by Sky.metal.
