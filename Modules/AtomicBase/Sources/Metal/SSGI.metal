@@ -86,6 +86,15 @@ static float ssgi_interleaved_gradient_noise(float2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
 }
 
+// A uniform value in [0, 1) per pixel, uncorrelated with its neighbours (PCG-style integer hash).
+static float ssgi_pixel_hash(uint2 pixel) {
+    uint state = pixel.x * 1973u + pixel.y * 9277u + 26699u;
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    word = (word >> 22u) ^ word;
+    return float(word) * (1.0 / 4294967296.0);
+}
+
 // Second, decorrelated IGN realization: the weights are *swapped*, not offset. An offset IGN is the
 // same gradient shifted, so using it as a second dimension would leave both dimensions on one line
 // of the sample square — every pixel along an iso-noise line would then draw the same ray set, which
@@ -164,6 +173,66 @@ static float3 ssgi_reconstruct_normal(float2 uv,
     float3 n = cross(vertical / verticalLength, horizontal / horizontalLength);
     float len = length(n);
     return len > 1e-4 ? n / len : float3(0.0, 1.0, 0.0);
+}
+
+/// Halvings of the step in which a ray went behind the depth surface, to find where it crossed.
+constant uint ssgiCrossingRefinements = 4;
+/// Fixed-point iterations for the march's step growth; eight converge to well under a percent of the radius.
+constant uint ssgiGrowthIterations = 8;
+/// Share of the radius after which a hit's weight fades to zero at the radius.
+constant float ssgiFadeStart = 0.8;
+
+/// What one march sample found.
+constant int ssgiMarchSurface = 0;
+constant int ssgiMarchSky = 1;
+constant int ssgiMarchOffscreen = 2;
+
+/// The growth `g` of a geometric march whose `steps` steps, the first `firstStep` long, add up to `radius`:
+/// the root of `firstStep · (g^steps − 1) / (g − 1) = radius`, by the fixed point `g = (1 + radius (g − 1) /
+/// firstStep)^(1 / steps)`.
+static float ssgi_march_growth(float radius, float firstStep, uint steps) {
+    float n = float(steps);
+    if (firstStep * n >= radius) {
+        return 1.0;
+    }
+    float g = pow(radius / (firstStep * n), 1.0 / n);
+    for (uint i = 0; i < ssgiGrowthIterations; ++i) {
+        g = pow(1.0 + radius * (g - 1.0) / firstStep, 1.0 / n);
+    }
+    return g;
+}
+
+/// How far the march has gone after `x` steps (fractional: the lattice is jittered); `growthPower` is
+/// `growth^x`.
+static float ssgi_march_distance(float growthPower, float x, float firstStep, float growth) {
+    return growth > 1.0 + 1e-5 ? firstStep * (growthPower - 1.0) / (growth - 1.0) : firstStep * x;
+}
+
+/// Projects the march point `position` into the depth buffer: `overshoot` is how far it lies behind the
+/// visible surface along the camera ray (negative in front), `sceneDistance` that surface's distance from
+/// the camera.
+static int ssgi_march_sample(float3 position, constant SSGIUniforms& U, depth2d<float> sceneDepth,
+                             thread float2& sampleUV, thread float& overshoot, thread float& sceneDistance) {
+    constexpr sampler pointSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+    overshoot = -1.0;
+    sceneDistance = 0.0;
+    float4 clip = U.viewProj * float4(position, 1.0);
+    if (clip.w <= 0.0) {
+        return ssgiMarchOffscreen;
+    }
+    float3 ndc = clip.xyz / clip.w;
+    sampleUV = float2(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
+    if (sampleUV.x < 0.0 || sampleUV.x > 1.0 || sampleUV.y < 0.0 || sampleUV.y > 1.0) {
+        return ssgiMarchOffscreen;
+    }
+    float sceneSampleDepth = sceneDepth.sample(pointSampler, sampleUV);
+    if (sceneSampleDepth >= 1.0) {
+        return ssgiMarchSky;
+    }
+    float3 sceneWorld = ssgi_world_position(sampleUV, sceneSampleDepth, U.invViewProj);
+    sceneDistance = length(sceneWorld - U.cameraPos.xyz);
+    overshoot = length(position - U.cameraPos.xyz) - sceneDistance;
+    return ssgiMarchSurface;
 }
 
 // Inverse of `velocity_octahedral_encode` (Velocity.metal).
@@ -250,6 +319,21 @@ fragment SSGITargets f_ssgi_gather(SSGIVertexOut in [[stage_in]],
     float originBias = max(0.02, texelWorld * 2.0);
     float selfHitGuard = max(0.05, texelWorld * 4.0);
 
+    // Geometric march: the first step is ~two texels of screen-space stride and each step grows by
+    // `growth`, chosen so the steps add up to `radius` (`ssgi_march_growth`). A constant world-space
+    // step (radius/steps — 25 cm at the defaults) both skipped near geometry entirely and, on a large
+    // flat surface a ray grazes along, crossed the thickness tolerance at positions that varied
+    // smoothly with view distance: coherent bands rather than noise. A growth that only made the
+    // *last* step radius/steps long stopped the march at a third of the radius, so a room's far
+    // walls and ceiling never returned their light (Cornell box SSGI 17%
+    // of the path tracer's bounce, the ceiling 1-4%).
+    // The lattice starts where the self-hit guard ends: samples inside it are never judged, so spending
+    // steps there only thinned the rest of the march.
+    float marchLength = max(radius - selfHitGuard, radius * 0.5);
+    float firstStep = clamp(texelWorld * 2.0, radius * 0.002, marchLength / float(stepCount));
+    float latticeOffset = ssgi_pixel_hash(uint2(pixel));
+    float growth = ssgi_march_growth(marchLength, firstStep, stepCount);
+
     for (uint r = 0; r < rayCount; ++r) {
         // Cosine-weighted hemisphere direction (pdf = cosθ/π) from the decorrelated 2D sample.
         float sampleIndex = float(r) + frameIndex * float(rayCount);
@@ -259,60 +343,85 @@ fragment SSGITargets f_ssgi_gather(SSGIVertexOut in [[stage_in]],
         float cosTheta = sqrt(1.0 - xi.y);
         float3 dir = normalize(T * (cos(phi) * sinTheta) + B * (sin(phi) * sinTheta) + N * cosTheta);
 
-        // Geometric march: the first step is ~one texel of screen-space stride and each step grows,
-        // so the whole `radius` is still covered in `stepCount` samples. A constant world-space step
-        // (radius/steps — 25 cm at the defaults) both skipped near geometry entirely and, on a large
-        // flat surface a ray grazes along, crossed the thickness tolerance at positions that varied
-        // smoothly with view distance: coherent bands rather than noise.
-        float firstStep = clamp(texelWorld * 2.0, radius * 0.002, radius / float(stepCount));
-        float growth = pow(max(radius / (firstStep * float(stepCount)), 1.0), 1.0 / float(stepCount));
-        // Per-ray start jitter, decorrelated from the direction pair, so the residual discretization
-        // error lands in different places on neighbouring pixels and averages out temporally.
-        float jitter = fract(dot(pixelNoise, float2(1.0, 0.61803399)) + sampleIndex * 0.38196601);
-        float stepLength = firstStep * (0.5 + jitter);
-        float travelled = 0.0;
-        float3 marchPos = P + N * originBias;
+        // Per-ray offset of the whole lattice, so the residual discretization error lands in different
+        // places on neighbouring pixels and averages out temporally. It shifts the samples along the
+        // lattice; it does not shorten the march. Hashed from the pixel, not built from the direction
+        // pair's gradient noise: along that noise's iso-lines neighbouring pixels shared the offset, and
+        // the long steps of a far bounce drew it as diagonal streaks.
+        float jitter = fract(latticeOffset + sampleIndex * 0.38196601);
+        float3 origin = P + N * originBias;
+        float previousTravelled = radius - marchLength;
+        // Whether the last sample lay in front of the depth surface: only then did the ray cross it within
+        // this step.
+        bool previousInFront = true;
 
-        for (uint s = 0; s < stepCount; ++s) {
-            marchPos += dir * stepLength;
-            travelled += stepLength;
-            stepLength *= growth;
-            if (travelled > radius) {
-                break;
-            }
-            float4 clip = U.viewProj * float4(marchPos, 1.0);
-            if (clip.w <= 0.0) {
-                break;
-            }
-            float3 ndc = clip.xyz / clip.w;
-            float2 sampleUV = float2(ndc.x * 0.5 + 0.5, 1.0 - (ndc.y * 0.5 + 0.5));
-            if (sampleUV.x < 0.0 || sampleUV.x > 1.0 || sampleUV.y < 0.0 || sampleUV.y > 1.0) {
+        // growth^(s + jitter), kept by one multiplication a step.
+        float growthPower = pow(growth, jitter);
+        for (uint s = 0; s < stepCount; ++s, growthPower *= growth) {
+            float travelled = radius - marchLength + ssgi_march_distance(growthPower, jitter + float(s),
+                                                                         firstStep, growth);
+            float3 marchPos = origin + dir * travelled;
+            float overshoot;
+            float sceneDistance;
+            float2 sampleUV;
+            int state = ssgi_march_sample(marchPos, U, sceneDepth, sampleUV, overshoot, sceneDistance);
+            if (state == ssgiMarchOffscreen) {
                 break; // offscreen: no data — counts as a miss (ambient/IBL fallback)
             }
-
-            float sceneSampleDepth = sceneDepth.sample(pointSampler, sampleUV);
-            if (sceneSampleDepth >= 1.0) {
-                continue;
-            }
-            float3 sceneWorld = ssgi_world_position(sampleUV, sceneSampleDepth, U.invViewProj);
-            float rayDistance = length(marchPos - U.cameraPos.xyz);
-            float sceneDistance = length(sceneWorld - U.cameraPos.xyz);
-
             // A ray still inside its own surface's footprint reports nothing: at grazing angles the
             // first samples sit within a texel of the origin surface, and accepting them made a flat
             // surface light itself.
-            if (travelled < selfHitGuard) {
+            if (state == ssgiMarchSky || travelled < selfHitGuard || overshoot <= 0.0) {
+                previousTravelled = travelled;
+                previousInFront = overshoot <= 0.0;
                 continue;
             }
+
             // Thickness scales with distance: one depth texel covers more world the further it is, so
             // a fixed tolerance is simultaneously too tight far away and too loose up close.
             float hitThickness = max(thickness, sceneDistance * 0.02);
+            float hitDistance = travelled;
 
-            if (rayDistance > sceneDistance && (rayDistance - sceneDistance) < hitThickness) {
+            // Deeper behind the surface than its thickness: either the ray passes behind an object, or a
+            // long late step carried it far past the surface it crossed. Only the second has a crossing in
+            // this step, when the last sample lay in front: halve the step toward it, and take the crossing
+            // if it lies within the thickness. From a point already behind a nearer surface halving would
+            // land behind that object, so the sample stands as judged.
+            if (overshoot >= hitThickness && previousInFront) {
+                float lo = previousTravelled;
+                float hi = travelled;
+                float refinedOvershoot = overshoot;
+                float refinedDistance = sceneDistance;
+                float2 refinedUV = sampleUV;
+                for (uint refine = 0; refine < ssgiCrossingRefinements; ++refine) {
+                    float mid = 0.5 * (lo + hi);
+                    float midOvershoot;
+                    float midDistance;
+                    float2 midUV;
+                    int midState = ssgi_march_sample(origin + dir * mid, U, sceneDepth, midUV, midOvershoot,
+                                                     midDistance);
+                    if (midState == ssgiMarchSurface && midOvershoot > 0.0) {
+                        hi = mid;
+                        refinedOvershoot = midOvershoot;
+                        refinedDistance = midDistance;
+                        refinedUV = midUV;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                float refinedThickness = max(thickness, refinedDistance * 0.02);
+                if (refinedOvershoot < refinedThickness) {
+                    overshoot = refinedOvershoot;
+                    hitThickness = refinedThickness;
+                    sampleUV = refinedUV;
+                    hitDistance = hi;
+                }
+            }
+            if (overshoot < hitThickness) {
                 // Bounce radiance: the lit HDR scene color at the hit (Lambertian assumption —
-                // radiance toward the camera stands in for radiance toward P). A mild fade toward
-                // the radius end avoids popping when a hit crosses the march boundary.
-                float fade = 1.0 - saturate((travelled / radius) * (travelled / radius));
+                // radiance toward the camera stands in for radiance toward P). A fade over the last
+                // fifth of the radius avoids popping when a hit crosses the march boundary.
+                float fade = 1.0 - saturate((hitDistance / radius - ssgiFadeStart) / (1.0 - ssgiFadeStart));
                 float3 radiance = max(sceneColor.sample(linearSampler, sampleUV).rgb, float3(0.0)) * fade;
                 radianceSum += radiance;
                 hitCount += fade;
@@ -321,6 +430,9 @@ fragment SSGITargets f_ssgi_gather(SSGIVertexOut in [[stage_in]],
                 tangentialSum += (dir - N * cosTheta) * (luminance / max(cosTheta, ssgiMinDirectionCosine));
                 break;
             }
+            // Behind a surface by more than its thickness: the ray passes behind it, as behind a pillar.
+            previousTravelled = travelled;
+            previousInFront = false;
         }
     }
 

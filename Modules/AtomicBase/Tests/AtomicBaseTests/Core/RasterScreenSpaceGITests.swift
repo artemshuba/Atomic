@@ -412,6 +412,53 @@ final class RasterScreenSpaceGITests: XCTestCase {
 
     // MARK: - Golden helpers (the GoldenImageRegressionTests protocol: same directory + record env var)
 
+    /// A ceiling 2 m over a glowing floor, inside the default 3 m radius, gets the floor's light. The march's
+    /// steps used to add up to a third of the radius, so the ceiling of a room got almost none of the light
+    /// its floor sends (Cornell ceiling 1-4% of the path tracer's bounce).
+    func testBounceReachesAcrossTheRadius() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let renderer = try MetalRenderer()
+        renderer.antiAliasing = RendererAntiAliasingSettings(mode: .temporal)
+        renderer.globalIllumination = RendererGlobalIlluminationSettings(
+            screenSpaceGI: RendererScreenSpaceGISettings(isEnabled: true, quality: .high))
+        renderer.toneMappingMode = .none
+        renderer.exposure = 0
+        renderer.bloom = RendererBloomSettings(isEnabled: false)
+        renderer.colorGrading = RendererColorGradeSettings(isEnabled: false)
+
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let camera = scene.addCamera(position: Vector3(0, 1, 3.5), lookAt: Vector3(0, 1, 0), fov: 90)
+        scene.activeCamera = camera
+        // Unlit white: the floor sends radiance 1 everywhere, so the ceiling's bounce is the share of its
+        // hemisphere the gather finds the floor in.
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), isEmissive: true, lightingEnabled: false),
+                      castsShadows: false)
+        // The plane faces +Y; half a turn about X turns it to the floor.
+        scene.addMesh(name: "Ceiling", mesh: Primitives.plane(width: 8, depth: 8),
+                      material: BasicMaterial(color: Vector3(1, 1, 1), colorEncoding: .linear, specularStrength: 0),
+                      position: Vector3(0, 2, 0), rotation: Vector3(.pi, 0, 0), castsShadows: false)
+
+        let side = 96
+        let rendered = await renderer.renderAccumulatedImage(
+            scene: scene, camera: camera, size: CGSize(width: side, height: side), frames: 48)
+        let image = try XCTUnwrap(rendered)
+        var sum = 0.0
+        var count = 0.0
+        // The ceiling's middle, well above the horizon.
+        for y in (side / 10)..<(side / 4) {
+            for x in (side * 3 / 8)..<(side * 5 / 8) {
+                let code = Double(image.rgba8Pixels[(y * image.width + x) * 4]) / 255
+                sum += code <= 0.04045 ? code / 12.92 : pow((code + 0.055) / 1.055, 2.4)
+                count += 1
+            }
+        }
+        let ceiling = sum / count
+        // A cosine-weighted ray from the ceiling reaches the floor within 3 m when it leaves within 48° of
+        // the normal: 56% of the rays, less the radius fade and the floor's edges.
+        XCTAssertGreaterThan(ceiling, 0.25, "the ceiling gets the floor's light (\(ceiling))")
+    }
+
     private func goldenDirectoryURL() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
