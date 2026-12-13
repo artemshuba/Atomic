@@ -153,6 +153,14 @@ struct GPUFrameUniforms {
     /// Sky occlusion's light (``RendererSkyOcclusionSettings/shelteredDirectionalIntensity``): x = scale of
     /// the directional lights on surfaces under cover, 1 = none; y = classified, z = sheltered channels, w = roof Y. Appended slot.
     var skyOcclusionLight = SIMD4<Float>(1, 0, 0, 0)
+    /// Where the shadow maps stand in for the cached surface shadows (``SurfaceShadowRegions``): x = box count, 0 when
+    /// the map weight covers the whole atlas; y = margin in metres; z = the widest directional penumbra's tangent;
+    /// w = the widest lamp's radius in metres. Appended slot.
+    var surfaceShadowRegionParams: SIMD4<Float> = .zero
+    /// The boxes, two entries each: xyz = the lower corner, then the upper. Appended slot.
+    var surfaceShadowRegions: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                               SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
+        (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

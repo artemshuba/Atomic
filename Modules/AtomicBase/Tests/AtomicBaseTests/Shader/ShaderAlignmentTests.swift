@@ -537,8 +537,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1520 → 1536: reflection injection.
         // 1536 → 1552: the scene lightmap's parameters.
         // 1552 → 1568: the directional lights' scale under cover.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1568)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1568)
+        // 1568 → 1712: where the shadow maps stand in for the cached surface shadows.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1712)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1712)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -612,6 +613,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.lightmapParams), 1536)
         // Sky occlusion's light, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.skyOcclusionLight), 1552)
+        // Surface shadow regions, appended.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.surfaceShadowRegionParams), 1568)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.surfaceShadowRegion7), 1696)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1072,6 +1076,15 @@ private struct RasterFrameUniformsLayout {
     var reflectionOptions: SIMD4<Float>
     var lightmapParams: SIMD4<Float>
     var skyOcclusionLight: SIMD4<Float>
+    var surfaceShadowRegionParams: SIMD4<Float>
+    var surfaceShadowRegion0: SIMD4<Float>
+    var surfaceShadowRegion1: SIMD4<Float>
+    var surfaceShadowRegion2: SIMD4<Float>
+    var surfaceShadowRegion3: SIMD4<Float>
+    var surfaceShadowRegion4: SIMD4<Float>
+    var surfaceShadowRegion5: SIMD4<Float>
+    var surfaceShadowRegion6: SIMD4<Float>
+    var surfaceShadowRegion7: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1127,6 +1140,15 @@ private struct ShaderMaterialFrameLayout {
     var reflectionOptions: SIMD4<Float>
     var lightmapParams: SIMD4<Float>
     var skyOcclusionLight: SIMD4<Float>
+    var surfaceShadowRegionParams: SIMD4<Float>
+    var surfaceShadowRegion0: SIMD4<Float>
+    var surfaceShadowRegion1: SIMD4<Float>
+    var surfaceShadowRegion2: SIMD4<Float>
+    var surfaceShadowRegion3: SIMD4<Float>
+    var surfaceShadowRegion4: SIMD4<Float>
+    var surfaceShadowRegion5: SIMD4<Float>
+    var surfaceShadowRegion6: SIMD4<Float>
+    var surfaceShadowRegion7: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

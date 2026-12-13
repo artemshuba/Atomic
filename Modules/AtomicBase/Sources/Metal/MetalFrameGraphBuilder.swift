@@ -416,6 +416,11 @@ struct MetalFrameGraphBuilder {
             context.forwardShadows.rtShadowCharts = result.charts
             context.frameUniforms.rtShadowOptions = SIMD4<Float>(1, Float(result.layerCount), result.charts == nil ? 0 : 1,
                                                                statsBox.stats.surfaceShadowMapWeight)
+            if let regions = result.regions {
+                regions.write(to: &context.frameUniforms, lights: context.rtShadowPlan.lights)
+            } else {
+                SurfaceShadowRegions.clear(&context.frameUniforms)
+            }
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 

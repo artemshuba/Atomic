@@ -277,6 +277,26 @@ kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
 
+// rt_shadow_bake over a list of texels: `indices` picks them from `texels`, so a moved caster re-traces only
+// the surfaces whose light it can change (SurfaceShadowTexelSelection).
+kernel void rt_shadow_bake_listed(texture2d_array<float, access::write> mask [[texture(0)]],
+                                  device const float4* texels [[buffer(0)]],
+                                  constant RTShadowLight* lights [[buffer(1)]],
+                                  instance_acceleration_structure accelerationStructure [[buffer(2)]],
+                                  constant uint& samples [[buffer(3)]],
+                                  device const uint* indices [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    float4 position = texels[indices[gid]];
+    uint packed = as_type<uint>(position.w);
+    uint2 coord = uint2(packed & 65535u, packed >> 16u);
+    RTShadowLight light = lights[0];
+    float visibility = 1.0;
+    if (rt_shadow_in_range(light, position.xyz)) {
+        visibility = rt_shadow_sample(light, position.xyz, samples, rt_shadow_hash(packed), accelerationStructure);
+    }
+    mask.write(float4(visibility), coord, uint(light.params.z));
+}
+
 // Trace the shadow mask. One thread per pixel; loops over ray-traced lights and writes one visibility
 // value per light into the corresponding mask-array layer.
 kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(0)]],

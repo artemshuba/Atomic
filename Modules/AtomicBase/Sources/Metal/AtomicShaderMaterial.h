@@ -97,6 +97,8 @@ struct ShaderMaterialFrame {
     float4 reflectionOptions;         // engine reflection injection (appended, inert for hosts)
     float4 lightmapParams;            // engine scene lightmap (appended, inert for hosts)
     float4 skyOcclusionLight;         // engine sky occlusion's light (appended, inert for hosts)
+    float4 surfaceShadowRegionParams; // engine surface shadow regions (appended, inert for hosts)
+    float4 surfaceShadowRegions[8];   // engine surface shadow regions (appended, inert for hosts)
 };
 
 struct SceneLight {

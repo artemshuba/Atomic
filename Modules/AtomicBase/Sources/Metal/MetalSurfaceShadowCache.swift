@@ -68,11 +68,38 @@ final class MetalSurfaceShadowCache {
         let lights: [GPURTShadowLight]
     }
 
+    /// What the forward pass reads: the atlas, where its charts lie, and where the shadow maps stand in for it
+    /// (nil: the map weight covers the whole atlas).
+    struct Output {
+        let mask: MTLTexture
+        let charts: MetalLightmapPass.Charts
+        let regions: SurfaceShadowRegions?
+    }
+
+    /// A complete atlas brought up to date where casters moved, and only there: the maps stand in around the
+    /// moved casters while they move and while the texels whose light they change are traced again.
+    private struct LocalUpdate {
+        /// Boxes whose texels have been written since the atlas was last complete: they stay in the regions
+        /// until a trace over them completes.
+        var touched: [AxisAlignedBoundingBox] = []
+        /// The caster generation the selection and trace are for; a change restarts them.
+        var generation: UInt64?
+        var selection: SurfaceShadowTexelSelection?
+        /// The light whose texels are being traced, and how far through its list.
+        var light = 0
+        var cursor = 0
+    }
+
     private let layoutQueue = DispatchQueue(label: "Atomic.surface-shadow-layout", qos: .utility)
     private var job: LayoutJob?
     private var requested: Request?
     private var cursor = 0
     private var transition = Transition()
+    /// The casters of the complete atlas at ``generation``: what a local update compares the scene with.
+    private var bakedCasters: SurfaceShadowCasters?
+    private var local: LocalUpdate?
+    /// The regions of the last local update while its texels fade in over the maps.
+    private var fadingRegions: SurfaceShadowRegions?
 
     /// The previous atlas is readable only until the first write. A compatible blocker edit
     /// gets a fade out before any overwrite. The new atlas fades in only when complete. Both run
@@ -115,6 +142,7 @@ final class MetalSurfaceShadowCache {
         }
     }
 
+
     // Limit live frames to 262,144 candidate rays, independent of resolution and lamp count.
     static let texelsPerFrame = 16_384
 
@@ -122,7 +150,11 @@ final class MetalSurfaceShadowCache {
     private let library: MTLLibrary
     private lazy var pipeline = try? MetalPipelineFactory.makeComputePipelineState(
         device: device, library: library, function: "rt_shadow_bake")
+    private lazy var listedPipeline = try? MetalPipelineFactory.makeComputePipelineState(
+        device: device, library: library, function: "rt_shadow_bake_listed")
     private(set) var totalBakedLayers = 0
+    /// The atlas as it stands: one R8 layer per traced light.
+    var atlas: MTLTexture? { texture }
     private var unavailable: LayoutKey?
     private var grid: Grid?
     private var texture: MTLTexture?
@@ -147,6 +179,9 @@ final class MetalSurfaceShadowCache {
         texture = nil
         grid = nil
         unavailable = nil
+        bakedCasters = nil
+        local = nil
+        fadingRegions = nil
     }
 
     /// Regular shadow maps cover a changing scene and all partially written atlas layers.
@@ -154,8 +189,7 @@ final class MetalSurfaceShadowCache {
     func encode(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
                 preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
                 casterGeneration: UInt64, accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
-                commandBuffer: MTLCommandBuffer, stats: inout RendererStats)
-        -> (mask: MTLTexture, charts: MetalLightmapPass.Charts)? {
+                commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
         let items = scene.items.filter(\.isLightmapped)
         guard !items.isEmpty else { invalidate(); return nil }
         let receivers = items.map {
@@ -169,27 +203,39 @@ final class MetalSurfaceShadowCache {
         // Wait for two matching snapshots. Animated cutaways can replace every wall each tick.
         let request = Request(layout: key, generation: casterGeneration, lights: lights)
         let now = fade ? CACurrentMediaTime() : 0
-        if !fade { transition = Transition() }
+        if !fade {
+            transition = Transition()
+            fadingRegions = nil
+        }
         if preview {
             // Intensity edits leave the visibility key intact. Never resume a partial bake here.
-            guard let grid, let texture, grid.key == key, generation == casterGeneration,
+            guard let grid, let texture, grid.key == key, generation == casterGeneration, local == nil,
                   baked.elementsEqual(lights, by: { $0 == $1 }) else {
                 transition = Transition()
                 return nil
             }
-            return (texture, grid.charts)
+            return Output(mask: texture, charts: grid.charts, regions: nil)
         }
+        if incremental, let output = encodeLocalUpdate(
+            scene: scene, key: key, settings: settings, fade: fade, now: now, lights: lights,
+            casterGeneration: casterGeneration, accelerationFrame: accelerationFrame,
+            commandBuffer: commandBuffer, stats: &stats) {
+            return output
+        }
+        abandonLocalUpdate()
+
         if fade, generation != casterGeneration, let grid, grid.key == key, let texture,
            baked.elementsEqual(lights, by: { $0 == $1 }) {
             let weight = transition.fadeOut(at: now)
             if weight > 0 {
                 stats.surfaceShadowMapWeight = 1 - weight
                 stats.surfaceShadowBakePending = true
-                return (texture, grid.charts)
+                return Output(mask: texture, charts: grid.charts, regions: nil)
             }
         }
         if request != requested {
             transition = Transition()
+            fadingRegions = nil
             requested = request
             cursor = 0
             if incremental {
@@ -197,55 +243,24 @@ final class MetalSurfaceShadowCache {
                 return nil
             }
         }
-        if key != grid?.key {
-            if incremental {
-                if let job, case .finished(let result) = job.result() {
-                    self.job = nil
-                    if job.key == key {
-                        guard let result else { unavailable = key; return nil }
-                        grid = result
-                    }
-                }
-                if grid?.key != key {
-                    if job == nil {
-                        let next = LayoutJob(key: key, device: device)
-                        job = next
-                        layoutQueue.async { next.run(items: items, settings: settings) }
-                    }
-                    stats.surfaceShadowBakePending = true
-                    return nil
-                }
-            } else {
-                job = nil
-                grid = LayoutJob(key: key, device: device).makeGrid(items: items, settings: settings)
-            }
-            texture = nil
-        }
-        guard let grid, let pipeline else { return nil }
-        if texture?.arrayLength != lights.count {
-            let descriptor = MTLTextureDescriptor()
-            descriptor.textureType = .type2DArray
-            descriptor.pixelFormat = .r8Unorm
-            descriptor.width = grid.width
-            descriptor.height = grid.height
-            descriptor.arrayLength = lights.count
-            descriptor.storageMode = .private
-            descriptor.usage = [.shaderRead, .shaderWrite]
-            texture = device.makeTexture(descriptor: descriptor)
-            texture?.label = "Surface RT visibility"
-            generation = nil
-        }
+        guard prepareGrid(key: key, items: items, settings: settings, incremental: incremental, stats: &stats),
+              let grid, let pipeline else { return nil }
+        prepareTexture(grid: grid, lightCount: lights.count)
         guard let texture else { return nil }
+
         if generation != casterGeneration {
             baked = Array(repeating: nil, count: lights.count)
             generation = casterGeneration
+            bakedCasters = nil
+            fadingRegions = nil
             cursor = 0
         }
         let dirty = lights.indices.filter { baked[$0] != lights[$0] }
         guard !dirty.isEmpty else {
-            if fade { stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now) }
-            return (texture, grid.charts)
+            if bakedCasters == nil { bakedCasters = SurfaceShadowCasters(scene: scene) }
+            return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
         }
+
         guard let frame = accelerationFrame(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.label = "Bake surface RT visibility"
@@ -259,10 +274,16 @@ final class MetalSurfaceShadowCache {
         encoder.setBytes(&samples, length: MemoryLayout<UInt32>.stride, index: 3)
         var budget = incremental ? Self.texelsPerFrame : Int.max
         var completed = 0
+        // Two lights traced whole in one pass start at the same texel: binding it again is redundant.
+        var boundOffset: Int?
         for index in dirty where budget > 0 {
             var light = lights[index]
             let count = min(grid.count - cursor, budget)
-            encoder.setBuffer(grid.texels, offset: cursor * MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            let offset = cursor * MemoryLayout<SIMD4<Float>>.stride
+            if boundOffset != offset {
+                encoder.setBuffer(grid.texels, offset: offset, index: 0)
+                boundOffset = offset
+            }
             encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
             encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1))
@@ -282,7 +303,202 @@ final class MetalSurfaceShadowCache {
         stats.surfaceShadowLayerBakeCount = completed
         stats.surfaceShadowBakePending = completed < dirty.count
         guard !stats.surfaceShadowBakePending else { return nil }
-        if fade { stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now) }
-        return (texture, grid.charts)
+
+        bakedCasters = SurfaceShadowCasters(scene: scene)
+        return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
+    }
+
+    // MARK: - Whole atlas
+
+    /// Lays the atlas out for `key`, off the render worker when `incremental`; true once a grid for it is ready.
+    private func prepareGrid(key: LayoutKey, items: [RenderGeometrySnapshot], settings: RendererLightmapSettings,
+                             incremental: Bool, stats: inout RendererStats) -> Bool {
+        guard key != grid?.key else { return true }
+
+        if incremental {
+            if let job, case .finished(let result) = job.result() {
+                self.job = nil
+                if job.key == key {
+                    guard let result else { unavailable = key; return false }
+                    grid = result
+                }
+            }
+            if grid?.key != key {
+                if job == nil {
+                    let next = LayoutJob(key: key, device: device)
+                    job = next
+                    layoutQueue.async { next.run(items: items, settings: settings) }
+                }
+                stats.surfaceShadowBakePending = true
+                return false
+            }
+        } else {
+            job = nil
+            grid = LayoutJob(key: key, device: device).makeGrid(items: items, settings: settings)
+        }
+        texture = nil
+        return grid != nil
+    }
+
+    /// Makes the atlas texture for `grid` with a layer per light, unless the one there fits.
+    private func prepareTexture(grid: Grid, lightCount: Int) {
+        guard texture?.arrayLength != lightCount else { return }
+
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .r8Unorm
+        descriptor.width = grid.width
+        descriptor.height = grid.height
+        descriptor.arrayLength = lightCount
+        descriptor.storageMode = .private
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = "Surface RT visibility"
+        generation = nil
+    }
+
+    /// The complete atlas, fading in over the maps (where a local update traced it, or everywhere) while a fade runs.
+    private func finishedOutput(texture: MTLTexture, grid: Grid, fade: Bool, now: CFTimeInterval,
+                                stats: inout RendererStats) -> Output {
+        guard fade else { return Output(mask: texture, charts: grid.charts, regions: nil) }
+
+        stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now)
+        if stats.surfaceShadowMapWeight <= 0 { fadingRegions = nil }
+        stats.surfaceShadowRegionCount = fadingRegions?.boxes.count ?? 0
+        return Output(mask: texture, charts: grid.charts, regions: fadingRegions)
+    }
+
+    // MARK: - Local update
+
+    /// Brings a complete atlas up to date where casters moved, if that is all that changed: the maps stand in
+    /// around them until their texels are traced again. Nil when the atlas must be handled whole.
+    private func encodeLocalUpdate(
+        scene: SceneRenderSnapshot, key: LayoutKey, settings: RendererLightmapSettings, fade: Bool,
+        now: CFTimeInterval, lights: [GPURTShadowLight], casterGeneration: UInt64,
+        accelerationFrame: () -> MetalRTAccelerationStructureFrame?, commandBuffer: MTLCommandBuffer,
+        stats: inout RendererStats
+    ) -> Output? {
+        var update = local ?? LocalUpdate()
+        guard let grid, grid.key == key, let texture, let generation, let bakedCasters,
+              generation != casterGeneration || !update.touched.isEmpty,
+              baked.count == lights.count, baked.elementsEqual(lights, by: { $0 == $1 }) else { return nil }
+        let casters = SurfaceShadowCasters(scene: scene)
+        guard let moved = casters.moved(since: bakedCasters), generation == casterGeneration || !moved.isEmpty,
+              let regions = SurfaceShadowRegions(boxes: update.touched + moved, texelSize: settings.texelSize) else {
+            return nil
+        }
+
+        // The maps take the regions over, fading in while the atlas there is still whole.
+        let output = Output(mask: texture, charts: grid.charts, regions: regions)
+        let atlasShare = fade ? transition.fadeOut(at: now) : 0
+        fadingRegions = nil
+        stats.surfaceShadowMapWeight = 1 - atlasShare
+        stats.surfaceShadowRegionCount = regions.boxes.count
+        stats.surfaceShadowBakePending = true
+
+        // Wait for the casters to settle, and for the atlas to give way before it is written.
+        guard update.generation == casterGeneration else {
+            update.generation = casterGeneration
+            update.selection = nil
+            local = update
+            return output
+        }
+        guard atlasShare <= 0,
+              let lists = selectedTexels(for: regions, lights: lights, grid: grid, update: &update) else {
+            local = update
+            return output
+        }
+        update.touched = regions.boxes
+        guard traceListed(lists, lights: lights, texture: texture, grid: grid, update: &update,
+                          accelerationFrame: accelerationFrame, commandBuffer: commandBuffer, stats: &stats) else {
+            local = update
+            return output
+        }
+
+        // Complete again: the atlas is the scene's, and it fades in where it was traced.
+        self.generation = casterGeneration
+        self.bakedCasters = casters
+        requested = Request(layout: key, generation: casterGeneration, lights: lights)
+        cursor = 0
+        local = nil
+        stats.surfaceShadowBakePending = false
+        fadingRegions = fade ? regions : nil
+        return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
+    }
+
+    /// The texels to trace again for `regions`, per light; nil while they are being picked.
+    private func selectedTexels(for regions: SurfaceShadowRegions, lights: [GPURTShadowLight], grid: Grid,
+                                update: inout LocalUpdate) -> [SurfaceShadowTexelSelection.List]? {
+        if update.selection?.regions != regions || update.selection?.lights != lights {
+            let selection = SurfaceShadowTexelSelection(regions: regions, lights: lights, texels: grid.texels,
+                                                        count: grid.count, device: device)
+            update.selection = selection
+            update.light = 0
+            update.cursor = 0
+            layoutQueue.async { selection.run() }
+        }
+        guard case .finished(let lists) = update.selection?.result() else { return nil }
+
+        // A list that could not be made is picked again next frame.
+        if lists == nil { update.selection = nil }
+        return lists
+    }
+
+    /// Traces the listed texels again within the frame's budget; true once every light's are done.
+    private func traceListed(_ lists: [SurfaceShadowTexelSelection.List], lights: [GPURTShadowLight],
+                             texture: MTLTexture, grid: Grid, update: inout LocalUpdate,
+                             accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
+                             commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Bool {
+        while update.light < lists.count, lists[update.light].count == 0 {
+            update.light += 1
+        }
+        guard update.light < lists.count else { return true }
+        guard let listedPipeline, let frame = accelerationFrame(),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+
+        encoder.label = "Trace moved surface RT visibility"
+        encoder.setComputePipelineState(listedPipeline)
+        encoder.setTexture(texture, index: 0)
+        encoder.setBuffer(grid.texels, offset: 0, index: 0)
+        encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
+        for blas in frame.bottomLevelAccelerationStructures {
+            encoder.useResource(blas, usage: .read)
+        }
+        var samples = UInt32(Self.sampleCount)
+        encoder.setBytes(&samples, length: MemoryLayout<UInt32>.stride, index: 3)
+        var budget = Self.texelsPerFrame
+        while budget > 0, update.light < lists.count {
+            let list = lists[update.light]
+            if let indices = list.indices, update.cursor < list.count {
+                var light = lights[update.light]
+                let count = min(list.count - update.cursor, budget)
+                encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
+                encoder.setBuffer(indices, offset: update.cursor * MemoryLayout<UInt32>.stride, index: 4)
+                encoder.dispatchThreads(
+                    MTLSize(width: count, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: listedPipeline.threadExecutionWidth, height: 1, depth: 1))
+                stats.rayTracedShadowRayCount += count * Self.sampleCount
+                stats.surfaceShadowRetracedTexelCount += count
+                budget -= count
+                update.cursor += count
+            }
+            if update.cursor >= list.count {
+                update.light += 1
+                update.cursor = 0
+            }
+        }
+        encoder.endEncoding()
+        return update.light >= lists.count
+    }
+
+    /// Drops a local update the atlas cannot finish: texels it already wrote leave the atlas incomplete.
+    private func abandonLocalUpdate() {
+        guard let local else { return }
+
+        if !local.touched.isEmpty {
+            generation = nil
+            bakedCasters = nil
+        }
+        self.local = nil
     }
 }

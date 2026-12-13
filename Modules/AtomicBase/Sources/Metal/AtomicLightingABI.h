@@ -181,6 +181,10 @@ struct FrameUniforms {
                                      // y = intensity open to the sky, z = the daylight's under cover, w = the lamps' under cover
     // --- Sky occlusion's light (append-only) ---
     float4 skyOcclusionLight;        // x = directional scale under cover, y = classified, z = sheltered channels, w = roof Y
+    // --- Surface shadow regions (append-only; see `surface_shadow_region_share`) ---
+    float4 surfaceShadowRegionParams; // x = box count (0 = the map weight covers the whole atlas), y = margin (m),
+                                      // z = widest directional penumbra tangent, w = widest lamp radius (m)
+    float4 surfaceShadowRegions[8];   // per box: [2i].xyz = lower corner, [2i + 1].xyz = upper corner
 };
 
 // =============================================================================

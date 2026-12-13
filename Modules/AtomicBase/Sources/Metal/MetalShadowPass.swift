@@ -30,9 +30,27 @@ final class MetalShadowPass: @unchecked Sendable {
     /// What a cascade's encoder has bound. Its regions share it, so the pipeline, the depth state and
     /// the cutout inputs are set only when they change, not once per region.
     private struct CascadeEncoderState {
+        /// A buffer bound at a vertex index, and where in it.
+        struct BufferBinding: Equatable {
+            let buffer: ObjectIdentifier
+            let offset: Int
+        }
+
         var pipeline: ObjectIdentifier?
         var depthState: ObjectIdentifier?
         var cutout = MetalAlphaCutoutEncoderState()
+        /// The instance uniforms and the mesh the instanced draws bound, kept across a cascade's regions:
+        /// a cascade redrawn in several rectangles would bind them again for each, which strict Metal
+        /// validation reports as redundant.
+        var instanceUniforms: BufferBinding?
+        var instancedMesh: RenderMeshResourceKey?
+
+        mutating func bindInstanceUniforms(_ binding: MetalDrawUniformRing.Binding, on encoder: MTLRenderCommandEncoder) {
+            let bound = BufferBinding(buffer: ObjectIdentifier(binding.buffer), offset: binding.offset)
+            guard instanceUniforms != bound else { return }
+            encoder.setVertexBuffer(binding.buffer, offset: binding.offset, index: 2)
+            instanceUniforms = bound
+        }
 
         mutating func bind(_ pipeline: MTLRenderPipelineState, on encoder: MTLRenderCommandEncoder) {
             let identifier = ObjectIdentifier(pipeline)
@@ -633,8 +651,7 @@ final class MetalShadowPass: @unchecked Sendable {
         // it, which is exactly the planner's exclusion contract.
         RasterInstanceBatchPlanner.fillRuns(items: items, includedItems: casters, into: &instanceRuns)
 
-        encoder.setVertexBuffer(binding.buffer, offset: binding.offset, index: 2)
-        var boundMesh: RenderMeshResourceKey?
+        state.bindInstanceUniforms(binding, on: encoder)
         for run in instanceRuns {
             let item = items[run.itemRange.lowerBound]
             guard item.castsShadow, item.vertexCount > 0 else { continue }
@@ -650,9 +667,9 @@ final class MetalShadowPass: @unchecked Sendable {
                 resourceCache: resourceCache,
                 stats: &stats
             )
-            if boundMesh != item.mesh {
+            if state.instancedMesh != item.mesh {
                 encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
-                boundMesh = item.mesh
+                state.instancedMesh = item.mesh
             }
             if let indexBuffer = buffers.indexBuffer {
                 encoder.drawIndexedPrimitives(

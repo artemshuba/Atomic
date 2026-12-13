@@ -581,7 +581,7 @@ extension RasterPassBundle {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
-    ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?)? {
+    ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?, regions: SurfaceShadowRegions?)? {
         guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0,
               let sceneSnapshot = snapshot.rayTracedSceneSnapshot else {
             return nil
@@ -600,7 +600,7 @@ extension RasterPassBundle {
                         snapshot: sceneSnapshot, commandBuffer: commandBuffer)
                 }, commandBuffer: commandBuffer, stats: &stats
             ) else { return nil }
-            return (cached.mask, plan.lights.count, cached.charts)
+            return (cached.mask, plan.lights.count, cached.charts, cached.regions)
         }
 
         guard !preview else { return nil }
@@ -669,6 +669,6 @@ extension RasterPassBundle {
         let dispatchTiming = rtShadowPass.lastDispatchMilliseconds
         stats.rayTracedShadowTraceMilliseconds = dispatchTiming.trace
         stats.rayTracedShadowDenoiseMilliseconds = dispatchTiming.denoise
-        return (mask, plan.lights.count, nil)
+        return (mask, plan.lights.count, nil, nil)
     }
 }

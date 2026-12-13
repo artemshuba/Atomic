@@ -3141,6 +3141,11 @@ public struct RendererStats: Equatable, Sendable {
     public var surfaceShadowMapWeight: Float = 0
     /// Number of direct shadow atlas layers completed this frame. Zero on a cache hit.
     public var surfaceShadowLayerBakeCount: Int = 0
+    /// World boxes where the shadow maps stand in for the atlas this frame, around casters that moved since
+    /// it was traced; zero when the map weight covers the whole atlas.
+    public var surfaceShadowRegionCount: Int = 0
+    /// Atlas texels traced again this frame by a local update: those whose light a moved caster can change.
+    public var surfaceShadowRetracedTexelCount: Int = 0
     /// Probe-volume update cycles this frame ran (``RendererProbeVolumeSettings``): 0 once the probes
     /// have settled and nothing changed.
     public var probeVolumeUpdateCycleCount: Int = 0

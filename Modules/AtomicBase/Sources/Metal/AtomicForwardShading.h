@@ -1314,6 +1314,51 @@ static float rt_shadow_visibility(texture2d_array<float> mask, uint layer, bool 
     return mask.sample(atlas, uv * chart.xy + chart.zw, layer, level(0)).r;
 }
 
+// How much `[lower, upper]` must grow on every side for the ray from `origin` along unit `direction`,
+// `reach` long, to touch it: zero or less when it already does. Per axis the ray lies within the grown
+// slab for t in [(near - grow)/|d|, (far + grow)/|d|]; each pair of those intervals and [0, reach] must
+// overlap. Mirrors `SurfaceShadowRegions.gap`.
+static float surface_shadow_box_gap(float3 origin, float3 direction, float reach, float3 lower, float3 upper) {
+    float3 magnitude = abs(direction);
+    bool3 forward = direction >= 0.0;
+    float3 nearSide = select(origin - upper, lower - origin, forward);
+    float3 farSide = select(origin - lower, upper - origin, forward);
+    float3 toEnd = nearSide - reach * magnitude;
+    float gap = max(max(max(toEnd.x, toEnd.y), toEnd.z), max(max(-farSide.x, -farSide.y), -farSide.z));
+    for (uint a = 0; a < 3; ++a) {
+        for (uint b = 0; b < 3; ++b) {
+            float sum = magnitude[a] + magnitude[b];
+            if (a != b && sum > 1.0e-6) {
+                gap = max(gap, (nearSide[a] * magnitude[b] - farSide[b] * magnitude[a]) / sum);
+            }
+        }
+    }
+    return gap;
+}
+
+// The share of the shadow maps over the cached surface shadows for a light `reach` away toward unit
+// `toLight`: whole where a ray to it, widened by the light's penumbra, passes within the margin of a box
+// around casters that moved since the atlas was traced, falling to none over the margin beyond. With no
+// boxes, the map weight covers the whole atlas. Mirrors `SurfaceShadowRegions.share`.
+static float surface_shadow_region_share(constant FrameUniforms& frame, float3 worldPos, float3 toLight,
+                                         float reach, bool isDirectional) {
+    uint count = min(uint(frame.surfaceShadowRegionParams.x), 4u);
+    if (count == 0u) return 1.0;
+    float margin = frame.surfaceShadowRegionParams.y;
+    float cone = isDirectional ? frame.surfaceShadowRegionParams.z
+                               : frame.surfaceShadowRegionParams.w / max(reach, 1.0e-3);
+    float share = 0.0;
+    for (uint i = 0; i < count; ++i) {
+        float3 lower = frame.surfaceShadowRegions[2 * i].xyz;
+        float3 upper = frame.surfaceShadowRegions[2 * i + 1].xyz;
+        float gap = surface_shadow_box_gap(worldPos, toLight, reach, lower, upper);
+        float along = clamp(dot((lower + upper) * 0.5 - worldPos, toLight) + length(upper - lower) * 0.5, 0.0, reach);
+        float allowed = margin + cone * along;
+        share = max(share, 1.0 - smoothstep(allowed, allowed + margin, gap));
+    }
+    return share;
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1851,7 +1896,13 @@ static float4 shade_surface(ForwardSurface surface,
             // approximation). No slice assigned = unshadowed, like other light types.
             float rectShadowVisibility = 1.0;
             int rectRTLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
-            if ((rectRTLayer < 0 || mapWeight > 0.0) && light.shadowData.y >= 0.0) {
+            float rectMapWeight = mapWeight;
+            if (rectRTLayer >= 0 && mapWeight > 0.0 && surfaceShadows) {
+                float3 toRect = rectCenter - worldPos;
+                float rectDistance = max(length(toRect), 1.0e-4);
+                rectMapWeight *= surface_shadow_region_share(frame, worldPos, toRect / rectDistance, rectDistance, false);
+            }
+            if ((rectRTLayer < 0 || rectMapWeight > 0.0) && light.shadowData.y >= 0.0) {
                 uint spotSlice = uint(light.shadowData.y);
                 float3 toRectCenter = normalize(rectCenter - worldPos);
                 rectShadowVisibility = sample_spot_shadow_pcss(
@@ -1861,7 +1912,7 @@ static float4 shade_surface(ForwardSurface surface,
             if (rectRTLayer >= 0) {
                 float traced = rt_shadow_visibility(rtShadowMask, uint(rectRTLayer), surfaceShadows,
                                                     surface.lightmapUV, material.lightmap, fragCoord.xy);
-                rectShadowVisibility = mix(traced, rectShadowVisibility, mapWeight);
+                rectShadowVisibility = mix(traced, rectShadowVisibility, rectMapWeight);
             }
             if (rectShadowVisibility <= 0.0) {
                 continue;
@@ -1953,7 +2004,12 @@ static float4 shade_surface(ForwardSurface surface,
         // the traced visibility at this pixel or surface UV. Uncharted receivers in surface
         // mode keep the normal shadow-map path.
         int rtLayer = rtShadowsActive ? int(light.rtShadowData.x) : -1;
-        if (rtLayer < 0 || mapWeight > 0.0) {
+        float lightMapWeight = mapWeight;
+        if (rtLayer >= 0 && mapWeight > 0.0 && surfaceShadows) {
+            float reach = isDirectional ? 1.0e5 : length(light.positionAndType.xyz - worldPos);
+            lightMapWeight *= surface_shadow_region_share(frame, worldPos, lightDir, reach, isDirectional);
+        }
+        if (rtLayer < 0 || lightMapWeight > 0.0) {
             if (isDirectional) {
                 if (lightIndex == shadowedLightIndex) {
                     // The shadow's strength softens it in the open; under a roof, as sky occlusion tells, it is whole, or
@@ -1981,7 +2037,7 @@ static float4 shade_surface(ForwardSurface surface,
         if (rtLayer >= 0) {
             float traced = rt_shadow_visibility(rtShadowMask, uint(rtLayer), surfaceShadows,
                                                 surface.lightmapUV, material.lightmap, fragCoord.xy);
-            shadowVisibility = mix(traced, shadowVisibility, mapWeight);
+            shadowVisibility = mix(traced, shadowVisibility, lightMapWeight);
         }
         float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility * forward_micro_shadow(NdotL, ambientOcclusion);

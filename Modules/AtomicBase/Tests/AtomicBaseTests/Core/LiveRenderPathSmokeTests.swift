@@ -121,6 +121,104 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(fade.fadeIn(at: 3 + fadeIn + 0.01), 1)
     }
 
+    /// A moved caster re-traces only the atlas texels whose light it can change, never letting the maps take the
+    /// whole atlas over, and leaves the atlas as a full trace of the new scene would.
+    func testMovedCasterUpdatesTheSurfaceShadowAtlasLocally() throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let view = try makeHostedView(size: 128)
+        let driver = DrawDriver()
+        view.delegate = driver
+        func makeScene(boxX: Float) -> (scene: Scene, box: Node) {
+            let scene = Scene()
+            scene.addCamera(position: Vector3(0, 3, 5), lookAt: .zero)
+            scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8).withLightmapCharts(),
+                          material: BasicMaterial())
+            let box = scene.addMesh(name: "Box", mesh: Primitives.cube(size: 0.6), material: BasicMaterial())
+            box.position = Vector3(boxX, 0.3, 0)
+            let other = scene.addMesh(name: "Other", mesh: Primitives.cube(size: 0.5), material: BasicMaterial())
+            other.position = Vector3(2.5, 0.3, 2.5)
+            scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
+                           rotation: Vector3(-0.9, 0.4, 0))
+            scene.addLight(type: .point, intensity: 1, range: 8, castsShadows: true,
+                           shadowTechnique: .rayTraced, position: Vector3(0, 2, 0))
+            return (scene, box)
+        }
+        func makeRenderer() throws -> MetalRenderer {
+            let renderer = try MetalRenderer()
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+            return renderer
+        }
+        // By time, not frames: the atlas is laid out and its texels picked on a utility queue, which a busy
+        // machine can hold back for many frames.
+        func settle(_ renderer: MetalRenderer, _ scene: Scene, each: (RendererStats) -> Void = { _ in }) {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                each(stats)
+                if !stats.surfaceShadowBakePending { return }
+            }
+            XCTFail("The surface shadow atlas never settled")
+        }
+
+        let renderer = try makeRenderer()
+        defer { renderer.teardown() }
+        let (scene, box) = makeScene(boxX: -1)
+        var fullRays = 0
+        settle(renderer, scene) { fullRays += $0.rayTracedShadowRayCount }
+        XCTAssertGreaterThan(fullRays, 0)
+
+        box.position.x = -0.4
+        var retraced = 0
+        var sawRegions = false
+        var layerBakes = 0
+        settle(renderer, scene) { stats in
+            retraced += stats.surfaceShadowRetracedTexelCount
+            layerBakes += stats.surfaceShadowLayerBakeCount
+            sawRegions = sawRegions || stats.surfaceShadowRegionCount > 0
+            XCTAssertEqual(stats.rayTracedShadowLightCount, 2, "the maps took the whole atlas over")
+        }
+        XCTAssertTrue(sawRegions)
+        XCTAssertEqual(layerBakes, 0)
+        XCTAssertGreaterThan(retraced, 0)
+        XCTAssertLessThan(retraced * 16, fullRays / 2, "a local update traced most of the atlas")
+        let settled = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(settled.rayTracedShadowLightCount, 2)
+        XCTAssertEqual(settled.surfaceShadowRegionCount, 0)
+        let updated = try XCTUnwrap(try atlasBytes(renderer))
+
+        let fresh = try makeRenderer()
+        defer { fresh.teardown() }
+        let moved = makeScene(boxX: -0.4)
+        settle(fresh, moved.scene)
+        let traced = try XCTUnwrap(try atlasBytes(fresh))
+        XCTAssertEqual(updated.count, traced.count)
+        let differing = zip(updated, traced).filter { abs(Int($0) - Int($1)) > 2 }.count
+        XCTAssertLessThan(differing, max(1, traced.count / 2000), "\(differing) of \(traced.count) texels differ")
+    }
+
+    /// Every layer of the renderer's surface shadow atlas, read back as bytes.
+    private func atlasBytes(_ renderer: MetalRenderer) throws -> [UInt8]? {
+        guard let atlas = renderer.rtShadowPass?.surfaceCache.atlas,
+              let queue = atlas.device.makeCommandQueue(),
+              let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return nil }
+        let layerBytes = atlas.width * atlas.height
+        let buffer = try XCTUnwrap(atlas.device.makeBuffer(length: layerBytes * atlas.arrayLength,
+                                                           options: .storageModeShared))
+        for layer in 0..<atlas.arrayLength {
+            blit.copy(from: atlas, sourceSlice: layer, sourceLevel: 0, sourceOrigin: MTLOrigin(),
+                      sourceSize: MTLSize(width: atlas.width, height: atlas.height, depth: 1), to: buffer,
+                      destinationOffset: layer * layerBytes, destinationBytesPerRow: atlas.width,
+                      destinationBytesPerImage: layerBytes)
+        }
+        blit.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt8.self),
+                                         count: buffer.length))
+    }
+
     func testSurfaceShadowAnimationUsesMapsThenSettlesInBoundedSlices() throws {
         guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
         let view = try makeHostedView(size: 128)
