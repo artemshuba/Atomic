@@ -17,8 +17,9 @@ import Foundation
 ///
 /// Off by default: output is unchanged until a host enables it. Needs a device with hardware ray
 /// tracing; elsewhere it stays off. Point, spot and area lights do not reach the probes yet: only the
-/// first directional light, the sky and emissive surfaces do. Textures contribute their base colour
-/// factor only.
+/// first directional light, the sky and emissive surfaces do. A textured surface reflects its colour
+/// factor times its map's mean colour (``TextureMaterial/meanDiffuseColor``, read from file-backed maps
+/// when unset).
 public struct RendererProbeVolumeSettings: Equatable, Sendable {
     /// Whether probes light the scene. Default `false`; also off while ``bounds`` is `nil`.
     public var isEnabled: Bool

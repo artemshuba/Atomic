@@ -104,8 +104,8 @@ static float ssr_ign(float2 pixel, float frame) {
 
 // Traces one hardware reflection ray for a march miss and shades the hit approximately:
 // explicit emission + base color × (constant ambient + diffuse IBL + one occlusion-tested
-// directional light). Textures contribute their base-color factor only (no atlas is bound on the
-// raster path — documented residual). The contribution then runs the same reflectivity/roughness/
+// directional light). Textures contribute their base-color factor times the map's mean colour (no
+// atlas is bound on the raster path — documented residual). The contribution then runs the same reflectivity/roughness/
 // distance fade stack as a march hit, minus the screen-edge fade (an RT hit has no screen edge).
 static float4 ssr_rt_reflection(float3 worldPos,
                                 float3 N,

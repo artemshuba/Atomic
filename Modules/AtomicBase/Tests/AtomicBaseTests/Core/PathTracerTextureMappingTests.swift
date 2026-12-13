@@ -1,4 +1,5 @@
 import CoreGraphics
+import ImageIO
 import XCTest
 @testable import AtomicBase
 
@@ -126,6 +127,57 @@ final class PathTracerTextureMappingTests: XCTestCase {
         XCTAssertEqual(triangle.baseColorAndRoughness.x, 0.5, accuracy: 1e-4)
         XCTAssertEqual(triangle.baseColorAndRoughness.y, 0.25, accuracy: 1e-4)
         XCTAssertEqual(triangle.baseColorAndRoughness.z, 0.125, accuracy: 1e-4)
+    }
+
+    /// A file-backed map with no mean set: unmapped tracers see the mean read from the file, in linear
+    /// space and weighted by alpha, not the white factor (which made probes treat a dark floor as white).
+    func testUnmappedTracersReadAFileMapsMean() throws {
+        // Left half opaque sRGB (128, 64, 32); right half fully transparent magenta that must not count.
+        let size = 16
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let i = (y * size + x) * 4
+                if x < size / 2 {
+                    bytes[i] = 128
+                    bytes[i + 1] = 64
+                    bytes[i + 2] = 32
+                    bytes[i + 3] = 255
+                }
+            }
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mean-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writePNG(bytes, size: size, to: url)
+
+        let material = TextureMaterial(diffuse: TextureReference(url: url), roughness: 1, cullMode: .none)
+        XCTAssertNil(material.meanDiffuseColor)
+        let scene = Scene()
+        scene.addMesh(name: "Plane", mesh: planeWithoutUVs, material: material)
+        let camera = scene.addCamera(position: Vector3(0, 5, 0), rotation: Vector3(-.pi / 2, 0, 0))
+        let component = try XCTUnwrap(camera.getComponent(CameraComponent.self))
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: component)
+        let triangle = try XCTUnwrap(MetalPathTracerPass.packTriangles(from: snapshot).first)
+
+        // sRGB 128, 64 and 32 decode to linear 0.2158, 0.0513 and 0.0144.
+        XCTAssertEqual(triangle.baseColorAndRoughness.x, 0.2158, accuracy: 2e-3)
+        XCTAssertEqual(triangle.baseColorAndRoughness.y, 0.0513, accuracy: 2e-3)
+        XCTAssertEqual(triangle.baseColorAndRoughness.z, 0.0144, accuracy: 2e-3)
+    }
+
+    private func writePNG(_ rgba: [UInt8], size: Int, to url: URL) throws {
+        var pixels = rgba
+        let image = try pixels.withUnsafeMutableBytes { raw -> CGImage in
+            let context = try XCTUnwrap(CGContext(
+                data: raw.baseAddress, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            return try XCTUnwrap(context.makeImage())
+        }
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
     }
 
     /// Realtime frames collect no scene set for the tracer; a still after them must.
