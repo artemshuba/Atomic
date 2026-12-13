@@ -26,6 +26,8 @@ struct ForwardFeatures: OptionSet, Hashable, Sendable {
     static let reflections = ForwardFeatures(rawValue: 1 << 14)
     /// The scene lightmap's baked indirect light.
     static let lightmap = ForwardFeatures(rawValue: 1 << 15)
+    /// The interior daylight's sky layer and room grid.
+    static let interiorDaylight = ForwardFeatures(rawValue: 1 << 16)
 
     /// Every group: what a pipeline that may draw anything uses.
     static let all = ForwardFeatures(rawValue: .max)
@@ -52,6 +54,9 @@ extension ForwardFeatures {
         if frame.ssgiOptions.x > 0.5 { features.insert(.screenSpaceGI) }
         if frame.reflectionOptions.x > 0.5 { features.insert(.reflections) }
         if frame.lightmapParams.x > 0.5 { features.insert(.lightmap) }
+        if frame.interiorDaylightParams.x >= 0 || frame.interiorDaylightParams.y > 0.5 {
+            features.insert(.interiorDaylight)
+        }
         if frame.volumetricParams.x > 0.5 { features.insert(.volumetrics) }
         if frame.atmosphereEnabledRadii.x > 0.5 { features.insert(.atmosphere) }
         if frame.iblParameters.x > 0.5 || frame.iblParameters.y > 0.5 { features.insert(.imageBasedLighting) }

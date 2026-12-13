@@ -924,6 +924,7 @@ constant uint forwardFeatureDebugViews = 1u << 12;
 constant uint forwardFeatureUnlitOverlay = 1u << 13;
 constant uint forwardFeatureReflections = 1u << 14;   // traced reflections in the specular lobes
 constant uint forwardFeatureLightmap = 1u << 15;      // the scene lightmap's baked indirect light
+constant uint forwardFeatureInteriorDaylight = 1u << 16; // the sky layer and the room grid
 constant uint forwardFeaturesAll = 0xFFFFFFFFu;
 
 // Screen-space GI relief: how squarely the stored direction must face the geometric normal to be trusted, and
@@ -1359,6 +1360,22 @@ static float surface_shadow_region_share(constant FrameUniforms& frame, float3 w
     return share;
 }
 
+// The room grid's cell in front of a surface (`RendererRoomLightGrid`): rgb = the light the room bounces, a = its
+// share of the sky for surfaces outside the atlas; a < 0 outside every room, and outside the grid or the storey.
+// Looked up `faceOffset` along the normal, so each face of a wall reads the room it faces. Nearest cell: a
+// filtered lookup would carry one room's light through the wall into the next.
+static float4 interior_room_light(constant FrameUniforms& frame, texture2d<float> roomLightTexture,
+                                  float3 worldPos, float3 N) {
+    float4 outside = float4(0.0, 0.0, 0.0, -1.0);
+    if (frame.interiorDaylightParams.y < 0.5) return outside;
+    float3 probe = worldPos + N * frame.interiorDaylightParams.z;
+    if (probe.y < frame.interiorDaylightHeights.x || probe.y > frame.interiorDaylightHeights.y) return outside;
+    float2 cell = floor((probe.xz - frame.interiorDaylightGrid.xy) / max(frame.interiorDaylightParams.w, 1.0e-3));
+    float2 counts = frame.interiorDaylightGrid.zw;
+    if (any(cell < 0.0) || any(cell >= counts)) return outside;
+    return roomLightTexture.read(uint2(cell));
+}
+
 static float4 shade_surface(ForwardSurface surface,
                             float3 worldPos,
                             float4 fragCoord,
@@ -1387,6 +1404,7 @@ static float4 shade_surface(ForwardSurface surface,
                             texture2d<float> sceneLightmapTexture,
                             texture2d<float> sceneLightmapLampTexture,
                             texture2d<float> skyOcclusionRangeTexture,
+                            texture2d<float> roomLightTexture,
                             sampler textureSampler,
                             sampler shadowSampler,
                             constant MaterialUniforms& material,
@@ -1597,8 +1615,32 @@ static float4 shade_surface(ForwardSurface surface,
     if (skyOcclusionActive && !skyOcclusionSettled) {
         skyVisibility = sky_occlusion_visibility(worldPos, N, skyOcclusionTexture, skyRanges, frame);
     }
+    float3 openSky = diffuseIrradiance;
     if (skyOcclusionActive) {
         diffuseIrradiance *= skyVisibility;
+    }
+
+    // Interior daylight (`RendererInteriorDaylightSettings`): in a room the sky reaches a surface only through the
+    // openings it sees — traced on the surface atlas, else the room's mean — and the room adds the light its
+    // surfaces bounce. A surface with a place in the atlas outside every room still sees only the sky it traced.
+    bool interiorSky = false;
+    if ((features & forwardFeatureInteriorDaylight) != 0) {
+        float4 room = interior_room_light(frame, roomLightTexture, worldPos, N);
+        int skyLayer = int(frame.interiorDaylightParams.x);
+        if (skyLayer >= 0 && surfaceShadows && material.lightmap.x > 0.0) {
+            skyVisibility = rt_shadow_visibility(rtShadowMask, uint(skyLayer), true, surface.lightmapUV,
+                                                 material.lightmap, fragCoord.xy);
+            interiorSky = true;
+        } else if (room.a >= 0.0) {
+            skyVisibility = room.a;
+            interiorSky = true;
+        }
+        if (interiorSky) {
+            diffuseIrradiance = openSky * skyVisibility;
+        }
+        if (room.a >= 0.0) {
+            diffuseIrradiance += room.rgb;
+        }
     }
 
     // Scene lightmap (`RendererLightmapSettings`): a draw with a place in the atlas reads the baked indirect
@@ -1726,7 +1768,7 @@ static float4 shade_surface(ForwardSurface surface,
 
     // Sky occlusion of the environment reflection (the same Lagarde mapping as below): a floor under a
     // ceiling stops mirroring the sky.
-    if (skyOcclusionActive) {
+    if (skyOcclusionActive || interiorSky) {
         indirectSpecular *= specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
     }
     // Under cover the probes stand in for the sky the lobe no longer sees: a floor indoors keeps a

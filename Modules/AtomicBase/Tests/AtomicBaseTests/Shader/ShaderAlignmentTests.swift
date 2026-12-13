@@ -538,8 +538,9 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1536 → 1552: the scene lightmap's parameters.
         // 1552 → 1568: the directional lights' scale under cover.
         // 1568 → 1712: where the shadow maps stand in for the cached surface shadows.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1712)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1712)
+        // 1712 → 1760: interior daylight (the sky layer and the room grid).
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1760)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1760)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -616,6 +617,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // Surface shadow regions, appended.
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.surfaceShadowRegionParams), 1568)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.surfaceShadowRegion7), 1696)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.interiorDaylightParams), 1712)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.interiorDaylightHeights), 1744)
 
         // The mirror must stay byte-identical to the real GPU struct for this test to mean anything.
         XCTAssertEqual(MemoryLayout<GPUFrameUniforms>.stride, MemoryLayout<RasterFrameUniformsLayout>.stride)
@@ -1085,6 +1088,9 @@ private struct RasterFrameUniformsLayout {
     var surfaceShadowRegion5: SIMD4<Float>
     var surfaceShadowRegion6: SIMD4<Float>
     var surfaceShadowRegion7: SIMD4<Float>
+    var interiorDaylightParams: SIMD4<Float>
+    var interiorDaylightGrid: SIMD4<Float>
+    var interiorDaylightHeights: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1149,6 +1155,9 @@ private struct ShaderMaterialFrameLayout {
     var surfaceShadowRegion5: SIMD4<Float>
     var surfaceShadowRegion6: SIMD4<Float>
     var surfaceShadowRegion7: SIMD4<Float>
+    var interiorDaylightParams: SIMD4<Float>
+    var interiorDaylightGrid: SIMD4<Float>
+    var interiorDaylightHeights: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

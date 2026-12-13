@@ -161,6 +161,14 @@ struct GPUFrameUniforms {
     var surfaceShadowRegions: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
                                SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
         (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    /// Daylight in closed rooms (``RendererInteriorDaylightSettings``): x = the surface atlas layer of sky
+    /// visibility, -1 none; y = the room grid (texture 41) is bound (0/1); z = how far in front of a surface its
+    /// room is looked up, metres; w = cell size, metres. Appended slot.
+    var interiorDaylightParams = SIMD4<Float>(-1, 0, 0, 0)
+    /// The room grid's world (x, z) origin, then its columns and rows. Appended slot.
+    var interiorDaylightGrid: SIMD4<Float> = .zero
+    /// The room grid's world Y range: x = floor, y = ceiling. Appended slot.
+    var interiorDaylightHeights: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls
@@ -766,11 +774,14 @@ struct GPULight {
 
 /// One ray-traced light entry for ``MetalRTShadowPass`` — mirrors the MSL `RTShadowLight`.
 struct GPURTShadowLight: Equatable {
+    /// The type of the sky's layer on the surface atlas (`rt_sky_bake`): not a light the forward pass shades.
+    static let skyType: Float = 4
+
     /// xyz = world position (point/spot/area rect center) or unit direction toward the light
-    /// (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect).
+    /// (directional), w = type (0 point / 1 directional / 2 spot / 3 area rect / 4 the sky).
     var positionOrDirectionAndType: SIMD4<Float>
     /// x = source radius (point/spot) or angular radius in radians (directional), y = range,
-    /// z = mask layer index, w = reserved.
+    /// z = mask layer index, w = reserved (the sky: a key of the rooms its rays may end in).
     var params: SIMD4<Float>
     /// Area rect (type 3): xyz = world-space unit tangent (the rect's width axis), w = half-width
     /// in meters. Appended field, zero for non-area lights (append-only GPU-layout rule).
@@ -779,6 +790,17 @@ struct GPURTShadowLight: Equatable {
     /// height axis — same corner layout the LTC shading uses), w = half-height in meters. Appended
     /// field, zero for non-area lights.
     var areaBitangentAndHalfHeight: SIMD4<Float> = .zero
+
+    /// Whether this is the sky's layer rather than a light.
+    var isSky: Bool { positionOrDirectionAndType.w == Self.skyType }
+}
+
+/// The rooms a sky ray may end in, for `rt_sky_bake` — mirrors the MSL `RTSkyRooms`.
+struct GPURTSkyRooms {
+    /// xy = world (x, z) of the grid's origin, z = columns, w = rows.
+    var grid: SIMD4<Float> = .zero
+    /// x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = grid bound (0/1).
+    var params: SIMD4<Float> = .zero
 }
 
 /// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.

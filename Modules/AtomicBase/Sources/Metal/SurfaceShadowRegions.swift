@@ -17,6 +17,10 @@ struct SurfaceShadowRegions: Equatable {
     /// How far a "directional" light's rays reach.
     static let directionalReach: Float = 1.0e5
 
+    /// How far from a moved caster a surface's view of the sky is traced again, in metres: farther away the
+    /// caster covers too little of the sky to show.
+    static let skyReach: Float = 2.5
+
     /// The boxes, at most ``maximumCount``.
     let boxes: [AxisAlignedBoundingBox]
     /// Metres beyond a box where the maps wholly replace the atlas, besides the penumbra.
@@ -30,8 +34,14 @@ struct SurfaceShadowRegions: Equatable {
         margin = Self.baseMargin + texelSize
     }
 
-    /// The share of the maps over the atlas, 0...1, at `position` for `light`.
+    /// The share of the maps over the atlas, 0...1, at `position` for `light`. For the sky, whole within
+    /// ``skyReach`` of a box and none beyond: its rays go every way.
     func share(at position: SIMD3<Float>, light: GPURTShadowLight) -> Float {
+        if light.isSky {
+            let reach = Self.skyReach + margin
+            return boxes.contains { Self.distance(from: position, to: $0) <= reach } ? 1 : 0
+        }
+
         let (direction, reach, cone) = Self.ray(from: position, to: light)
         var share: Float = 0
         for box in boxes {
@@ -126,13 +136,19 @@ struct SurfaceShadowRegions: Equatable {
         return gap
     }
 
+    /// How far `position` lies from `box`, zero inside it.
+    private static func distance(from position: SIMD3<Float>, to box: AxisAlignedBoundingBox) -> Float {
+        let outside = simd_max(simd_max(box.min.simd - position, position - box.max.simd), .zero)
+        return simd_length(outside)
+    }
+
     private static func isDirectional(_ light: GPURTShadowLight) -> Bool {
         light.positionOrDirectionAndType.w > 0.5 && light.positionOrDirectionAndType.w < 1.5
     }
 
     /// The light's radius: its sphere's, or half its rectangle's diagonal.
     private static func sourceExtent(of light: GPURTShadowLight) -> Float {
-        let isArea = light.positionOrDirectionAndType.w > 2.5
+        let isArea = light.positionOrDirectionAndType.w > 2.5 && light.positionOrDirectionAndType.w < 3.5
         guard isArea else { return max(light.params.x, 0) }
 
         return simd_length(SIMD2(light.areaTangentAndHalfWidth.w, light.areaBitangentAndHalfHeight.w))

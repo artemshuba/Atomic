@@ -581,7 +581,8 @@ extension RasterPassBundle {
         frameSlot: Int,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
-    ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?, regions: SurfaceShadowRegions?)? {
+    ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?, regions: SurfaceShadowRegions?,
+          skyLayer: Int?)? {
         guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0,
               let sceneSnapshot = snapshot.rayTracedSceneSnapshot else {
             return nil
@@ -594,16 +595,19 @@ extension RasterPassBundle {
                 scene: sceneSnapshot, settings: snapshot.settings.lightmap, incremental: incremental,
                 preview: preview, fade: incremental && snapshot.settings.shadowSettings.fadesSurfaceShadows,
                 sharedOrder: lightmapPass.activeChartOrder,
-                lights: plan.lights, casterGeneration: shadowCasterGeneration(snapshot),
+                lights: plan.lights,
+                sky: plan.tracesSkyOnSurfaces
+                    ? MetalSurfaceShadowCache.Sky(rooms: snapshot.settings.shadowSettings.interiorDaylight.rooms) : nil,
+                casterGeneration: shadowCasterGeneration(snapshot),
                 accelerationFrame: {
                     coordinator.prepareRasterRTAccelerationFrameIfNeeded(
                         snapshot: sceneSnapshot, commandBuffer: commandBuffer)
                 }, commandBuffer: commandBuffer, stats: &stats
             ) else { return nil }
-            return (cached.mask, plan.lights.count, cached.charts, cached.regions)
+            return (cached.mask, plan.lights.count, cached.charts, cached.regions, cached.skyLayer)
         }
 
-        guard !preview else { return nil }
+        guard !preview, !plan.lights.isEmpty else { return nil }
         // Shared acceleration structure (same builder as the path tracer). No RT lights → never called.
         guard let accelerationFrame = pathTracerCoordinator.prepareRasterRTAccelerationIfNeeded(
             snapshot: sceneSnapshot, commandBuffer: commandBuffer, stats: &stats
@@ -669,6 +673,6 @@ extension RasterPassBundle {
         let dispatchTiming = rtShadowPass.lastDispatchMilliseconds
         stats.rayTracedShadowTraceMilliseconds = dispatchTiming.trace
         stats.rayTracedShadowDenoiseMilliseconds = dispatchTiming.denoise
-        return (mask, plan.lights.count, nil, nil)
+        return (mask, plan.lights.count, nil, nil, nil)
     }
 }

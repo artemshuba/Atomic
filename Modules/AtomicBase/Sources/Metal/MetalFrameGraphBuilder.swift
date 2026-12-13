@@ -421,6 +421,7 @@ struct MetalFrameGraphBuilder {
             } else {
                 SurfaceShadowRegions.clear(&context.frameUniforms)
             }
+            context.frameUniforms.interiorDaylightParams.x = Float(result.skyLayer ?? -1)
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 

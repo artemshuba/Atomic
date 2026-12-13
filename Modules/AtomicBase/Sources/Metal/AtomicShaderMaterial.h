@@ -99,6 +99,9 @@ struct ShaderMaterialFrame {
     float4 skyOcclusionLight;         // engine sky occlusion's light (appended, inert for hosts)
     float4 surfaceShadowRegionParams; // engine surface shadow regions (appended, inert for hosts)
     float4 surfaceShadowRegions[8];   // engine surface shadow regions (appended, inert for hosts)
+    float4 interiorDaylightParams;    // engine interior daylight (appended, inert for hosts)
+    float4 interiorDaylightGrid;      // engine interior daylight (appended, inert for hosts)
+    float4 interiorDaylightHeights;   // engine interior daylight (appended, inert for hosts)
 };
 
 struct SceneLight {

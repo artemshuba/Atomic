@@ -135,6 +135,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     /// at encode time, before any of the frame's GPU work runs). A frame's bindings must stay
     /// immutable per grid once computed.
     private let reducedResolutionLightTiling: MetalForwardLightTiling
+    /// The interior daylight's room grid (fragment `texture(41)`).
+    private let roomLightGrid: MetalRoomLightGridTexture
 
     /// - Parameter frameSlotCount: Independent per-frame slot count for the CPU-written light/tiling
     ///   buffers (see `MetalForwardLightTiling`): the renderer's frames-in-flight count plus one extra
@@ -143,6 +145,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         self.device = device
         self.lightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
         self.reducedResolutionLightTiling = MetalForwardLightTiling(device: device, frameSlotCount: frameSlotCount)
+        self.roomLightGrid = MetalRoomLightGridTexture(device: device)
         let pipelines = MetalForwardPipelineStore(device: device)
         self.pipelines = pipelines
         self.skyRenderer = MetalSkyRenderer(pipelines: pipelines)
@@ -535,6 +538,17 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             uniforms.lightmapParams = lightmap.params
         }
 
+        // Interior daylight's room grid: off unless the host gave a valid one. The sky layer comes with the surface
+        // atlas, in the RT shadow pass.
+        let rooms = options.shadowSettings.interiorDaylight.rooms
+        roomLightGrid.update(to: rooms)
+        if let rooms, roomLightGrid.texture != nil {
+            uniforms.interiorDaylightParams = SIMD4<Float>(-1, 1, rooms.faceOffset, rooms.cellSize)
+            uniforms.interiorDaylightGrid = SIMD4<Float>(rooms.origin.x, rooms.origin.y,
+                                                         Float(rooms.columns), Float(rooms.rows))
+            uniforms.interiorDaylightHeights = SIMD4<Float>(rooms.floorHeight, rooms.ceilingHeight, 0, 0)
+        }
+
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).
         for (index, window) in shadowFrame.cascadeWindows.prefix(RendererShadowSettings.maxCascades).enumerated() {
             let offset = window.wrapOffset
@@ -895,6 +909,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             bindTexture(environment.reflectionTexture ?? pipelines.placeholderSSGITexture(), index: 37)
             bindTexture(shadows.skyOcclusion?.texture ?? pipelines.placeholderSceneDepthTexture(), index: 33)
             bindTexture(shadows.skyOcclusion?.ranges ?? pipelines.placeholderSSGITexture(), index: 40)
+            bindTexture(roomLightGrid.texture ?? pipelines.placeholderSSGITexture(), index: 41)
             bindTexture(shadows.probeVolume?.irradiance ?? pipelines.placeholderSSGITexture(), index: 34)
             bindTexture(shadows.probeVolume?.depth ?? pipelines.placeholderSSGITexture(), index: 35)
             bindTexture(shadows.lightmap?.texture ?? pipelines.placeholderSSGITexture(), index: 38)

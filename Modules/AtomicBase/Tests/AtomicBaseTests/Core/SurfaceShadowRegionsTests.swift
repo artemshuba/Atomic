@@ -27,6 +27,17 @@ final class SurfaceShadowRegionsTests: XCTestCase {
                                                           lower: lower, upper: upper), 0)
     }
 
+    func testTheSkyIsTracedAgainWithinItsReachOfAMovedBoxOnly() throws {
+        let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
+        let sky = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, GPURTShadowLight.skyType),
+                                   params: .zero)
+        XCTAssertTrue(sky.isSky)
+        XCTAssertEqual(regions.share(at: SIMD3(0, 0.5, 0), light: sky), 1, "inside the box")
+        XCTAssertEqual(regions.share(at: SIMD3(0.5 + SurfaceShadowRegions.skyReach, 0.5, 0), light: sky), 1)
+        XCTAssertEqual(regions.share(at: SIMD3(0.5 + SurfaceShadowRegions.skyReach + regions.margin + 0.1, 0.5, 0),
+                                     light: sky), 0)
+    }
+
     func testTheMapsTakeOverUnderAMovedBoxAndNowhereFar() throws {
         let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
         let sun = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, 1), params: SIMD4(0.01, 0, 0, 0))

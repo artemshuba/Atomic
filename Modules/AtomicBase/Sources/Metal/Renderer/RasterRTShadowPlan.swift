@@ -8,8 +8,11 @@ struct RasterRTShadowPlan {
     /// Mask layer per light in `snapshot.lights` order (-1 = shadow-map path). Aligned so the
     /// forward pass can index it by the same light index it packs `GPULight` from.
     let layerForLightIndex: [Int]
+    /// Whether the surface atlas traces the sky's visibility too (`RendererInteriorDaylightSettings`), after the
+    /// lights' layers. Only with cached surface shadows.
+    var tracesSkyOnSurfaces = false
 
-    var isActive: Bool { !lights.isEmpty }
+    var isActive: Bool { !lights.isEmpty || tracesSkyOnSurfaces }
 
     static let inactive = RasterRTShadowPlan(lights: [], layerForLightIndex: [])
 
@@ -93,7 +96,9 @@ struct RasterRTShadowPlan {
             ))
         }
 
-        guard !packed.isEmpty else { return .inactive }
-        return RasterRTShadowPlan(lights: packed, layerForLightIndex: layerForLightIndex)
+        let tracesSky = settings.cachesRayTracedShadowsOnSurfaces && settings.interiorDaylight.tracesSkyOnSurfaces
+        guard !packed.isEmpty || tracesSky else { return .inactive }
+        return RasterRTShadowPlan(lights: packed, layerForLightIndex: layerForLightIndex,
+                                  tracesSkyOnSurfaces: tracesSky)
     }
 }

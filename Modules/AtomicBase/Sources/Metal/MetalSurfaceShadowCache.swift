@@ -71,12 +71,55 @@ final class MetalSurfaceShadowCache {
         let lights: [GPURTShadowLight]
     }
 
-    /// What the forward pass reads: the atlas, where its charts lie, and where the shadow maps stand in for it
-    /// (nil: the map weight covers the whole atlas).
+    /// What the forward pass reads: the atlas, where its charts lie, where the shadow maps stand in for it
+    /// (nil: the map weight covers the whole atlas), and the sky's layer, if the atlas traces it.
     struct Output {
         let mask: MTLTexture
         let charts: MetalLightmapPass.Charts
         let regions: SurfaceShadowRegions?
+        var skyLayer: Int? = nil
+    }
+
+    /// The sky's layer (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`): traced like a light's, after
+    /// them, by its own kernels, with the rooms its rays may end in.
+    struct Sky {
+        /// The rooms a sky ray may end in; nil: every hit stays in the house.
+        let rooms: RendererRoomLightGrid?
+    }
+
+    /// Switches a pass between the lights' kernel and the sky's as it moves from one layer to the next, binding
+    /// what each kernel needs once.
+    private struct KernelBinding {
+        unowned let cache: MetalSurfaceShadowCache
+        let encoder: MTLComputeCommandEncoder
+        let shadow: MTLComputePipelineState?
+        let sky: MTLComputePipelineState?
+        private var bound: MTLComputePipelineState?
+        private var boundSkyRooms = false
+
+        init(cache: MetalSurfaceShadowCache, encoder: MTLComputeCommandEncoder, shadow: MTLComputePipelineState?,
+             sky: MTLComputePipelineState?) {
+            self.cache = cache
+            self.encoder = encoder
+            self.shadow = shadow
+            self.sky = sky
+        }
+
+        /// The kernel for `light`'s layer, bound with its samples; nil when it could not be made.
+        mutating func bind(for light: GPURTShadowLight) -> MTLComputePipelineState? {
+            guard let state = light.isSky ? sky : shadow else { return nil }
+            guard state !== bound else { return state }
+
+            encoder.setComputePipelineState(state)
+            var samples = UInt32(MetalSurfaceShadowCache.samples(for: light))
+            encoder.setBytes(&samples, length: MemoryLayout<UInt32>.stride, index: 3)
+            if light.isSky, !boundSkyRooms {
+                cache.bindSkyRooms(on: encoder)
+                boundSkyRooms = true
+            }
+            bound = state
+            return state
+        }
     }
 
     /// A complete atlas brought up to date where casters moved, and only there: the maps stand in around the
@@ -165,6 +208,26 @@ final class MetalSurfaceShadowCache {
     private var baked: [GPURTShadowLight?] = []
     // Stable samples replace the screen path's frame-to-frame jitter and TAA.
     private static let sampleCount = 16
+    /// Sky rays per texel: the sky's visibility changes slowly across a surface, but a coarse count bands it.
+    private static let skySampleCount = 64
+    /// A sky texel's share of the per-frame budget, in lights' texels: its rays are as many more.
+    private static let skyTexelCost = skySampleCount / sampleCount
+
+    private lazy var skyPipeline = try? MetalPipelineFactory.makeComputePipelineState(
+        device: device, library: library, function: "rt_sky_bake")
+    private lazy var listedSkyPipeline = try? MetalPipelineFactory.makeComputePipelineState(
+        device: device, library: library, function: "rt_sky_bake_listed")
+    /// The rooms of the sky's rays, as `rt_sky_bake` reads them.
+    private lazy var skyRoomTexture = MetalRoomLightGridTexture(device: device)
+    /// The rooms the sky was last keyed with, and their key: what decides whether a ray stays in the house.
+    private var skyRoomsKey: (rooms: RendererRoomLightGrid?, key: Float)?
+    /// A one-texel stand-in for no rooms: `rt_sky_bake` reads none, but its texture must be bound.
+    private lazy var emptyRoomTexture: MTLTexture? = {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1,
+                                                                  mipmapped: false)
+        descriptor.usage = .shaderRead
+        return device.makeTexture(descriptor: descriptor)
+    }()
 
     init(device: MTLDevice, library: MTLLibrary) {
         self.device = device
@@ -191,8 +254,25 @@ final class MetalSurfaceShadowCache {
     /// Stills bypass the queue and finish all outstanding work in their own command buffer.
     func encode(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
                 preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
-                casterGeneration: UInt64, accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
+                sky: Sky? = nil, casterGeneration: UInt64,
+                accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
                 commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
+        let skyLayer = sky.map { _ in lights.count }
+        let lights = sky.map { lights + [skyLight(layer: lights.count, rooms: $0.rooms)] } ?? lights
+        let output = encodeLayers(scene: scene, settings: settings, incremental: incremental, preview: preview,
+                                  fade: fade, sharedOrder: sharedOrder, lights: lights,
+                                  casterGeneration: casterGeneration, accelerationFrame: accelerationFrame,
+                                  commandBuffer: commandBuffer, stats: &stats)
+        return output.map { var withSky = $0; withSky.skyLayer = skyLayer; return withSky }
+    }
+
+    /// ``encode(scene:settings:incremental:preview:fade:sharedOrder:lights:sky:casterGeneration:accelerationFrame:commandBuffer:stats:)``
+    /// over `lights`, the sky's layer among them.
+    private func encodeLayers(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
+                              preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?,
+                              lights: [GPURTShadowLight], casterGeneration: UInt64,
+                              accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
+                              commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
         let items = scene.items.filter(\.isLightmapped)
         guard !items.isEmpty else { invalidate(); return nil }
         let receivers = items.map {
@@ -267,21 +347,22 @@ final class MetalSurfaceShadowCache {
         guard let frame = accelerationFrame(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
         encoder.label = "Bake surface RT visibility"
-        encoder.setComputePipelineState(pipeline)
         encoder.setTexture(texture, index: 0)
         encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
         for blas in frame.bottomLevelAccelerationStructures {
             encoder.useResource(blas, usage: .read)
         }
-        var samples = UInt32(Self.sampleCount)
-        encoder.setBytes(&samples, length: MemoryLayout<UInt32>.stride, index: 3)
+        var kernels = KernelBinding(cache: self, encoder: encoder, shadow: pipeline, sky: skyPipeline)
         var budget = incremental ? Self.texelsPerFrame : Int.max
         var completed = 0
         // Two lights traced whole in one pass start at the same texel: binding it again is redundant.
         var boundOffset: Int?
         for index in dirty where budget > 0 {
             var light = lights[index]
-            let count = min(grid.count - cursor, budget)
+            guard let state = kernels.bind(for: light) else { break }
+            let cost = light.isSky ? Self.skyTexelCost : 1
+            let count = min(grid.count - cursor, budget / cost)
+            guard count > 0 else { break }
             let offset = cursor * MemoryLayout<LightmapAtlasLayout.Texel>.stride
             if boundOffset != offset {
                 encoder.setBuffer(grid.texels, offset: offset, index: 0)
@@ -289,9 +370,9 @@ final class MetalSurfaceShadowCache {
             }
             encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
             encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1))
-            stats.rayTracedShadowRayCount += count * Self.sampleCount
-            budget -= count
+                                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth, height: 1, depth: 1))
+            stats.rayTracedShadowRayCount += count * Self.samples(for: light)
+            budget -= count * cost
             cursor += count
             // A partial overwrite invalidates even the old light if it moves back.
             baked[index] = nil
@@ -456,33 +537,34 @@ final class MetalSurfaceShadowCache {
             update.light += 1
         }
         guard update.light < lists.count else { return true }
-        guard let listedPipeline, let frame = accelerationFrame(),
+        guard let frame = accelerationFrame(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
 
         encoder.label = "Trace moved surface RT visibility"
-        encoder.setComputePipelineState(listedPipeline)
         encoder.setTexture(texture, index: 0)
         encoder.setBuffer(grid.texels, offset: 0, index: 0)
         encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
         for blas in frame.bottomLevelAccelerationStructures {
             encoder.useResource(blas, usage: .read)
         }
-        var samples = UInt32(Self.sampleCount)
-        encoder.setBytes(&samples, length: MemoryLayout<UInt32>.stride, index: 3)
+        var kernels = KernelBinding(cache: self, encoder: encoder, shadow: listedPipeline, sky: listedSkyPipeline)
         var budget = Self.texelsPerFrame
         while budget > 0, update.light < lists.count {
             let list = lists[update.light]
+            var light = lights[update.light]
+            let cost = light.isSky ? Self.skyTexelCost : 1
             if let indices = list.indices, update.cursor < list.count {
-                var light = lights[update.light]
-                let count = min(list.count - update.cursor, budget)
+                guard let state = kernels.bind(for: light) else { break }
+                let count = min(list.count - update.cursor, budget / cost)
+                guard count > 0 else { break }
                 encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
                 encoder.setBuffer(indices, offset: update.cursor * MemoryLayout<UInt32>.stride, index: 4)
                 encoder.dispatchThreads(
                     MTLSize(width: count, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: listedPipeline.threadExecutionWidth, height: 1, depth: 1))
-                stats.rayTracedShadowRayCount += count * Self.sampleCount
+                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth, height: 1, depth: 1))
+                stats.rayTracedShadowRayCount += count * Self.samples(for: light)
                 stats.surfaceShadowRetracedTexelCount += count
-                budget -= count
+                budget -= count * cost
                 update.cursor += count
             }
             if update.cursor >= list.count {
@@ -493,6 +575,58 @@ final class MetalSurfaceShadowCache {
         encoder.endEncoding()
         return update.light >= lists.count
     }
+
+    // MARK: - Kernels
+
+    /// Rays per texel for `light`'s layer.
+    private static func samples(for light: GPURTShadowLight) -> Int {
+        light.isSky ? skySampleCount : sampleCount
+    }
+
+    /// The sky's entry among the lights, at `layer`. Keyed by what decides where its rays end (the rooms' shape,
+    /// not their light), so a change of the rooms' light alone traces nothing again.
+    private func skyLight(layer: Int, rooms: RendererRoomLightGrid?) -> GPURTShadowLight {
+        if skyRoomsKey == nil || skyRoomsKey?.rooms != rooms {
+            skyRoomsKey = (rooms, Self.shapeKey(of: rooms))
+            skyRoomTexture.update(to: rooms)
+        }
+        return GPURTShadowLight(positionOrDirectionAndType: SIMD4<Float>(0, 1, 0, GPURTShadowLight.skyType),
+                                params: SIMD4<Float>(0, 0, Float(layer), skyRoomsKey?.key ?? 0))
+    }
+
+    /// A key of where `rooms` lie, exact as a `Float` (24 bits): the grid and which cells are in a room.
+    private static func shapeKey(of rooms: RendererRoomLightGrid?) -> Float {
+        guard let rooms else { return 0 }
+
+        var hasher = Hasher()
+        hasher.combine(rooms.origin.x)
+        hasher.combine(rooms.origin.y)
+        hasher.combine(rooms.cellSize)
+        hasher.combine(rooms.columns)
+        hasher.combine(rooms.rows)
+        hasher.combine(rooms.floorHeight)
+        hasher.combine(rooms.ceilingHeight)
+        for cell in rooms.cells {
+            hasher.combine(cell.skyShare != nil)
+        }
+        let exactFloatMask: UInt32 = 0xFF_FFFF
+        return Float(UInt32(truncatingIfNeeded: hasher.finalize()) & exactFloatMask) + 1
+    }
+
+    /// Binds the rooms the sky's rays may end in (`texture(1)`, `buffer(5)`).
+    fileprivate func bindSkyRooms(on encoder: MTLComputeCommandEncoder) {
+        var uniforms = GPURTSkyRooms()
+        if let rooms = skyRoomsKey?.rooms, let roomTexture = skyRoomTexture.texture {
+            uniforms.grid = SIMD4<Float>(rooms.origin.x, rooms.origin.y, Float(rooms.columns), Float(rooms.rows))
+            uniforms.params = SIMD4<Float>(rooms.cellSize, rooms.floorHeight, rooms.ceilingHeight, 1)
+            encoder.setTexture(roomTexture, index: 1)
+        } else {
+            encoder.setTexture(emptyRoomTexture, index: 1)
+        }
+        encoder.setBytes(&uniforms, length: MemoryLayout<GPURTSkyRooms>.stride, index: 5)
+    }
+
+    // MARK: - Abandoning
 
     /// Drops a local update the atlas cannot finish: texels it already wrote leave the atlas incomplete.
     private func abandonLocalUpdate() {

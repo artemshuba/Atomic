@@ -634,6 +634,7 @@ static float sample_point_shadow(float3 worldPos,
 //   sceneLightmapTexture (38), sceneLightmapLampTexture (39): the scene lightmap's baked indirect irradiance
 //   (`RendererLightmapSettings`), the daylight's and the lamps'.
 //   skyOcclusionRangeTexture (40): per tile of the sky-occlusion map, the lowest and highest caster top around it.
+//   roomLightTexture (41): the interior daylight's room grid, bounced light + sky share per cell.
 //   skyOcclusionTexture (33): the top-down sky-occlusion height map (`RendererSkyOcclusionSettings`).
 //   probeIrradianceTexture (34), probeDepthTexture (35): the probe volume's irradiance and distance
 //   atlases (`RendererProbeVolumeSettings`).
@@ -648,7 +649,8 @@ static float sample_point_shadow(float3 worldPos,
     X(texture2d<float>,         reflectionTexture,                37) \
     X(texture2d<float>,         sceneLightmapTexture,             38) \
     X(texture2d<float>,         sceneLightmapLampTexture,         39) \
-    X(texture2d<float>,         skyOcclusionRangeTexture,         40)
+    X(texture2d<float>,         skyOcclusionRangeTexture,         40) \
+    X(texture2d<float>,         roomLightTexture,                 41)
 
 // Per-shape expanders. Each emits a *leading* comma so the block appends cleanly after a caller's own
 // leading arguments (`in [[stage_in]]`, `params [[buffer(5)]]`, custom textures, `in.position`, …).
@@ -830,7 +832,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
                          , ltcMatrixLUT, ltcMagnitudeLUT, /*ltcTablesBound=*/true
                          , ssgiTexture, skyOcclusionTexture, probeIrradianceTexture, probeDepthTexture
                          , ssgiDirectionTexture, reflectionTexture, sceneLightmapTexture, sceneLightmapLampTexture
-                         , skyOcclusionRangeTexture
+                         , skyOcclusionRangeTexture, roomLightTexture
                          , textureSampler, shadowSampler
                          , material, frame, lights, lightTileHeaders, lightTileIndices, forwardFeaturesAll);
 }
@@ -847,7 +849,7 @@ static inline float4 atomic_shade_forward_surface(thread const ForwardSurface& s
 ///   texture(24)/(25) LTC area-light matrix/magnitude tables  texture(33) sky-occlusion height map
 ///   texture(34)/(35) probe-volume irradiance/distance atlases  texture(36) screen-space GI direction
 ///   texture(37) traced reflections  texture(38)/(39) scene lightmap, daylight/lamps
-///   texture(40) sky-occlusion ranges
+///   texture(40) sky-occlusion ranges  texture(41) interior daylight room grid
 ///   texture(29) atmosphere multiple scattering
 ///   texture(27)/(28) atmosphere aerial radiance/transmittance  texture(26) screen-space GI injection
 ///   sampler(0) texture  sampler(1) shadow

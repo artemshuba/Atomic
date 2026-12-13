@@ -349,6 +349,108 @@ kernel void rt_shadow_bake_listed(texture2d_array<float, access::write> mask [[t
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
 
+// ---- Sky visibility on the surface atlas (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`) ----
+
+// The rooms a sky ray may end in (`RendererRoomLightGrid`): a ray that ends in one stays in the house, a ray that
+// ends anywhere else (the ground, the garden, above the storey) or nowhere sees the sky.
+struct RTSkyRooms {
+    float4 grid;   // xy = world (x, z) of the grid's origin, z = columns, w = rows
+    float4 params; // x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = grid bound (0/1)
+};
+
+// How far before a ray's hit the room is looked up, so a hit on a wall reads the side the ray came from.
+constant float rtSkyRoomLookBack = 0.05;
+// How far off the surface a sky ray starts, along the surface's normal.
+constant float rtSkyRayOffset = 0.01;
+// The golden angle, radians: successive samples turn by it, so any run of them spreads over the hemisphere.
+constant float rtSkyGoldenAngle = 2.39996323;
+
+// Without a grid every hit stays in the house: only rays that leave the scene see the sky.
+static bool rt_sky_point_in_room(float3 position, texture2d<float> rooms, constant RTSkyRooms& grid) {
+    if (grid.params.w < 0.5) return true;
+    if (position.y < grid.params.y || position.y > grid.params.z) return false;
+    float2 cell = floor((position.xz - grid.grid.xy) / max(grid.params.x, 1.0e-3));
+    if (any(cell < 0.0) || any(cell >= grid.grid.zw)) return false;
+    return rooms.read(uint2(cell)).a >= 0.0;
+}
+
+// The share of the sky `position` sees over the hemisphere of `normal`, cosine-weighted: `samples` rays on a
+// golden-angle spiral, turned by `seed` per texel, so neighbouring texels do not share one pattern.
+static float rt_sky_visibility(float3 position, float3 normal, uint samples, uint seed,
+                               instance_acceleration_structure accelerationStructure,
+                               texture2d<float> rooms, constant RTSkyRooms& grid) {
+    if (dot(normal, normal) < 0.25) return 1.0;
+    float3 tangent;
+    float3 bitangent;
+    rt_shadow_basis(normal, tangent, bitangent);
+    float turn = float(seed & 65535u) / 65536.0 * 2.0 * M_PI_F;
+    float3 origin = position + normal * rtSkyRayOffset;
+
+    intersector<triangle_data, instancing> skyIntersector;
+    skyIntersector.assume_geometry_type(geometry_type::triangle);
+    // The nearest hit: the room it ends in decides.
+    skyIntersector.accept_any_intersection(false);
+    constexpr uint rasterShadowMask = 4u;
+    float seen = 0.0;
+    for (uint s = 0; s < samples; ++s) {
+        float u = (float(s) + 0.5) / float(samples);
+        float radius = sqrt(u);
+        float angle = float(s) * rtSkyGoldenAngle + turn;
+        float3 direction = normalize(tangent * (radius * cos(angle)) + bitangent * (radius * sin(angle))
+                                     + normal * sqrt(max(1.0 - u, 0.0)));
+        ray skyRay;
+        skyRay.origin = origin;
+        skyRay.direction = direction;
+        skyRay.min_distance = 0.0005;
+        skyRay.max_distance = 1.0e5;
+        auto hit = skyIntersector.intersect(skyRay, accelerationStructure, rasterShadowMask);
+        if (hit.type == intersection_type::none) {
+            seen += 1.0;
+            continue;
+        }
+        float3 end = origin + direction * max(hit.distance - rtSkyRoomLookBack, 0.0);
+        seen += rt_sky_point_in_room(end, rooms, grid) ? 0.0 : 1.0;
+    }
+    return seen / float(max(samples, 1u));
+}
+
+// Sky visibility of a run of texels into the atlas layer `sky.params.z`, like `rt_shadow_bake`.
+kernel void rt_sky_bake(texture2d_array<float, access::write> mask [[texture(0)]],
+                        texture2d<float> rooms [[texture(1)]],
+                        device const float4* texels [[buffer(0)]], // position, normal per texel
+                        constant RTShadowLight& sky [[buffer(1)]],
+                        instance_acceleration_structure accelerationStructure [[buffer(2)]],
+                        constant uint& samples [[buffer(3)]],
+                        constant RTSkyRooms& grid [[buffer(5)]],
+                        uint gid [[thread_position_in_grid]]) {
+    float4 position = texels[2 * gid];
+    float3 normal = texels[2 * gid + 1].xyz;
+    uint packed = as_type<uint>(position.w);
+    uint2 coord = uint2(packed & 65535u, packed >> 16u);
+    float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
+                                         accelerationStructure, rooms, grid);
+    mask.write(float4(visibility), coord, uint(sky.params.z));
+}
+
+// rt_sky_bake over a list of texels, like `rt_shadow_bake_listed`.
+kernel void rt_sky_bake_listed(texture2d_array<float, access::write> mask [[texture(0)]],
+                               texture2d<float> rooms [[texture(1)]],
+                               device const float4* texels [[buffer(0)]], // position, normal per texel
+                               constant RTShadowLight& sky [[buffer(1)]],
+                               instance_acceleration_structure accelerationStructure [[buffer(2)]],
+                               constant uint& samples [[buffer(3)]],
+                               device const uint* indices [[buffer(4)]],
+                               constant RTSkyRooms& grid [[buffer(5)]],
+                               uint gid [[thread_position_in_grid]]) {
+    float4 position = texels[2 * indices[gid]];
+    float3 normal = texels[2 * indices[gid] + 1].xyz;
+    uint packed = as_type<uint>(position.w);
+    uint2 coord = uint2(packed & 65535u, packed >> 16u);
+    float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
+                                         accelerationStructure, rooms, grid);
+    mask.write(float4(visibility), coord, uint(sky.params.z));
+}
+
 // Trace the shadow mask. One thread per pixel; loops over ray-traced lights and writes one visibility
 // value per light into the corresponding mask-array layer.
 kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(0)]],

@@ -18,6 +18,14 @@ extension MetalRenderer {
         }
     }
 
+    /// Whether the surface atlas traces the sky (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`): it needs
+    /// the ray-traced scene even with no ray-traced light.
+    var tracesSkyOnSurfaces: Bool {
+        shadowSettings.isEnabled && shadowSettings.allowsRayTracedShadows
+            && shadowSettings.cachesRayTracedShadowsOnSurfaces && shadowSettings.interiorDaylight.tracesSkyOnSurfaces
+            && device.supportsRaytracing
+    }
+
     func planRayTracedShadows(lights: [RenderLight], settings: RendererShadowSettings) -> RasterRTShadowPlan {
         RasterRTShadowPlan.make(lights: lights, settings: settings, supportsRayTracing: device.supportsRaytracing)
     }

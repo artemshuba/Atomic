@@ -1856,9 +1856,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // Cheap pre-gate before the plan (which allocates its layer arrays): a light set with
             // no `.rayTraced` caster can never produce an active plan, so the default frame stays
             // allocation-free here.
-            wantsRayTracedShadows = submission.lights.contains(
+            wantsRayTracedShadows = (tracesSkyOnSurfaces || submission.lights.contains(
                 where: { $0.castsShadows && $0.shadowTechnique == .rayTraced }
-            ) && planRayTracedShadows(lights: submission.lights, settings: shadowSettings).isActive
+            )) && planRayTracedShadows(lights: submission.lights, settings: shadowSettings).isActive
             if wantsRayTracedShadows && !sceneRenderCollector.collectsSceneItems {
                 sceneRenderCollector.collectsSceneItems = true
                 submission = sceneRenderCollector.collect(scene: scene, camera: camera)
@@ -3824,6 +3824,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     && pathTracerCoordinator.supportsHardwareRayTracing)
                     || submission.lights.contains(
                         where: { $0.castsShadows && $0.shadowTechnique == .rayTraced })
+                    || tracesSkyOnSurfaces
                     || probeVolumeTraceActive
                     || lightmapTraceActive
             )
@@ -3990,6 +3991,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 forwardShadows.rtShadowMaskTexture = rtResult.mask
                 forwardShadows.rtShadowCharts = rtResult.charts
                 frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), rtResult.charts == nil ? 0 : 1, 0)
+                frameU.interiorDaylightParams.x = Float(rtResult.skyLayer ?? -1)
                 stats.rayTracedShadowLightCount = rtResult.layerCount
             }
 

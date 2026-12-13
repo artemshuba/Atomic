@@ -185,6 +185,11 @@ struct FrameUniforms {
     float4 surfaceShadowRegionParams; // x = box count (0 = the map weight covers the whole atlas), y = margin (m),
                                       // z = widest directional penumbra tangent, w = widest lamp radius (m)
     float4 surfaceShadowRegions[8];   // per box: [2i].xyz = lower corner, [2i + 1].xyz = upper corner
+    // --- Interior daylight (append-only; see `interior_daylight`) ---
+    float4 interiorDaylightParams;    // x = surface atlas layer of sky visibility (-1 none), y = room grid bound (0/1),
+                                      // z = room lookup offset in front of a surface (m), w = grid cell size (m)
+    float4 interiorDaylightGrid;      // xy = world (x, z) of the grid's origin, z = columns, w = rows
+    float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling
 };
 
 // =============================================================================

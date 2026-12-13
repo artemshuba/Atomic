@@ -2035,6 +2035,9 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// The sky's shadow on the ambient and environment terms (``RendererSkyOcclusionSettings``). Off by
     /// default.
     public var skyOcclusion = RendererSkyOcclusionSettings()
+    /// Daylight in closed rooms: the sky through openings on the surface atlas and the rooms' bounced light
+    /// (``RendererInteriorDaylightSettings``). Off by default.
+    public var interiorDaylight = RendererInteriorDaylightSettings()
 
     /// Hard cap on cascades — must match the array size in the shader's `FrameUniforms`.
     public static let maxCascades = 4
@@ -2179,6 +2182,7 @@ public struct RendererShadowSettings: Equatable, Sendable {
         sanitized.isPreviewingLightChange = isPreviewingLightChange
         sanitized.fadesSurfaceShadows = fadesSurfaceShadows
         sanitized.skyOcclusion = skyOcclusion.sanitized()
+        sanitized.interiorDaylight = interiorDaylight
         return sanitized
     }
 
