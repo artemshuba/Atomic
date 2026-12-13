@@ -14,6 +14,10 @@ import simd
 
 @MainActor
 final class RayTracedShadowTests: XCTestCase {
+    /// The square image of ``testCachedPenumbraComesOutSmooth()``, in pixels.
+    private static let penumbraImageSize = 128
+    /// A step between neighbouring pixels larger than this is an edge of the box, not noise, out of 255.
+    private static let penumbraEdgeStep: Double = 20
 
     // MARK: - Public API defaults & sanitization
 
@@ -390,6 +394,47 @@ final class RayTracedShadowTests: XCTestCase {
         // The other half of the comparison: an RT-authored scene rendered entirely with maps.
         XCTAssertFalse(renderer.planRayTracedShadows(
             lights: submission.lights, settings: RendererShadowSettings()).isActive)
+    }
+
+    /// A lamp's wide penumbra, traced once into the atlas, comes out smooth: no grain inside it, no dots at its
+    /// umbra's rim. The screen path's TAA and denoiser hide its few rays; the atlas keeps what it traced.
+    func testCachedPenumbraComesOutSmooth() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let size = Self.penumbraImageSize
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero),
+                                                        ambientLight: .color(Vector3(0.02, 0.02, 0.02))))
+        let camera = scene.addCamera(position: Vector3(0.3, 3.6, 0.01), lookAt: Vector3(0.3, 0, 0), fov: 60)
+        let white = BasicMaterial(color: Vector3(0.8, 0.8, 0.8))
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 6, depth: 6).withLightmapCharts(), material: white)
+        let box = scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1), material: white,
+                                position: Vector3(0.6, 0.4, 0), scale: Vector3(0.9, 0.8, 2))
+        box.getComponent(MeshComponent.self)?.isShadowOnly = true
+        scene.addLight(type: .point, intensity: 20, range: 8, sourceRadius: 0.25, castsShadows: true,
+                       shadowTechnique: .rayTraced, position: Vector3(1.8, 1.6, 0))
+        let renderer = try MetalRenderer()
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+
+        var pixels = [UInt8]()
+        for _ in 0..<2 {
+            let frame = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: size, height: size), supersampleFactor: 1)
+            pixels = try XCTUnwrap(frame).rgba8Pixels
+        }
+
+        // How far each pixel of the floor strays from its four neighbours' mean, leaving out the box's own edges.
+        var stray = 0.0
+        var count = 0
+        for y in 4..<(size - 4) {
+            for x in 4..<(size - 4) {
+                func green(_ x: Int, _ y: Int) -> Double { Double(pixels[(y * size + x) * 4 + 1]) }
+                let mean = (green(x - 1, y) + green(x + 1, y) + green(x, y - 1) + green(x, y + 1)) / 4
+                let difference = abs(green(x, y) - mean)
+                guard difference < Self.penumbraEdgeStep else { continue }
+                stray += difference
+                count += 1
+            }
+        }
+        XCTAssertLessThan(stray / Double(max(count, 1)), 0.8, "The penumbra is grainy")
     }
 
     // MARK: - Helpers

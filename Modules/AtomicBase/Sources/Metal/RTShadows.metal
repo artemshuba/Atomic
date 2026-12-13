@@ -195,11 +195,18 @@ static bool rt_shadow_occluded(float3 origin,
 /// Draws of a rect-light point per shadow sample before giving up on finding one in front of the receiver.
 constant uint rtShadowHorizonDraws = 8u;
 
-// A uniform point on the rect light centred at `center` with half-extent vectors `du` and `dv`.
-static inline float3 rt_shadow_rect_point(float3 center, float3 du, float3 dv, thread uint& state) {
-    float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
-    float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
-    return center + du * u1 + dv * u2;
+// The `index`th of `samples` points in the unit square, jittered within its cell of a square grid, so a light's
+// samples cover it evenly instead of clumping. Points past the largest square grid are uniform.
+static inline float2 rt_shadow_stratified(uint index, uint samples, thread uint& state) {
+    uint side = max(uint(sqrt(float(samples))), 1u);
+    float2 jitter = float2(rt_shadow_rand(state), rt_shadow_rand(state));
+    if (index >= side * side) return jitter;
+    return (float2(float(index % side), float(index / side)) + jitter) / float(side);
+}
+
+// The point `u` (in the unit square) on the rect light centred at `center` with half-extent vectors `du` and `dv`.
+static inline float3 rt_shadow_rect_point(float3 center, float3 du, float3 dv, float2 u) {
+    return center + du * (u.x * 2.0 - 1.0) + dv * (u.y * 2.0 - 1.0);
 }
 
 // 1 if nothing blocks the way from `worldPos` along `dir` to the rect-light point `dist` away, else 0.
@@ -243,7 +250,8 @@ static float rt_shadow_sample(RTShadowLight light, float3 worldPos, float3 recei
         float visible = 0.0;
         uint counted = 0;
         for (uint draw = 0; draw < draws && counted < samples; ++draw) {
-            float3 target = rt_shadow_rect_point(center, du, dv, state);
+            float2 u = rt_shadow_stratified(draw % samples, samples, state);
+            float3 target = rt_shadow_rect_point(center, du, dv, u);
             float3 toTarget = target - worldPos;
             float dist = length(toTarget);
             if (dist <= 1.0e-4) {
@@ -265,7 +273,7 @@ static float rt_shadow_sample(RTShadowLight light, float3 worldPos, float3 recei
         // Nothing in front of the facet: only a smooth surface's interpolated normal sees the lamp, at its
         // terminator, and the rays decide as they did before the horizon test.
         for (uint s = 0; s < samples; ++s) {
-            float3 target = rt_shadow_rect_point(center, du, dv, state);
+            float3 target = rt_shadow_rect_point(center, du, dv, rt_shadow_stratified(s, samples, state));
             float3 toTarget = target - worldPos;
             float dist = length(toTarget);
             visible += dist <= 1.0e-4 ? 1.0
@@ -298,13 +306,89 @@ static float rt_shadow_sample(RTShadowLight light, float3 worldPos, float3 recei
     uint state = baseSeed + uint(light.params.z) * 0x9e3779b9u;
     float visible = 0.0;
     for (uint s = 0; s < samples; ++s) {
-        float u1 = rt_shadow_rand(state);
-        float u2 = rt_shadow_rand(state);
-        float3 dir = rt_shadow_cone_sample(toLightDir, coneAngle, u1, u2);
+        float2 u = rt_shadow_stratified(s, samples, state);
+        float3 dir = rt_shadow_cone_sample(toLightDir, coneAngle, u.x, u.y);
         bool occluded = rt_shadow_occluded(originOffset, dir, maxDistance, accelerationStructure);
         visible += occluded ? 0.0 : 1.0;
     }
     return visible / float(samples);
+}
+
+// How many times the bake's samples a texel traces again where they disagree: in a penumbra.
+constant uint rtShadowPenumbraFactor = 4u;
+// Turns a texel's seed for its penumbra's second set of samples, so they do not repeat the first.
+constant uint rtShadowPenumbraSeed = 0x68bc21ebu;
+
+// Points on the rim of a light a texel checks when its samples agree (`rt_shadow_rim_disagrees`).
+constant uint rtShadowRimPoints = 8u;
+
+// Whether a ray to any of `rtShadowRimPoints` points on the edge of `light` disagrees with `visible`: the texel
+// lies where the light's edge comes into view, at an umbra's rim or a penumbra's outer edge, though its stratified
+// samples all fell on one side. For a disc (sun, lamp) the points ring its rim; for a rect its corners and the
+// middles of its sides, those in front of the receiver.
+static bool rt_shadow_rim_disagrees(RTShadowLight light, float3 worldPos, float3 receiverNormal, bool visible,
+                                    instance_acceleration_structure accelerationStructure) {
+    float lightType = light.positionOrDirectionAndType.w;
+    bool isDirectional = lightType > 0.5 && lightType < 1.5;
+    bool isArea = lightType > 2.5 && lightType < 3.5;
+    for (uint i = 0; i < rtShadowRimPoints; ++i) {
+        float3 direction;
+        float distance;
+        float3 origin;
+        if (isArea) {
+            // Corners at even indices, the middles of the sides between them at odd ones.
+            float angle = float(i) * 2.0 * M_PI_F / float(rtShadowRimPoints) + 0.25 * M_PI_F;
+            float2 u = clamp(float2(cos(angle), sin(angle)) * M_SQRT2_F, -1.0, 1.0);
+            float3 target = light.positionOrDirectionAndType.xyz
+                + light.areaTangentAndHalfWidth.xyz * (light.areaTangentAndHalfWidth.w * u.x)
+                + light.areaBitangentAndHalfHeight.xyz * (light.areaBitangentAndHalfHeight.w * u.y);
+            float3 toTarget = target - worldPos;
+            distance = length(toTarget);
+            if (distance <= 1.0e-4) continue;
+            direction = toTarget / distance;
+            if (dot(receiverNormal, receiverNormal) > 0.5 && dot(direction, receiverNormal) <= 0.0) continue;
+            origin = worldPos + direction * 0.01;
+            distance -= 0.02;
+        } else {
+            float3 axis;
+            float coneAngle;
+            if (isDirectional) {
+                axis = normalize(light.positionOrDirectionAndType.xyz);
+                distance = 1.0e5;
+                coneAngle = max(0.0, light.params.x);
+            } else {
+                float3 toLight = light.positionOrDirectionAndType.xyz - worldPos;
+                distance = length(toLight);
+                if (distance <= 1.0e-4) return false;
+                axis = toLight / distance;
+                coneAngle = atan(max(0.0, light.params.x) / max(distance, 1.0e-3));
+            }
+            if (coneAngle <= 0.0) return false;
+            // The cap's rim: the cone sample at its edge (u1 = 1), around it.
+            direction = rt_shadow_cone_sample(axis, coneAngle, 1.0, float(i) / float(rtShadowRimPoints));
+            origin = worldPos + axis * 0.01;
+        }
+        if (rt_shadow_occluded(origin, direction, distance, accelerationStructure) == visible) return true;
+    }
+    return false;
+}
+
+// A texel's visibility of `light` for the atlas, which keeps it until something moves: `samples` stratified rays,
+// and where they disagree, or where the light's rim disagrees with them (`rt_shadow_rim_disagrees`),
+// `rtShadowPenumbraFactor` times as many more. The screen path's TAA and denoiser average its few rays over frames
+// and pixels; the atlas has no such filter, and a penumbra traced once with 16 random rays came out grainy, an
+// umbra's rim dotted. Texels wholly lit or wholly in shadow, most of them, keep the first set.
+static float rt_shadow_bake_visibility(RTShadowLight light, float3 position, float3 normal, uint samples,
+                                       uint seed, instance_acceleration_structure accelerationStructure) {
+    if (!rt_shadow_in_range(light, position)) return 1.0;
+    float visibility = rt_shadow_sample(light, position, normal, samples, seed, accelerationStructure);
+    bool agrees = visibility <= 0.0 || visibility >= 1.0;
+    if (agrees && !rt_shadow_rim_disagrees(light, position, normal, visibility >= 1.0, accelerationStructure)) {
+        return visibility;
+    }
+    float more = rt_shadow_sample(light, position, normal, samples * rtShadowPenumbraFactor,
+                                  seed ^ rtShadowPenumbraSeed, accelerationStructure);
+    return (visibility + more * float(rtShadowPenumbraFactor)) / float(1u + rtShadowPenumbraFactor);
 }
 
 // LightmapAtlasLayout.Texel.position, including the packed atlas coordinate.
@@ -319,11 +403,8 @@ kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     RTShadowLight light = lights[gid.y];
-    float visibility = 1.0;
-    if (rt_shadow_in_range(light, position.xyz)) {
-        visibility = rt_shadow_sample(light, position.xyz, normal, samples, rt_shadow_hash(packed),
-                                      accelerationStructure);
-    }
+    float visibility = rt_shadow_bake_visibility(light, position.xyz, normal, samples, rt_shadow_hash(packed),
+                                                 accelerationStructure);
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
 
@@ -341,11 +422,8 @@ kernel void rt_shadow_bake_listed(texture2d_array<float, access::write> mask [[t
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     RTShadowLight light = lights[0];
-    float visibility = 1.0;
-    if (rt_shadow_in_range(light, position.xyz)) {
-        visibility = rt_shadow_sample(light, position.xyz, normal, samples, rt_shadow_hash(packed),
-                                      accelerationStructure);
-    }
+    float visibility = rt_shadow_bake_visibility(light, position.xyz, normal, samples, rt_shadow_hash(packed),
+                                                 accelerationStructure);
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
 
@@ -370,6 +448,8 @@ struct RTSkyPortal {
 constant float rtSkyRoomLookBack = 0.05;
 // How far off the surface a sky ray starts, along the surface's normal.
 constant float rtSkyRayOffset = 0.01;
+// How far toward its middle an opening's rim is checked, as a share of its half-extent.
+constant float rtSkyPortalRimInset = 0.98;
 // The golden angle, radians: successive samples turn by it, so any run of them spreads over the hemisphere.
 constant float rtSkyGoldenAngle = 2.39996323;
 
@@ -414,6 +494,28 @@ static float rt_sky_rect_form_factor(float3 origin, float3 normal, thread const 
     return saturate(abs(sum) / (2.0 * M_PI_F));
 }
 
+// Whether a ray from `origin` to any corner or side's middle of an opening disagrees with `clear`: the point lies
+// where something starts to hide the opening, though its grid of rays all fell on one side
+// (`rt_shadow_rim_disagrees` for a light).
+static bool rt_sky_portal_rim_disagrees(float3 origin, float3 normal, float3 center, float3 halfWidth,
+                                        float3 halfHeight, bool clear,
+                                        instance_acceleration_structure accelerationStructure) {
+    for (uint i = 0; i < rtShadowRimPoints; ++i) {
+        float angle = float(i) * 2.0 * M_PI_F / float(rtShadowRimPoints) + 0.25 * M_PI_F;
+        float2 u = clamp(float2(cos(angle), sin(angle)) * M_SQRT2_F, -1.0, 1.0);
+        // Just inside the edge, so a ray does not graze the frame the opening is cut in.
+        float3 target = center + halfWidth * (u.x * rtSkyPortalRimInset) + halfHeight * (u.y * rtSkyPortalRimInset);
+        float3 toTarget = target - origin;
+        float distance = length(toTarget);
+        float3 direction = toTarget / max(distance, 1.0e-4);
+        if (dot(normal, direction) <= 0.0) continue;
+        bool open = !rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0),
+                                        accelerationStructure);
+        if (open != clear) return true;
+    }
+    return false;
+}
+
 // The share of the sky a point in a room sees through `portals`. Each opening's share of the cosine-weighted
 // hemisphere is exact (`rt_sky_rect_form_factor`); rays to a jittered grid of points on it only say how much of
 // it is clear, weighted by what each point adds, `cos θ · cos θ' / d²`. This ratio estimator (Heitz et al. 2018,
@@ -442,21 +544,31 @@ static float rt_sky_through_portals(float3 origin, float3 normal, uint seed,
         float share = rt_sky_rect_form_factor(origin, normal, corners);
         if (share <= 0.0) continue;
 
+        // Where the first grid's rays disagree, something stands in the way of part of the opening: a grid twice
+        // as fine on each side traces it again, as `rt_shadow_bake_visibility` does a penumbra.
         float clear = 0.0;
         float total = 0.0;
-        for (uint i = 0; i < side * side; ++i) {
-            float2 jitter = float2(rt_shadow_rand(state), rt_shadow_rand(state));
-            float2 cell = (float2(float(i % side), float(i / side)) + jitter) / float(side) * 2.0 - 1.0;
-            float3 target = center + halfWidth * cell.x + halfHeight * cell.y;
-            float3 toTarget = target - origin;
-            float distance = length(toTarget);
-            float3 direction = toTarget / max(distance, 1.0e-4);
-            float cosReceiver = dot(normal, direction);
-            if (cosReceiver <= 0.0) continue;
-            float weight = cosReceiver * abs(dot(planeNormal, direction)) / max(distance * distance, 1.0e-4);
-            total += weight;
-            if (!rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0), accelerationStructure)) {
-                clear += weight;
+        for (uint pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && (clear <= 0.0 || clear >= total)
+                && !rt_sky_portal_rim_disagrees(origin, normal, center, halfWidth, halfHeight, clear > 0.0,
+                                                accelerationStructure)) {
+                break;
+            }
+            uint passSide = side << pass;
+            for (uint i = 0; i < passSide * passSide; ++i) {
+                float2 u = rt_shadow_stratified(i, passSide * passSide, state) * 2.0 - 1.0;
+                float3 target = center + halfWidth * u.x + halfHeight * u.y;
+                float3 toTarget = target - origin;
+                float distance = length(toTarget);
+                float3 direction = toTarget / max(distance, 1.0e-4);
+                float cosReceiver = dot(normal, direction);
+                if (cosReceiver <= 0.0) continue;
+                float weight = cosReceiver * abs(dot(planeNormal, direction)) / max(distance * distance, 1.0e-4);
+                total += weight;
+                if (!rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0),
+                                        accelerationStructure)) {
+                    clear += weight;
+                }
             }
         }
         seen += total > 0.0 ? share * clear / total : 0.0;
