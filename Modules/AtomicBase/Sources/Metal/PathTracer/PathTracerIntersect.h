@@ -427,6 +427,16 @@ static inline bool pt_camera_ray_skips(thread const PreviewHit& hit) {
     return (visibility & culledFace) != 0u;
 }
 
+// Whether the face `hit` met sends out the surface's emission. A face its material culls sends nothing, as the
+// raster draws nothing there and the lightmap and probe bakes treat a back face as the inside: a panel lamp
+// drawn one-sided lights only the side it faces, as in one-sided references, and not the ceiling it hangs
+// under. A material that draws both faces emits from both.
+static inline bool pt_face_emits(thread const PreviewHit& hit) {
+    uint visibility = hit.triangle.vertexTangents.w;
+    uint culledFace = hit.frontFacing ? ptCameraCullsFrontFaces : ptCameraCullsBackFaces;
+    return (visibility & culledFace) == 0u;
+}
+
 // Whether a ray passes through `hit` because it met the back of a thin translucent sheet drawn one-sided
 // (diffuse transmission, back faces culled): such a sheet modelled with a thickness, a lampshade's drum with
 // an outer and an inner wall, is one sheet of fabric, and its back faces are that sheet's other side, not a

@@ -207,6 +207,9 @@ static inline float3 pt_emitter_radiance(PathTracerEmitters emitters, uint index
     float3 direction = distance > 1e-6 ? toPoint / distance : float3(0.0, 1.0, 0.0);
     PreviewHit hit;
     preview_accept_triangle_hit(hit, shadingPoint, direction, distance, float2(b1, su - b1), triangle);
+    if (!pt_face_emits(hit)) {
+        return float3(0.0);
+    }
     bool unlit = triangle.material.z > 0.5 || triangle.normalAndLighting.w <= 0.5;
     return unlit
         ? preview_unlit_surface_radiance(hit, direction, materialTextureAtlas, materialTextureRegions,
@@ -358,10 +361,13 @@ static inline float3 pt_trace_path(float3 origin,
                     uniforms.samplingParams.w > 0.5 ? emissiveCount : 0u)
                 : 0.0;
         }
+        bool faceEmits = pt_face_emits(hit);
         if (isEmissive || !lightingEnabled) {
-            radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
-                hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
-                materialSampler, int(uniforms.cameraLens.w));
+            if (faceEmits) {
+                radiance += throughput * emissiveMisWeight * preview_unlit_surface_radiance(
+                    hit, rayDir, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+                    materialSampler, int(uniforms.cameraLens.w));
+            }
             break;
         }
 
@@ -375,7 +381,9 @@ static inline float3 pt_trace_path(float3 origin,
         // per pixel across samples and that Monte Carlo dimension never converges.
         uint vertexSeed = pixelSeed * 9781u + sampleIndex * 26699u + bounce * 6151u + 17u;
 
-        radiance += throughput * material.emission * emissiveMisWeight;
+        if (faceEmits) {
+            radiance += throughput * material.emission * emissiveMisWeight;
+        }
         radiance += throughput * (1.0 - transmission) * preview_direct_lighting(
             hit,
             material.baseColor, material.roughness, material.metallic, material.specularStrength,
@@ -597,7 +605,8 @@ static inline float3 pt_trace_path(float3 origin,
             float3 wi = toLight / dist;
             float cosSurface = dot(normal, wi);
             float3 lightNormal = normalize(cross(light.v1.xyz - light.v0.xyz, light.v2.xyz - light.v0.xyz));
-            float cosLight = abs(dot(lightNormal, wi)); // two-sided emission
+            // Either face; `pt_emitter_radiance` is zero from a face the material culls.
+            float cosLight = abs(dot(lightNormal, wi));
             float area = max(light.emissionAndArea.w, 1e-8);
             PathTracerEmitterShadowRay shadow = pt_emitter_shadow_ray(hit, lightPoint);
             if (cosSurface > 1e-4 && cosLight > 1e-4 &&

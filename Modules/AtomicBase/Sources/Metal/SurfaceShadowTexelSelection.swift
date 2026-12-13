@@ -19,7 +19,7 @@ final class SurfaceShadowTexelSelection: @unchecked Sendable {
 
     let regions: SurfaceShadowRegions
     let lights: [GPURTShadowLight]
-    /// The atlas's packed texel positions, in shared storage: read here while the GPU reads them too.
+    /// The atlas's packed texels (position and normal), in shared storage: read here while the GPU reads them too.
     private let texels: MTLBuffer
     private let count: Int
     private let device: MTLDevice
@@ -39,12 +39,12 @@ final class SurfaceShadowTexelSelection: @unchecked Sendable {
 
     /// Picks the texels whose light the regions may change, for every light.
     func run() {
-        let positions = texels.contents().bindMemory(to: SIMD4<Float>.self, capacity: count)
+        let packed = texels.contents().bindMemory(to: LightmapAtlasLayout.Texel.self, capacity: count)
         var lists = [List]()
         for light in lights {
             var picked = [UInt32]()
             for index in 0..<count {
-                let position = positions[index]
+                let position = packed[index].position
                 let point = SIMD3(position.x, position.y, position.z)
                 if regions.share(at: point, light: light) > 0 {
                     picked.append(UInt32(index))
