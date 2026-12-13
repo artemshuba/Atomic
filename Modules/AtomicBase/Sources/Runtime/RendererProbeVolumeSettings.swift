@@ -32,7 +32,9 @@ public struct RendererProbeVolumeSettings: Equatable, Sendable {
     /// Rays each probe traces per update cycle. Rounded up to a multiple of 32 and clamped to
     /// `32...512`. Default `128`.
     public var raysPerProbe: Int
-    /// Update cycles after a change before the probes stop updating. Clamped to `1...512`. Default `32`.
+    /// Update cycles after a change before the probes stop updating. Each cycle adds one bounce; a fresh
+    /// solve keeps only the newest cycle for its first ones (up to 16, at most half of these) and averages
+    /// the rest. Clamped to `1...512`. Default `32`.
     public var updateCycles: Int
     /// Scale of the probes' light on surfaces open to the sky. Clamped to `0...64`. Default `1`.
     public var intensity: Float
