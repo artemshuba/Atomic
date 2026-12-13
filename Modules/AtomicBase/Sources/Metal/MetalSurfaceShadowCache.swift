@@ -282,8 +282,7 @@ final class MetalSurfaceShadowCache {
         return output.map { var withSky = $0; withSky.skyLayer = skyLayer; return withSky }
     }
 
-    /// ``encode(scene:settings:incremental:preview:fade:sharedOrder:lights:sky:casterGeneration:accelerationFrame:commandBuffer:stats:)``
-    /// over `lights`, the sky's layer among them.
+    /// `encode` over `lights`, the sky's layer among them.
     private func encodeLayers(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
                               preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?,
                               lights: [GPURTShadowLight], casterGeneration: UInt64,
@@ -386,7 +385,8 @@ final class MetalSurfaceShadowCache {
             }
             encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
             encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth, height: 1, depth: 1))
+                                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth,
+                                                                   height: 1, depth: 1))
             stats.rayTracedShadowRayCount += count * Self.samples(for: light)
             budget -= count * cost
             cursor += count
