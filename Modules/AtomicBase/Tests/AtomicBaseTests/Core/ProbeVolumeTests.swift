@@ -30,6 +30,17 @@ final class ProbeVolumeTests: XCTestCase {
         XCTAssertGreaterThan(with.red, with.green * 1.3, "the bounce takes the red floor's colour")
     }
 
+    /// Each cycle adds one bounce, so a fresh solve must not spend its cycles averaging bounces it does
+    /// not have yet: after the default 32 cycles the ceiling, lit only by bounced light, is within a few
+    /// percent of where 256 cycles settle.
+    func testTheDefaultCyclesCarryTheBouncesMostOfTheWay() async throws {
+        let settled = try await renderCeiling(probes: true, window: true, updateCycles: 256)
+        let byDefault = try await renderCeiling(probes: true, window: true)
+
+        XCTAssertGreaterThan(byDefault.red, settled.red * 0.95, "32 cycles reach the settled bounce")
+        XCTAssertLessThan(byDefault.red, settled.red * 1.05, "and do not overshoot it")
+    }
+
     func testLightDoesNotLeakIntoAClosedRoom() async throws {
         let open = try await renderCeiling(probes: true, window: true)
         let closed = try await renderCeiling(probes: true, window: false)
@@ -142,20 +153,24 @@ final class ProbeVolumeTests: XCTestCase {
 
     // MARK: - Fixture
 
-    private func makeRenderer(probes: Bool, shelteredIntensity: Float = 1) throws -> MetalRenderer {
+    private func makeRenderer(probes: Bool, shelteredIntensity: Float = 1,
+                              updateCycles: Int = RendererProbeVolumeSettings().updateCycles) throws -> MetalRenderer {
         let renderer = try MetalRenderer()
         var shadows = renderer.shadowSettings
         shadows.skyOcclusion = RendererSkyOcclusionSettings(isEnabled: true, reach: 2.5)
         renderer.shadowSettings = shadows
         renderer.probeVolume = RendererProbeVolumeSettings(isEnabled: probes, bounds: Self.bounds,
+                                                           updateCycles: updateCycles,
                                                            shelteredIntensity: shelteredIntensity)
         return renderer
     }
 
     /// Mean red and green (0–255) of the ceiling, seen from the middle of the room.
-    private func renderCeiling(probes: Bool, window: Bool,
-                               shelteredIntensity: Float = 1) async throws -> (red: Float, green: Float) {
-        let renderer = try makeRenderer(probes: probes, shelteredIntensity: shelteredIntensity)
+    private func renderCeiling(probes: Bool, window: Bool, shelteredIntensity: Float = 1,
+                               updateCycles: Int = RendererProbeVolumeSettings().updateCycles)
+        async throws -> (red: Float, green: Float) {
+        let renderer = try makeRenderer(probes: probes, shelteredIntensity: shelteredIntensity,
+                                        updateCycles: updateCycles)
         let (scene, camera, _) = makeRoom(window: window)
 
         let rendered = await renderer.renderImage(scene: scene, camera: camera, size: Self.imageSize,
