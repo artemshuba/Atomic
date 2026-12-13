@@ -55,9 +55,12 @@ struct RTPrimitiveVertexData {
 // and a ray from there would meet the facet from inside, so the origin never goes below the facet.
 // Flat-shaded and finely tessellated meshes get no displacement; a back-facing hit (a two-sided
 // interior) and a miss keep the depth-reconstructed position.
+// `receiverNormal` gets the facet's geometric normal, turned toward the camera, whenever the re-traced hit
+// is the surface the depth describes; it stays zero otherwise.
 static float3 rt_shadow_ray_origin(float3 cameraPos,
                                    float3 worldPos,
-                                   instance_acceleration_structure accelerationStructure) {
+                                   instance_acceleration_structure accelerationStructure,
+                                   thread float3& receiverNormal) {
     float3 toSurface = worldPos - cameraPos;
     float surfaceDistance = length(toSurface);
     if (surfaceDistance <= 1.0e-5) {
@@ -90,6 +93,11 @@ static float3 rt_shadow_ray_origin(float3 cameraPos,
     float3 v0 = objectToWorld * float4(float3(prim->p0), 1.0);
     float3 v1 = objectToWorld * float4(float3(prim->p1), 1.0);
     float3 v2 = objectToWorld * float4(float3(prim->p2), 1.0);
+    float3 facetCross = cross(v1 - v0, v2 - v0);
+    if (dot(facetCross, facetCross) > 1.0e-20) {
+        float3 facet = normalize(facetCross);
+        receiverNormal = dot(facet, cameraRay.direction) <= 0.0 ? facet : -facet;
+    }
     // Normals transform by the inverse transpose: the 3x3 of world→object, transposed.
     float3x3 normalMatrix = transpose(float3x3(worldToObject[0], worldToObject[1], worldToObject[2]));
     float3 n0 = normalize(normalMatrix * float3(prim->n0));
@@ -184,6 +192,23 @@ static bool rt_shadow_occluded(float3 origin,
     return result.type != intersection_type::none;
 }
 
+/// Draws of a rect-light point per shadow sample before giving up on finding one in front of the receiver.
+constant uint rtShadowHorizonDraws = 8u;
+
+// A uniform point on the rect light centred at `center` with half-extent vectors `du` and `dv`.
+static inline float3 rt_shadow_rect_point(float3 center, float3 du, float3 dv, thread uint& state) {
+    float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
+    float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
+    return center + du * u1 + dv * u2;
+}
+
+// 1 if nothing blocks the way from `worldPos` along `dir` to the rect-light point `dist` away, else 0.
+static inline float rt_shadow_rect_ray_visible(float3 worldPos, float3 dir, float dist,
+                                               instance_acceleration_structure accelerationStructure) {
+    float3 origin = worldPos + dir * 0.01;
+    return rt_shadow_occluded(origin, dir, dist - 0.02, accelerationStructure) ? 0.0 : 1.0;
+}
+
 // The forward falloff of a point or spot is exactly zero outside its radius.
 static bool rt_shadow_in_range(RTShadowLight light, float3 position) {
     float type = light.positionOrDirectionAndType.w;
@@ -192,8 +217,9 @@ static bool rt_shadow_in_range(RTShadowLight light, float3 position) {
     return dot(delta, delta) < light.params.y * light.params.y;
 }
 
-static float rt_shadow_sample(RTShadowLight light, float3 worldPos, uint samples, uint baseSeed,
-                              instance_acceleration_structure accelerationStructure) {
+// `receiverNormal` is the receiving surface's normal, or zero when it is not known.
+static float rt_shadow_sample(RTShadowLight light, float3 worldPos, float3 receiverNormal, uint samples,
+                              uint baseSeed, instance_acceleration_structure accelerationStructure) {
     float lightType = light.positionOrDirectionAndType.w;
     bool isDirectional = lightType > 0.5 && lightType < 1.5;
     bool isArea = lightType > 2.5 && lightType < 3.5;
@@ -206,22 +232,44 @@ static float rt_shadow_sample(RTShadowLight light, float3 worldPos, uint samples
         float3 center = light.positionOrDirectionAndType.xyz;
         float3 du = light.areaTangentAndHalfWidth.xyz * light.areaTangentAndHalfWidth.w;
         float3 dv = light.areaBitangentAndHalfHeight.xyz * light.areaBitangentAndHalfHeight.w;
+        // The shading multiplies this visibility into the LTC integral, which already leaves out the part of
+        // the rect behind the receiver's plane. A ray to a point there only meets the receiver itself, so it
+        // is not a sample of the shadow: counting it as one darkened every surface lit at a grazing angle (a
+        // box face under a ceiling lamp kept 72-92% of its light). Points behind are drawn again, up to
+        // `rtShadowHorizonDraws` per sample, so the samples stay uniform over the part in front.
+        bool knowsHorizon = dot(receiverNormal, receiverNormal) > 0.5;
+        uint draws = knowsHorizon ? samples * rtShadowHorizonDraws : samples;
         uint state = baseSeed + uint(light.params.z) * 0x9e3779b9u;
         float visible = 0.0;
-        for (uint s = 0; s < samples; ++s) {
-            float u1 = rt_shadow_rand(state) * 2.0 - 1.0;
-            float u2 = rt_shadow_rand(state) * 2.0 - 1.0;
-            float3 target = center + du * u1 + dv * u2;
+        uint counted = 0;
+        for (uint draw = 0; draw < draws && counted < samples; ++draw) {
+            float3 target = rt_shadow_rect_point(center, du, dv, state);
             float3 toTarget = target - worldPos;
             float dist = length(toTarget);
             if (dist <= 1.0e-4) {
                 visible += 1.0;
+                ++counted;
                 continue;
             }
             float3 dir = toTarget / dist;
-            float3 origin = worldPos + dir * 0.01;
-            bool occluded = rt_shadow_occluded(origin, dir, dist - 0.02, accelerationStructure);
-            visible += occluded ? 0.0 : 1.0;
+            if (knowsHorizon && dot(dir, receiverNormal) <= 0.0) {
+                continue;
+            }
+            ++counted;
+            visible += rt_shadow_rect_ray_visible(worldPos, dir, dist, accelerationStructure);
+        }
+        if (counted > 0) {
+            return visible / float(counted);
+        }
+
+        // Nothing in front of the facet: only a smooth surface's interpolated normal sees the lamp, at its
+        // terminator, and the rays decide as they did before the horizon test.
+        for (uint s = 0; s < samples; ++s) {
+            float3 target = rt_shadow_rect_point(center, du, dv, state);
+            float3 toTarget = target - worldPos;
+            float dist = length(toTarget);
+            visible += dist <= 1.0e-4 ? 1.0
+                : rt_shadow_rect_ray_visible(worldPos, toTarget / dist, dist, accelerationStructure);
         }
         return visible / float(samples);
     }
@@ -261,18 +309,20 @@ static float rt_shadow_sample(RTShadowLight light, float3 worldPos, uint samples
 
 // LightmapAtlasLayout.Texel.position, including the packed atlas coordinate.
 kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(0)]],
-                           device const float4* texels [[buffer(0)]],
+                           device const float4* texels [[buffer(0)]], // position, normal per texel
                            constant RTShadowLight* lights [[buffer(1)]],
                            instance_acceleration_structure accelerationStructure [[buffer(2)]],
                            constant uint& samples [[buffer(3)]],
                            uint2 gid [[thread_position_in_grid]]) {
-    float4 position = texels[gid.x];
+    float4 position = texels[2 * gid.x];
+    float3 normal = texels[2 * gid.x + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     RTShadowLight light = lights[gid.y];
     float visibility = 1.0;
     if (rt_shadow_in_range(light, position.xyz)) {
-        visibility = rt_shadow_sample(light, position.xyz, samples, rt_shadow_hash(packed), accelerationStructure);
+        visibility = rt_shadow_sample(light, position.xyz, normal, samples, rt_shadow_hash(packed),
+                                      accelerationStructure);
     }
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
@@ -311,6 +361,7 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
     // Test the actual receiver before paying for smooth-surface correction.
     bool corrected = false;
     float3 origin = worldPos;
+    float3 receiverNormal = float3(0.0);
 
     uint samples = max(1u, uint(uniforms.traceOptions.x));
     uint baseSeed = rt_shadow_hash(gid.x * 1973u + gid.y * 9277u + uint(uniforms.traceOptions.w) * 26699u);
@@ -321,10 +372,11 @@ kernel void rt_shadow_trace(texture2d<float, access::read> sceneDepth [[texture(
         float visibility = 1.0;
         if (rt_shadow_in_range(light, worldPos)) {
             if (!corrected) {
-                origin = rt_shadow_ray_origin(uniforms.cameraAndCounts.xyz, worldPos, accelerationStructure);
+                origin = rt_shadow_ray_origin(uniforms.cameraAndCounts.xyz, worldPos, accelerationStructure,
+                                              receiverNormal);
                 corrected = true;
             }
-            visibility = rt_shadow_sample(light, origin, samples, baseSeed, accelerationStructure);
+            visibility = rt_shadow_sample(light, origin, receiverNormal, samples, baseSeed, accelerationStructure);
         }
         shadowMask.write(float4(visibility), gid, layer);
     }

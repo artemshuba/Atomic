@@ -53,10 +53,13 @@ final class MetalSurfaceShadowCache {
             guard let (layout, charts) = MetalLightmapPass.shadowLayout(
                 items: items, settings: settings, preferredOrder: key.sharedOrder
             ) else { return nil }
-            let bytes = layout.texels.count * MemoryLayout<SIMD4<Float>>.stride
+            let bytes = layout.texels.count * MemoryLayout<LightmapAtlasLayout.Texel>.stride
             guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else { return nil }
-            let positions = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: layout.texels.count)
-            for index in layout.texels.indices { positions[index] = layout.texels[index].position }
+            // Position and normal per texel: `rt_shadow_bake` leaves out the rays to the part of a rect light
+            // behind the texel's surface.
+            let texels = buffer.contents().bindMemory(to: LightmapAtlasLayout.Texel.self,
+                                                      capacity: layout.texels.count)
+            for index in layout.texels.indices { texels[index] = layout.texels[index] }
             return Grid(key: key, charts: charts, texels: buffer, count: layout.texels.count,
                         width: layout.width, height: layout.height)
         }
@@ -262,7 +265,7 @@ final class MetalSurfaceShadowCache {
         for index in dirty where budget > 0 {
             var light = lights[index]
             let count = min(grid.count - cursor, budget)
-            encoder.setBuffer(grid.texels, offset: cursor * MemoryLayout<SIMD4<Float>>.stride, index: 0)
+            encoder.setBuffer(grid.texels, offset: cursor * MemoryLayout<LightmapAtlasLayout.Texel>.stride, index: 0)
             encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
             encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: pipeline.threadExecutionWidth, height: 1, depth: 1))
