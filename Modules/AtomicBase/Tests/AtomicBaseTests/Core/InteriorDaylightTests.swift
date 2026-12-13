@@ -14,6 +14,12 @@ final class InteriorDaylightTests: XCTestCase {
     private static let coveredColumn = 24
     /// The image column over the floor at x > 0, in the open.
     private static let openColumn = 72
+    /// The square image of the floor beside a tall opening, seen from above, in pixels.
+    private static let besideOpeningImageSize = 128
+    /// The image rows over that floor that ``besideOpeningColumns`` reads, clear of the side walls.
+    private static let besideOpeningRows = 24..<104
+    /// The image columns over the floor from about a metre off the opening to its foot.
+    private static let besideOpeningColumns = 84..<112
 
     func testSettingsAreOffByDefault() {
         let settings = RendererShadowSettings()
@@ -84,6 +90,43 @@ final class InteriorDaylightTests: XCTestCase {
         let (spreadMean, spreadNoise) = rowStatistics(spread)
         XCTAssertEqual(aimedMean, spreadMean, accuracy: spreadMean * 0.15, "The same light on average")
         XCTAssertLessThan(aimedNoise, spreadNoise, "Less noise")
+    }
+
+    func testTheFloorBesideATallOpeningComesOutSmooth() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let scene = makeRoomScene()
+        let size = Self.besideOpeningImageSize
+        let camera = scene.addCamera(position: Vector3(0.5, 3.2, 0.01), lookAt: Vector3(0.5, 0, 0), fov: 60)
+        let renderer = try MetalRenderer()
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        renderer.shadowSettings.interiorDaylight = RendererInteriorDaylightSettings(
+            tracesSkyOnSurfaces: true,
+            rooms: roomGrid { x in
+                x > -2 && x < 2 ? RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.1) : .outside
+            },
+            portals: [RendererSkyPortal(center: Vector3(2, 1.25, 0), normal: Vector3(-1, 0, 0),
+                                        widthAxis: Vector3(0, 0, 1), width: 4, height: 2.5)],
+            daylightGain: 3)
+
+        var pixels = [UInt8]()
+        for _ in 0..<2 {
+            let frame = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: size, height: size), supersampleFactor: 1)
+            pixels = try XCTUnwrap(frame).rgba8Pixels
+        }
+
+        // The floor from about a metre off the opening to its foot: how far each pixel strays from its
+        // neighbours' mean along the opening's normal.
+        var stray = 0.0
+        var count = 0
+        for row in Self.besideOpeningRows {
+            for column in Self.besideOpeningColumns {
+                func green(_ column: Int) -> Double { Double(pixels[(row * size + column) * 4 + 1]) }
+                stray += abs(green(column) - (green(column - 1) + green(column + 1)) / 2)
+                count += 1
+            }
+        }
+        XCTAssertLessThan(stray / Double(count), 1.5, "A point on the opening centimetres away must not speckle")
     }
 
     func testRoomGridSetsSkyShareAndAddsBounceInsideRoomsOnly() async throws {

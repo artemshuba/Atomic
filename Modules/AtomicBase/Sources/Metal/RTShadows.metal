@@ -382,44 +382,84 @@ static bool rt_sky_point_in_room(float3 position, texture2d<float> rooms, consta
     return rooms.read(uint2(cell)).a >= 0.0;
 }
 
-// The share of the sky a point in a room sees through `portals`: each opening's share of the cosine-weighted
-// hemisphere, `cos θ · cos θ' · dA / (π d²)` over a jittered grid of points on it, where the way to the point is
-// clear. What lies past an opening counts as sky, the ground as well, as for the hemisphere's rays.
+// The share of the cosine-weighted hemisphere of `normal` at `origin` that the rectangle `corners` covers: its form
+// factor, exact (Lambert's formula for a polygon), after clipping it to the half-space in front of the point.
+static float rt_sky_rect_form_factor(float3 origin, float3 normal, thread const float3* corners) {
+    // A quad clipped by a plane keeps at most five corners.
+    float3 clipped[5];
+    uint count = 0;
+    for (uint i = 0; i < 4; ++i) {
+        float3 a = corners[i] - origin;
+        float3 b = corners[(i + 1) % 4] - origin;
+        float heightA = dot(normal, a);
+        float heightB = dot(normal, b);
+        if (heightA > 0.0) {
+            clipped[count++] = a;
+        }
+        if ((heightA > 0.0) != (heightB > 0.0)) {
+            clipped[count++] = a + (b - a) * (heightA / (heightA - heightB));
+        }
+    }
+    if (count < 3) return 0.0;
+
+    float sum = 0.0;
+    for (uint i = 0; i < count; ++i) {
+        float3 from = normalize(clipped[i]);
+        float3 to = normalize(clipped[(i + 1) % count]);
+        float3 across = cross(from, to);
+        float length = metal::length(across);
+        if (length < 1.0e-6) continue;
+        sum += acos(clamp(dot(from, to), -1.0, 1.0)) * dot(normal, across / length);
+    }
+    return saturate(abs(sum) / (2.0 * M_PI_F));
+}
+
+// The share of the sky a point in a room sees through `portals`. Each opening's share of the cosine-weighted
+// hemisphere is exact (`rt_sky_rect_form_factor`); rays to a jittered grid of points on it only say how much of
+// it is clear, weighted by what each point adds, `cos θ · cos θ' / d²`. This ratio estimator (Heitz et al. 2018,
+// "Combining analytic direct illumination and stochastic shadows") stays between 0 and 1: weighting each point's
+// ray by `1 / d²` alone blew up beside a tall window, where a point near the floor lies centimetres away, and left
+// the floor there speckled. What lies past an opening counts as sky, the ground as well, as for the hemisphere's
+// rays.
 static float rt_sky_through_portals(float3 origin, float3 normal, uint seed,
                                     constant RTSkyPortal* portals, constant RTSkyRooms& grid,
                                     instance_acceleration_structure accelerationStructure) {
     uint side = max(uint(grid.portals.y), 1u);
-    float cellShare = 1.0 / float(side * side);
     uint state = seed;
     float seen = 0.0;
     for (uint p = 0; p < uint(grid.portals.x); ++p) {
         RTSkyPortal portal = portals[p];
         float3 center = portal.centerAndHalfWidth.xyz;
         float3 planeNormal = portal.normalAndHalfHeight.xyz;
-        float3 widthAxis = portal.widthAxis.xyz;
-        float3 heightAxis = cross(planeNormal, widthAxis);
-        float halfWidth = portal.centerAndHalfWidth.w;
-        float halfHeight = portal.normalAndHalfHeight.w;
-        // A point in the opening's plane sees none of it; one facing away from it neither.
+        float3 halfWidth = portal.widthAxis.xyz * portal.centerAndHalfWidth.w;
+        float3 halfHeight = cross(planeNormal, portal.widthAxis.xyz) * portal.normalAndHalfHeight.w;
+        // A point in the opening's plane sees none of it.
         if (abs(dot(origin - center, planeNormal)) < 1.0e-3) continue;
-        if (dot(normal, center - origin) + halfWidth + halfHeight <= 0.0) continue;
+        float3 corners[4] = {
+            center - halfWidth - halfHeight, center + halfWidth - halfHeight,
+            center + halfWidth + halfHeight, center - halfWidth + halfHeight
+        };
+        float share = rt_sky_rect_form_factor(origin, normal, corners);
+        if (share <= 0.0) continue;
 
-        float area = 4.0 * halfWidth * halfHeight;
+        float clear = 0.0;
+        float total = 0.0;
         for (uint i = 0; i < side * side; ++i) {
             float2 jitter = float2(rt_shadow_rand(state), rt_shadow_rand(state));
             float2 cell = (float2(float(i % side), float(i / side)) + jitter) / float(side) * 2.0 - 1.0;
-            float3 target = center + widthAxis * (cell.x * halfWidth) + heightAxis * (cell.y * halfHeight);
+            float3 target = center + halfWidth * cell.x + halfHeight * cell.y;
             float3 toTarget = target - origin;
             float distance = length(toTarget);
             float3 direction = toTarget / max(distance, 1.0e-4);
             float cosReceiver = dot(normal, direction);
             if (cosReceiver <= 0.0) continue;
-            float cosOpening = abs(dot(planeNormal, direction));
-            if (rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0), accelerationStructure)) {
-                continue;
+            float weight = cosReceiver * abs(dot(planeNormal, direction)) / max(distance * distance, 1.0e-4);
+            total += weight;
+            if (!rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0), accelerationStructure)) {
+                clear += weight;
             }
-            seen += cosReceiver * cosOpening * area * cellShare / (M_PI_F * max(distance * distance, 1.0e-4));
         }
+        seen += total > 0.0 ? share * clear / total : 0.0;
     }
     return saturate(seen);
 }
