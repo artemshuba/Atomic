@@ -3,6 +3,24 @@
 
 import PackageDescription
 
+// One package holds the engine and its optional modules, so a build compiles `AtomicBase` and the SDK
+// modules once instead of once per nested package. An optional module is a set of products: a host
+// that does not name them never compiles them, and `AtomicBase` carries none of their semantics.
+//
+// `AtomicBase` is an automatic-linkage library: each app links it statically together with the optional
+// modules it uses. (It was dynamic while the editor loaded in-process plug-ins against the shared copy;
+// that system is gone.)
+
+/// Debug builds of the hot inner loops (skinning, terrain meshing) still optimise, so tests and the
+/// editor stay usable in Debug.
+let hotLoops: [SwiftSetting] = [.unsafeFlags(["-O"], .when(configuration: .debug))]
+
+/// Settings of the AppKit/SwiftUI-facing optional modules, which run on the main actor.
+let mainActorByDefault: [SwiftSetting] = [.defaultIsolation(MainActor.self)]
+
+/// AtomicAssistantCore predates Swift 6 strict concurrency.
+let assistantSettings: [SwiftSetting] = [.defaultIsolation(MainActor.self), .swiftLanguageMode(.v5)]
+
 let package = Package(
     name: "Atomic",
     platforms: [
@@ -12,11 +30,7 @@ let package = Package(
         .library(name: "AtomicAssets", targets: ["AtomicAssets"]),
         .library(name: "AtomicAssetPreviews", targets: ["AtomicAssetPreviews"]),
         .executable(name: "atomic-render-lab", targets: ["AtomicRenderLab"]),
-        .library(
-            name: "AtomicBase",
-            type: .dynamic,
-            targets: ["AtomicBase"]
-        ),
+        .library(name: "AtomicBase", targets: ["AtomicBase"]),
         // Headless project/scene validator for hosts and scripts: loads an .atomicproject or
         // .ascene exactly like the engine does and reports issues, stats, and misconfiguration
         // warnings (machine-readable with --json). See Tools/AtomicValidate.
@@ -34,7 +48,38 @@ let package = Package(
         .executable(
             name: "atomic-workload",
             targets: ["AtomicWorkload"]
-        )
+        ),
+
+        // Optional modules (Modules/<Module>). Each product is opt-in for hosts.
+
+        // AtomicGraph: the node-graph core, its SwiftUI canvas, the material graph and the Swift
+        // material authoring SDK. Foundation/SwiftUI only, no AtomicBase.
+        .library(name: "GraphCore", targets: ["GraphCore"]),
+        .library(name: "GraphCanvasUI", targets: ["GraphCanvasUI"]),
+        .library(name: "MaterialGraphDomain", targets: ["MaterialGraphDomain"]),
+        .library(name: "MaterialAuthoring", targets: ["MaterialAuthoring"]),
+        // AtomicAssetLibrary: compiles material graphs and code materials for the renderer, bakes
+        // `.amaterial` fallbacks, generates procedural furniture and ships the standard libraries.
+        .library(name: "AtomicAssetLibrary", targets: ["AtomicAssetLibrary"]),
+        // AtomicRoom: the floor-plan domain, its scene builder and its canvas.
+        .library(name: "AtomicPlanDomain", targets: ["AtomicPlanDomain"]),
+        .library(name: "AtomicPlanScene", targets: ["AtomicPlanScene"]),
+        .library(name: "AtomicPlanCanvas", targets: ["AtomicPlanCanvas"]),
+        // AtomicAssistant: the editor assistant's model-independent core.
+        .library(name: "AtomicAssistantCore", targets: ["AtomicAssistantCore"]),
+        // AtomicGravity: rigid-body physics, destruction, cloth and the collision core.
+        .library(name: "AtomicGravity", targets: ["AtomicGravity"]),
+        .library(name: "AtomicDestruction", targets: ["AtomicDestruction"]),
+        .library(name: "AtomicCloth", targets: ["AtomicCloth"]),
+        .library(name: "AtomicCollision", targets: ["AtomicCollision"]),
+        // AtomicFPS: first-person character control over AtomicGravity.
+        .library(name: "AtomicFPS", targets: ["AtomicFPS"]),
+        // AtomicAnimation: skeletal animation and skinning; the core has no AtomicBase.
+        .library(name: "AtomicAnimationCore", targets: ["AtomicAnimationCore"]),
+        .library(name: "AtomicAnimation", targets: ["AtomicAnimation"]),
+        // AtomicTerrain: heightfield terrain; the core has no AtomicBase.
+        .library(name: "AtomicTerrainCore", targets: ["AtomicTerrainCore"]),
+        .library(name: "AtomicTerrain", targets: ["AtomicTerrain"])
     ],
     targets: [
         .target(name: "AtomicAssets", path: "Modules/AtomicAssets/Sources/AtomicAssets"),
@@ -105,6 +150,226 @@ let package = Package(
             resources: [
                 .process("Resources")
             ]
+        ),
+
+        // MARK: AtomicGraph
+
+        .target(name: "GraphCore", path: "Modules/AtomicGraph/Sources/GraphCore"),
+        .target(
+            name: "GraphCanvasUI",
+            dependencies: ["GraphCore"],
+            path: "Modules/AtomicGraph/Sources/GraphCanvasUI"
+        ),
+        .target(
+            name: "MaterialGraphDomain",
+            dependencies: ["GraphCore"],
+            path: "Modules/AtomicGraph/Sources/MaterialGraphDomain"
+        ),
+        .target(
+            name: "MaterialAuthoring",
+            dependencies: ["GraphCore", "MaterialGraphDomain"],
+            path: "Modules/AtomicGraph/Sources/MaterialAuthoring"
+        ),
+        .testTarget(
+            name: "GraphCoreTests",
+            dependencies: ["GraphCore"],
+            path: "Modules/AtomicGraph/Tests/GraphCoreTests"
+        ),
+        .testTarget(
+            name: "GraphCanvasUITests",
+            dependencies: ["GraphCanvasUI"],
+            path: "Modules/AtomicGraph/Tests/GraphCanvasUITests"
+        ),
+        .testTarget(
+            name: "MaterialGraphDomainTests",
+            dependencies: ["MaterialGraphDomain"],
+            path: "Modules/AtomicGraph/Tests/MaterialGraphDomainTests"
+        ),
+        .testTarget(
+            name: "MaterialAuthoringTests",
+            dependencies: ["MaterialAuthoring"],
+            path: "Modules/AtomicGraph/Tests/MaterialAuthoringTests"
+        ),
+
+        // MARK: AtomicAssetLibrary
+
+        .target(
+            name: "AtomicAssetLibrary",
+            dependencies: ["AtomicBase", "MaterialAuthoring", "MaterialGraphDomain", "GraphCore"],
+            path: "Modules/AtomicAssetLibrary/Sources",
+            resources: [
+                .copy("Resources/StandardMaterials.amateriallibrary"),
+                .copy("Resources/StandardAssets.aassetlibrary")
+            ]
+        ),
+        // The starter materials Composer copies into a new Swift material package
+        // (Examples/SwiftMaterials), compiled here so their visual regressions stay covered. Test-only:
+        // not a product.
+        .target(
+            name: "SwiftMaterialExamples",
+            dependencies: ["MaterialAuthoring"],
+            path: "Examples/SwiftMaterials/Sources/SwiftMaterialExamples"
+        ),
+        .testTarget(
+            name: "AtomicAssetLibraryTests",
+            dependencies: ["AtomicAssetLibrary", "SwiftMaterialExamples"],
+            path: "Modules/AtomicAssetLibrary/Tests"
+        ),
+
+        // MARK: AtomicRoom
+
+        .target(name: "AtomicPlanDomain", path: "Modules/AtomicRoom/Sources/AtomicPlanDomain"),
+        .target(
+            name: "AtomicPlanScene",
+            dependencies: ["AtomicPlanDomain", "AtomicBase"],
+            path: "Modules/AtomicRoom/Sources/AtomicPlanScene",
+            swiftSettings: mainActorByDefault
+        ),
+        .target(
+            name: "AtomicPlanCanvas",
+            dependencies: ["AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Sources/AtomicPlanCanvas",
+            swiftSettings: mainActorByDefault
+        ),
+        .target(
+            name: "AtomicPlanTestSupport",
+            dependencies: ["AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanTestSupport"
+        ),
+        .testTarget(
+            name: "AtomicPlanDomainTests",
+            dependencies: ["AtomicPlanDomain", "AtomicPlanTestSupport"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanDomainTests",
+            exclude: ["Fixtures"]
+        ),
+        .testTarget(
+            name: "AtomicPlanSceneTests",
+            dependencies: ["AtomicPlanScene", "AtomicPlanTestSupport", "AtomicBase"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanSceneTests",
+            exclude: ["Fixtures"]
+        ),
+        .testTarget(
+            name: "AtomicPlanCanvasTests",
+            dependencies: ["AtomicPlanCanvas", "AtomicPlanDomain"],
+            path: "Modules/AtomicRoom/Tests/AtomicPlanCanvasTests"
+        ),
+
+        // MARK: AtomicAssistant
+
+        .target(
+            name: "AtomicAssistantCore",
+            path: "Modules/AtomicAssistant/Sources/AtomicAssistantCore",
+            swiftSettings: assistantSettings
+        ),
+        .testTarget(
+            name: "AtomicAssistantCoreTests",
+            dependencies: ["AtomicAssistantCore"],
+            path: "Modules/AtomicAssistant/Tests/AtomicAssistantCoreTests",
+            swiftSettings: assistantSettings
+        ),
+
+        // MARK: AtomicGravity
+
+        .target(
+            name: "AtomicCollision",
+            dependencies: ["AtomicBase"],
+            path: "Modules/AtomicGravity/Sources/AtomicCollision"
+        ),
+        .target(
+            name: "AtomicGravity",
+            dependencies: ["AtomicBase", "AtomicCollision"],
+            path: "Modules/AtomicGravity/Sources/AtomicGravity"
+        ),
+        .target(
+            name: "AtomicDestruction",
+            dependencies: ["AtomicBase", "AtomicGravity"],
+            path: "Modules/AtomicGravity/Sources/AtomicDestruction"
+        ),
+        .target(
+            name: "AtomicCloth",
+            dependencies: ["AtomicBase"],
+            path: "Modules/AtomicGravity/Sources/AtomicCloth"
+        ),
+        .testTarget(
+            name: "AtomicCollisionTests",
+            dependencies: ["AtomicCollision"],
+            path: "Modules/AtomicGravity/Tests/AtomicCollisionTests"
+        ),
+        .testTarget(
+            name: "AtomicGravityTests",
+            dependencies: ["AtomicGravity"],
+            path: "Modules/AtomicGravity/Tests/AtomicGravityTests"
+        ),
+        .testTarget(
+            name: "AtomicDestructionTests",
+            dependencies: ["AtomicDestruction"],
+            path: "Modules/AtomicGravity/Tests/AtomicDestructionTests"
+        ),
+        .testTarget(
+            name: "AtomicClothTests",
+            dependencies: ["AtomicCloth"],
+            path: "Modules/AtomicGravity/Tests/AtomicClothTests"
+        ),
+
+        // MARK: AtomicFPS
+
+        .target(
+            name: "AtomicFPS",
+            dependencies: ["AtomicBase", "AtomicGravity"],
+            path: "Modules/AtomicFPS/Sources/AtomicFPS"
+        ),
+        .testTarget(
+            name: "AtomicFPSTests",
+            dependencies: ["AtomicFPS", "AtomicBase", "AtomicGravity"],
+            path: "Modules/AtomicFPS/Tests/AtomicFPSTests"
+        ),
+
+        // MARK: AtomicAnimation
+
+        .target(
+            name: "AtomicAnimationCore",
+            path: "Modules/AtomicAnimation/Sources/AtomicAnimationCore",
+            swiftSettings: hotLoops
+        ),
+        .target(
+            name: "AtomicAnimation",
+            dependencies: ["AtomicAnimationCore", "AtomicBase"],
+            path: "Modules/AtomicAnimation/Sources/AtomicAnimation",
+            swiftSettings: hotLoops
+        ),
+        .testTarget(
+            name: "AtomicAnimationCoreTests",
+            dependencies: ["AtomicAnimationCore"],
+            path: "Modules/AtomicAnimation/Tests/AtomicAnimationCoreTests"
+        ),
+        .testTarget(
+            name: "AtomicAnimationTests",
+            dependencies: ["AtomicAnimation", "AtomicAnimationCore", "AtomicBase"],
+            path: "Modules/AtomicAnimation/Tests/AtomicAnimationTests"
+        ),
+
+        // MARK: AtomicTerrain
+
+        .target(
+            name: "AtomicTerrainCore",
+            path: "Modules/AtomicTerrain/Sources/AtomicTerrainCore",
+            swiftSettings: hotLoops
+        ),
+        .target(
+            name: "AtomicTerrain",
+            dependencies: ["AtomicTerrainCore", "AtomicBase"],
+            path: "Modules/AtomicTerrain/Sources/AtomicTerrain",
+            swiftSettings: hotLoops
+        ),
+        .testTarget(
+            name: "AtomicTerrainCoreTests",
+            dependencies: ["AtomicTerrainCore"],
+            path: "Modules/AtomicTerrain/Tests/AtomicTerrainCoreTests"
+        ),
+        .testTarget(
+            name: "AtomicTerrainTests",
+            dependencies: ["AtomicTerrain", "AtomicTerrainCore", "AtomicBase"],
+            path: "Modules/AtomicTerrain/Tests/AtomicTerrainTests"
         )
     ]
 )
