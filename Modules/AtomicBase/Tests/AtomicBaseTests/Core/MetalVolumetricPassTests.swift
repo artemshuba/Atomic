@@ -155,6 +155,45 @@ final class MetalVolumetricPassTests: XCTestCase {
                        "dithering must preserve mean in-scatter (no brightness shift)")
     }
 
+    /// Looking at a light through a medium, the photons and the viewing ray travel in
+    /// opposite directions. Positive anisotropy must favour this view in both renderers.
+    func testPositiveAnisotropyFavoursLookingTowardTheLight() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let camera = scene.addCamera(position: .zero, lookAt: Vector3(0, 0, -1), fov: 40)
+        let sun = scene.addLight(type: .directional, intensity: 1, position: Vector3(0, 0, -1))
+        sun.lookAt(target: .zero)
+        let black = BasicMaterial(color: .zero)
+        black.lightingEnabled = false
+        scene.addMesh(name: "Black backdrop", mesh: Primitives.cube(size: 4),
+                      material: black, position: Vector3(0, 0, -6), castsShadows: false)
+        let renderer = try MetalRenderer()
+        renderer.pathTracerSettings.samplingBudget = .fixedSamples(2)
+        renderer.bloom.isEnabled = false
+        let size = CGSize(width: 32, height: 32)
+        func center(_ g: Float) async throws -> Int {
+            renderer.volumetric = RendererVolumetricSettings(
+                isEnabled: true, scattering: 0.3, anisotropy: g, ambientIntensity: 0, maxDistance: 3)
+            let result: RenderedImage?
+            if renderer.renderMode == .realtime {
+                result = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 2)
+            } else {
+                result = await renderer.renderPathTracerImage(scene: scene, camera: camera, size: size,
+                    options: RenderImageOptions(supersampleFactor: 1), onSampleProgress: nil)
+            }
+            let image = try XCTUnwrap(result)
+            return Int(image.rgba8Pixels[(16 * image.width + 16) * 4])
+        }
+        for mode in [RendererMode.realtime, .pathTracer] {
+            renderer.renderMode = mode
+            let forward = try await center(0.5)
+            let isotropic = try await center(0)
+            let backward = try await center(-0.5)
+            XCTAssertGreaterThan(forward, isotropic, "\(mode)")
+            XCTAssertGreaterThan(isotropic, backward, "\(mode)")
+        }
+    }
+
     // MARK: - encode helper
 
     private func encodeVolumetrics(
