@@ -453,11 +453,16 @@ constant float rtSkyPortalRimInset = 0.98;
 // The golden angle, radians: successive samples turn by it, so any run of them spreads over the hemisphere.
 constant float rtSkyGoldenAngle = 2.39996323;
 
+// The grid cell over `position`; outside the grid, outside `grid.grid.zw`.
+static float2 rt_sky_room_cell(float3 position, constant RTSkyRooms& grid) {
+    return floor((position.xz - grid.grid.xy) / max(grid.params.x, 1.0e-3));
+}
+
 // Without a grid every hit stays in the house: only rays that leave the scene see the sky.
 static bool rt_sky_point_in_room(float3 position, texture2d<float> rooms, constant RTSkyRooms& grid) {
     if (grid.params.w < 0.5) return true;
     if (position.y < grid.params.y || position.y > grid.params.z) return false;
-    float2 cell = floor((position.xz - grid.grid.xy) / max(grid.params.x, 1.0e-3));
+    float2 cell = rt_sky_room_cell(position, grid);
     if (any(cell < 0.0) || any(cell >= grid.grid.zw)) return false;
     return rooms.read(uint2(cell)).a >= 0.0;
 }
@@ -516,21 +521,22 @@ static bool rt_sky_portal_rim_disagrees(float3 origin, float3 normal, float3 cen
     return false;
 }
 
-// The share of the sky a point in a room sees through `portals`. Each opening's share of the cosine-weighted
-// hemisphere is exact (`rt_sky_rect_form_factor`); rays to a jittered grid of points on it only say how much of
+// The share of the sky a point in a room sees through the openings its room sees: `range` (first, count) of
+// `portalIndices`. Each opening's share of the cosine-weighted hemisphere is exact (`rt_sky_rect_form_factor`); rays to a jittered grid of points on it only say how much of
 // it is clear, weighted by what each point adds, `cos θ · cos θ' / d²`. This ratio estimator (Heitz et al. 2018,
 // "Combining analytic direct illumination and stochastic shadows") stays between 0 and 1: weighting each point's
 // ray by `1 / d²` alone blew up beside a tall window, where a point near the floor lies centimetres away, and left
 // the floor there speckled. What lies past an opening counts as sky, the ground as well, as for the hemisphere's
 // rays.
-static float rt_sky_through_portals(float3 origin, float3 normal, uint seed,
-                                    constant RTSkyPortal* portals, constant RTSkyRooms& grid,
+static float rt_sky_through_portals(float3 origin, float3 normal, uint seed, uint2 range,
+                                    constant RTSkyPortal* portals, constant uint* portalIndices,
+                                    constant RTSkyRooms& grid,
                                     instance_acceleration_structure accelerationStructure) {
     uint side = max(uint(grid.portals.y), 1u);
     uint state = seed;
     float seen = 0.0;
-    for (uint p = 0; p < uint(grid.portals.x); ++p) {
-        RTSkyPortal portal = portals[p];
+    for (uint p = range.x; p < range.x + range.y; ++p) {
+        RTSkyPortal portal = portals[portalIndices[p]];
         float3 center = portal.centerAndHalfWidth.xyz;
         float3 planeNormal = portal.normalAndHalfHeight.xyz;
         float3 halfWidth = portal.widthAxis.xyz * portal.centerAndHalfWidth.w;
@@ -581,13 +587,14 @@ static float rt_sky_through_portals(float3 origin, float3 normal, uint seed,
 // per texel, so neighbouring texels do not share one pattern.
 static float rt_sky_visibility(float3 position, float3 normal, uint samples, uint seed,
                                instance_acceleration_structure accelerationStructure,
-                               texture2d<float> rooms, constant RTSkyRooms& grid,
-                               constant RTSkyPortal* portals) {
+                               texture2d<float> rooms, texture2d<uint> portalRanges, constant RTSkyRooms& grid,
+                               constant RTSkyPortal* portals, constant uint* portalIndices) {
     if (dot(normal, normal) < 0.25) return 1.0;
-    if (grid.portals.x > 0.5 && grid.params.w > 0.5
-        && rt_sky_point_in_room(position + normal * grid.portals.z, rooms, grid)) {
-        return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, seed, portals, grid,
-                                      accelerationStructure);
+    float3 lookup = position + normal * grid.portals.z;
+    if (grid.portals.x > 0.5 && grid.params.w > 0.5 && rt_sky_point_in_room(lookup, rooms, grid)) {
+        uint2 range = portalRanges.read(uint2(rt_sky_room_cell(lookup, grid))).xy;
+        return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, seed, range, portals,
+                                      portalIndices, grid, accelerationStructure);
     }
     float3 tangent;
     float3 bitangent;
@@ -626,25 +633,29 @@ static float rt_sky_visibility(float3 position, float3 normal, uint samples, uin
 // Sky visibility of a run of texels into the atlas layer `sky.params.z`, like `rt_shadow_bake`.
 kernel void rt_sky_bake(texture2d_array<float, access::write> mask [[texture(0)]],
                         texture2d<float> rooms [[texture(1)]],
+                        texture2d<uint> portalRanges [[texture(2)]], // first, count in portalIndices per cell
                         device const float4* texels [[buffer(0)]], // position, normal per texel
                         constant RTShadowLight& sky [[buffer(1)]],
                         instance_acceleration_structure accelerationStructure [[buffer(2)]],
                         constant uint& samples [[buffer(3)]],
                         constant RTSkyRooms& grid [[buffer(5)]],
                         constant RTSkyPortal* portals [[buffer(6)]],
+                        constant uint* portalIndices [[buffer(7)]],
                         uint gid [[thread_position_in_grid]]) {
     float4 position = texels[2 * gid];
     float3 normal = texels[2 * gid + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
-                                         accelerationStructure, rooms, grid, portals);
+                                         accelerationStructure, rooms, portalRanges, grid, portals,
+                                         portalIndices);
     mask.write(float4(visibility), coord, uint(sky.params.z));
 }
 
 // rt_sky_bake over a list of texels, like `rt_shadow_bake_listed`.
 kernel void rt_sky_bake_listed(texture2d_array<float, access::write> mask [[texture(0)]],
                                texture2d<float> rooms [[texture(1)]],
+                               texture2d<uint> portalRanges [[texture(2)]],
                                device const float4* texels [[buffer(0)]], // position, normal per texel
                                constant RTShadowLight& sky [[buffer(1)]],
                                instance_acceleration_structure accelerationStructure [[buffer(2)]],
@@ -652,13 +663,15 @@ kernel void rt_sky_bake_listed(texture2d_array<float, access::write> mask [[text
                                device const uint* indices [[buffer(4)]],
                                constant RTSkyRooms& grid [[buffer(5)]],
                                constant RTSkyPortal* portals [[buffer(6)]],
+                               constant uint* portalIndices [[buffer(7)]],
                                uint gid [[thread_position_in_grid]]) {
     float4 position = texels[2 * indices[gid]];
     float3 normal = texels[2 * indices[gid] + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
-                                         accelerationStructure, rooms, grid, portals);
+                                         accelerationStructure, rooms, portalRanges, grid, portals,
+                                         portalIndices);
     mask.write(float4(visibility), coord, uint(sky.params.z));
 }
 

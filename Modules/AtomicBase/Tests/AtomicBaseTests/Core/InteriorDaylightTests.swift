@@ -129,6 +129,40 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertLessThan(stray / Double(count), 1.5, "A point on the opening centimetres away must not speckle")
     }
 
+    /// An opening a room cannot see costs it nothing and gives it nothing, whether its list leaves the opening out or
+    /// the rays find it hidden; more openings than fit a frame's inline uniforms work too.
+    func testARoomAimsOnlyAtTheOpeningsItsListNames() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let scene = makeRoomScene()
+        let rooms = roomGrid { x in
+            x > -2 && x < 2 ? RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.1, room: 0) : .outside
+        }
+        let opening = RendererSkyPortal(center: Vector3(2, 1.25, 0), normal: Vector3(-1, 0, 0),
+                                        widthAxis: Vector3(0, 0, 1), width: 4, height: 2.5)
+        let hidden = RendererSkyPortal(center: Vector3(-5, 1.25, 0), normal: Vector3(1, 0, 0),
+                                       widthAxis: Vector3(0, 0, 1), width: 2, height: 2)
+        let portals = [RendererSkyPortal](repeating: hidden, count: 99) + [opening]
+        func render(roomPortals: [[Int]]) async throws -> [UInt8] {
+            let renderer = try MetalRenderer()
+            renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+            renderer.shadowSettings.interiorDaylight = RendererInteriorDaylightSettings(
+                tracesSkyOnSurfaces: true, rooms: rooms, portals: portals, roomPortals: roomPortals)
+            let camera = try XCTUnwrap(scene.activeCamera)
+            let size = CGSize(width: Self.imageSize, height: Self.imageSize)
+            _ = await renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+            let frame = await renderer.renderImage(scene: scene, camera: camera, size: size, supersampleFactor: 1)
+            return try XCTUnwrap(frame).rgba8Pixels
+        }
+
+        let named = rowStatistics(try await render(roomPortals: [[99]])).mean
+        let every = rowStatistics(try await render(roomPortals: [])).mean
+        let none = rowStatistics(try await render(roomPortals: [[]])).mean
+
+        XCTAssertGreaterThan(named, 10)
+        XCTAssertEqual(named, every, accuracy: 1, "The hidden openings add no light")
+        XCTAssertLessThan(none, 3, "A room that sees no opening is dark")
+    }
+
     func testRoomGridSetsSkyShareAndAddsBounceInsideRoomsOnly() async throws {
         let renderer = try MetalRenderer()
         let scene = makeScene(withSlab: false)

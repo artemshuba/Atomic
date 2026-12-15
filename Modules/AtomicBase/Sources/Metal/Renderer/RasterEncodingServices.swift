@@ -598,8 +598,7 @@ extension RasterPassBundle {
                 sharedOrder: lightmapPass.activeChartOrder,
                 lights: plan.lights,
                 sky: plan.tracesSkyOnSurfaces
-                    ? MetalSurfaceShadowCache.Sky(rooms: snapshot.settings.shadowSettings.interiorDaylight.rooms,
-                                                  portals: snapshot.settings.shadowSettings.interiorDaylight.portals)
+                    ? SurfaceSky(snapshot.settings.shadowSettings.interiorDaylight)
                     : nil,
                 casterGeneration: shadowCasterGeneration(snapshot),
                 trace: MetalSurfaceShadowCache.TraceContext(

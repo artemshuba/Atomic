@@ -1,5 +1,7 @@
+import Metal
 import simd
 import XCTest
+
 @testable import AtomicBase
 
 /// Where cached surface shadows give way to the maps after a caster moved.
@@ -67,5 +69,28 @@ final class SurfaceShadowRegionsTests: XCTestCase {
         XCTAssertEqual(regions.boxes[0].max.x, 5.5)
         XCTAssertEqual(try XCTUnwrap(SurfaceShadowRegions(boxes: [boxes[0], boxes[0]], texelSize: 0)).boxes.count, 1)
         XCTAssertNil(SurfaceShadowRegions(boxes: [], texelSize: 0.05))
+    }
+
+    /// A moving caster asks for a new selection every frame; those it has left behind must not be worked through.
+    func testACancelledSelectionPicksNothing() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let texel = LightmapAtlasLayout.Texel(position: SIMD4(0, 0, 0, 0), normal: SIMD4(0, 1, 0, 0))
+        let texels = try XCTUnwrap(device.makeBuffer(bytes: [texel], length: MemoryLayout.stride(ofValue: texel),
+                                                     options: .storageModeShared))
+        let sun = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, 1), params: SIMD4(0.01, 0, 0, 0))
+        func makeSelection() -> SurfaceShadowTexelSelection {
+            SurfaceShadowTexelSelection(regions: SurfaceShadowRegions(boxes: [box], texelSize: 0.05), lights: [sun],
+                                        skies: nil, skyAim: 0, texels: texels, count: 1, device: device)
+        }
+
+        let wanted = makeSelection()
+        wanted.run()
+        guard case .finished(let lists) = wanted.result() else { return XCTFail("It ran to its end") }
+        XCTAssertEqual(lists?.map(\.count), [1])
+
+        let left = makeSelection()
+        left.cancel()
+        left.run()
+        guard case .selecting = left.result() else { return XCTFail("It was cancelled") }
     }
 }

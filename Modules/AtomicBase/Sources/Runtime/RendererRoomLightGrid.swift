@@ -18,11 +18,15 @@ public struct RendererRoomLightGrid: Equatable, Sendable {
         /// The share of the ambient term a surface without a place in the surface atlas keeps: the room's mean
         /// view of the sky through its openings, `0...1`. `nil` marks a cell outside every room.
         public var skyShare: Float?
+        /// The cell's room, an index into ``RendererInteriorDaylightSettings/roomPortals``. `nil`: the sky's rays from
+        /// here aim at every portal.
+        public var room: Int?
 
         /// Creates a cell.
-        public init(bounce: SIMD3<Float>, skyShare: Float?) {
+        public init(bounce: SIMD3<Float>, skyShare: Float?, room: Int? = nil) {
             self.bounce = bounce
             self.skyShare = skyShare
+            self.room = room
         }
 
         /// The cell as the shader reads it: rgb = bounce, a = sky share, negative outside every room.

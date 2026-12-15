@@ -171,7 +171,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
             return renderer
         }
-        // By time, not frames: the atlas is laid out and its texels picked on a utility queue, which a busy
+        // By time, not frames: the atlas is laid out and its texels picked on a background queue, which a busy
         // machine can hold back for many frames.
         func settle(_ renderer: MetalRenderer, _ scene: Scene, each: (RendererStats) -> Void = { _ in }) {
             let deadline = Date().addingTimeInterval(30)
@@ -275,6 +275,74 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(preview.surfaceSkyWeight, 1)
         XCTAssertEqual(preview.rayTracedShadowLightCount, 0)
         XCTAssertEqual(preview.rayTracedShadowRayCount, 0)
+    }
+
+    /// A room that comes to see another opening has its own sky traced again, and only it: the lights' layers and the
+    /// other room's sky stay, and the layer comes out as a whole trace leaves it.
+    func testAnOpeningOneRoomComesToSeeTracesThatRoomsSkyAlone() throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let view = try makeHostedView(size: 128)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 5, 8), lookAt: .zero)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8).withLightmapCharts(),
+                      material: BasicMaterial())
+        scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
+                       rotation: Vector3(-0.9, 0.4, 0))
+
+        // Two rooms over the floor's halves, and an opening at each end.
+        let side = 8
+        let cells = (0..<side * side).map { index in
+            RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.1, room: index % side < side / 2 ? 0 : 1)
+        }
+        let rooms = RendererRoomLightGrid(origin: SIMD2(-4, -4), cellSize: 1, columns: side, rows: side,
+                                          floorHeight: -1, ceilingHeight: 3, cells: cells)
+        let portals = [Float(-4), 4].map {
+            RendererSkyPortal(center: Vector3($0, 1.25, 0), normal: Vector3(1, 0, 0), widthAxis: Vector3(0, 0, 1),
+                              width: 4, height: 2.5)
+        }
+        func makeRenderer(roomPortals: [[Int]]) throws -> MetalRenderer {
+            let renderer = try MetalRenderer()
+            try renderer.attachTo(view: view)
+            renderer.updateDrawableSize(to: view.drawableSize)
+            renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+            renderer.shadowSettings.interiorDaylight = RendererInteriorDaylightSettings(
+                tracesSkyOnSurfaces: true, rooms: rooms, portals: portals, roomPortals: roomPortals)
+            return renderer
+        }
+        func settle(_ renderer: MetalRenderer, each: (RendererStats) -> Void = { _ in }) {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                each(stats)
+                if !stats.surfaceShadowBakePending, !renderer.isSurfaceShadowAtlasChanging { return }
+            }
+            XCTFail("The surface atlas never settled")
+        }
+
+        let renderer = try makeRenderer(roomPortals: [[0], [1]])
+        defer { renderer.teardown() }
+        settle(renderer)
+        let before = try XCTUnwrap(try atlasBytes(renderer))
+
+        renderer.shadowSettings.interiorDaylight.roomPortals = [[0, 1], [1]]
+        var retraced = 0
+        settle(renderer) { stats in
+            retraced += stats.surfaceShadowRetracedTexelCount
+            XCTAssertEqual(stats.rayTracedShadowLightCount, 1, "the maps took the sun over")
+            XCTAssertEqual(stats.surfaceSkyWeight, 1, "the sky left while it was traced")
+            XCTAssertEqual(stats.surfaceShadowLayerBakeCount, 0)
+        }
+        XCTAssertGreaterThan(retraced, 0)
+        XCTAssertLessThan(retraced, before.count / 2 * 3 / 4, "more than the one room was traced")
+        let updated = try XCTUnwrap(try atlasBytes(renderer))
+        XCTAssertNotEqual(updated, before)
+
+        let fresh = try makeRenderer(roomPortals: [[0, 1], [1]])
+        defer { fresh.teardown() }
+        settle(fresh)
+        XCTAssertEqual(updated, try XCTUnwrap(try atlasBytes(fresh)))
     }
 
     /// Every layer of the renderer's surface shadow atlas, read back as bytes.

@@ -91,6 +91,7 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
         "shadow.fadesSurfaceShadows",
         "shadow.interiorDaylight.daylightGain",
         "shadow.interiorDaylight.portals",
+        "shadow.interiorDaylight.roomPortals",
         "shadow.interiorDaylight.rooms",
         "shadow.interiorDaylight.tracesSkyOnSurfaces",
         "shadow.isPreviewingLightChange",

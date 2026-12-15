@@ -69,6 +69,23 @@ final class MetalSurfaceShadowCache {
         let layout: LayoutKey
         let generation: UInt64
         let lights: [GPURTShadowLight]
+        /// Which openings the sky's rays aim at (``SurfaceSky/aimKey``); 0 without a sky.
+        let skyAim: Int
+    }
+
+    /// A sky with its keys, which take a pass over every cell of its grid.
+    private struct KeyedSky {
+        let sky: SurfaceSky
+        let shapeKey: Float
+        let aimKey: Int
+        let longestPortalList: Int
+
+        init(_ sky: SurfaceSky) {
+            self.sky = sky
+            shapeKey = sky.shapeKey
+            aimKey = sky.aimKey
+            longestPortalList = sky.longestPortalList
+        }
     }
 
     /// What the forward pass reads: the atlas, where its charts lie, where the shadow maps stand in for it
@@ -100,20 +117,6 @@ final class MetalSurfaceShadowCache {
         let commandBuffer: MTLCommandBuffer
         /// Seconds between the display's refreshes: what a live frame must fit in.
         let displayInterval: CFTimeInterval
-    }
-
-    /// The sky's layer (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`): traced like a light's, after
-    /// them, by its own kernels, with the rooms its rays may end in and the openings they aim at.
-    struct Sky: Equatable {
-        /// The rooms a sky ray may end in; nil: every hit stays in the house.
-        let rooms: RendererRoomLightGrid?
-        /// The openings the rays from inside a room aim at, at most ``maximumPortalCount``.
-        let portals: [RendererSkyPortal]
-
-        init(rooms: RendererRoomLightGrid?, portals: [RendererSkyPortal] = []) {
-            self.rooms = rooms
-            self.portals = Array(portals.prefix(MetalSurfaceShadowCache.maximumPortalCount))
-        }
     }
 
     /// Switches a pass between the lights' kernel and the sky's as it moves from one layer to the next, binding
@@ -252,13 +255,17 @@ final class MetalSurfaceShadowCache {
         var touched: [AxisAlignedBoundingBox] = []
         /// The caster generation the selection and trace are for; a change restarts them.
         var generation: UInt64?
-        var selection: SurfaceShadowTexelSelection?
+        var selection: SurfaceShadowTexelSelection? {
+            didSet {
+                if oldValue !== selection { oldValue?.cancel() }
+            }
+        }
         /// The light whose texels are being traced, and how far through its list.
         var light = 0
         var cursor = 0
     }
 
-    private let layoutQueue = DispatchQueue(label: "Atomic.surface-shadow-layout", qos: .utility)
+    private let layoutQueue = DispatchQueue(label: "Atomic.surface-shadow-layout", qos: .userInitiated)
     private var job: LayoutJob?
     private var requested: Request?
     private var cursor = 0
@@ -337,20 +344,23 @@ final class MetalSurfaceShadowCache {
     private static let sampleCount = 16
     /// Sky rays per texel: the sky's visibility changes slowly across a surface, but a coarse count bands it.
     private static let skySampleCount = 64
-    /// The most openings the sky's rays aim at: their uniforms are set inline, within Metal's 4 KB.
-    static let maximumPortalCount = 64
     /// Points along each side of an opening the sky's rays aim at: 36 per opening. Fewer leave a room lit through a
     /// doorway mottled.
     private static let portalSamplesPerSide = 6
 
     /// The rooms of the sky's rays, as `rt_sky_bake` reads them.
     private lazy var skyRoomTexture = MetalRoomLightGridTexture(device: device)
-    /// The sky the layer was last keyed with, and its key: what decides where its rays go and end.
-    private var skyKey: (sky: Sky, key: Float)?
+    /// The sky frames trace now, and the openings its rays aim at as the kernels read them.
+    private var sky: KeyedSky?
+    private var skyPortalTables: MetalSkyPortalTables?
+    /// The sky its layer of the atlas was traced with. The layer stands until another replaces it whole, even
+    /// where rooms have come to see other openings.
+    private var bakedSky: KeyedSky?
 
-    /// What a sky texel costs at first guess, in lights' texels: its rays are as many more.
+    /// What a sky texel costs at first guess, in lights' texels: its rays are as many more. The room that sees the
+    /// most openings sets it, for any texel may be its.
     private var skyTexelCost: Int {
-        let portalRays = (skyKey?.sky.portals.count ?? 0) * Self.portalSamplesPerSide * Self.portalSamplesPerSide
+        let portalRays = (sky?.longestPortalList ?? 0) * Self.portalSamplesPerSide * Self.portalSamplesPerSide
         return max(Self.skySampleCount, portalRays) / Self.sampleCount
     }
     /// A one-texel stand-in for no rooms: `rt_sky_bake` reads none, but its texture must be bound.
@@ -378,11 +388,13 @@ final class MetalSurfaceShadowCache {
         cursor = 0
         generation = nil
         baked = []
+        bakedSky = nil
         texture = nil
         staging = nil
         grid = nil
         unavailable = nil
         bakedCasters = nil
+        local?.selection?.cancel()
         local = nil
         fadingRegions = nil
     }
@@ -391,7 +403,7 @@ final class MetalSurfaceShadowCache {
     /// Stills bypass the queue and finish all outstanding work in their own command buffer.
     func encode(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
                 preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
-                sky: Sky? = nil, casterGeneration: UInt64, trace: TraceContext,
+                sky: SurfaceSky? = nil, casterGeneration: UInt64, trace: TraceContext,
                 stats: inout RendererStats) -> Output? {
         let lights = sky.map { lights + [skyLight(layer: lights.count, sky: $0)] } ?? lights
         let items = scene.items.filter(\.isLightmapped)
@@ -406,7 +418,8 @@ final class MetalSurfaceShadowCache {
         guard key != unavailable else { return nil }
 
         // Wait for two matching snapshots. Animated cutaways can replace every wall each tick.
-        let request = Request(layout: key, generation: casterGeneration, lights: lights)
+        let request = Request(layout: key, generation: casterGeneration, lights: lights,
+                              skyAim: lights.last?.isSky == true ? self.sky?.aimKey ?? 0 : 0)
         let now = CACurrentMediaTime()
         if !fade { fadingRegions = nil }
         if preview {
@@ -469,7 +482,9 @@ final class MetalSurfaceShadowCache {
             skyTransition = Transition()
             cursor = 0
         }
-        let dirty = lights.indices.filter { baked[$0] != lights[$0] }
+        let dirty = lights.indices.filter {
+            baked[$0] != lights[$0] || (lights[$0].isSky && bakedSky?.aimKey != request.skyAim)
+        }
         if !dirty.isEmpty {
             guard case .finished(let shadow) = shadowState, case .finished(let sky) = skyState else {
                 stats.surfaceShadowBakePending = true
@@ -531,6 +546,7 @@ final class MetalSurfaceShadowCache {
                 copyLayer(0, of: target, to: index, of: texture, commandBuffer: trace.commandBuffer)
             }
             baked[index] = light
+            if light.isSky { bakedSky = self.sky }
             completed += 1
             cursor = 0
         }
@@ -711,30 +727,41 @@ final class MetalSurfaceShadowCache {
 
     // MARK: - Local update
 
-    /// Brings a complete atlas up to date where casters moved, if that is all that changed: the maps stand in
-    /// around them until their texels are traced again. Nil when the atlas must be handled whole.
+    /// Brings a complete atlas up to date where casters moved or a room came to see the sky through other openings,
+    /// if that is all that changed: around moved casters the maps stand in until their texels are traced again, and
+    /// the sky's layer stands as it was. Nil when the atlas must be handled whole.
     private func encodeLocalUpdate(scene: SceneRenderSnapshot, request: Request, settings: RendererLightmapSettings,
                                    fade: Bool, now: CFTimeInterval, trace: TraceContext,
                                    stats: inout RendererStats) -> Output? {
         let lights = request.lights
         let casterGeneration = request.generation
+        let hasNewAim = lights.last?.isSky == true && bakedSky?.aimKey != request.skyAim
         var update = local ?? LocalUpdate()
         guard let grid, grid.key == request.layout, let texture, let generation, let bakedCasters,
-              generation != casterGeneration || !update.touched.isEmpty,
+              generation != casterGeneration || !update.touched.isEmpty || hasNewAim,
               baked.count == lights.count, baked.elementsEqual(lights, by: { $0 == $1 }) else { return nil }
         let casters = SurfaceShadowCasters(scene: scene)
-        guard let moved = casters.moved(since: bakedCasters), generation == casterGeneration || !moved.isEmpty,
-              let regions = SurfaceShadowRegions(boxes: update.touched + moved, texelSize: settings.texelSize) else {
+        guard let moved = casters.moved(since: bakedCasters), generation == casterGeneration || !moved.isEmpty else {
             return nil
         }
 
-        // The maps take the regions over, fading in while the atlas there is still whole.
-        let output = Output(mask: texture, charts: grid.charts, regions: regions,
-                            skyLayer: Self.skyLayer(of: lights))
-        let atlasShare = fade ? transition.fadeOut(at: now) : 0
-        fadingRegions = nil
-        stats.surfaceShadowMapWeight = 1 - atlasShare
-        stats.surfaceShadowRegionCount = regions.boxes.count
+        let regions = SurfaceShadowRegions(boxes: update.touched + moved, texelSize: settings.texelSize)
+        let output: Output
+        var isAtlasFree = true
+        if let regions {
+            // The maps take the regions over, fading in while the atlas there is still whole.
+            output = Output(mask: texture, charts: grid.charts, regions: regions, skyLayer: Self.skyLayer(of: lights))
+            let atlasShare = fade ? transition.fadeOut(at: now) : 0
+            fadingRegions = nil
+            stats.surfaceShadowMapWeight = 1 - atlasShare
+            stats.surfaceShadowRegionCount = regions.boxes.count
+            isAtlasFree = atlasShare <= 0
+        } else if hasNewAim, let standing = standingLayers(for: request, live: true, now: now, stats: &stats) {
+            // No caster moved: every light's layer is right, and only the sky is traced again.
+            output = standing
+        } else {
+            return nil
+        }
         stats.surfaceShadowBakePending = true
 
         // Wait for the casters to settle, and for the atlas to give way before it is written.
@@ -744,12 +771,12 @@ final class MetalSurfaceShadowCache {
             local = update
             return output
         }
-        guard atlasShare <= 0,
-              let lists = selectedTexels(for: regions, lights: lights, grid: grid, update: &update) else {
+        guard isAtlasFree,
+              let lists = selectedTexels(for: regions, request: request, grid: grid, update: &update) else {
             local = update
             return output
         }
-        update.touched = regions.boxes
+        update.touched = regions?.boxes ?? []
         guard traceListed(lists, lights: lights, texture: texture, grid: grid, update: &update, trace: trace,
                           stats: &stats) else {
             local = update
@@ -759,19 +786,27 @@ final class MetalSurfaceShadowCache {
         // Complete again: the atlas is the scene's, and it fades in where it was traced.
         self.generation = casterGeneration
         self.bakedCasters = casters
+        if lights.last?.isSky == true { bakedSky = sky }
         requested = request
         cursor = 0
         local = nil
         stats.surfaceShadowBakePending = false
-        fadingRegions = fade ? regions : nil
+        if regions != nil { fadingRegions = fade ? regions : nil }
         return standingLayers(for: request, live: true, now: now, stats: &stats)
     }
 
-    /// The texels to trace again for `regions`, per light; nil while they are being picked.
-    private func selectedTexels(for regions: SurfaceShadowRegions, lights: [GPURTShadowLight], grid: Grid,
+    /// The texels to trace again for `regions` and for the rooms that see the sky through other openings, per light;
+    /// nil while they are being picked.
+    private func selectedTexels(for regions: SurfaceShadowRegions?, request: Request, grid: Grid,
                                 update: inout LocalUpdate) -> [SurfaceShadowTexelSelection.List]? {
-        if update.selection?.regions != regions || update.selection?.lights != lights {
-            let selection = SurfaceShadowTexelSelection(regions: regions, lights: lights, texels: grid.texels,
+        let selected = update.selection
+        if selected == nil || selected?.regions != regions || selected?.lights != request.lights
+            || selected?.skyAim != request.skyAim {
+            let skies = bakedSky.flatMap { old in
+                sky.flatMap { new in old.aimKey == new.aimKey ? nil : (old: old.sky, new: new.sky) }
+            }
+            let selection = SurfaceShadowTexelSelection(regions: regions, lights: request.lights, skies: skies,
+                                                        skyAim: request.skyAim, texels: grid.texels,
                                                         count: grid.count, device: device)
             update.selection = selection
             update.light = 0
@@ -838,67 +873,38 @@ final class MetalSurfaceShadowCache {
         light.isSky ? skySampleCount : sampleCount
     }
 
-    /// The sky's entry among the lights, at `layer`. Keyed by what decides where its rays go and end (the rooms'
-    /// shape and the openings, not the rooms' light), so a change of the rooms' light alone traces nothing again.
-    private func skyLight(layer: Int, sky: Sky) -> GPURTShadowLight {
-        if skyKey?.sky != sky {
-            skyKey = (sky, Self.shapeKey(of: sky))
+    /// The sky's entry among the lights, at `layer`, keyed by the rooms its rays may end in. Which openings they aim
+    /// at is ``Request/skyAim``: a change of that alone traces only the rooms it concerns.
+    private func skyLight(layer: Int, sky: SurfaceSky) -> GPURTShadowLight {
+        if self.sky?.sky != sky {
+            let keyed = KeyedSky(sky)
+            if skyPortalTables == nil || self.sky?.aimKey != keyed.aimKey || self.sky?.shapeKey != keyed.shapeKey {
+                skyPortalTables = MetalSkyPortalTables(sky: sky, device: device)
+            }
+            self.sky = keyed
             skyRoomTexture.update(to: sky.rooms)
         }
         return GPURTShadowLight(positionOrDirectionAndType: SIMD4<Float>(0, 1, 0, GPURTShadowLight.skyType),
-                                params: SIMD4<Float>(0, 0, Float(layer), skyKey?.key ?? 0))
+                                params: SIMD4<Float>(0, 0, Float(layer), self.sky?.shapeKey ?? 0))
     }
 
-    /// A key of where `sky`'s rooms lie and its openings, exact as a `Float` (24 bits).
-    private static func shapeKey(of sky: Sky) -> Float {
-        var hasher = Hasher()
-        for portal in sky.portals {
-            hasher.combine(portal.center.x)
-            hasher.combine(portal.center.y)
-            hasher.combine(portal.center.z)
-            hasher.combine(portal.normal.x)
-            hasher.combine(portal.normal.z)
-            hasher.combine(portal.width)
-            hasher.combine(portal.height)
-        }
-        if let rooms = sky.rooms {
-            hasher.combine(rooms.origin.x)
-            hasher.combine(rooms.origin.y)
-            hasher.combine(rooms.cellSize)
-            hasher.combine(rooms.columns)
-            hasher.combine(rooms.rows)
-            hasher.combine(rooms.floorHeight)
-            hasher.combine(rooms.ceilingHeight)
-            hasher.combine(rooms.faceOffset)
-            for cell in rooms.cells {
-                hasher.combine(cell.skyShare != nil)
-            }
-        }
-        let exactFloatMask: UInt32 = 0xFF_FFFF
-        return Float(UInt32(truncatingIfNeeded: hasher.finalize()) & exactFloatMask) + 1
-    }
-
-    /// Binds the rooms the sky's rays may end in and the openings they aim at (`texture(1)`, `buffer(5)`,
-    /// `buffer(6)`).
+    /// Binds the rooms the sky's rays may end in and the openings they aim at (`texture(1)`, `texture(2)`,
+    /// `buffer(5)`, `buffer(6)`, `buffer(7)`).
     fileprivate func bindSkyRooms(on encoder: MTLComputeCommandEncoder) {
         var uniforms = GPURTSkyRooms()
-        if let rooms = skyKey?.sky.rooms, let roomTexture = skyRoomTexture.texture {
+        if let rooms = sky?.sky.rooms, let roomTexture = skyRoomTexture.texture {
             uniforms.grid = SIMD4<Float>(rooms.origin.x, rooms.origin.y, Float(rooms.columns), Float(rooms.rows))
             uniforms.params = SIMD4<Float>(rooms.cellSize, rooms.floorHeight, rooms.ceilingHeight, 1)
             encoder.setTexture(roomTexture, index: 1)
         } else {
             encoder.setTexture(emptyRoomTexture, index: 1)
         }
-        var portals = (skyKey?.sky.portals ?? []).map(GPURTSkyPortal.init)
-        uniforms.portals = SIMD4<Float>(Float(portals.count), Float(Self.portalSamplesPerSide),
-                                        skyKey?.sky.rooms?.faceOffset ?? 0, 0)
+        uniforms.portals = SIMD4<Float>(Float(sky?.sky.portals.count ?? 0), Float(Self.portalSamplesPerSide),
+                                        sky?.sky.rooms?.faceOffset ?? 0, 0)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURTSkyRooms>.stride, index: 5)
-        if portals.isEmpty {
-            portals.append(GPURTSkyPortal())
-        }
-        portals.withUnsafeBytes { bytes in
-            encoder.setBytes(bytes.baseAddress!, length: bytes.count, index: 6)
-        }
+        encoder.setTexture(skyPortalTables?.ranges, index: 2)
+        encoder.setBuffer(skyPortalTables?.portals, offset: 0, index: 6)
+        encoder.setBuffer(skyPortalTables?.indices, offset: 0, index: 7)
     }
 
     // MARK: - Abandoning
@@ -911,6 +917,7 @@ final class MetalSurfaceShadowCache {
             generation = nil
             bakedCasters = nil
         }
+        local.selection?.cancel()
         self.local = nil
     }
 }
