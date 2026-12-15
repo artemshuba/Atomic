@@ -204,9 +204,10 @@ static inline float3 preview_apply_volumetric_medium(float3 linearColor,
 
     float3 rayDirection = normalize(direction);
     float maxDistance = max(uniforms.volumetricOptions.x, 0.001);
-    float marchDistance = hitDistance > 0.0 ? min(hitDistance, maxDistance) : maxDistance;
+    float2 interval = atomic_medium_interval(origin, rayDirection, hitDistance > 0.0 ? hitDistance : FLT_MAX,
+        maxDistance, uniforms.volumetricBoundsMin, uniforms.volumetricBoundsMax);
     int sampleCount = clamp((int)round(uniforms.volumetricOptions.y), 1, 32);
-    float stepLength = marchDistance / max((float)sampleCount, 1.0);
+    float stepLength = interval.y / max((float)sampleCount, 1.0);
     float scattering = max(uniforms.volumetricParams.y, 0.0);
     float absorption = max(uniforms.volumetricParams.z, 0.0);
     float extinction = scattering + absorption;
@@ -222,7 +223,7 @@ static inline float3 preview_apply_volumetric_medium(float3 linearColor,
     float stepOffset = preview_hash_unit(pixelSeed * 9781u + frameSeed * 26699u + 4243u);
 
     for (int i = 0; i < sampleCount; ++i) {
-        float travel = (float(i) + stepOffset) * stepLength;
+        float travel = interval.x + (float(i) + stepOffset) * stepLength;
         float3 samplePosition = origin + rayDirection * travel;
         float density = preview_volumetric_density_at(samplePosition, uniforms);
         if (density <= 0.00001) {

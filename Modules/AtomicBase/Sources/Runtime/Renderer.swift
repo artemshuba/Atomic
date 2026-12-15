@@ -215,7 +215,10 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     public var ambientColor: Vector3
     /// Multiplier for ``ambientColor``.
     public var ambientIntensity: Float
-    /// Maximum world-space distance through the medium. Clamped to a small positive value.
+    /// Optional world-space extent of the medium. The camera may stand outside it.
+    /// A missing, nonfinite or empty box selects the original unbounded medium.
+    public var worldBounds: AxisAlignedBoundingBox? = nil
+    /// Maximum distance through the medium, starting at its entry point.
     public var maxDistance: Float
     /// Raymarch sample count. Higher values reduce banding at increased cost. Clamped to `1...32`.
     public var sampleCount: Int
@@ -261,9 +264,16 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         height: Float = 0,
         resolutionScale: Float = 0.5,
         jitterStrength: Float = 1,
-        upsampleFilter: RendererUpsampleFilter = .depthAware
+        upsampleFilter: RendererUpsampleFilter = .depthAware,
+        worldBounds: AxisAlignedBoundingBox? = nil
     ) {
         self.isEnabled = isEnabled
+        if let box = worldBounds,
+           box.min.x.isFinite, box.min.y.isFinite, box.min.z.isFinite,
+           box.max.x.isFinite, box.max.y.isFinite, box.max.z.isFinite,
+           box.min.x < box.max.x, box.min.y < box.max.y, box.min.z < box.max.z {
+            self.worldBounds = box
+        }
         self.scattering = max(0, scattering)
         self.absorption = max(0, absorption)
         self.anisotropy = max(-0.95, min(0.95, anisotropy))
@@ -293,7 +303,8 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
             height: height,
             resolutionScale: resolutionScale,
             jitterStrength: jitterStrength,
-            upsampleFilter: upsampleFilter
+            upsampleFilter: upsampleFilter,
+            worldBounds: worldBounds
         )
     }
 }
@@ -345,6 +356,16 @@ extension RendererVolumetricSettings: RenderSettingsProviding {
 }
 
 extension RendererVolumetricSettings {
+    var gpuBoundsMin: SIMD4<Float> {
+        guard let p = worldBounds?.min else { return .zero }
+        return SIMD4(p.x, p.y, p.z, 1)
+    }
+
+    var gpuBoundsMax: SIMD4<Float> {
+        guard let p = worldBounds?.max else { return .zero }
+        return SIMD4(p.x, p.y, p.z, 0)
+    }
+
     /// `FrameUniforms.volumetricParams`: x=enabled, y=scattering, z=absorption, w=anisotropy.
     var gpuParams: SIMD4<Float> {
         SIMD4<Float>(isEnabled ? 1 : 0, scattering, absorption, anisotropy)

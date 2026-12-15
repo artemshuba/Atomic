@@ -195,12 +195,16 @@ struct PathTracerInstancePlacementKey: Equatable, Sendable {
 /// resolve/display history is compared separately so exposure edits do not discard HDR samples.
 struct PathTracerFrameKey: Equatable, Sendable {
     struct VolumetricTransport: Equatable, Sendable {
+        var boundsMin: SIMD4<Float>
+        var boundsMax: SIMD4<Float>
         var params: SIMD4<Float>
         var ambient: SIMD4<Float>
         var options: SIMD4<Float>
 
         init(_ settings: RendererVolumetricSettings) {
             // Use the exact shared shader packing; raster reconstruction/jitter are not PT inputs.
+            boundsMin = settings.gpuBoundsMin
+            boundsMax = settings.gpuBoundsMax
             params = settings.gpuParams
             ambient = settings.gpuAmbient
             options = settings.gpuOptions

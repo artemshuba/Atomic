@@ -192,7 +192,33 @@ struct FrameUniforms {
     float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling,
                                       // z = the daylight's gain in a room, w = the sky layer's weight over the
                                       // room's mean share of the sky
+    float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
+    float4 volumetricBoundsMax; // xyz = world-space upper corner
 };
+
+// Return (entry, length) along a unit primary ray. Spend all steps inside the visible medium,
+// even for a distant camera. A parallel ray on a slab face must not produce 0 * infinity.
+static inline float2 atomic_medium_interval(float3 origin, float3 direction, float surfaceDistance,
+                                            float maxDistance, float4 lower, float4 upper) {
+    if (lower.w < 0.5) {
+        return float2(0.0, min(surfaceDistance, maxDistance));
+    }
+    float start = 0.0;
+    float end = surfaceDistance;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (abs(direction[axis]) < 1e-8f) {
+            if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) {
+                return float2(0.0);
+            }
+            continue;
+        }
+        float a = (lower[axis] - origin[axis]) / direction[axis];
+        float b = (upper[axis] - origin[axis]) / direction[axis];
+        start = max(start, min(a, b));
+        end = min(end, max(a, b));
+    }
+    return float2(start, clamp(end - start, 0.0f, maxDistance));
+}
 
 // =============================================================================
 // Sky occlusion's ranges (`MetalSkyOcclusionPass`, `SkyOcclusion.metal`): per tile of this many height-map

@@ -194,6 +194,48 @@ final class MetalVolumetricPassTests: XCTestCase {
         }
     }
 
+    /// Two metres of air in front of an unlit wall have the same optical depth whether the
+    /// camera is at the box or well outside it. A foreground hit must exclude the whole box.
+    func testVolumetricBoundsKeepDistantMediumAndRejectOccludedAndMissedRays() async throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+        let scene = Scene(environment: SceneEnvironment(background: .color(.zero), ambientLight: .none))
+        let black = BasicMaterial(color: .zero)
+        black.lightingEnabled = false
+        scene.addMesh(name: "Wall", mesh: Primitives.cube(size: 4), material: black,
+                      position: Vector3(0, 0, -6), castsShadows: false)
+        let renderer = try MetalRenderer()
+        renderer.pathTracerSettings.samplingBudget = .fixedSamples(2)
+        renderer.bloom.isEnabled = false
+        let size = CGSize(width: 32, height: 32)
+        func center(from z: Float, x: Float = 0, depth: Float = -3) async throws -> Int {
+            let camera = scene.addCamera(position: Vector3(0, 0, z), lookAt: Vector3(0, 0, -4), fov: 40)
+            let bounds = AxisAlignedBoundingBox(min: Vector3(x - 1, -1, depth), max: Vector3(x + 1, 1, depth + 2))
+            renderer.volumetric = RendererVolumetricSettings(
+                isEnabled: true, scattering: 0.3, ambientColor: Vector3(1, 1, 1), ambientIntensity: 1,
+                maxDistance: 2, worldBounds: bounds)
+            let result: RenderedImage?
+            if renderer.renderMode == .realtime {
+                result = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 2)
+            } else {
+                result = await renderer.renderPathTracerImage(scene: scene, camera: camera, size: size,
+                    options: RenderImageOptions(supersampleFactor: 1), onSampleProgress: nil)
+            }
+            let image = try XCTUnwrap(result)
+            return Int(image.rgba8Pixels[(16 * image.width + 16) * 4])
+        }
+        for mode in [RendererMode.realtime, .pathTracer] {
+            renderer.renderMode = mode
+            let near = try await center(from: -1)
+            let far = try await center(from: 15)
+            let miss = try await center(from: 15, x: 8)
+            let hidden = try await center(from: 15, depth: -8)
+            XCTAssertGreaterThan(near, 40, "\(mode)")
+            XCTAssertEqual(far, near, accuracy: 3, "\(mode)")
+            XCTAssertLessThan(miss, 5, "\(mode)")
+            XCTAssertLessThan(hidden, 5, "\(mode)")
+        }
+    }
+
     // MARK: - encode helper
 
     private func encodeVolumetrics(

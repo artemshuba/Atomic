@@ -102,6 +102,8 @@ struct ShaderMaterialFrame {
     float4 interiorDaylightParams;    // engine interior daylight (appended, inert for hosts)
     float4 interiorDaylightGrid;      // engine interior daylight (appended, inert for hosts)
     float4 interiorDaylightHeights;   // engine interior daylight (appended, inert for hosts)
+    float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
+    float4 volumetricBoundsMax; // xyz = world-space upper corner
 };
 
 struct SceneLight {

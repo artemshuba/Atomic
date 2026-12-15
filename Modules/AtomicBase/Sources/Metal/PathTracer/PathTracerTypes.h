@@ -287,6 +287,8 @@ struct PathTracerUniforms {
     // light sampling (0 = every light with its own shadow ray, 1 = one light per vertex, chosen by its
     // unshadowed contribution).
     uint4 frameSlice;
+    float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
+    float4 volumetricBoundsMax; // xyz = world-space upper corner
 };
 
 // Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already

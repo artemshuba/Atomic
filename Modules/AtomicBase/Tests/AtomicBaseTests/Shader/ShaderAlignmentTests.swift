@@ -539,8 +539,11 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1552 → 1568: the directional lights' scale under cover.
         // 1568 → 1712: where the shadow maps stand in for the cached surface shadows.
         // 1712 → 1760: interior daylight (the sky layer and the room grid).
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1760)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1760)
+        // 1760 → 1792: optional volumetric bounds.
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1792)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1792)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricBoundsMin), 1760)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricBoundsMax), 1776)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.alignment, 16)
 
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.viewProj), 0)
@@ -949,8 +952,10 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 464)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 496)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 496)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricBoundsMin), 464)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricBoundsMax), 480)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.alignment, 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.previousViewProjection), 320)
         // Appended (GPU-struct append-only) for the balance-heuristic MIS knob + total emissive power.
@@ -1091,6 +1096,8 @@ private struct RasterFrameUniformsLayout {
     var interiorDaylightParams: SIMD4<Float>
     var interiorDaylightGrid: SIMD4<Float>
     var interiorDaylightHeights: SIMD4<Float>
+    var volumetricBoundsMin: SIMD4<Float>
+    var volumetricBoundsMax: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1158,6 +1165,8 @@ private struct ShaderMaterialFrameLayout {
     var interiorDaylightParams: SIMD4<Float>
     var interiorDaylightGrid: SIMD4<Float>
     var interiorDaylightHeights: SIMD4<Float>
+    var volumetricBoundsMin: SIMD4<Float>
+    var volumetricBoundsMax: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

@@ -170,6 +170,8 @@ struct GPUFrameUniforms {
     /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room; w = the weight of
     /// the sky's layer over the room's mean share of the sky (``setSkyLayer(_:weight:)``). Appended slot.
     var interiorDaylightHeights: SIMD4<Float> = .zero
+    var volumetricBoundsMin: SIMD4<Float> = .zero
+    var volumetricBoundsMax: SIMD4<Float> = .zero
 
     /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in.
     mutating func setSkyLayer(_ layer: Int?, weight: Float) {
@@ -677,6 +679,8 @@ struct GPUPathTracerUniforms {
     /// slice of the image, y = slices per sample (0 or 1 traces the whole image every frame), z = slice tile
     /// side in pixels, w = analytic light sampling (0 = every light, 1 = one light per vertex).
     var frameSlice: SIMD4<UInt32> = .zero
+    var volumetricBoundsMin: SIMD4<Float> = .zero
+    var volumetricBoundsMax: SIMD4<Float> = .zero
 }
 
 struct GPUSelectionWireVertex {

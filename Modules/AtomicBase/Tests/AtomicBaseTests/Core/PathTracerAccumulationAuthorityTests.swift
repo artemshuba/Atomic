@@ -18,7 +18,8 @@ final class PathTracerAccumulationAuthorityTests: XCTestCase {
         ("ambientColor", { $0.ambientColor = Vector3(0.2, 0.4, 0.8) }),
         ("ambientIntensity", { $0.ambientIntensity = 0.8 }), ("distance", { $0.maxDistance = 30 }),
         ("samples", { $0.sampleCount = 16 }), ("heightFalloff", { $0.heightFalloff = 0.3 }),
-        ("height", { $0.height = 2 })
+        ("height", { $0.height = 2 }),
+        ("bounds", { $0.worldBounds = AxisAlignedBoundingBox(min: .zero, max: Vector3(1, 2, 3)) })
     ] }
 
     func testAllVolumetricTransportInputsInvalidateFullAndTemporalKeys() throws {

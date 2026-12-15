@@ -1851,7 +1851,9 @@ final class MetalPathTracerPass {
                 // it rides the uniforms instead of costing 4 bytes on every packed triangle.
                 Float(qualitySettings.bakedLightingMode.rawValue)
             ),
-            environmentLighting: environmentLighting
+            environmentLighting: environmentLighting,
+            volumetricBoundsMin: snapshot.volumetric.gpuBoundsMin,
+            volumetricBoundsMax: snapshot.volumetric.gpuBoundsMax
         )
     }
 

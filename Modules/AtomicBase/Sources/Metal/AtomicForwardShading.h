@@ -221,9 +221,10 @@ static float4 integrate_volumetric_medium(float3 worldPos,
     }
 
     float3 rayDirection = ray / surfaceDistance;
-    float marchDistance = min(surfaceDistance, max(frame.volumetricOptions.x, 0.001));
+    float2 interval = atomic_medium_interval(cameraPosition, rayDirection, surfaceDistance,
+        max(frame.volumetricOptions.x, 0.001), frame.volumetricBoundsMin, frame.volumetricBoundsMax);
     int sampleCount = clamp((int)round(frame.volumetricOptions.y), 1, 32);
-    float stepLength = marchDistance / max((float)sampleCount, 1.0);
+    float stepLength = interval.y / max((float)sampleCount, 1.0);
     float scattering = max(frame.volumetricParams.y, 0.0);
     float absorption = max(frame.volumetricParams.z, 0.0);
     float extinction = scattering + absorption;
@@ -239,7 +240,7 @@ static float4 integrate_volumetric_medium(float3 worldPos,
     uint lightCount = min((uint)frame.ambientColorAndLightCount.w, maxVolumetricLights);
 
     for (int i = 0; i < sampleCount; ++i) {
-        float travel = (float(i) + stepOffset01) * stepLength;
+        float travel = interval.x + (float(i) + stepOffset01) * stepLength;
         float3 samplePosition = cameraPosition + rayDirection * travel;
         float density = volumetric_density_at(samplePosition, frame);
         if (density <= 0.00001) {

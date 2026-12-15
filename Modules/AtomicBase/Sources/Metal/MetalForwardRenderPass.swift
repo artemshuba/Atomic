@@ -502,7 +502,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             clipPlane: snapshot.clipPlane?.equation ?? .zero,
             clipCapColorAndEnabled: clipCapColorAndEnabled(snapshot),
             spotShadowAreaRadii: shadows.spotShadowAreaRadii,
-            atmosphereOzone: options.atmosphere.gpuOzone
+            atmosphereOzone: options.atmosphere.gpuOzone,
+            volumetricBoundsMin: options.volumetric.gpuBoundsMin,
+            volumetricBoundsMax: options.volumetric.gpuBoundsMax
         )
         // Scene and sky inputs for shader materials; the per-pass lanes (viewport, which scene
         // textures are real) are set where each pass encodes.
