@@ -250,6 +250,15 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         pipelines.unregisterShaderMaterial(shaderID: shaderID)
     }
 
+    /// Whether a shader-material pipeline a live frame asked for is still to come into use.
+    var hasPendingShaderMaterialPipelines: Bool { pipelines.hasPendingShaderMaterialPipelines }
+
+    /// Takes over the shader-material pipelines built since the last frame. Call before a frame encodes, with no
+    /// other encoding; `waitsForShaderMaterials` is for stills, which must draw every material.
+    func beginFrame(waitsForShaderMaterials: Bool) {
+        pipelines.beginFrame(waitsForShaderMaterials: waitsForShaderMaterials)
+    }
+
     func configureCore(library: MTLLibrary, colorPixelFormat: MTLPixelFormat) throws {
         try pipelines.configureCore(library: library, colorPixelFormat: colorPixelFormat)
         try lightTiling.configure(library: library)

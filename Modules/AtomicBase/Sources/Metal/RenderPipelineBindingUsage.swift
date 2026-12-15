@@ -34,6 +34,18 @@ struct RenderPipelineBindingUsage: Sendable, Equatable {
     static let none = RenderPipelineBindingUsage(
         vertexBuffers: 0, fragmentBuffers: 0, fragmentTextures: 0, fragmentSamplers: 0)
 
+    /// This usage without the parameter block of a ``ShaderMaterial`` (buffer 5), which only host functions read:
+    /// what a stock pipeline reads when it draws the material's fallback surface.
+    var withoutShaderMaterialParameters: RenderPipelineBindingUsage {
+        var usage = self
+        usage.vertexBuffers &= ~(1 << Self.shaderMaterialParametersIndex)
+        usage.fragmentBuffers &= ~(1 << Self.shaderMaterialParametersIndex)
+        return usage
+    }
+
+    /// The buffer slot of `ShaderMaterialParameters`, in both stages.
+    private static let shaderMaterialParametersIndex = 5
+
     init(vertexBuffers: UInt64, fragmentBuffers: UInt64, fragmentTextures: UInt64, fragmentSamplers: UInt64) {
         self.vertexBuffers = vertexBuffers
         self.fragmentBuffers = fragmentBuffers

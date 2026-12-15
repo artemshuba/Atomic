@@ -682,6 +682,10 @@ public final class MetalRenderer: @MainActor Renderer {
         renderMode == .pathTracer && pathTracerCoordinator.hasPendingRenderResources
     }
 
+    /// Whether shader materials on screen still draw their fallback surface, their pipelines being built in the
+    /// background. A live frame never builds one itself: on a cold Metal cache each takes up to half a second.
+    var hasPendingShaderMaterialPipelines: Bool { forwardPass.hasPendingShaderMaterialPipelines }
+
     /// Whether the renderer needs another frame even if the scene is otherwise unchanged.
     ///
     /// This must reflect *genuine pending work* (progressive/RT convergence, denoise/upscale), not the
@@ -700,7 +704,9 @@ public final class MetalRenderer: @MainActor Renderer {
             // it reads zero and the on-demand viewport idles; it is never derived from an
             // in-flight worker frame (which would keep the viewport awake forever).
             // Probe updates are the other bounded keepalive: cycles run after a change, then stop.
+            // Shader materials whose pipelines are building draw their fallback until a frame takes them over.
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
+                || hasPendingShaderMaterialPipelines
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
                 || (lightmapTraceActive && stats.lightmapBakePending)
                 || (shadowSettings.cachesRayTracedShadowsOnSurfaces && isSurfaceShadowAtlasChanging)
@@ -1102,7 +1108,8 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Registration drains admitted CPU encoding and validates the fragment function before any
     /// scene material can use it. A torn-down renderer rejects registration.
     /// The material itself remains renderer-neutral data; if a shader ID is not registered, or if a
-    /// non-raster render path consumes it, the renderer uses the material's fallback surface.
+    /// non-raster render path consumes it, the renderer uses the material's fallback surface. So does a live view
+    /// for the first frames that draw it, while its pipeline is built in the background; a still waits for it.
     ///
     /// - Parameter definition: Shader ID, fragment function name, and optional host metallib.
     /// - Throws: ``MetalRendererError/functionNotFound(_:)`` when the fragment function does not
@@ -2051,6 +2058,7 @@ public final class MetalRenderer: @MainActor Renderer {
         frameStats.droppedLightCount = submission.droppedLightCount
         // Drain cumulative diagnostics; individual encodes count writes into this frame's stats.
         _ = forwardPass.takeLightRingWriteCount()
+        forwardPass.beginFrame(waitsForShaderMaterials: isAccumulatedStillFrame)
         frameStats.lightSelectionChangeCount = submission.lightSelectionChangeCount
 
         // The path tracer starts once every material is in: until then the raster picture draws in its place.
@@ -3699,6 +3707,7 @@ public final class MetalRenderer: @MainActor Renderer {
         renderWorker.waitUntilIdleEncoding()
         lastOffscreenRasterStats = RendererStats()
         forwardPass.resetOverflowDiagnostics()
+        forwardPass.beginFrame(waitsForShaderMaterials: true)
 
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,

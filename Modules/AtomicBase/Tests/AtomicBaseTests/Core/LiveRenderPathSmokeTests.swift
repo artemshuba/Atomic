@@ -25,6 +25,8 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         func draw(in view: MTKView) { onDraw?() }
     }
 
+    /// Seconds a test waits for a surface shadow bake, its kernels compiling first on a cold Metal cache.
+    private static let bakeTimeout: TimeInterval = 20
     /// Rays the surface atlas may trace in one live frame: its largest budget, at a light's 16 rays per texel.
     private static let maximumLiveRayCount = MetalSurfaceShadowCache.initialTexelsPerFrame
         * Int(SurfaceShadowTraceBudget.maximumScale) * 16
@@ -105,6 +107,21 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         view.draw()
         wait(for: [frameDone], timeout: timeout)
         return renderer.stats
+    }
+
+    /// Draws live frames until every shader material on screen draws its own pipeline, and returns the last one's stats.
+    @discardableResult
+    private func renderUntilShaderMaterialsAreReady(
+        renderer: MetalRenderer, scene: Scene, view: MTKView, driver: DrawDriver, timeout: TimeInterval = 15
+    ) -> RendererStats {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        while renderer.hasPendingShaderMaterialPipelines, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+            stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+        XCTAssertFalse(renderer.hasPendingShaderMaterialPipelines, "the pipelines must land")
+        return stats
     }
 
     // MARK: - Static-scene settle contract (live raster path)
@@ -311,9 +328,11 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             XCTAssertEqual(stats.rayTracedShadowRayCount, 0)
             XCTAssertEqual(stats.rayTracedShadowLightCount, 0)
         }
+        // Waits by the clock: the kernels compile in the background while frames here take a millisecond or two.
+        var deadline = Date(timeIntervalSinceNow: Self.bakeTimeout)
         var slices = 0
         var changed = false
-        for _ in 0..<180 {
+        while Date() < deadline {
             let stats = frame()
             XCTAssertLessThanOrEqual(stats.rayTracedShadowRayCount, Self.maximumLiveRayCount)
             if stats.rayTracedShadowRayCount > 0 {
@@ -341,9 +360,10 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             XCTAssertEqual(stats.rayTracedShadowRayCount, 0)
         }
         renderer.shadowSettings.isPreviewingLightChange = false
+        deadline = Date(timeIntervalSinceNow: Self.bakeTimeout)
         var completed = 0
         var blending = false
-        for _ in 0..<180 {
+        while Date() < deadline {
             let stats = frame()
             completed += stats.surfaceShadowLayerBakeCount
             if stats.surfaceShadowMapWeight > 0 {
@@ -460,7 +480,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
             fallbackSurface: SurfaceProperties(transmission: 0.5), rasterBlendMode: .alphaBlend,
             reducedResolution: RendererReducedResolutionSettings(scale: 0.5, upsample: .bilinear)), castsShadows: false)
         for _ in 0..<512 { scene.addLight(type: .directional, intensity: 0.01) }
-        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        var stats = renderUntilShaderMaterialsAreReady(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertEqual(stats.forwardTileLightOverflowCount, 0, "full and reduced tiles retain all 512 overlapping lights")
         shell.isVisible = false
@@ -601,7 +621,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
 
         // Mixed buckets: main opaque = stock + shader, transparent = shader, reduced = shader, and
         // the reduced depth prepass re-draws both opaque items — 6 forward mesh draws.
-        var stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        var stats = renderUntilShaderMaterialsAreReady(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertEqual(stats.forwardMeshDrawCallCount, 6)
 
@@ -610,6 +630,42 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
         XCTAssertEqual(stats.frameStatus, .rendered)
         XCTAssertEqual(stats.forwardMeshDrawCallCount, 4)
+    }
+
+    /// A shader material's pipeline takes up to half a second to compile on a cold Metal cache, and entering a
+    /// view of twenty held the app for ten: the first live frame asks for it and keeps the renderer drawing.
+    func testLiveFrameDoesNotBuildShaderMaterialPipelines() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        // Source of its own each run, so Metal's cache has no pipeline for it.
+        let source = try ShaderMaterialABISource.header() + """
+        fragment float4 f_never_compiled(ShaderMaterialVertex in [[stage_in]],
+                                         constant ShaderMaterialParameters& params [[buffer(5)]]) {
+            return params.vector0 * \(Float.random(in: 0.1..<1));
+        }
+        """
+        let shaderID = "atomic.test.live.pipeline"
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: shaderID, fragmentFunctionName: "f_never_compiled",
+            library: renderer.device.makeLibrary(source: source, options: nil)))
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 5), lookAt: .zero)
+        scene.addMesh(name: "shader", mesh: Primitives.cube(size: 1), material: ShaderMaterial(
+            shaderID: shaderID, parameters: ShaderMaterialParameters([SIMD4<Float>(1, 0, 0, 1)])), castsShadows: false)
+
+        let first = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(first.frameStatus, .rendered)
+        XCTAssertEqual(first.forwardMeshDrawCallCount, 1, "the fallback surface draws meanwhile")
+        XCTAssertTrue(renderer.hasPendingShaderMaterialPipelines)
+        XCTAssertTrue(renderer.wantsContinuousRendering, "a resting view must draw the frame that takes them over")
+
+        let last = renderUntilShaderMaterialsAreReady(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(last.forwardMeshDrawCallCount, 1)
     }
 
     func testOffscreenCPUOverflowCountsCurrentFrame() async throws {

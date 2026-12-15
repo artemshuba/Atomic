@@ -545,6 +545,14 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         shaderMaterialRegistry.unregister(shaderID: shaderID)
     }
 
+    /// Whether a shader-material pipeline a live frame asked for is still to come into use.
+    var hasPendingShaderMaterialPipelines: Bool { shaderMaterialRegistry.hasPendingPipelines }
+
+    /// See ``MetalShaderMaterialRegistry/beginFrame(waitsForPipelines:)``.
+    func beginFrame(waitsForShaderMaterials: Bool) {
+        shaderMaterialRegistry.beginFrame(waitsForPipelines: waitsForShaderMaterials)
+    }
+
     /// Whether `shaderID` registered a weighted-OIT fragment variant.
     func hasShaderMaterialOITFragment(shaderID: String) -> Bool {
         shaderMaterialRegistry.hasOITFragment(shaderID: shaderID)

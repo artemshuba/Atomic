@@ -903,7 +903,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
+            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock).withoutShaderMaterialParameters
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
                                 lightmap: lightmapScaleOffset(for: item),
                                 state: encoderState, encoder: encoder, stats: &stats)
@@ -992,7 +992,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
         }
         encoderState.setDepthBias(item.depthBias, on: encoder)
         if let material {
-            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock)
+            let usage = shaderPipeline?.bindingUsage ?? stockUsage(of: stock).withoutShaderMaterialParameters
             materialBinder.bind(material, usage: usage, lightingChannels: item.lightingChannels,
                                 lightmap: lightmapScaleOffset(for: item),
                                 state: encoderState, encoder: encoder, stats: &stats)

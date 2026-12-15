@@ -61,51 +61,88 @@ struct ShaderMaterialPipeline: @unchecked Sendable {
     let bindingUsage: RenderPipelineBindingUsage
 }
 
+/// The host's shader-material definitions and the pipelines built from them.
+///
+/// A pipeline compiles for up to half a second on a cold Metal cache, and the main thread waits for a frame's
+/// encoding, so a live frame never builds one: it asks for it, draws the material's fallback surface, and the
+/// pipeline comes into use at the start of a later frame. A still (``beginFrame(waitsForPipelines:)``) builds
+/// what it draws on the spot.
 final class MetalShaderMaterialRegistry: @unchecked Sendable {
     private struct StoredDefinition: @unchecked Sendable {
         var fragmentFunctionName: String
         var oitFragmentFunctionName: String?
         var vertexFunctionName: String?
         var library: MTLLibrary?
+    }
 
-        func matches(_ other: Self) -> Bool {
-            fragmentFunctionName == other.fragmentFunctionName
-                && oitFragmentFunctionName == other.oitFragmentFunctionName
-                && vertexFunctionName == other.vertexFunctionName
-                && sameLibrary(as: other)
-        }
-
-        private func sameLibrary(as other: Self) -> Bool {
-            switch (library, other.library) {
-            case (nil, nil):
-                return true
-            case (.some(let lhs), .some(let rhs)):
-                return lhs === rhs
-            default:
-                return false
-            }
-        }
+    /// The pass a pipeline draws in.
+    private enum Target: Hashable {
+        case forward(color: MTLPixelFormat, depth: MTLPixelFormat, sampleCount: Int, isBlendingEnabled: Bool)
+        /// Its color attachments (rgba16Float accum + r8Unorm reveal) and single sampling are fixed.
+        case weightedOIT(depth: MTLPixelFormat)
     }
 
     private struct PipelineKey: Hashable {
         var shaderID: String
-        var colorPixelFormat: UInt
-        var depthPixelFormat: UInt
-        var sampleCount: Int
-        var isBlendingEnabled: Bool
+        var target: Target
     }
 
-    /// Weighted-OIT pipelines have fixed color attachment formats (rgba16Float accum + r8Unorm reveal)
-    /// and single sampling, so they key only on shader ID + depth format.
-    private struct OITPipelineKey: Hashable {
-        var shaderID: String
-        var depthPixelFormat: UInt
+    /// Everything one build reads, so it needs no lock and no registry.
+    private struct Build: @unchecked Sendable {
+        var definition: StoredDefinition
+        var target: Target
+        var device: MTLDevice
+        var vertexLibrary: MTLLibrary
+        var fragmentLibrary: MTLLibrary
+
+        func run() -> ShaderMaterialPipeline? {
+            switch target {
+            case let .forward(color, depth, sampleCount, isBlendingEnabled):
+                return try? MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
+                    device: device,
+                    vertexLibrary: definition.vertexFunctionName == nil ? vertexLibrary : fragmentLibrary,
+                    fragmentLibrary: fragmentLibrary,
+                    vertexFunctionName: definition.vertexFunctionName,
+                    fragmentFunctionName: definition.fragmentFunctionName,
+                    colorPixelFormat: color,
+                    depthPixelFormat: depth,
+                    sampleCount: sampleCount,
+                    isBlendingEnabled: isBlendingEnabled
+                )
+            case let .weightedOIT(depth):
+                guard let functionName = definition.oitFragmentFunctionName else { return nil }
+                return try? MetalPipelineFactory.makeShaderMaterialWeightedOITPipelineState(
+                    device: device,
+                    vertexLibrary: vertexLibrary,
+                    fragmentLibrary: fragmentLibrary,
+                    fragmentFunctionName: functionName,
+                    depthPixelFormat: depth
+                )
+            }
+        }
+    }
+
+    /// How far a pipeline has come.
+    private enum Entry {
+        /// Compiling in the background; the number names the build, so one started for a definition replaced
+        /// since is dropped when it lands.
+        case building(Int)
+        /// Built in the background; in use from the next frame, so all of one frame's draws agree.
+        case landed(ShaderMaterialPipeline?)
+        /// In use; nil when it could not be built.
+        case ready(ShaderMaterialPipeline?)
     }
 
     private let lock = NSLock()
     private var definitions: [String: StoredDefinition] = [:]
-    private var pipelineCache: [PipelineKey: ShaderMaterialPipeline] = [:]
-    private var oitPipelineCache: [OITPipelineKey: ShaderMaterialPipeline] = [:]
+    private var entries: [PipelineKey: Entry] = [:]
+    /// Entries not in use yet, so a frame with none to take over looks no further.
+    private var pendingCount = 0
+    private var lastBuild = 0
+    private var waitsForPipelines = true
+
+    /// Whether a pipeline a frame asked for is still to come into use: the next frame will look different.
+    var hasPendingPipelines: Bool { lock.withLock { pendingCount > 0 } }
 
     func register(_ definition: MetalShaderMaterialDefinition, defaultLibrary: MTLLibrary?) throws {
         let shaderID = definition.shaderID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -139,24 +176,38 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        definitions[shaderID] = StoredDefinition(
-            fragmentFunctionName: functionName,
-            oitFragmentFunctionName: oitFunctionName,
-            vertexFunctionName: vertexFunctionName,
-            library: definition.library
-        )
-        pipelineCache = pipelineCache.filter { $0.key.shaderID != shaderID }
-        oitPipelineCache = oitPipelineCache.filter { $0.key.shaderID != shaderID }
-        lock.unlock()
+        lock.withLock {
+            definitions[shaderID] = StoredDefinition(
+                fragmentFunctionName: functionName,
+                oitFragmentFunctionName: oitFunctionName,
+                vertexFunctionName: vertexFunctionName,
+                library: definition.library
+            )
+            removeEntries(of: shaderID)
+        }
     }
 
     func unregister(shaderID: String) {
-        lock.lock()
-        definitions.removeValue(forKey: shaderID)
-        pipelineCache = pipelineCache.filter { $0.key.shaderID != shaderID }
-        oitPipelineCache = oitPipelineCache.filter { $0.key.shaderID != shaderID }
-        lock.unlock()
+        lock.withLock {
+            definitions.removeValue(forKey: shaderID)
+            removeEntries(of: shaderID)
+        }
+    }
+
+    /// Takes over the pipelines built since the last frame. Call before a frame encodes, with no other encoding.
+    ///
+    /// - Parameter waitsForPipelines: whether the frame builds a missing pipeline on the spot, as a still must,
+    ///   or draws the fallback surface while it builds in the background.
+    func beginFrame(waitsForPipelines: Bool) {
+        lock.withLock {
+            self.waitsForPipelines = waitsForPipelines
+            guard pendingCount > 0 else { return }
+
+            for (key, entry) in entries {
+                guard case let .landed(pipeline) = entry else { continue }
+                setEntry(.ready(pipeline), for: key)
+            }
+        }
     }
 
     /// Whether `shaderID` registered a weighted-OIT fragment (and so can render in the OIT transparent
@@ -174,6 +225,8 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         return result
     }
 
+    /// The pipeline of `shaderID` for the given targets; nil for an unknown shader, one that failed to build, or
+    /// one still building (``beginFrame(waitsForPipelines:)``).
     func pipeline(
         for shaderID: String,
         device: MTLDevice,
@@ -183,103 +236,84 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         sampleCount: Int,
         isBlendingEnabled: Bool
     ) -> ShaderMaterialPipeline? {
-        let key = PipelineKey(
-            shaderID: shaderID,
-            colorPixelFormat: colorPixelFormat.rawValue,
-            depthPixelFormat: depthPixelFormat.rawValue,
-            sampleCount: sampleCount,
-            isBlendingEnabled: isBlendingEnabled
-        )
-
-        lock.lock()
-        if let cached = pipelineCache[key] {
-            lock.unlock()
-            return cached
-        }
-        guard let definition = definitions[shaderID] else {
-            lock.unlock()
-            return nil
-        }
-        lock.unlock()
-
-        guard let vertexLibrary = defaultLibrary,
-              let fragmentLibrary = definition.library ?? defaultLibrary else {
-            return nil
-        }
-
-        let pipeline: ShaderMaterialPipeline
-        do {
-            pipeline = try MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
-                device: device,
-                vertexLibrary: definition.vertexFunctionName == nil ? vertexLibrary : fragmentLibrary,
-                fragmentLibrary: fragmentLibrary,
-                vertexFunctionName: definition.vertexFunctionName,
-                fragmentFunctionName: definition.fragmentFunctionName,
-                colorPixelFormat: colorPixelFormat,
-                depthPixelFormat: depthPixelFormat,
-                sampleCount: sampleCount,
-                isBlendingEnabled: isBlendingEnabled
-            )
-        } catch {
-            return nil
-        }
-
-        lock.lock()
-        if let currentDefinition = definitions[shaderID],
-           currentDefinition.matches(definition) {
-            pipelineCache[key] = pipeline
-        }
-        lock.unlock()
-        return pipeline
+        let target = Target.forward(color: colorPixelFormat, depth: depthPixelFormat, sampleCount: sampleCount,
+                                    isBlendingEnabled: isBlendingEnabled)
+        return pipeline(PipelineKey(shaderID: shaderID, target: target), device: device, defaultLibrary: defaultLibrary)
     }
 
     /// The weighted-OIT pipeline for `shaderID` (host fragment returning `AtomicOITFragmentOut`), or nil
-    /// when the shader has no OIT fragment — in which case the caller keeps the engine's fallback OIT
-    /// pipeline so the transparent draw still composites (with fallback shading).
+    /// when the shader has no OIT fragment or it is still building — in which case the caller keeps the engine's
+    /// fallback OIT pipeline so the transparent draw still composites (with fallback shading).
     func oitPipeline(
         for shaderID: String,
         device: MTLDevice,
         defaultLibrary: MTLLibrary?,
         depthPixelFormat: MTLPixelFormat
     ) -> ShaderMaterialPipeline? {
-        let key = OITPipelineKey(shaderID: shaderID, depthPixelFormat: depthPixelFormat.rawValue)
+        pipeline(PipelineKey(shaderID: shaderID, target: .weightedOIT(depth: depthPixelFormat)),
+                 device: device, defaultLibrary: defaultLibrary)
+    }
 
+    private func pipeline(_ key: PipelineKey, device: MTLDevice,
+                          defaultLibrary: MTLLibrary?) -> ShaderMaterialPipeline? {
         lock.lock()
-        if let cached = oitPipelineCache[key] {
+        defer { lock.unlock() }
+
+        if case let .ready(pipeline) = entries[key] { return pipeline }
+        guard waitsForPipelines || entries[key] == nil else { return nil }
+        guard let build = makeBuild(of: key, device: device, defaultLibrary: defaultLibrary) else { return nil }
+
+        lastBuild += 1
+        let number = lastBuild
+        setEntry(.building(number), for: key)
+        if waitsForPipelines {
             lock.unlock()
-            return cached
-        }
-        guard let definition = definitions[shaderID],
-              let oitFunctionName = definition.oitFragmentFunctionName else {
-            lock.unlock()
-            return nil
-        }
-        lock.unlock()
-
-        guard let vertexLibrary = defaultLibrary,
-              let fragmentLibrary = definition.library ?? defaultLibrary else {
-            return nil
+            let pipeline = build.run()
+            lock.lock()
+            finish(number, of: key, with: .ready(pipeline))
+            return pipeline
         }
 
-        let pipeline: ShaderMaterialPipeline
-        do {
-            pipeline = try MetalPipelineFactory.makeShaderMaterialWeightedOITPipelineState(
-                device: device,
-                vertexLibrary: vertexLibrary,
-                fragmentLibrary: fragmentLibrary,
-                fragmentFunctionName: oitFunctionName,
-                depthPixelFormat: depthPixelFormat
-            )
-        } catch {
-            return nil
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let pipeline = build.run()
+            lock.withLock { finish(number, of: key, with: .landed(pipeline)) }
         }
+        return nil
+    }
 
-        lock.lock()
-        if let currentDefinition = definitions[shaderID],
-           currentDefinition.matches(definition) {
-            oitPipelineCache[key] = pipeline
+    /// The build of `key`'s pipeline, or nil without its shader or libraries. Call with the lock held.
+    private func makeBuild(of key: PipelineKey, device: MTLDevice, defaultLibrary: MTLLibrary?) -> Build? {
+        guard let definition = definitions[key.shaderID], let vertexLibrary = defaultLibrary else { return nil }
+        if case .weightedOIT = key.target, definition.oitFragmentFunctionName == nil { return nil }
+
+        return Build(definition: definition, target: key.target, device: device, vertexLibrary: vertexLibrary,
+                     fragmentLibrary: definition.library ?? vertexLibrary)
+    }
+
+    /// Stores what build `number` of `key` made, unless the definition it was built from is gone. Call with the
+    /// lock held.
+    private func finish(_ number: Int, of key: PipelineKey, with entry: Entry) {
+        guard case let .building(current) = entries[key], current == number else { return }
+        setEntry(entry, for: key)
+    }
+
+    private func removeEntries(of shaderID: String) {
+        for key in entries.keys where key.shaderID == shaderID {
+            setEntry(nil, for: key)
         }
-        lock.unlock()
-        return pipeline
+    }
+
+    /// The one place `entries` changes, which keeps ``pendingCount`` true.
+    private func setEntry(_ entry: Entry?, for key: PipelineKey) {
+        if Self.isPending(entries[key]) { pendingCount -= 1 }
+        if Self.isPending(entry) { pendingCount += 1 }
+        entries[key] = entry
+    }
+
+    private static func isPending(_ entry: Entry?) -> Bool {
+        switch entry {
+        case .building, .landed: true
+        case .ready, nil: false
+        }
     }
 }
