@@ -207,12 +207,13 @@ final class MetalVolumetricPassTests: XCTestCase {
         renderer.pathTracerSettings.samplingBudget = .fixedSamples(2)
         renderer.bloom.isEnabled = false
         let size = CGSize(width: 32, height: 32)
-        func center(from z: Float, x: Float = 0, depth: Float = -3) async throws -> Int {
+        func center(from z: Float, x: Float = 0, depth: Float = -3,
+                    mask: SIMD32<UInt32>? = nil) async throws -> Int {
             let camera = scene.addCamera(position: Vector3(0, 0, z), lookAt: Vector3(0, 0, -4), fov: 40)
             let bounds = AxisAlignedBoundingBox(min: Vector3(x - 4, -4, depth), max: Vector3(x + 4, 4, depth + 2))
             renderer.volumetric = RendererVolumetricSettings(
                 isEnabled: true, scattering: 0.3, ambientColor: Vector3(1, 1, 1), ambientIntensity: 1,
-                maxDistance: 2, worldBounds: bounds)
+                maxDistance: 2, worldBounds: bounds, footprintMask: mask)
             let result: RenderedImage?
             if renderer.renderMode == .realtime {
                 result = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 2)
@@ -229,6 +230,10 @@ final class MetalVolumetricPassTests: XCTestCase {
             let far = try await center(from: 15)
             let miss = try await center(from: 15, x: 8)
             let hidden = try await center(from: 15, depth: -8)
+            let outside = try await center(from: 15, mask: SIMD32(repeating: 0xff))
+            let inside = try await center(from: 15, mask: SIMD32(repeating: 0x00ffff00))
+            XCTAssertLessThan(outside, 5, "\(mode)")
+            XCTAssertEqual(inside, near, accuracy: 3, "\(mode)")
             XCTAssertGreaterThan(near, 40, "\(mode)")
             XCTAssertEqual(far, near, accuracy: 3, "\(mode)")
             XCTAssertLessThan(miss, 5, "\(mode)")

@@ -288,7 +288,8 @@ struct PathTracerUniforms {
     // unshadowed contribution).
     uint4 frameSlice;
     float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
-    float4 volumetricBoundsMax; // xyz = world-space upper corner
+    float4 volumetricBoundsMax; // xyz = upper corner, w = footprint mask enabled
+    uint volumetricFootprint[32]; // X bits for each Z row
 };
 
 // Normalized pinhole view-ray direction for a pixel's view-plane coordinates (`viewX`/`viewY` already

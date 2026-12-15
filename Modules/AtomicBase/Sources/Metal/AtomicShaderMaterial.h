@@ -103,7 +103,8 @@ struct ShaderMaterialFrame {
     float4 interiorDaylightGrid;      // engine interior daylight (appended, inert for hosts)
     float4 interiorDaylightHeights;   // engine interior daylight (appended, inert for hosts)
     float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
-    float4 volumetricBoundsMax; // xyz = world-space upper corner
+    float4 volumetricBoundsMax; // xyz = upper corner, w = footprint mask enabled
+    uint volumetricFootprint[32]; // X bits for each Z row
 };
 
 struct SceneLight {

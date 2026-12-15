@@ -35,6 +35,18 @@ final class PathTracerAccumulationAuthorityTests: XCTestCase {
         }
     }
 
+    func testFootprintEditInvalidatesAccumulationInsideTheSameBounds() throws {
+        let (scene, camera) = try makeScene()
+        var medium = RendererVolumetricSettings(isEnabled: true,
+            worldBounds: AxisAlignedBoundingBox(min: .zero, max: Vector3(1, 2, 3)),
+            footprintMask: SIMD32(repeating: 1))
+        let first = PathTracerFrameKey(snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera, volumetric: medium))
+        medium.footprintMask?[14] = 3
+        let next = PathTracerFrameKey(snapshot: SceneRenderSnapshot.make(scene: scene, camera: camera, volumetric: medium))
+        XCTAssertNotEqual(first, next)
+        XCTAssertNotEqual(first.temporalContinuityKey, next.temporalContinuityKey)
+    }
+
     func testRasterOnlyVolumetricAndSanitizedEquivalentValuesKeepKeys() throws {
         let (scene, camera) = try makeScene()
         let base = RendererVolumetricSettings(isEnabled: true)

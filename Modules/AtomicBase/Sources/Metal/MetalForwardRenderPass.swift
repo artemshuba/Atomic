@@ -504,7 +504,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             spotShadowAreaRadii: shadows.spotShadowAreaRadii,
             atmosphereOzone: options.atmosphere.gpuOzone,
             volumetricBoundsMin: options.volumetric.gpuBoundsMin,
-            volumetricBoundsMax: options.volumetric.gpuBoundsMax
+            volumetricBoundsMax: options.volumetric.gpuBoundsMax,
+            volumetricFootprint: options.volumetric.footprintMask ?? .zero
         )
         // Scene and sky inputs for shader materials; the per-pass lanes (viewport, which scene
         // textures are real) are set where each pass encodes.

@@ -89,6 +89,10 @@ static inline float3 preview_environment_radiance(float3 direction, constant Pat
 }
 
 static inline float preview_volumetric_density_at(float3 worldPos, constant PathTracerUniforms& uniforms) {
+    if (!atomic_medium_contains(worldPos, uniforms.volumetricBoundsMin, uniforms.volumetricBoundsMax,
+                                uniforms.volumetricFootprint)) {
+        return 0.0;
+    }
     float heightFalloff = max(uniforms.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
         return 1.0;

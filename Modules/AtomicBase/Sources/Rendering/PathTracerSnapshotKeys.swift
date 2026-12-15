@@ -197,6 +197,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
     struct VolumetricTransport: Equatable, Sendable {
         var boundsMin: SIMD4<Float>
         var boundsMax: SIMD4<Float>
+        var footprint: SIMD32<UInt32>
         var params: SIMD4<Float>
         var ambient: SIMD4<Float>
         var options: SIMD4<Float>
@@ -205,6 +206,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
             // Use the exact shared shader packing; raster reconstruction/jitter are not PT inputs.
             boundsMin = settings.gpuBoundsMin
             boundsMax = settings.gpuBoundsMax
+            footprint = settings.footprintMask ?? .zero
             params = settings.gpuParams
             ambient = settings.gpuAmbient
             options = settings.gpuOptions

@@ -69,6 +69,10 @@ static inline float3 point_light_shade(SceneLight light, float3 lightToSurface) 
 }
 
 static float volumetric_density_at(float3 worldPos, constant FrameUniforms& frame) {
+    if (!atomic_medium_contains(worldPos, frame.volumetricBoundsMin, frame.volumetricBoundsMax,
+                                frame.volumetricFootprint)) {
+        return 0.0;
+    }
     float heightFalloff = max(frame.volumetricOptions.z, 0.0);
     if (heightFalloff <= 0.0) {
         return 1.0;

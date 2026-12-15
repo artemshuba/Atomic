@@ -1853,7 +1853,8 @@ final class MetalPathTracerPass {
             ),
             environmentLighting: environmentLighting,
             volumetricBoundsMin: snapshot.volumetric.gpuBoundsMin,
-            volumetricBoundsMax: snapshot.volumetric.gpuBoundsMax
+            volumetricBoundsMax: snapshot.volumetric.gpuBoundsMax,
+            volumetricFootprint: snapshot.volumetric.footprintMask ?? .zero
         )
     }
 

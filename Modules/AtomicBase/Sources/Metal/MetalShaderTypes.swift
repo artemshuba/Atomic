@@ -172,6 +172,7 @@ struct GPUFrameUniforms {
     var interiorDaylightHeights: SIMD4<Float> = .zero
     var volumetricBoundsMin: SIMD4<Float> = .zero
     var volumetricBoundsMax: SIMD4<Float> = .zero
+    var volumetricFootprint: SIMD32<UInt32> = .zero
 
     /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in.
     mutating func setSkyLayer(_ layer: Int?, weight: Float) {
@@ -681,6 +682,7 @@ struct GPUPathTracerUniforms {
     var frameSlice: SIMD4<UInt32> = .zero
     var volumetricBoundsMin: SIMD4<Float> = .zero
     var volumetricBoundsMax: SIMD4<Float> = .zero
+    var volumetricFootprint: SIMD32<UInt32> = .zero
 }
 
 struct GPUSelectionWireVertex {

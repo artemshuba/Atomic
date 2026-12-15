@@ -193,8 +193,17 @@ struct FrameUniforms {
                                       // z = the daylight's gain in a room, w = the sky layer's weight over the
                                       // room's mean share of the sky
     float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
-    float4 volumetricBoundsMax; // xyz = world-space upper corner
+    float4 volumetricBoundsMax; // xyz = upper corner, w = footprint mask enabled
+    uint volumetricFootprint[32]; // X bits for each Z row
 };
+
+// A bounded medium may leave parts of its footprint empty. Test before sampling any lights.
+static inline bool atomic_medium_contains(float3 point, float4 lower, float4 upper, constant uint* rows) {
+    if (upper.w < 0.5) { return true; }
+    float2 uv = (point.xz - lower.xz) / (upper.xz - lower.xz);
+    uint2 cell = uint2(clamp(uv * 32.0f, 0.0f, 31.0f));
+    return (rows[cell.y] & (1u << cell.x)) != 0u;
+}
 
 // Return (entry, length) along a unit primary ray. Spend all steps inside the visible medium,
 // even for a distant camera. A parallel ray on a slab face must not produce 0 * infinity.
