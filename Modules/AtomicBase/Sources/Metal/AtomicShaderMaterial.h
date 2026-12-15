@@ -59,7 +59,7 @@ struct ShaderMaterialFrame {
     float4 atmosphereRayleigh;        // rgb=Rayleigh scattering, w=Rayleigh scale height
     float4 atmosphereMie;             // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;    // xyz=planet center (world), w unused
-    float4 volumetricRender;          // x=volumetric raymarch jitter strength, y=temporal dither frame (TAA only), zw=reserved (appended)
+    float4 volumetricRender; // x=jitter strength, y=temporal dither frame, z=local-light anisotropy
     float4 clipPlane;                 // section-cut plane (nx,ny,nz,-distance); .zero = no cut (appended, inert for hosts)
     float4 clipCapColorAndEnabled;    // rgb=linear cap color, w=cut enabled (appended, inert for hosts)
     float4 rtShadowOptions;           // x=RT shadow mask active (0/1), y=mask layer count, z=surface atlas, w=map weight during fade (appended, inert for hosts)

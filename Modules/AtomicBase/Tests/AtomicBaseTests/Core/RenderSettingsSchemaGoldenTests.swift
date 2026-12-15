@@ -107,6 +107,8 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
         "shadow.skyOcclusion.shelteredDirectionalIntensity",
         "shadow.skyOcclusion.softness",
         "shadow.skyOcclusion.strength",
+        // Hosts can tune local lights separately from the shared inspector control.
+        "volumetric.localLightAnisotropy",
         // The host derives these from its geometry. Only the medium's appearance is scene-authored.
         "volumetric.footprintMask",
         "volumetric.worldBounds"

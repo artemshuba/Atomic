@@ -15,6 +15,7 @@ final class PathTracerAccumulationAuthorityTests: XCTestCase {
     private var mediumEdits: [(String, (inout RendererVolumetricSettings) -> Void)] { [
         ("enabled", { $0.isEnabled = false }), ("scattering", { $0.scattering = 0.2 }),
         ("absorption", { $0.absorption = 0.1 }), ("anisotropy", { $0.anisotropy = 0.4 }),
+        ("localLightAnisotropy", { $0.localLightAnisotropy = 0.8 }),
         ("ambientColor", { $0.ambientColor = Vector3(0.2, 0.4, 0.8) }),
         ("ambientIntensity", { $0.ambientIntensity = 0.8 }), ("distance", { $0.maxDistance = 30 }),
         ("samples", { $0.sampleCount = 16 }), ("heightFalloff", { $0.heightFalloff = 0.3 }),

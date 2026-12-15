@@ -198,6 +198,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
         var boundsMin: SIMD4<Float>
         var boundsMax: SIMD4<Float>
         var footprint: SIMD32<UInt32>
+        var localLightAnisotropy: Float
         var params: SIMD4<Float>
         var ambient: SIMD4<Float>
         var options: SIMD4<Float>
@@ -207,6 +208,7 @@ struct PathTracerFrameKey: Equatable, Sendable {
             boundsMin = settings.gpuBoundsMin
             boundsMax = settings.gpuBoundsMax
             footprint = settings.footprintMask ?? .zero
+            localLightAnisotropy = settings.resolvedLocalLightAnisotropy
             params = settings.gpuParams
             ambient = settings.gpuAmbient
             options = settings.gpuOptions

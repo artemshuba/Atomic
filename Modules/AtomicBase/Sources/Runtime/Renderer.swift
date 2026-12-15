@@ -211,6 +211,9 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
     public var absorption: Float
     /// Henyey-Greenstein phase asymmetry in `[-0.95, 0.95]`; positive values favor forward scatter.
     public var anisotropy: Float
+    /// Optional host override of the phase asymmetry for point and spot lights.
+    /// When absent, these lights follow ``anisotropy`` like directional lights.
+    public var localLightAnisotropy: Float?
     /// Constant ambient in-scatter color used for sky/fill contribution when the medium is lit.
     public var ambientColor: Vector3
     /// Multiplier for ``ambientColor``.
@@ -260,6 +263,7 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         scattering: Float = 0.03,
         absorption: Float = 0,
         anisotropy: Float = 0,
+        localLightAnisotropy: Float? = nil,
         ambientColor: Vector3 = Vector3(0.6, 0.65, 0.7),
         ambientIntensity: Float = 0.2,
         maxDistance: Float = 60,
@@ -283,6 +287,9 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
         self.scattering = max(0, scattering)
         self.absorption = max(0, absorption)
         self.anisotropy = max(-0.95, min(0.95, anisotropy))
+        self.localLightAnisotropy = localLightAnisotropy.flatMap {
+            $0.isFinite ? max(-0.95, min(0.95, $0)) : nil
+        }
         self.ambientColor = ambientColor
         self.ambientIntensity = max(0, ambientIntensity)
         self.maxDistance = max(0.001, maxDistance)
@@ -301,6 +308,7 @@ public struct RendererVolumetricSettings: Equatable, Sendable {
             scattering: scattering,
             absorption: absorption,
             anisotropy: anisotropy,
+            localLightAnisotropy: localLightAnisotropy,
             ambientColor: ambientColor,
             ambientIntensity: ambientIntensity,
             maxDistance: maxDistance,
@@ -388,11 +396,13 @@ extension RendererVolumetricSettings {
         SIMD4<Float>(maxDistance, Float(sampleCount), heightFalloff, height)
     }
 
+    var resolvedLocalLightAnisotropy: Float { localLightAnisotropy ?? anisotropy }
+
     /// `FrameUniforms.volumetricRender`: x=jitter strength; y is patched at frame assembly with
     /// the temporal dither frame (animated march noise and shadow PCF rotation under TAA, 0
-    /// otherwise); zw=reserved.
+    /// otherwise), z=phase asymmetry for point and spot lights, w=reserved.
     var gpuRender: SIMD4<Float> {
-        SIMD4<Float>(max(0, min(1, jitterStrength)), 0, 0, 0)
+        SIMD4<Float>(max(0, min(1, jitterStrength)), 0, resolvedLocalLightAnisotropy, 0)
     }
 }
 

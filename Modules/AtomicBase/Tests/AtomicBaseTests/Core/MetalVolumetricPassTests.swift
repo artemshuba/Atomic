@@ -171,9 +171,12 @@ final class MetalVolumetricPassTests: XCTestCase {
         renderer.pathTracerSettings.samplingBudget = .fixedSamples(2)
         renderer.bloom.isEnabled = false
         let size = CGSize(width: 32, height: 32)
-        func center(_ g: Float) async throws -> Int {
+        let lamp = scene.addLight(type: .point, intensity: 1, range: 10, position: Vector3(0, 0, -3.5))
+        let lampLight = try XCTUnwrap(lamp.getComponent(LightComponent.self))
+        let sunLight = try XCTUnwrap(sun.getComponent(LightComponent.self))
+        func center(_ g: Float, local: Float? = nil) async throws -> Int {
             renderer.volumetric = RendererVolumetricSettings(
-                isEnabled: true, scattering: 0.3, anisotropy: g, ambientIntensity: 0, maxDistance: 3)
+                isEnabled: true, scattering: 0.3, anisotropy: g, localLightAnisotropy: local, ambientIntensity: 0, maxDistance: 3)
             let result: RenderedImage?
             if renderer.renderMode == .realtime {
                 result = await renderer.renderAccumulatedImage(scene: scene, camera: camera, size: size, frames: 2)
@@ -186,11 +189,23 @@ final class MetalVolumetricPassTests: XCTestCase {
         }
         for mode in [RendererMode.realtime, .pathTracer] {
             renderer.renderMode = mode
+            sunLight.participatesInVolumetrics = true
+            lampLight.participatesInVolumetrics = false
             let forward = try await center(0.5)
             let isotropic = try await center(0)
             let backward = try await center(-0.5)
             XCTAssertGreaterThan(forward, isotropic, "\(mode)")
             XCTAssertGreaterThan(isotropic, backward, "\(mode)")
+            let sunWithOverride = try await center(0.5, local: -0.5)
+            XCTAssertEqual(sunWithOverride, forward, accuracy: 1, "\(mode)")
+
+            sunLight.participatesInVolumetrics = false
+            lampLight.participatesInVolumetrics = true
+            let inherited = try await center(0.5)
+            let overridden = try await center(-0.5, local: 0.5)
+            let reversed = try await center(0.5, local: -0.5)
+            XCTAssertEqual(overridden, inherited, accuracy: 2, "\(mode)")
+            XCTAssertGreaterThan(overridden, reversed, "\(mode)")
         }
     }
 

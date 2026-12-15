@@ -172,7 +172,8 @@ static float3 volumetric_light_radiance(float3 samplePosition,
     }
 
     // Photon travel is -lightDirection on arrival and -viewRayDirection towards the eye.
-    float phase = volumetric_hg_phase(dot(lightDirection, viewRayDirection), frame.volumetricParams.w);
+    float anisotropy = isDirectional ? frame.volumetricParams.w : frame.volumetricRender.z;
+    float phase = volumetric_hg_phase(dot(lightDirection, viewRayDirection), anisotropy);
     return max(light.colorAndIntensity.rgb, float3(0.0))
         * max(light.colorAndIntensity.w, 0.0)
         * volumetricMultiplier

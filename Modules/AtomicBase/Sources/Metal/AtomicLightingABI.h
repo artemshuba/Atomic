@@ -139,7 +139,7 @@ struct FrameUniforms {
     float4 atmosphereRayleigh;       // rgb=Rayleigh scattering, w=Rayleigh scale height
     float4 atmosphereMie;            // x=Mie scattering, y=Mie scale height, z=anisotropy g, w=Mie extinction
     float4 atmospherePlanetCenter;   // xyz=planet center (world), w unused
-    float4 volumetricRender;         // x=raymarch jitter strength (0=centered steps), y=TAA dither frame (else 0; march + shadow PCF noise), zw=reserved
+    float4 volumetricRender; // x=jitter strength, y=temporal dither frame, z=local-light anisotropy
     float4 clipPlane;                // section cut equation (nx,ny,nz,-distance); keep if dot(clipPlane,float4(worldPos,1))>=0. .zero disables.
     float4 clipCapColorAndEnabled;   // rgb=linear cap color, w=cut enabled (1/0)
     float4 rtShadowOptions;          // x=RT shadow mask active (0/1), y=mask layer count, z=surface atlas, w=map weight during fade

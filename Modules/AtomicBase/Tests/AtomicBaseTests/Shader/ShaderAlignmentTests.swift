@@ -953,8 +953,9 @@ final class ShaderAlignmentTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.boundsMax), 16)
         XCTAssertEqual(MemoryLayout<GPUPathTracerBVHNode>.offset(of: \.data), 32)
 
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 624)
-        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 624)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.size, 640)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.stride, 640)
+        XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricRender), 624)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricFootprint), 496)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricBoundsMin), 464)
         XCTAssertEqual(MemoryLayout<GPUPathTracerUniforms>.offset(of: \.volumetricBoundsMax), 480)

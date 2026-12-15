@@ -53,7 +53,7 @@ struct GPUFrameUniforms {
     var atmosphereRayleigh: SIMD4<Float> = .zero
     var atmosphereMie: SIMD4<Float> = .zero
     var atmospherePlanetCenter: SIMD4<Float> = .zero
-    /// x = volumetric raymarch jitter strength (0 = centered steps), yzw = reserved. Packed by
+    /// x = volumetric raymarch jitter strength, y = temporal dither frame, z = local-light anisotropy. Packed by
     /// ``RendererVolumetricSettings``. Appended slot — never reorder (shared GPU-layout rule).
     var volumetricRender: SIMD4<Float> = .zero
     /// Section-cut clip plane equation `(nx, ny, nz, -distance)`: a fragment is kept when
@@ -683,6 +683,7 @@ struct GPUPathTracerUniforms {
     var volumetricBoundsMin: SIMD4<Float> = .zero
     var volumetricBoundsMax: SIMD4<Float> = .zero
     var volumetricFootprint: SIMD32<UInt32> = .zero
+    var volumetricRender: SIMD4<Float> = .zero // z = local-light anisotropy, as in raster
 }
 
 struct GPUSelectionWireVertex {

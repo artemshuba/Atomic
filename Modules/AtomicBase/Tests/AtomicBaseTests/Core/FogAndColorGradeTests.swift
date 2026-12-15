@@ -42,6 +42,16 @@ final class FogAndColorGradeTests: XCTestCase {
 
     // MARK: - Volumetric settings + packing
 
+    func testLocalPhaseInheritsAndSanitizesWithoutChangingDirectionalPhase() {
+        var settings = RendererVolumetricSettings(anisotropy: 0.12)
+        XCTAssertEqual(settings.gpuRender.z, 0.12)
+        settings.localLightAnisotropy = 1.5
+        XCTAssertEqual(settings.sanitized().gpuRender.z, 0.95)
+        XCTAssertEqual(settings.sanitized().gpuParams.w, 0.12)
+        settings.localLightAnisotropy = .nan
+        XCTAssertEqual(settings.sanitized().gpuRender.z, 0.12)
+    }
+
     func testVolumetricDefaultsAreDisabledAndPackZeroEnableFlag() {
         let volumetric = RendererVolumetricSettings()
         XCTAssertFalse(volumetric.isEnabled)
