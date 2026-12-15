@@ -290,6 +290,9 @@ public final class OrbitCameraControllerComponent: Component {
     /// The pan plane of the gesture that produced the current ``panVelocity``, so inertial glide
     /// continues in the same plane the drag used (ground vs screen).
     private var panMomentumMode: OrbitCameraPanMode = .screenPlane
+    /// The pointer's motion over the last moments of an orbit and of a pan, which the glide after it starts from.
+    private var orbitDrag = OrbitCameraDragMotion()
+    private var panDrag = OrbitCameraDragMotion()
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
@@ -425,14 +428,20 @@ public final class OrbitCameraControllerComponent: Component {
             let gestureMode: OrbitCameraPanMode = canPanWithLeftMouse ? shiftLeftPanMode : panMode
             rig.pan(mouseDelta: mouseDelta, mode: gestureMode)
             panMomentumMode = gestureMode
-            panVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
+            panDrag.add(mouseDelta, duration: simulationDeltaTime)
+            panVelocity = motionSettings.isEnabled ? panDrag.velocity : .zero
             orbitVelocity = .zero
+            orbitDrag = OrbitCameraDragMotion()
         } else if isOrbiting {
             focusAnimation = nil
             rig.orbit(mouseDelta: mouseDelta)
-            orbitVelocity = velocity(from: mouseDelta, deltaTime: simulationDeltaTime)
+            orbitDrag.add(mouseDelta, duration: simulationDeltaTime)
+            orbitVelocity = motionSettings.isEnabled ? orbitDrag.velocity : .zero
             panVelocity = .zero
+            panDrag = OrbitCameraDragMotion()
         } else {
+            orbitDrag = OrbitCameraDragMotion()
+            panDrag = OrbitCameraDragMotion()
             applyMomentum(deltaTime: simulationDeltaTime)
             applyFocusAnimation(deltaTime: simulationDeltaTime)
         }
@@ -528,6 +537,8 @@ public final class OrbitCameraControllerComponent: Component {
     public func resetMotion() {
         orbitVelocity = .zero
         panVelocity = .zero
+        orbitDrag = OrbitCameraDragMotion()
+        panDrag = OrbitCameraDragMotion()
         zoomTargetDistance = nil
         focusAnimation = nil
     }
@@ -803,11 +814,6 @@ public final class OrbitCameraControllerComponent: Component {
             rig.sanitize()
             self.zoomTargetDistance = nil
         }
-    }
-
-    private func velocity(from delta: Vector2, deltaTime: Float) -> Vector2 {
-        guard motionSettings.isEnabled, delta != .zero else { return .zero }
-        return delta / deltaTime
     }
 
     private func zoomedDistance(from distance: Float, scrollDelta: Float) -> Float {

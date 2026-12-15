@@ -176,6 +176,23 @@ final class RenderLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testUpdatingOncePerFrameAdvancesEveryFrameByItsOwnTime() throws {
+        let renderer = try RenderLoopSpyRenderer()
+        let renderLoop = RenderLoop(renderer: renderer)
+        let scene = Scene()
+        let component = UpdateSpyComponent()
+        scene.root.addComponent(component)
+        renderLoop.setScene(scene)
+        XCTAssertFalse(renderLoop.updatesOncePerFrame)
+        renderLoop.updatesOncePerFrame = true
+
+        for delta: Float in [0.0082, 0.0085, 0.004, 1, 0, .nan] { renderLoop.tick(delta) }
+
+        XCTAssertEqual(component.updateDeltas, [0.0082, 0.0085, 0.004, 0.1])
+        XCTAssertEqual(renderer.renderCallCount, 6)
+    }
+
+    @MainActor
     func testLargeTickDeltaIsClampedBeforeFixedUpdates() throws {
         let renderer = try RenderLoopSpyRenderer()
         let renderLoop = RenderLoop(renderer: renderer)

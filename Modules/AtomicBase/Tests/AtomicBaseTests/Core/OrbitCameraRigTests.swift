@@ -92,6 +92,29 @@ final class OrbitCameraRigTests: XCTestCase {
         resetInput()
     }
 
+    /// At 120 Hz a 60 Hz mouse moves in every second update: the glide must not depend on which came last.
+    @MainActor
+    func testGlideAfterADragDoesNotDependOnHowEventsFallIntoUpdates() {
+        func releaseVelocity(deltas: [Float], rate: Float) -> Float {
+            resetInput()
+            let controller = OrbitCameraControllerComponent(
+                rig: OrbitCameraRig(target: .zero, distance: 5, orbitSensitivity: 1))
+            Input.shared.setLeftMouseButtonPressed(true)
+            for delta in deltas {
+                Input.shared.setMouseDelta(Vector2(delta, 0))
+                controller.update(deltaTime: 1 / rate)
+            }
+            return controller.motionSnapshot.yawVelocity
+        }
+
+        let steady = releaseVelocity(deltas: [0.1, 0.1, 0.1], rate: 60)
+        XCTAssertEqual(steady, -6, accuracy: 1e-3)
+        XCTAssertEqual(releaseVelocity(deltas: [0.1, 0, 0.1, 0], rate: 120), steady, accuracy: 1e-3)
+        XCTAssertEqual(releaseVelocity(deltas: [0, 0.1, 0, 0.1], rate: 120), steady, accuracy: 1e-3)
+        XCTAssertEqual(releaseVelocity(deltas: [0.1, 0.1, 0, 0], rate: 120), 0, "held still before the release")
+        resetInput()
+    }
+
     @MainActor
     func testOrbitCanRequireModifier() {
         resetInput()

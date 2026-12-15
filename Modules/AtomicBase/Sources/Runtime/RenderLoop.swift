@@ -84,9 +84,21 @@ public final class RenderLoop {
         }
     }
 
+    /// Whether ``tick(_:)`` advances the scene once per frame, by the time the frame took, instead of in
+    /// steps of ``fixedDelta``. Off by default.
+    ///
+    /// Then every frame shows a new state on any display: with 60 Hz steps every second frame at 120 Hz
+    /// repeats the last one, and a step as long as the frame still skips or doubles when the frames'
+    /// timing varies. For viewports whose components follow the pointer or ease by elapsed time. A
+    /// simulation that must repeat exactly (physics, replays) keeps the fixed steps. The elapsed time is
+    /// clamped as for fixed steps, and a tick with none does not advance the scene.
+    public var updatesOncePerFrame = false {
+        didSet { deltaAccumulator = 0 }
+    }
+
     private var deltaAccumulator: Float = 0
     private var maxFrameDelta: Float = 1.0 / 10.0
-    
+
     /// Scene currently driven by this loop.
     public private(set) var scene: Scene?
     /// Optional camera node used instead of the scene's active camera.
@@ -104,7 +116,7 @@ public final class RenderLoop {
     /// draws only when asked, so the request is replayed once a frame completes; otherwise a change
     /// made during that frame (a settings switch) would wait for the next camera move.
     private var hasCoalescedRenderRequest = false
-    
+
     private var currentDrawableSize: CGSize = .zero
     var renderRequestHandler: (@MainActor () -> Void)?
     var continuousRenderingRequestHandler: (@MainActor (TimeInterval) -> Void)?
@@ -176,7 +188,7 @@ public final class RenderLoop {
         applyProjectionLayoutToCameras()
         requestRender()
     }
-    
+
     /// Sets the scene driven by this loop and clears renderer resource caches.
     public func setScene(_ scene: Scene) {
         renderer.clearResourceCache()
@@ -249,18 +261,12 @@ public final class RenderLoop {
             requestContinuousRendering(for: RenderLoop.defaultContinuousRenderDuration)
         }
 
-        // --- Update (fixed step) ---
-        // Accumulate elapsed real time and drain it one fixed step at a time. The remainder
-        // (less than one step) is carried in `deltaAccumulator` to the next tick — never
-        // discarded — so long-run simulation time stays accurate. Rendering below shows the
-        // latest completed state without interpolating by that remainder (audit F8 tradeoff,
-        // documented in `fixedDelta` and ENGINE_CONTRACTS "Tick Contract").
-        let step = _fixedDelta
+        // --- Update ---
         let clampedDelta = deltaTime.isFinite ? min(max(0, deltaTime), maxFrameDelta) : 0
-        deltaAccumulator += clampedDelta
-        while deltaAccumulator >= step {
-            scene.update(step)
-            deltaAccumulator -= step
+        if !updatesOncePerFrame {
+            advanceInFixedSteps(scene, by: clampedDelta)
+        } else if clampedDelta > 0 {
+            scene.update(clampedDelta)
         }
         renderCameraOverride?.updateDetachedSubtree(deltaTime: clampedDelta)
         applySceneRenderSettingsIfNeeded(scene)
@@ -271,7 +277,7 @@ public final class RenderLoop {
         } else if renderCameraOverride != nil || scene.activeCamera != nil {
             didLogMissingRenderCamera = false
         }
-        
+
         renderer.render(scene: scene, cameraOverride: renderCameraOverride) { [weak self] outcome in
             guard let self else { return }
             if outcome == .coalesced {
@@ -293,6 +299,20 @@ public final class RenderLoop {
             if outcome == .presented {
                 frameRendered.send()
             }
+        }
+    }
+
+    /// Accumulates `delta` seconds of elapsed real time and drains it one fixed step at a time. The
+    /// remainder (less than one step) is carried in `deltaAccumulator` to the next tick — never
+    /// discarded — so long-run simulation time stays accurate. Rendering shows the latest completed
+    /// state without interpolating by that remainder (a tradeoff documented in
+    /// `fixedDelta`).
+    private func advanceInFixedSteps(_ scene: Scene, by delta: Float) {
+        let step = _fixedDelta
+        deltaAccumulator += delta
+        while deltaAccumulator >= step {
+            scene.update(step)
+            deltaAccumulator -= step
         }
     }
 
