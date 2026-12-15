@@ -1,3 +1,4 @@
+#define ATOMIC_PT_PANEL_VARIANTS 1
 #include "PathTracer/PathTracerIntegrator.h"
 using namespace raytracing;
 

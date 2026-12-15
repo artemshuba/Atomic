@@ -405,7 +405,12 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
                     material: textured,
                     pinningWith: &texturePins))
             } else {
-                self = .basic(RenderBasicMaterialSnapshot(shaderFallback: material))
+                var basic = RenderBasicMaterialSnapshot(shaderFallback: material)
+                if let model = material.panelSurface {
+                    basic.panel = RenderPanelSnapshot(model: model, control: material.parameters.vector0,
+                        maps: model == .woven ? material.textures.prefix(2).map { texturePins.pin($0) } : [])
+                }
+                self = .basic(basic)
             }
         case .some(let material):
             self = .fallback(cullMode: material.cullMode)
@@ -415,8 +420,16 @@ public enum RenderMaterialSnapshot: Sendable, Equatable {
     }
 }
 
+/// Only non-raster captures carry these live inputs. Raster fragments bind their own textures.
+struct RenderPanelSnapshot: Equatable, Sendable {
+    let model: PanelSurface
+    let control: SIMD4<Float>
+    var maps: [TextureReference]
+}
+
 /// `Sendable` snapshot of a ``BasicMaterial`` (see that type for field meanings).
 public struct RenderBasicMaterialSnapshot: Sendable, Equatable {
+    var panel: RenderPanelSnapshot?
     /// Complete scalar surface parameter set.
     public let surface: SurfaceProperties
     /// Whether the material emits and ignores lighting.
@@ -641,6 +654,11 @@ extension RenderMaterialSnapshot {
             return .texture(texture.unpinnedIdentity)
         case .portalBackdrop(let backdrop):
             return .portalBackdrop(backdrop.unpinnedIdentity)
+        case .basic(var basic) where basic.panel != nil:
+            if let maps = basic.panel?.maps, !maps.isEmpty {
+                basic.panel?.maps = maps.map(\.unpinnedIdentity)
+            }
+            return .basic(basic)
         case .basic, .grid, .fallback:
             return self
         }

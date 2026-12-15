@@ -701,6 +701,13 @@ struct AtomicSurface {
     float3 emission;          // linear additive emission (pre-exposure)
 };
 
+#include "AtomicPanelSurface.h"
+
+static inline AtomicSurface atomic_panel_surface(AtomicPanelFinish f) {
+    return {f.baseColor, 1., f.normal, f.roughness, 0., f.specular, f.clearcoat,
+            f.clearcoatRoughness, f.ambientOcclusion, float3(0.)};
+}
+
 /// Optional sheen lobe for a host surface: the soft rim light of fibres (cloth, velvet, peach skin), on
 /// top of the surface's specular. Pass it to `atomic_shade_surface_sheen`.
 struct AtomicSheen {

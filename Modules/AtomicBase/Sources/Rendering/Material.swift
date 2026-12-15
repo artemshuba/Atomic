@@ -2003,15 +2003,25 @@ public struct ShaderMaterialParameters: Sendable, Equatable {
     }
 }
 
-/// Raster-only custom shader material.
+/// A shared procedural finish evaluated by a raster fragment and by both GPU path tracers.
+/// UV and UV1.y encode a part-space position in metres (depth biased by 8). Vertex colour
+/// carries the panel coordinates and tag.
+public enum PanelSurface: String, Sendable, Codable {
+    /// A normal/height atlas and a woven swatch in the first two linear texture slots.
+    case woven
+    /// Analytic grain and gathered seams around a diamond lattice.
+    case tufted
+}
+
+/// Custom raster shader material with an optional shared procedural finish.
 ///
 /// `ShaderMaterial` stores engine-owned data only: a stable shader ID, fixed-size parameter vectors,
 /// optional texture references, culling, and a standard fallback surface. The Metal backend executes
 /// custom code only after a host registers a matching ``MetalShaderMaterialDefinition`` with
 /// ``MetalRenderer/registerShaderMaterial(_:)``. Non-Metal renderers, RT/PT paths, shadow/depth
-/// passes, and unregistered shader IDs use ``fallbackSurface``; RT/PT paths use
-/// ``nonRasterFallback`` instead when one is set. A material with a ``baked`` stand-in draws that
-/// everywhere instead of its fragment.
+/// passes, and unregistered shader IDs normally use ``fallbackSurface``. Traced paths prefer
+/// ``nonRasterFallback`` and then ``baked``. If both are absent the path tracer evaluates
+/// ``panelSurface`` when set. A bake also replaces the fragment in raster rendering.
 ///
 /// - Important: Do not store raw Metal objects or shader source strings in the material. Register
 ///   compiled Metal functions on the renderer and keep the material as serializable scene data.
@@ -2031,6 +2041,12 @@ public final class ShaderMaterial: Material {
     }
     /// Fixed parameter payload uploaded to the fragment function at buffer slot 5.
     public var parameters: ShaderMaterialParameters {
+        didSet { captureRevision &+= 1 }
+    }
+    /// Opt in to the matching panel evaluator from AtomicPanelSurface.h at traced hits.
+    /// Vector 0 carries linear dye RGB and woven parallax strength. Explicit textured
+    /// fallbacks and bakes take precedence. Nil keeps the standard fallback.
+    public var panelSurface: PanelSurface? {
         didSet { captureRevision &+= 1 }
     }
     /// Custom texture references uploaded to texture slots 18...21.

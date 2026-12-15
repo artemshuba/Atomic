@@ -14,6 +14,7 @@ final class RendererFeatureDefaultsTests: XCTestCase {
     func testFeaturesOffByDefaultStayOff() throws {
         let renderer = try makeRenderer()
 
+        XCTAssertNil(ShaderMaterial(shaderID: "test.defaults").panelSurface)
         XCTAssertFalse(renderer.buildsHiZPyramid)
         XCTAssertFalse(renderer.usesHiZVisibilityCulling)
         XCTAssertFalse(renderer.ambientOcclusion.isEnabled)

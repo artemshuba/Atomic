@@ -3,6 +3,7 @@
 #pragma once
 #include "PathTracerIntersect.h"
 #include "PathTracerShading.h"
+#include "PathTracerPanels.h"
 
 // P0 path-state foundation: trace one full light path for a pixel sample. A bounded loop with
 // throughput tracking and Russian roulette replaces the former fixed 1-bounce gather, so diffuse
@@ -315,9 +316,19 @@ static inline float3 pt_trace_path(float3 origin,
 
         bool isEmissive = hit.triangle.material.z > 0.5;
         bool lightingEnabled = hit.triangle.normalAndLighting.w > 0.5;
-        PreviewMaterialSample material = preview_material_sample(
-            hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
-            int(uniforms.cameraLens.w));
+        PreviewMaterialSample material;
+        if (ptPanels && hit.triangle.v0.w < 0.) {
+            PTPanelMaps maps = {materialTextureAtlas, materialTextureRegions, materialTextureRegionCount,
+                                materialSampler, hit.triangle.clearcoat.zw};
+            // Estimate the primary footprint from the lens. Beyond the first hit keep fine
+            // relief but integrate it over the stochastic paths instead of using camera LOD.
+            float pixel = bounce == 0u ? 2.*hit.distance*uniforms.viewport.z/uniforms.viewport.y : .0005;
+            material = pt_panel_material(hit, -rayDir, clamp(pixel,.00015,.025), maps);
+        } else {
+            material = preview_material_sample(
+                hit, materialTextureAtlas, materialTextureRegions, materialTextureRegionCount, materialSampler,
+                int(uniforms.cameraLens.w));
+        }
 
         if (bounce == 0u) {
             outPrimaryDistance = hit.distance;

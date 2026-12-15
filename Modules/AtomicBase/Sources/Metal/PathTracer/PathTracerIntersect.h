@@ -241,6 +241,7 @@ static inline void preview_accept_triangle_hit(thread PreviewHit& hit,
     hit.lightmapUV = triangle.lightmapUV01.xy * w
         + triangle.lightmapUV01.zw * barycentricUV.x
         + triangle.lightmapUV2AndCount.xy * barycentricUV.y;
+    hit.barycentric = barycentricUV;
     hit.triangle = triangle;
     hit.didHit = true;
     pt_map_hit(hit);

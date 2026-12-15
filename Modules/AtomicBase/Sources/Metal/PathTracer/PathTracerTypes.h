@@ -310,6 +310,7 @@ struct PathTracerDepthOut {
 };
 
 struct PreviewHit {
+    float2 barycentric;
     float distance;
     float3 position;
     // Where the *smooth* surface the vertex normals describe passes for this hit — the Phong-

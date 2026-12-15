@@ -136,6 +136,9 @@ final class MetalPathTracerPass {
     private var maximumDimension: Int
     private var pipeline: MTLComputePipelineState?
     private var metalRTPipeline: MTLComputePipelineState?
+    private var panelPipeline: MTLComputePipelineState?
+    private var panelRTPipeline: MTLComputePipelineState?
+    private var usesPanels = false
     private var resolvePipeline: MTLComputePipelineState?
     /// The library ``configure(library:)`` was given. The pipelines build from it on the first render:
     /// on a cold Metal cache they take most of a second, which a renderer that never path-traces would
@@ -366,22 +369,30 @@ final class MetalPathTracerPass {
         )
     }
 
-    private func makeTracePipeline(library: MTLLibrary, function name: String) throws -> MTLComputePipelineState {
+    private func makeTracePipeline(library: MTLLibrary, function name: String, panels: Bool = false) throws -> MTLComputePipelineState {
         // Bound the heavy RT kernel to four SIMD groups so the compiler can plan for smaller groups.
         // Qualified against the legacy 1024-thread pipeline on M4 Pro, with identical output bytes.
         // Leave the compute fallback and older GPU families unchanged until separately measured.
         let limit = traceThreadgroupLimit ?? (
             name == "path_tracer_metal_rt_first_hit" && device.supportsFamily(.apple9) ? 128 : 0)
-        guard limit > 0 else {
-            return try MetalPipelineFactory.makeComputePipelineState(device: device, library: library, function: name)
-        }
-        guard let function = library.makeFunction(name: name) else {
-            throw MetalRendererError.functionNotFound(name)
-        }
+        let constants = MTLFunctionConstantValues()
+        var enabled = panels
+        constants.setConstantValue(&enabled, type: .bool, index: 12)
+        let function = try library.makeFunction(name: name, constantValues: constants)
         let descriptor = MTLComputePipelineDescriptor()
         descriptor.computeFunction = function
         descriptor.maxTotalThreadsPerThreadgroup = limit
         return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
+    }
+
+    /// Keep the ordinary integrator free of panel texture reads and procedural math.
+    private func panelTracePipeline(hardware: Bool) throws -> MTLComputePipelineState {
+        if let cached = hardware ? panelRTPipeline : panelPipeline { return cached }
+        let name = hardware ? "path_tracer_metal_rt_first_hit" : "path_tracer_first_hit"
+        guard let library else { throw MetalRendererError.functionNotFound(name) }
+        let state = try makeTracePipeline(library: library, function: name, panels: true)
+        if hardware { panelRTPipeline = state } else { panelPipeline = state }
+        return state
     }
 
     var configuredTraceThreadgroupLimits: [Int] {
@@ -431,6 +442,8 @@ final class MetalPathTracerPass {
         library = nil
         pipeline = nil
         metalRTPipeline = nil
+        panelPipeline = nil
+        panelRTPipeline = nil
         resolvePipeline = nil
         seedPipeline = nil
         denoiseTemporalPipeline = nil
@@ -613,7 +626,7 @@ final class MetalPathTracerPass {
     }
 
     private func renderUsingPipeline(
-        _ firstHitPipeline: MTLComputePipelineState,
+        _ ordinaryPipeline: MTLComputePipelineState,
         backend: RayTracingBackend,
         metalRTAccelerationFrame: MetalRTAccelerationStructureFrame?,
         snapshot: SceneRenderSnapshot,
@@ -660,6 +673,19 @@ final class MetalPathTracerPass {
         // or lens change. The continuity comparison preserves camera pose/projection reprojection.
         let historyContentChanged = isContentDiscontinuity(previous: accumulationKey, next: nextAccumulationKey)
         let accumulationRestarts = accumulationKey != nextAccumulationKey
+        if accumulationRestarts {
+            usesPanels = snapshot.items.contains { item in
+                if case .basic(let basic) = item.material { return basic.panel != nil }
+                return false
+            }
+        }
+        let firstHitPipeline: MTLComputePipelineState
+        if usesPanels {
+            guard let specialized = try? panelTracePipeline(hardware: metalRTAccelerationFrame != nil) else { return nil }
+            firstHitPipeline = specialized
+        } else {
+            firstHitPipeline = ordinaryPipeline
+        }
         resetAccumulationIfNeeded(nextAccumulationKey)
         var transportHistoryDidReset = historyContentChanged
         var historyDidReset = historyContentChanged || presentationChanged
@@ -1965,11 +1991,18 @@ final class MetalPathTracerPass {
                         motionRows: motionDeltaRows(motionDeltas[index])
                     )
                 }
-                return packTriangle(
-                    triangle,
-                    lanes: lanesByGeometryIndex[index],
-                    motionRows: motionRowsByGeometryIndex[index]
-                )
+                let lanes = lanesByGeometryIndex[index]
+                var packed = packTriangle(triangle, lanes: lanes, motionRows: motionRowsByGeometryIndex[index])
+                if lanes.textureMapping < 0 {
+                    let item = snapshot.items[index]
+                    let base = triangle.triangleIndex * 3
+                    func panel(_ i: Int) -> Vector3 {
+                        let j = item.indices.isEmpty ? i : Int(item.indices[i])
+                        return item.vertices[j].color
+                    }
+                    packed.setPanelCoordinates(panel(base), panel(base + 1), panel(base + 2))
+                }
+                return packed
             },
             nodes: accelerationStructure.nodes.map(packNode),
             rootNodeIndex: accelerationStructure.rootNodeIndex.map { UInt32(clamping: $0) },
@@ -2045,6 +2078,9 @@ final class MetalPathTracerPass {
                 lanes: lanes,
                 motionRows: motionRows
             )
+            if lanes.textureMapping < 0 {
+                triangles[slot].setPanelCoordinates(vertices[i0].color, vertices[i1].color, vertices[i2].color)
+            }
         }
     }
 
@@ -2070,7 +2106,10 @@ final class MetalPathTracerPass {
                 candidates = textureReferences(for: material)
             case .portalBackdrop(let material):
                 candidates = material.layers.compactMap(\.texture)
-            case .basic, .grid, .fallback:
+            case .basic(let basic):
+                guard let panel = basic.panel else { continue }
+                candidates = panel.maps
+            case .grid, .fallback:
                 continue
             }
             // An animated reference contributes its whole frame set, so selecting a frame later is a
@@ -2432,7 +2471,7 @@ final class MetalPathTracerPass {
     ) -> MaterialTriangleLanes {
         let slots = textureSlots(for: material, in: textureSlotsByReference)
         let baked = bakedLightingSlots(for: material, in: textureSlotsByReference)
-        return MaterialTriangleLanes(
+        var lanes = MaterialTriangleLanes(
             lightingFlag: lightingFlag(for: material),
             baseColorAndRoughness: baseColorAndRoughness(for: material),
             material: materialOptions(for: material, diffuseTextureSlot: slots.x),
@@ -2458,6 +2497,15 @@ final class MetalPathTracerPass {
             meanMapColor: meanMapColor(for: material),
             diffuseTransmission: diffuseTransmission(for: material)
         )
+        if case .basic(let basic) = material, let panel = basic.panel {
+            // Negative mapping values select a panel. Ordinary mappings are nonnegative.
+            // The two unused clearcoat lanes name the data maps. W stores the parallax control.
+            lanes.textureMapping = panel.model == .woven ? -1 : -2
+            lanes.clearcoat.z = textureSlot(for: panel.maps.first, in: textureSlotsByReference)
+            lanes.clearcoat.w = textureSlot(for: panel.maps.dropFirst().first, in: textureSlotsByReference)
+            lanes.baseColorAndRoughness = panel.control
+        }
+        return lanes
     }
 
     private static func textureMapping(for material: RenderMaterialSnapshot) -> Float {
@@ -3215,5 +3263,15 @@ extension MetalPathTracerPass {
             texture = ObjectIdentifier(cube.texture)
             intensity = cube.intensity
         }
+    }
+}
+
+private extension GPUPathTracerTriangle {
+    /// Panels have no baked light layers or PBR map factors. Store the three corners in
+    /// their place so an ordinary triangle pays no additional storage or bandwidth.
+    mutating func setPanelCoordinates(_ a: Vector3, _ b: Vector3, _ c: Vector3) {
+        lightmapSlots = SIMD4(a.x, a.y, a.z, 0)
+        lightLayerWeights = SIMD4(b.x, b.y, b.z, 0)
+        textureFactors = SIMD4(c.x, c.y, c.z, 0)
     }
 }

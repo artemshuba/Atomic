@@ -106,6 +106,7 @@ let package = Package(
                 .copy("Metal/AtomicLightingABI.h"),
                 .copy("Metal/AtomicShaderMaterial.h"),
                 .copy("Metal/AtomicSurfaceShader.h"),
+                .copy("Metal/AtomicPanelSurface.h"),
                 .copy("Metal/AtomicForwardShading.h"),
                 .copy("Metal/AtomicAerialPerspective.h"),
                 // Baked Heitz LTC (Linearly Transformed Cosines) fit tables for

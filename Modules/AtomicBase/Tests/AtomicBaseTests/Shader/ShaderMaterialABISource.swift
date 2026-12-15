@@ -40,8 +40,8 @@ enum ShaderMaterialABISource {
     }
 
     /// `AtomicSurfaceShader.h` with its includes inlined (the lighting ABI, the shader-material header,
-    /// the shared forward-shading composition, and the aerial-perspective header they both pull in —
-    /// its include guard makes the repeated textual inclusion a no-op), ready to prepend to a host
+    /// panel models, forward shading and their dependencies. The aerial-perspective header uses
+    /// an include guard to handle repeated expansion), ready to prepend to a host
     /// surface-shader fragment that declares `ATOMIC_SURFACE_LIGHTING_BINDINGS`.
     static func surfaceHeader(file: StaticString = #filePath) throws -> String {
         let dir = metalDirectory(file: file)
@@ -52,6 +52,7 @@ enum ShaderMaterialABISource {
         source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
+        source = source.replacingOccurrences(of: "#include \"AtomicPanelSurface.h\"", with: try read("AtomicPanelSurface.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
         return source
     }

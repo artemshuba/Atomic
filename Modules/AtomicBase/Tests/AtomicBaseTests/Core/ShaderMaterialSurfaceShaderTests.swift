@@ -15,22 +15,8 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             .standardizedFileURL
     }
 
-    /// `AtomicSurfaceShader.h` `#include`s `AtomicShaderMaterial.h` and the shared lighting composition
-    /// `AtomicForwardShading.h`. Compiling from a source string (`makeLibrary(source:)`) has no include search
-    /// path, so we inline both includes here — a build-time host compiling a `.metal` file resolves them from
-    /// the include path instead.
     private func surfaceShaderSource(fragmentBody: String) throws -> String {
-        func read(_ name: String) throws -> String {
-            try String(contentsOf: metalDirectory.appendingPathComponent(name), encoding: .utf8)
-        }
-        var source = try read("AtomicSurfaceShader.h")
-        source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
-        source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
-        source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
-        // Both of the above pull in the shared aerial-perspective header; inline it too (the include guard
-        // makes the second textual inclusion a no-op).
-        source = source.replacingOccurrences(of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
-        return source + "\n" + fragmentBody
+        try ShaderMaterialABISource.surfaceHeader() + "\n" + fragmentBody
     }
 
     /// A host surface-shader fragment: fills `AtomicSurface` from its params and returns `atomic_shade_surface`,
