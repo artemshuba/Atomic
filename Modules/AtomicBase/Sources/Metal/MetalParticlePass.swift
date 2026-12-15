@@ -240,9 +240,8 @@ final class MetalParticlePass: @unchecked Sendable {
         descriptor.colorAttachments[0].rgbBlendOperation = .add
         descriptor.colorAttachments[0].alphaBlendOperation = .add
         descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        descriptor.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
+        descriptor.colorAttachments[0].writeMask = [.red, .green, .blue]
         descriptor.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        descriptor.colorAttachments[0].destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
         descriptor.depthAttachmentPixelFormat = depthFormat
 
         let state = try? device.makeRenderPipelineState(descriptor: descriptor)

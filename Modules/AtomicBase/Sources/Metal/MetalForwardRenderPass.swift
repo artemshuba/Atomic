@@ -228,7 +228,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
 
     /// Test seam: the registered-material alpha-blend pipeline the reduced pass would bind for
     /// `shaderID` against a target of `colorFormat`. Mirrors the draw encoder's lookup
-    /// (`.alphaBlend`, sampleCount 1) so a test can assert the registry builds a variant matching the
+    /// (`.reducedCoverage`, sampleCount 1) so a test can assert the registry builds a variant matching the
     /// reduced target's format instead of the configured drawable format. Not used on the render path.
     func reducedTargetShaderMaterialPipelineForTesting(
         shaderID: String,
@@ -238,7 +238,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             shaderID: shaderID,
             colorFormat: colorFormat,
             sampleCount: 1,
-            isBlendingEnabled: true
+            isBlendingEnabled: true, writesCoverage: true
         )?.state
     }
 
@@ -788,7 +788,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         let effectiveTransparentPipeline: MTLRenderPipelineState?
         if layerMode == .reducedResolutionOnly, let targetColorFormat {
             effectiveTransparentPipeline = pipelines.reducedTargetTransparentPipeline(
-                colorFormat: targetColorFormat, sampleCount: sampleCount)
+                colorFormat: targetColorFormat, sampleCount: sampleCount, writesCoverage: true)
         } else {
             effectiveTransparentPipeline = transparentPipeline
         }
@@ -1194,7 +1194,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                let effectiveTransparentPipeline,
                let depthReadOnlyState {
                 let reducedUsage = drawEncoder.bindingUsage(
-                    of: drawEncoder.reducedResolutionMainItemSnapshots, cold: cold, mode: .alphaBlend,
+                    of: drawEncoder.reducedResolutionMainItemSnapshots, cold: cold, mode: .reducedCoverage,
                     sampleCount: 1, colorFormat: reducedColorFormat)
                 bindFragmentFrameResources(reducedUsage)
                 drawEncoder.encoderState.setTriangleFillMode(itemFillMode, on: encoder)
@@ -1208,7 +1208,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
                     frameSlot: frameSlot,
                     instanceFrame: instanceFrame,
                     basePipeline: effectiveTransparentPipeline,
-                    shaderPipelineMode: .alphaBlend,
+                    shaderPipelineMode: .reducedCoverage,
                     sampleCount: 1,
                     shaderColorFormat: reducedColorFormat
                 )

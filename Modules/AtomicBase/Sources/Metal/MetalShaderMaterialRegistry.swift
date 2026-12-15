@@ -77,7 +77,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
 
     /// The pass a pipeline draws in.
     private enum Target: Hashable {
-        case forward(color: MTLPixelFormat, depth: MTLPixelFormat, sampleCount: Int, isBlendingEnabled: Bool)
+        case forward(color: MTLPixelFormat, depth: MTLPixelFormat, sampleCount: Int, isBlendingEnabled: Bool, writesCoverage: Bool)
         /// Its color attachments (rgba16Float accum + r8Unorm reveal) and single sampling are fixed.
         case weightedOIT(depth: MTLPixelFormat)
     }
@@ -97,7 +97,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
 
         func run() -> ShaderMaterialPipeline? {
             switch target {
-            case let .forward(color, depth, sampleCount, isBlendingEnabled):
+            case let .forward(color, depth, sampleCount, isBlendingEnabled, writesCoverage):
                 return try? MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
                     device: device,
                     vertexLibrary: definition.vertexFunctionName == nil ? vertexLibrary : fragmentLibrary,
@@ -107,7 +107,7 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
                     colorPixelFormat: color,
                     depthPixelFormat: depth,
                     sampleCount: sampleCount,
-                    isBlendingEnabled: isBlendingEnabled
+                    isBlendingEnabled: isBlendingEnabled, writesCoverage: writesCoverage
                 )
             case let .weightedOIT(depth):
                 guard let functionName = definition.oitFragmentFunctionName else { return nil }
@@ -234,10 +234,11 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int,
-        isBlendingEnabled: Bool
+        isBlendingEnabled: Bool,
+        writesCoverage: Bool = false
     ) -> ShaderMaterialPipeline? {
         let target = Target.forward(color: colorPixelFormat, depth: depthPixelFormat, sampleCount: sampleCount,
-                                    isBlendingEnabled: isBlendingEnabled)
+                                    isBlendingEnabled: isBlendingEnabled, writesCoverage: writesCoverage)
         return pipeline(PipelineKey(shaderID: shaderID, target: target), device: device, defaultLibrary: defaultLibrary)
     }
 

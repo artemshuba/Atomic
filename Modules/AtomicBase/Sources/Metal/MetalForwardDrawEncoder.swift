@@ -81,6 +81,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     enum ShaderPipelineMode {
         case opaque
         case alphaBlend
+        case reducedCoverage
         /// In a weighted-OIT transparent pass: use the shader's OIT pipeline if it registered one, else
         /// keep the base `f_main_oit` fallback (so the draw still composites).
         case weightedOIT
@@ -88,7 +89,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
 
         var isBlendingEnabled: Bool {
             switch self {
-            case .alphaBlend: return true
+            case .alphaBlend, .reducedCoverage: return true
             case .opaque, .weightedOIT, .disabled: return false
             }
         }
@@ -1106,12 +1107,12 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
             return nil
         case .weightedOIT:
             return pipelines.shaderMaterialOITPipeline(shaderID: shaderID)
-        case .opaque, .alphaBlend:
+        case .opaque, .alphaBlend, .reducedCoverage:
             return pipelines.shaderMaterialPipeline(
                 shaderID: shaderID,
                 colorFormat: colorFormat,
                 sampleCount: max(1, sampleCount),
-                isBlendingEnabled: mode.isBlendingEnabled
+                isBlendingEnabled: mode.isBlendingEnabled, writesCoverage: mode == .reducedCoverage
             )
         }
     }

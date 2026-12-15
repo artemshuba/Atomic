@@ -67,12 +67,13 @@ enum MetalPipelineFactory {
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false,
         isAdditive: Bool = false,
+        writesCoverage: Bool = false,
         mayDiscard: Bool = true
     ) throws -> MTLRenderPipelineState {
         let descriptor = try makeForwardPipelineDescriptor(
             library: library, colorPixelFormat: colorPixelFormat, depthPixelFormat: depthPixelFormat,
             sampleCount: sampleCount, isBlendingEnabled: isBlendingEnabled, isAdditive: isAdditive,
-            mayDiscard: mayDiscard)
+            writesCoverage: writesCoverage, mayDiscard: mayDiscard)
         return try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -103,6 +104,7 @@ enum MetalPipelineFactory {
         sampleCount: Int = 1,
         isBlendingEnabled: Bool = false,
         isAdditive: Bool = false,
+        writesCoverage: Bool = false,
         mayDiscard: Bool = true,
         features: ForwardFeatures = .all
     ) throws -> MTLRenderPipelineDescriptor {
@@ -125,6 +127,8 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
         if isBlendingEnabled {
+            // Scene alpha packs the opaque AO code. Only transparent side targets accumulate coverage.
+            if !writesCoverage { descriptor.colorAttachments[0].writeMask = [.red, .green, .blue] }
             descriptor.colorAttachments[0].rgbBlendOperation = .add
             descriptor.colorAttachments[0].alphaBlendOperation = .add
             descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
@@ -401,6 +405,7 @@ enum MetalPipelineFactory {
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_light_visual")
+        descriptor.colorAttachments[0].writeMask = [.red, .green, .blue]
         descriptor.fragmentFunction = library.makeFunction(name: "f_light_visual")
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.depthAttachmentPixelFormat = depthPixelFormat
@@ -433,7 +438,8 @@ enum MetalPipelineFactory {
         colorPixelFormat: MTLPixelFormat,
         depthPixelFormat: MTLPixelFormat,
         sampleCount: Int = 1,
-        isBlendingEnabled: Bool = false
+        isBlendingEnabled: Bool = false,
+        writesCoverage: Bool = false
     ) throws -> ShaderMaterialPipeline {
         let resolvedVertexName = vertexFunctionName ?? "v_main"
         guard let vertexFunction = vertexLibrary.makeFunction(name: resolvedVertexName) else {
@@ -450,6 +456,8 @@ enum MetalPipelineFactory {
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = isBlendingEnabled
         if isBlendingEnabled {
+            // Scene alpha packs the opaque AO code. Only transparent side targets accumulate coverage.
+            if !writesCoverage { descriptor.colorAttachments[0].writeMask = [.red, .green, .blue] }
             descriptor.colorAttachments[0].rgbBlendOperation = .add
             descriptor.colorAttachments[0].alphaBlendOperation = .add
             descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
@@ -1011,6 +1019,8 @@ enum MetalPipelineFactory {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "v_raster_post_fullscreen")
         descriptor.fragmentFunction = library.makeFunction(name: "f_reduced_resolution_composite")
+        // Coverage weights RGB, but must never blend into the packed indirect-light share.
+        descriptor.colorAttachments[0].writeMask = [.red, .green, .blue]
         descriptor.colorAttachments[0].pixelFormat = colorPixelFormat
         descriptor.colorAttachments[0].isBlendingEnabled = true
         descriptor.colorAttachments[0].rgbBlendOperation = .add

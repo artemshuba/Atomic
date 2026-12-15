@@ -68,6 +68,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     private struct FormatVariantKey: Hashable {
         var colorFormat: MTLPixelFormat
         var sampleCount: Int
+        var writesCoverage = false
     }
 
     private(set) var viewportGridPlanePipeline: MTLRenderPipelineState?
@@ -251,8 +252,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     /// The reduced pass renders into an HDR side target (`RGBA16Float`) whose format differs from the
     /// drawable format the instance's `transparentPipeline` was built for (`BGRA8Unorm_sRGB` in the
     /// live viewport), so binding `transparentPipeline` there trips Metal's pipeline/framebuffer
-    /// format validation. When `colorFormat` already matches the configured `colorPixelFormat` (as in
-    /// the offscreen `renderImage` path), the existing `transparentPipeline` is reused unchanged.
+    /// format validation. Only scene draws may reuse `transparentPipeline` at a matching format. A side target
+    /// needs its own variant to accumulate coverage even when both targets are HDR.
     /// Otherwise a format-matching variant is lazily built and cached, rebuilt only if the target
     /// format changes. Single sample, no OIT — the reduced pass encodes `usesWeightedOIT: false` at
     /// sampleCount 1. `sampleCount > 1` builds an MSAA variant for the HDR-ordering-under-MSAA path
@@ -260,10 +261,12 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
     /// multisampled HDR colour attachment.
     func reducedTargetTransparentPipeline(
         colorFormat: MTLPixelFormat,
-        sampleCount: Int = 1
+        sampleCount: Int = 1,
+        writesCoverage: Bool = false
     ) -> MTLRenderPipelineState? {
-        guard colorFormat != colorPixelFormat || sampleCount != 1 else { return transparentPipeline }
-        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount))
+        guard writesCoverage || colorFormat != colorPixelFormat || sampleCount != 1 else { return transparentPipeline }
+        let key = FormatVariantKey(colorFormat: colorFormat, sampleCount: max(1, sampleCount),
+                                   writesCoverage: writesCoverage)
         if let cached = reducedTargetTransparentPipelines[key] { return cached }
         guard let library = defaultLibrary else { return nil }
         guard let pipeline = try? MetalPipelineFactory.makeForwardPipelineState(
@@ -272,7 +275,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: key.colorFormat,
             depthPixelFormat: depthPixelFormat,
             sampleCount: key.sampleCount,
-            isBlendingEnabled: true
+            isBlendingEnabled: true, writesCoverage: writesCoverage
         ) else {
             return nil
         }
@@ -564,7 +567,8 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
         shaderID: String,
         colorFormat: MTLPixelFormat,
         sampleCount: Int,
-        isBlendingEnabled: Bool
+        isBlendingEnabled: Bool,
+        writesCoverage: Bool = false
     ) -> ShaderMaterialPipeline? {
         shaderMaterialRegistry.pipeline(
             for: shaderID,
@@ -573,7 +577,7 @@ final class MetalForwardPipelineStore: @unchecked Sendable {
             colorPixelFormat: colorFormat,
             depthPixelFormat: depthPixelFormat,
             sampleCount: sampleCount,
-            isBlendingEnabled: isBlendingEnabled
+            isBlendingEnabled: isBlendingEnabled, writesCoverage: writesCoverage
         )
     }
 

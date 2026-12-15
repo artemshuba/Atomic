@@ -43,6 +43,24 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
         }
     }
 
+    // A black pane or absorbing medium dims the emissive floor, but it cannot turn that
+    // emission into indirect light. Blending coverage into the AO code gives it a false tint.
+    private enum Overlay: CaseIterable { case glass, volume }
+
+    func testGlassAndVolumePreserveOpaqueAOCode() async throws {
+        for overlay in Overlay.allCases {
+            let off = try await creaseRed(floor: .emissive, technique: .gtao, aoEnabled: false,
+                                          live: true, overlay: overlay)
+            XCTAssertLessThan(off, 180, "The overlay must actually attenuate the floor")
+            XCTAssertGreaterThan(off, 50)
+            for channel in 0..<3 {
+                let on = try await creaseRed(floor: .emissive, technique: .gtao, aoEnabled: true,
+                                             live: true, channel: channel, overlay: overlay)
+                XCTAssertEqual(on, off, accuracy: 1, "\(overlay), channel \(channel)")
+            }
+        }
+    }
+
     // MARK: - Scene
 
     private enum FloorLighting {
@@ -54,7 +72,8 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
 
     /// Mean red of the floor strip beside a block, rendered with post processing (where AO applies).
     private func creaseRed(floor lighting: FloorLighting, technique: RendererAmbientOcclusionTechnique,
-                           aoEnabled: Bool, live: Bool = false, channel: Int = 0) async throws -> Double {
+                           aoEnabled: Bool, live: Bool = false, channel: Int = 0,
+                           overlay: Overlay? = nil) async throws -> Double {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         let ambient: SceneAmbientLight = lighting == .ambient || lighting == .mixed ? .color(Vector3(0.5, 0.5, 0.5)) : .none
         let scene = Scene(environment: SceneEnvironment(
@@ -83,6 +102,23 @@ final class AmbientOcclusionIndirectShareTests: XCTestCase {
                                      near: 0.05, far: 30)
 
         let renderer = try MetalRenderer()
+        switch overlay {
+        case .glass:
+            let source = try ShaderMaterialABISource.header() + """
+            fragment float4 f_pane(ShaderMaterialVertex in [[stage_in]]) {
+                return float4(0, 0, 0, 0.45);
+            }
+            """
+            let library = try await renderer.device.makeLibrary(source: source, options: nil)
+            try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+                shaderID: "test.pane", fragmentFunctionName: "f_pane", library: library))
+            let pane = ShaderMaterial(shaderID: "test.pane", rasterBlendMode: .alphaBlend)
+            scene.addMesh(name: "Pane", mesh: Primitives.plane(width: 8, depth: 8),
+                          material: pane, position: Vector3(0, 1.5, 0))
+        case .volume:
+            renderer.volumetric = RendererVolumetricSettings(isEnabled: true, scattering: 0, absorption: 0.18)
+        case nil: break
+        }
         renderer.renderMode = .realtime
         renderer.toneMappingMode = .none
         renderer.exposure = 0

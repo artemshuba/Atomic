@@ -53,8 +53,7 @@ final class MetalReducedResolutionCompositePass {
 
     /// Composites `source` (reduced-res premultiplied HDR) over `target` at full resolution, source-over.
     /// `sourceDepth` / `fullDepth` are only read for `.depthAware` (pass any texture, e.g. 1×1, otherwise).
-    /// `clearsTarget` composites over transparent black instead of what `target` holds, which spares
-    /// loading it; for a source that covers the whole target.
+    /// `clearsTarget` is for the final opaque upscale. RGB is replaced over black and alpha stays opaque.
     func encode(
         source: MTLTexture,
         sourceDepth: MTLTexture,
@@ -69,7 +68,7 @@ final class MetalReducedResolutionCompositePass {
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = target
         descriptor.colorAttachments[0].loadAction = clearsTarget ? .clear : .load
-        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         descriptor.colorAttachments[0].storeAction = .store
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.setRenderPipelineState(pipeline)
