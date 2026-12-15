@@ -106,7 +106,10 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
         "shadow.skyOcclusion.shelteredChannels",
         "shadow.skyOcclusion.shelteredDirectionalIntensity",
         "shadow.skyOcclusion.softness",
-        "shadow.skyOcclusion.strength"
+        "shadow.skyOcclusion.strength",
+        // The host derives these from its geometry. Only the medium's appearance is scene-authored.
+        "volumetric.footprintMask",
+        "volumetric.worldBounds"
     ]
 
     // MARK: - Dump
