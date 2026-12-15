@@ -417,7 +417,7 @@ final class ShaderAlignmentTests: XCTestCase {
     func testVolumetricIntegratorIsSharedAndJittered() throws {
         let source = try forwardShadingSource()
         XCTAssertTrue(source.contains("static float4 integrate_volumetric_medium("))
-        XCTAssertTrue(source.contains("float travel = (float(i) + stepOffset01) * stepLength"))
+        XCTAssertTrue(source.contains("float travel = interval.x + (float(i) + stepOffset01) * stepLength"))
         XCTAssertTrue(source.contains("static inline float interleaved_gradient_noise("))
         XCTAssertTrue(source.contains("mix(0.5, interleaved_gradient_noise(pixel), strength)"))
         // The inline wrapper delegates to the shared integrator (no second march).

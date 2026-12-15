@@ -209,7 +209,7 @@ final class MetalVolumetricPassTests: XCTestCase {
         let size = CGSize(width: 32, height: 32)
         func center(from z: Float, x: Float = 0, depth: Float = -3) async throws -> Int {
             let camera = scene.addCamera(position: Vector3(0, 0, z), lookAt: Vector3(0, 0, -4), fov: 40)
-            let bounds = AxisAlignedBoundingBox(min: Vector3(x - 1, -1, depth), max: Vector3(x + 1, 1, depth + 2))
+            let bounds = AxisAlignedBoundingBox(min: Vector3(x - 4, -4, depth), max: Vector3(x + 4, 4, depth + 2))
             renderer.volumetric = RendererVolumetricSettings(
                 isEnabled: true, scattering: 0.3, ambientColor: Vector3(1, 1, 1), ambientIntensity: 1,
                 maxDistance: 2, worldBounds: bounds)
