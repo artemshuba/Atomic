@@ -25,6 +25,10 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         func draw(in view: MTKView) { onDraw?() }
     }
 
+    /// Rays the surface atlas may trace in one live frame: its largest budget, at a light's 16 rays per texel.
+    private static let maximumLiveRayCount = MetalSurfaceShadowCache.initialTexelsPerFrame
+        * Int(SurfaceShadowTraceBudget.maximumScale) * 16
+
     private var window: NSWindow?
 
     // `async` so the override inherits the class's `@MainActor` isolation (a sync `tearDown` override is
@@ -198,6 +202,64 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertLessThan(differing, max(1, traced.count / 2000), "\(differing) of \(traced.count) texels differ")
     }
 
+    /// The lights' layers show as soon as they are traced, before the sky's, which costs far more; and a light that
+    /// changes takes the maps back for itself alone: the sky stays.
+    func testTheSkyLayerComesAndStaysApartFromTheLights() throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let view = try makeHostedView(size: 128)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        renderer.shadowSettings.interiorDaylight.tracesSkyOnSurfaces = true
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 5, 8), lookAt: .zero)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 20, depth: 20).withLightmapCharts(),
+                      material: BasicMaterial())
+        scene.addMesh(name: "Box", mesh: Primitives.cube(size: 1), material: BasicMaterial())
+        let sun = scene.addLight(type: .directional, intensity: 1, castsShadows: true, shadowTechnique: .rayTraced,
+                                 rotation: Vector3(-0.9, 0.4, 0))
+
+        func settle(_ each: (RendererStats) -> Void) {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                let stats = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                each(stats)
+                if !renderer.isSurfaceShadowAtlasChanging { return }
+            }
+            XCTFail("The surface atlas never settled")
+        }
+
+        var lightsAlone = 0
+        var arriving = [Float]()
+        settle { stats in
+            if stats.rayTracedShadowLightCount == 1, stats.surfaceSkyWeight == 0 { lightsAlone += 1 }
+            if stats.surfaceSkyWeight > 0 { arriving.append(stats.surfaceSkyWeight) }
+        }
+        XCTAssertGreaterThan(lightsAlone, 0, "the lights waited for the sky")
+        XCTAssertEqual(arriving, arriving.sorted())
+        XCTAssertEqual(arriving.last, 1)
+        XCTAssertTrue(arriving.contains { $0 < 1 }, "the sky came in at once")
+
+        sun.rotation.y += 0.4
+        var mapFrames = 0
+        settle { stats in
+            XCTAssertEqual(stats.surfaceSkyWeight, 1, "the sky left with the sun's shadows")
+            if stats.rayTracedShadowLightCount == 0 { mapFrames += 1 }
+        }
+        XCTAssertGreaterThan(mapFrames, 0)
+
+        renderer.shadowSettings.isPreviewingLightChange = true
+        sun.rotation.y += 0.4
+        let preview = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(preview.surfaceSkyWeight, 1)
+        XCTAssertEqual(preview.rayTracedShadowLightCount, 0)
+        XCTAssertEqual(preview.rayTracedShadowRayCount, 0)
+    }
+
     /// Every layer of the renderer's surface shadow atlas, read back as bytes.
     private func atlasBytes(_ renderer: MetalRenderer) throws -> [UInt8]? {
         guard let atlas = renderer.rtShadowPass?.surfaceCache.atlas,
@@ -253,7 +315,7 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         var changed = false
         for _ in 0..<180 {
             let stats = frame()
-            XCTAssertLessThanOrEqual(stats.rayTracedShadowRayCount, MetalSurfaceShadowCache.texelsPerFrame * 16)
+            XCTAssertLessThanOrEqual(stats.rayTracedShadowRayCount, Self.maximumLiveRayCount)
             if stats.rayTracedShadowRayCount > 0 {
                 slices += 1
                 if !changed {

@@ -1631,8 +1631,12 @@ static float4 shade_surface(ForwardSurface surface,
         float4 room = interior_room_light(frame, roomLightTexture, worldPos, N);
         int skyLayer = int(frame.interiorDaylightParams.x);
         if (skyLayer >= 0 && surfaceShadows && material.lightmap.x > 0.0) {
-            skyVisibility = rt_shadow_visibility(rtShadowMask, uint(skyLayer), true, surface.lightmapUV,
-                                                 material.lightmap, fragCoord.xy);
+            float traced = rt_shadow_visibility(rtShadowMask, uint(skyLayer), true, surface.lightmapUV,
+                                                material.lightmap, fragCoord.xy);
+            // A layer just traced eases in over what stood in for it.
+            float standIn = room.a >= 0.0 ? room.a : skyVisibility;
+            float weight = frame.interiorDaylightHeights.w;
+            skyVisibility = weight < 1.0 ? mix(standIn, traced, weight) : traced;
             interiorSky = true;
         } else if (room.a >= 0.0) {
             skyVisibility = room.a;

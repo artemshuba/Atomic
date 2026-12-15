@@ -167,8 +167,15 @@ struct GPUFrameUniforms {
     var interiorDaylightParams = SIMD4<Float>(-1, 0, 0, 0)
     /// The room grid's world (x, z) origin, then its columns and rows. Appended slot.
     var interiorDaylightGrid: SIMD4<Float> = .zero
-    /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room. Appended slot.
+    /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room; w = the weight of
+    /// the sky's layer over the room's mean share of the sky (``setSkyLayer(_:weight:)``). Appended slot.
     var interiorDaylightHeights: SIMD4<Float> = .zero
+
+    /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in.
+    mutating func setSkyLayer(_ layer: Int?, weight: Float) {
+        interiorDaylightParams.x = Float(layer ?? -1)
+        interiorDaylightHeights.w = weight
+    }
 }
 
 /// Uniforms for the raster post pass (`f_raster_bloom_composite`). Carries the color-grade controls

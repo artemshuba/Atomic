@@ -703,7 +703,7 @@ public final class MetalRenderer: @MainActor Renderer {
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
                 || (lightmapTraceActive && stats.lightmapBakePending)
-                || (shadowSettings.cachesRayTracedShadowsOnSurfaces && (stats.surfaceShadowBakePending || stats.surfaceShadowMapWeight > 0))
+                || (shadowSettings.cachesRayTracedShadowsOnSurfaces && isSurfaceShadowAtlasChanging)
         }
         // Keep driving frames while the progressive preview is still within its sampling budget (covers
         // denoise/upscale passes too). `.fixedSamples`/`.convergeTo` stop at a sample count; `.timeBudget`
@@ -831,7 +831,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// policy. The offscreen path bypasses it.
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
 
-    private weak var view: MTKView?
+    private(set) weak var view: MTKView?
     /// The shader library, once the core pipelines built from it are the renderer's.
     private var library: MTLLibrary?
     /// The core pipelines being built, until they are taken over.
@@ -2658,6 +2658,7 @@ public final class MetalRenderer: @MainActor Renderer {
         }
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
             incrementalShadows: accumulatedStillTarget == nil,
+            displayInterval: displayInterval,
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
             content: contentPlan,
@@ -3991,7 +3992,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 forwardShadows.rtShadowMaskTexture = rtResult.mask
                 forwardShadows.rtShadowCharts = rtResult.charts
                 frameU.rtShadowOptions = SIMD4<Float>(1, Float(rtResult.layerCount), rtResult.charts == nil ? 0 : 1, 0)
-                frameU.interiorDaylightParams.x = Float(rtResult.skyLayer ?? -1)
+                frameU.setSkyLayer(rtResult.skyLayer, weight: rtResult.skyWeight)
                 stats.rayTracedShadowLightCount = rtResult.layerCount
             }
 

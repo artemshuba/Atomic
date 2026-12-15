@@ -579,10 +579,11 @@ extension RasterPassBundle {
         width: Int,
         height: Int,
         frameSlot: Int,
+        displayInterval: CFTimeInterval = 0,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?, regions: SurfaceShadowRegions?,
-          skyLayer: Int?)? {
+          skyLayer: Int?, skyWeight: Float)? {
         guard plan.isActive, let rtShadowPass, rtShadowPass.isSupported, width > 0, height > 0,
               let sceneSnapshot = snapshot.rayTracedSceneSnapshot else {
             return nil
@@ -601,12 +602,16 @@ extension RasterPassBundle {
                                                   portals: snapshot.settings.shadowSettings.interiorDaylight.portals)
                     : nil,
                 casterGeneration: shadowCasterGeneration(snapshot),
-                accelerationFrame: {
-                    coordinator.prepareRasterRTAccelerationFrameIfNeeded(
-                        snapshot: sceneSnapshot, commandBuffer: commandBuffer)
-                }, commandBuffer: commandBuffer, stats: &stats
+                trace: MetalSurfaceShadowCache.TraceContext(
+                    acceleration: {
+                        coordinator.prepareSurfaceShadowAcceleration(snapshot: sceneSnapshot, inPortions: incremental,
+                                                                     commandBuffer: commandBuffer)
+                    },
+                    commandBuffer: commandBuffer, displayInterval: displayInterval),
+                stats: &stats
             ) else { return nil }
-            return (cached.mask, plan.lights.count, cached.charts, cached.regions, cached.skyLayer)
+            return (cached.mask, cached.hasLights ? plan.lights.count : 0, cached.charts, cached.regions,
+                    cached.skyLayer, cached.skyWeight)
         }
 
         guard !preview, !plan.lights.isEmpty else { return nil }
@@ -675,6 +680,6 @@ extension RasterPassBundle {
         let dispatchTiming = rtShadowPass.lastDispatchMilliseconds
         stats.rayTracedShadowTraceMilliseconds = dispatchTiming.trace
         stats.rayTracedShadowDenoiseMilliseconds = dispatchTiming.denoise
-        return (mask, plan.lights.count, nil, nil, nil)
+        return (mask, plan.lights.count, nil, nil, nil, 1)
     }
 }

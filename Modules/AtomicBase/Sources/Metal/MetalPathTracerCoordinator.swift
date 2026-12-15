@@ -145,6 +145,27 @@ final class MetalPathTracerCoordinator {
         guard metalRTBuilder.isSupported else { return nil }
         return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer)
     }
+
+    /// The acceleration structure the surface shadow atlas traces `snapshot` through. `inPortions`, each call
+    /// builds a frame's share of the meshes it lacks, and the structure is ready once there are none.
+    func prepareSurfaceShadowAcceleration(
+        snapshot: SceneRenderSnapshot,
+        inPortions: Bool,
+        commandBuffer: MTLCommandBuffer
+    ) -> MetalSurfaceShadowCache.Acceleration {
+        guard metalRTBuilder.isSupported else { return .unavailable }
+
+        if inPortions {
+            switch metalRTBuilder.buildMissingMeshes(of: snapshot, commandBuffer: commandBuffer) {
+            case .complete: break
+            case .partial: return .building
+            case .failed: return .unavailable
+            }
+        }
+        return metalRTBuilder.makeFrame(snapshot: snapshot, commandBuffer: commandBuffer).map { .ready($0) }
+            ?? .unavailable
+    }
+
     private var rasterReflectionTriangleKey: PathTracerAccelerationKey?
 
     /// Builds (or reuses) the acceleration frame + material-triangle buffer for the SSR ray-traced

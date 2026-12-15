@@ -795,6 +795,10 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             let specialized = pipelines.specializedTwin(of: pipeline, features: features)
             opaquePipeline = specialized?.state ?? pipeline
             opaqueUsage = specialized?.bindingUsage ?? .all
+            // The surface atlas comes into use in a moment: its pipeline is built while it is traced, not after.
+            if stats.surfaceShadowBakePending {
+                _ = pipelines.specializedTwin(of: pipeline, features: features.union(.rayTracedShadows))
+            }
         } else {
             opaquePipeline = pipelines.nonDiscardingTwin(of: pipeline) ?? pipeline
         }

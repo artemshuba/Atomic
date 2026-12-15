@@ -50,6 +50,46 @@ final class MetalRTAccelerationStructureBuilderTests: XCTestCase {
         }
     }
 
+    /// A scene met for the first time builds its meshes over several frames, then costs a top level only.
+    func testMissingMeshesAreBuiltInPortions() throws {
+        let device = try makeRaytracingDevice()
+        let scene = Scene()
+        let cameraNode = scene.addCamera(position: Vector3(0, 0, 8), lookAt: .zero)
+        let camera = try XCTUnwrap(cameraNode.getComponent(CameraComponent.self))
+        let meshCount = MetalRTAccelerationStructureBuilder.portionMeshCount * 2 + 3
+        for index in 0..<meshCount {
+            scene.addMesh(name: "Cube \(index)", mesh: Primitives.cube(size: 1 + Float(index) / 100))
+        }
+        let snapshot = SceneRenderSnapshot.make(scene: scene, camera: camera)
+        let builder = MetalRTAccelerationStructureBuilder(device: device)
+        func portion() throws -> MetalRTAccelerationStructureBuilder.PortionResult {
+            let command = try makeCommandBuffer(device: device)
+            let result = builder.buildMissingMeshes(of: snapshot, commandBuffer: command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertNil(command.error)
+            return result
+        }
+
+        XCTAssertEqual(try portion(), .partial)
+        let firstPortionBytes = builder.memoryByteCount
+        XCTAssertGreaterThan(firstPortionBytes, 0)
+        XCTAssertEqual(try portion(), .partial)
+        XCTAssertGreaterThan(builder.memoryByteCount, firstPortionBytes)
+        XCTAssertEqual(try portion(), .partial)
+        XCTAssertEqual(try portion(), .complete)
+
+        let command = try makeCommandBuffer(device: device)
+        let result = builder.makeFrameResult(snapshot: snapshot, commandBuffer: command)
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        XCTAssertEqual(try XCTUnwrap(result.frame).instanceCount, meshCount)
+        XCTAssertEqual(result.buildStats.bottomLevelBuilt, 0)
+        XCTAssertEqual(builder.memoryByteCount, result.frame?.memoryByteCount, "No portion is counted twice")
+        XCTAssertEqual(try portion(), .complete)
+    }
+
     func testSharedMeshBuildsOneBLASOnColdFrame() throws {
         let device = try makeRaytracingDevice()
         guard device.supportsRaytracing else { throw XCTSkip("Hardware ray tracing unavailable") }

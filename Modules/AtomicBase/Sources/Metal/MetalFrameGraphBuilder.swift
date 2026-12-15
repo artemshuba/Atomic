@@ -13,6 +13,8 @@ struct MetalFrameGraphBuilder {
     /// shadow-stage plan. Bundling them keeps the builder's `build` free of renderer plumbing.
     struct FrameGraphInputs {
         let incrementalShadows: Bool
+        /// Seconds between the display's refreshes, which the surface atlas's traces keep a frame within.
+        let displayInterval: CFTimeInterval
         let commandBuffer: MTLCommandBuffer
         let renderPassDescriptor: MTLRenderPassDescriptor
         let content: RasterContentPlan
@@ -404,6 +406,7 @@ struct MetalFrameGraphBuilder {
                 width: graphWidth,
                 height: graphHeight,
                 frameSlot: frameSlot,
+                displayInterval: inputs.displayInterval,
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             ) else {
@@ -421,7 +424,9 @@ struct MetalFrameGraphBuilder {
             } else {
                 SurfaceShadowRegions.clear(&context.frameUniforms)
             }
-            context.frameUniforms.interiorDaylightParams.x = Float(result.skyLayer ?? -1)
+            // The sky's layer stands without the lights' while theirs are traced: the maps shade them.
+            if result.layerCount == 0 { context.forwardShadows.rtShadowLayers = [] }
+            context.frameUniforms.setSkyLayer(result.skyLayer, weight: result.skyWeight)
             statsBox.stats.rayTracedShadowLightCount = result.layerCount
         }
 

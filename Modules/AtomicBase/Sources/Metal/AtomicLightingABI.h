@@ -190,7 +190,8 @@ struct FrameUniforms {
                                       // z = room lookup offset in front of a surface (m), w = grid cell size (m)
     float4 interiorDaylightGrid;      // xy = world (x, z) of the grid's origin, z = columns, w = rows
     float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling,
-                                      // z = the daylight's gain in a room
+                                      // z = the daylight's gain in a room, w = the sky layer's weight over the
+                                      // room's mean share of the sky
 };
 
 // =============================================================================

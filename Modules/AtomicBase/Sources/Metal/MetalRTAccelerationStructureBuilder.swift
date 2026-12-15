@@ -62,10 +62,21 @@ struct MetalRTPrimitiveVertexData {
                   n0: SIMD3(n0.x, n0.y, n0.z), n1: SIMD3(n1.x, n1.y, n1.z), n2: SIMD3(n2.x, n2.y, n2.z))
     }
 
-    /// Packs the record into 72 contiguous bytes (SIMD3<Float> has a 16-byte stride in Swift, so the
-    /// array is serialized rather than copied).
-    var packedBytes: [Float] {
-        [p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z, n0.x, n0.y, n0.z, n1.x, n1.y, n1.z, n2.x, n2.y, n2.z]
+    /// Appends the record's 72 contiguous bytes to `floats` (SIMD3<Float> has a 16-byte stride in Swift, so
+    /// the record is serialized rather than copied).
+    func append(to floats: inout [Float]) {
+        append(p0, to: &floats)
+        append(p1, to: &floats)
+        append(p2, to: &floats)
+        append(n0, to: &floats)
+        append(n1, to: &floats)
+        append(n2, to: &floats)
+    }
+
+    private func append(_ value: SIMD3<Float>, to floats: inout [Float]) {
+        floats.append(value.x)
+        floats.append(value.y)
+        floats.append(value.z)
     }
 }
 
@@ -137,6 +148,19 @@ final class MetalRTAccelerationStructureBuilder {
     /// the least-recently-submitted entries are released, so a streaming host cannot grow this without
     /// bound. Submitted geometry is never evicted regardless of this budget.
     static let retainedUnsubmittedByteBudget = 256 * 1024 * 1024
+
+    /// What one portion of ``buildMissingMeshes(of:commandBuffer:)`` builds at most: about a millisecond of the
+    /// render worker and of the GPU each (M4 Pro). Packing grows with the triangles, encoding with the meshes.
+    static let portionTriangleCount = 16_384
+    static let portionMeshCount = 24
+
+    enum PortionResult {
+        /// Every mesh has its structure, and none was built in this call.
+        case complete
+        /// Some were built; the caller asks again in its next frame.
+        case partial
+        case failed
+    }
 
     init(device: MTLDevice, sharedBufferAllocator: ((UnsafeRawPointer, Int) -> MTLBuffer?)? = nil,
          bottomLevelUsage: MTLAccelerationStructureUsage = .preferFastBuild) {
@@ -240,31 +264,14 @@ final class MetalRTAccelerationStructureBuilder {
                     entry.lastUsedGeneration = buildGeneration
                     buildStats.bottomLevelReused += 1
                 } else {
-                    guard let buffers = makeGeometryBuffers(from: item) else {
+                    guard let built = buildMesh(item, encoder: encoder, scratchBuffers: &scratchBuffers) else {
                         // A missing mesh would misrepresent the scene and cache that partial result
                         // as complete. Let the caller fall back, then rebuild the whole next attempt.
                         encoder.endEncoding()
                         reset()
                         return result(frame: nil)
                     }
-                    guard let built = encodeBottomLevelAccelerationStructure(
-                        geometryBuffers: buffers,
-                        encoder: encoder,
-                        scratchBuffers: &scratchBuffers
-                    ) else {
-                        encoder.endEncoding()
-                        reset()
-                        return result(frame: nil)
-                    }
-                    entry = CachedBLAS(
-                        structure: built,
-                        vertexBuffer: buffers.vertexBuffer,
-                        indexBuffer: buffers.indexBuffer,
-                        primitiveDataBuffer: buffers.primitiveDataBuffer,
-                        triangleCount: buffers.triangleCount,
-                        memoryByteCount: buffers.memoryByteCount,
-                        lastUsedGeneration: buildGeneration
-                    )
+                    entry = built
                     buildStats.bottomLevelBuilt += 1
                 }
                 newBLASCache[key] = entry
@@ -336,6 +343,56 @@ final class MetalRTAccelerationStructureBuilder {
         return result(frame: frame, buildStats: buildStats)
     }
 
+    /// Builds the structures of the meshes `snapshot` has and the cache lacks, as many as one live frame can
+    /// take: a scene met for the first time would otherwise hold a frame for all of them. Once the portion is
+    /// ``PortionResult/complete``, ``makeFrame(snapshot:commandBuffer:)`` has only the top level left to build.
+    func buildMissingMeshes(of snapshot: SceneRenderSnapshot, commandBuffer: MTLCommandBuffer) -> PortionResult {
+        guard isSupported else { return .failed }
+        if cachedFrame != nil, cachedGeometryKey == PathTracerGeometryKey(snapshot: snapshot) { return .complete }
+
+        var encoder: MTLAccelerationStructureCommandEncoder?
+        defer { encoder?.endEncoding() }
+        var scratchBuffers: [MTLBuffer] = []
+        var triangleCount = 0
+        for item in snapshot.items where item.triangleCount > 0 {
+            let key = RenderMeshResourceKey(meshID: item.meshID, contentVersion: item.meshContentVersion)
+            guard blasCache[key] == nil else { continue }
+
+            // A mesh larger than a portion goes alone.
+            let isFull = scratchBuffers.count >= Self.portionMeshCount
+                || (triangleCount > 0 && triangleCount + item.triangleCount > Self.portionTriangleCount)
+            if isFull { return .partial }
+
+            encoder = encoder ?? commandBuffer.makeAccelerationStructureCommandEncoder()
+            guard let encoder, let built = buildMesh(item, encoder: encoder, scratchBuffers: &scratchBuffers) else {
+                return .failed
+            }
+            blasCache[key] = built
+            // Until a frame takes them in, they count as the unsubmitted ones do.
+            retainedUnsubmittedMemoryByteCount += built.structure.allocatedSize + built.memoryByteCount
+            triangleCount += item.triangleCount
+        }
+        return scratchBuffers.isEmpty ? .complete : .partial
+    }
+
+    /// Packs `item`'s mesh and encodes its structure, for this build generation; nil when Metal refuses.
+    private func buildMesh(_ item: RenderGeometrySnapshot, encoder: MTLAccelerationStructureCommandEncoder,
+                           scratchBuffers: inout [MTLBuffer]) -> CachedBLAS? {
+        guard let buffers = makeGeometryBuffers(from: item),
+              let structure = encodeBottomLevelAccelerationStructure(
+                geometryBuffers: buffers, encoder: encoder, scratchBuffers: &scratchBuffers) else { return nil }
+
+        return CachedBLAS(
+            structure: structure,
+            vertexBuffer: buffers.vertexBuffer,
+            indexBuffer: buffers.indexBuffer,
+            primitiveDataBuffer: buffers.primitiveDataBuffer,
+            triangleCount: buffers.triangleCount,
+            memoryByteCount: buffers.memoryByteCount,
+            lastUsedGeneration: buildGeneration
+        )
+    }
+
     /// Merges this build's submitted entries with the still-useful ones from the previous cache.
     ///
     /// Submitted entries always survive. Unsubmitted ones are kept most-recently-submitted first until
@@ -400,8 +457,8 @@ final class MetalRTAccelerationStructureBuilder {
 
     private func makePrimitiveDataBuffer(from item: RenderGeometrySnapshot, triangleCount: Int) -> MTLBuffer? {
         let vertices = item.vertices
-        var data = [MetalRTPrimitiveVertexData]()
-        data.reserveCapacity(triangleCount)
+        var packed = [Float]()
+        packed.reserveCapacity(triangleCount * MetalRTPrimitiveVertexData.stride / MemoryLayout<Float>.stride)
         for triangle in 0..<triangleCount {
             let base = triangle * 3
             let i0: Int, i1: Int, i2: Int
@@ -410,11 +467,11 @@ final class MetalRTAccelerationStructureBuilder {
             } else if base + 2 < item.indices.count {
                 (i0, i1, i2) = (Int(item.indices[base]), Int(item.indices[base + 1]), Int(item.indices[base + 2]))
             } else {
-                data.append(.zero)
+                MetalRTPrimitiveVertexData.zero.append(to: &packed)
                 continue
             }
             guard vertices.indices.contains(i0), vertices.indices.contains(i1), vertices.indices.contains(i2) else {
-                data.append(.zero)
+                MetalRTPrimitiveVertexData.zero.append(to: &packed)
                 continue
             }
             let p0 = vertices[i0].position, p1 = vertices[i1].position, p2 = vertices[i2].position
@@ -423,14 +480,12 @@ final class MetalRTAccelerationStructureBuilder {
             func normal(_ vertex: Vertex) -> Vector3 {
                 vertex.normal.length() > 1e-6 ? vertex.normal.normalized() : faceNormal
             }
-            data.append(MetalRTPrimitiveVertexData(
+            let record = MetalRTPrimitiveVertexData(
                 p0: p0, p1: p1, p2: p2,
                 n0: normal(vertices[i0]), n1: normal(vertices[i1]), n2: normal(vertices[i2])
-            ))
+            )
+            record.append(to: &packed)
         }
-        var packed = [Float]()
-        packed.reserveCapacity(data.count * 18)
-        for record in data { packed.append(contentsOf: record.packedBytes) }
         return makeBuffer(from: packed)
     }
 

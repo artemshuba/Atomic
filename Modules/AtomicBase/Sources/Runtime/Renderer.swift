@@ -3143,6 +3143,9 @@ public struct RendererStats: Equatable, Sendable {
     public var surfaceShadowBakePending = false
     /// Weight of the regular shadow map during a live atlas transition. Zero outside a fade.
     public var surfaceShadowMapWeight: Float = 0
+    /// Weight of the atlas's layer of the sky over the rooms' mean share of it, 0...1: between the two while the
+    /// layer eases in (``RendererInteriorDaylightSettings/tracesSkyOnSurfaces``). Zero without the layer.
+    public var surfaceSkyWeight: Float = 0
     /// Number of direct shadow atlas layers completed this frame. Zero on a cache hit.
     public var surfaceShadowLayerBakeCount: Int = 0
     /// World boxes where the shadow maps stand in for the atlas this frame, around casters that moved since

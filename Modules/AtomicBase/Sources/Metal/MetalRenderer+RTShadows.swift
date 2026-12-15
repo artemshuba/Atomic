@@ -1,4 +1,4 @@
-import Metal
+import MetalKit
 import simd
 
 extension MetalRenderer {
@@ -24,6 +24,19 @@ extension MetalRenderer {
         shadowSettings.isEnabled && shadowSettings.allowsRayTracedShadows
             && shadowSettings.cachesRayTracedShadowsOnSurfaces && shadowSettings.interiorDaylight.tracesSkyOnSurfaces
             && device.supportsRaytracing
+    }
+
+    /// Whether the surface atlas needs more frames: it is being prepared or traced, or its layers are easing in.
+    var isSurfaceShadowAtlasChanging: Bool {
+        stats.surfaceShadowBakePending || stats.surfaceShadowMapWeight > 0
+            || (stats.surfaceSkyWeight > 0 && stats.surfaceSkyWeight < 1)
+    }
+
+    /// Seconds between the refreshes the view draws at, or a 120 Hz display's without a view.
+    var displayInterval: CFTimeInterval {
+        let fallbackRate = 120
+        let rate = view?.preferredFramesPerSecond ?? fallbackRate
+        return 1 / Double(rate > 0 ? rate : fallbackRate)
     }
 
     func planRayTracedShadows(lights: [RenderLight], settings: RendererShadowSettings) -> RasterRTShadowPlan {

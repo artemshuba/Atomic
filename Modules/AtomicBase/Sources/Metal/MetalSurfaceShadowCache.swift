@@ -72,12 +72,34 @@ final class MetalSurfaceShadowCache {
     }
 
     /// What the forward pass reads: the atlas, where its charts lie, where the shadow maps stand in for it
-    /// (nil: the map weight covers the whole atlas), and the sky's layer, if the atlas traces it.
+    /// (nil: the map weight covers the whole atlas), and which of its layers are there. The lights' layers and
+    /// the sky's come and go apart.
     struct Output {
         let mask: MTLTexture
         let charts: MetalLightmapPass.Charts
-        let regions: SurfaceShadowRegions?
-        var skyLayer: Int? = nil
+        var regions: SurfaceShadowRegions?
+        /// Whether the lights' layers are the scene's; else the shadow maps shade every light.
+        var hasLights = true
+        /// The sky's layer once it is the scene's; nil: the rooms' mean share of the sky stands in.
+        var skyLayer: Int?
+        /// The share of the sky's layer over the rooms' mean, 0...1.
+        var skyWeight: Float = 1
+    }
+
+    /// The scene's acceleration structure as a frame finds it.
+    enum Acceleration {
+        case ready(MetalRTAccelerationStructureFrame)
+        /// Live frames build it in portions; more are to come.
+        case building
+        case unavailable
+    }
+
+    /// What a trace needs from its frame.
+    struct TraceContext {
+        let acceleration: () -> Acceleration
+        let commandBuffer: MTLCommandBuffer
+        /// Seconds between the display's refreshes: what a live frame must fit in.
+        let displayInterval: CFTimeInterval
     }
 
     /// The sky's layer (`RendererInteriorDaylightSettings.tracesSkyOnSurfaces`): traced like a light's, after
@@ -129,6 +151,99 @@ final class MetalSurfaceShadowCache {
         }
     }
 
+    /// Encodes one frame's traces into the layers of a texture, in as few encoders as its caller's copies allow.
+    private final class LayerTrace {
+        private let cache: MetalSurfaceShadowCache
+        private let label: String
+        private let target: MTLTexture
+        private let grid: Grid
+        private let frame: MetalRTAccelerationStructureFrame
+        private let shadow: MTLComputePipelineState?
+        private let sky: MTLComputePipelineState?
+        private let commandBuffer: MTLCommandBuffer
+        private var encoder: MTLComputeCommandEncoder?
+        private var kernels: KernelBinding?
+        /// Where the bound texels start: two lights traced whole in one encoder start at the same texel, and
+        /// binding it again is redundant.
+        private var boundOffset: Int?
+
+        init(cache: MetalSurfaceShadowCache, label: String, target: MTLTexture, grid: Grid,
+             frame: MetalRTAccelerationStructureFrame, shadow: MTLComputePipelineState?,
+             sky: MTLComputePipelineState?, commandBuffer: MTLCommandBuffer) {
+            self.cache = cache
+            self.label = label
+            self.target = target
+            self.grid = grid
+            self.frame = frame
+            self.shadow = shadow
+            self.sky = sky
+            self.commandBuffer = commandBuffer
+        }
+
+        /// Traces `count` texels of the grid from `first` on; false when nothing could be encoded.
+        func trace(_ light: GPURTShadowLight, layer: Int, texels first: Int, count: Int) -> Bool {
+            guard let (encoder, state) = prepare(for: light, layer: layer, firstTexel: first) else { return false }
+
+            dispatch(count, on: encoder, state: state)
+            return true
+        }
+
+        /// Traces `count` of the texels `indices` lists, from its entry `first` on.
+        func trace(_ light: GPURTShadowLight, layer: Int, listed indices: MTLBuffer, from first: Int,
+                   count: Int) -> Bool {
+            guard let (encoder, state) = prepare(for: light, layer: layer, firstTexel: 0) else { return false }
+
+            encoder.setBuffer(indices, offset: first * MemoryLayout<UInt32>.stride, index: 4)
+            dispatch(count, on: encoder, state: state)
+            return true
+        }
+
+        /// Closes the encoder: the caller is done, or copies what was traced.
+        func end() {
+            encoder?.endEncoding()
+            encoder = nil
+            kernels = nil
+            boundOffset = nil
+        }
+
+        private func prepare(for light: GPURTShadowLight, layer: Int,
+                             firstTexel: Int) -> (MTLComputeCommandEncoder, MTLComputePipelineState)? {
+            // The kernel first: an encoder without one would hold bindings without a use.
+            guard (light.isSky ? sky : shadow) != nil, let encoder = encoder ?? makeEncoder(),
+                  let state = kernels?.bind(for: light) else { return nil }
+
+            let offset = firstTexel * MemoryLayout<LightmapAtlasLayout.Texel>.stride
+            if boundOffset != offset {
+                encoder.setBuffer(grid.texels, offset: offset, index: 0)
+                boundOffset = offset
+            }
+            var light = light
+            light.params.z = Float(layer)
+            encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
+            return (encoder, state)
+        }
+
+        private func makeEncoder() -> MTLComputeCommandEncoder? {
+            guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+
+            encoder.label = label
+            encoder.setTexture(target, index: 0)
+            encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
+            for blas in frame.bottomLevelAccelerationStructures {
+                encoder.useResource(blas, usage: .read)
+            }
+            self.encoder = encoder
+            kernels = KernelBinding(cache: cache, encoder: encoder, shadow: shadow, sky: sky)
+            return encoder
+        }
+
+        private func dispatch(_ count: Int, on encoder: MTLComputeCommandEncoder, state: MTLComputePipelineState) {
+            encoder.dispatchThreads(
+                MTLSize(width: count, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth, height: 1, depth: 1))
+        }
+    }
+
     /// A complete atlas brought up to date where casters moved, and only there: the maps stand in around the
     /// moved casters while they move and while the texels whose light they change are traced again.
     private struct LocalUpdate {
@@ -148,9 +263,15 @@ final class MetalSurfaceShadowCache {
     private var requested: Request?
     private var cursor = 0
     private var transition = Transition()
+    /// The sky layer's own arrival: it comes after the lights', which need not wait for it.
+    private var skyTransition = Transition()
     /// The casters of the complete atlas at ``generation``: what a local update compares the scene with.
     private var bakedCasters: SurfaceShadowCasters?
     private var local: LocalUpdate?
+    /// The one layer live frames trace into, copied to the atlas when it is whole. The forward pass reads the
+    /// atlas's other layers meanwhile: traced in place, every frame's drawing would wait for its trace and every
+    /// trace for the frame before.
+    private var staging: MTLTexture?
     /// The regions of the last local update while its texels fade in over the maps.
     private var fadingRegions: SurfaceShadowRegions?
 
@@ -195,16 +316,15 @@ final class MetalSurfaceShadowCache {
         }
     }
 
-
-    // Limit live frames to 262,144 candidate rays, independent of resolution and lamp count.
-    static let texelsPerFrame = 16_384
+    /// Texels of a light's layer the first live frames trace; `SurfaceShadowTraceBudget` takes it from there.
+    static let initialTexelsPerFrame = 16_384
 
     private let device: MTLDevice
-    private let library: MTLLibrary
-    private lazy var pipeline = try? MetalPipelineFactory.makeComputePipelineState(
-        device: device, library: library, function: "rt_shadow_bake")
-    private lazy var listedPipeline = try? MetalPipelineFactory.makeComputePipelineState(
-        device: device, library: library, function: "rt_shadow_bake_listed")
+    private let meter = SurfaceShadowTraceMeter()
+    private let kernel: SurfaceShadowKernel
+    private let listedKernel: SurfaceShadowKernel
+    private let skyKernel: SurfaceShadowKernel
+    private let listedSkyKernel: SurfaceShadowKernel
     private(set) var totalBakedLayers = 0
     /// The atlas as it stands: one R8 layer per traced light.
     var atlas: MTLTexture? { texture }
@@ -223,16 +343,12 @@ final class MetalSurfaceShadowCache {
     /// doorway mottled.
     private static let portalSamplesPerSide = 6
 
-    private lazy var skyPipeline = try? MetalPipelineFactory.makeComputePipelineState(
-        device: device, library: library, function: "rt_sky_bake")
-    private lazy var listedSkyPipeline = try? MetalPipelineFactory.makeComputePipelineState(
-        device: device, library: library, function: "rt_sky_bake_listed")
     /// The rooms of the sky's rays, as `rt_sky_bake` reads them.
     private lazy var skyRoomTexture = MetalRoomLightGridTexture(device: device)
     /// The sky the layer was last keyed with, and its key: what decides where its rays go and end.
     private var skyKey: (sky: Sky, key: Float)?
 
-    /// A sky texel's share of the per-frame budget, in lights' texels: its rays are as many more.
+    /// What a sky texel costs at first guess, in lights' texels: its rays are as many more.
     private var skyTexelCost: Int {
         let portalRays = (skyKey?.sky.portals.count ?? 0) * Self.portalSamplesPerSide * Self.portalSamplesPerSide
         return max(Self.skySampleCount, portalRays) / Self.sampleCount
@@ -247,18 +363,23 @@ final class MetalSurfaceShadowCache {
 
     init(device: MTLDevice, library: MTLLibrary) {
         self.device = device
-        self.library = library
+        kernel = SurfaceShadowKernel(device: device, library: library, function: "rt_shadow_bake")
+        listedKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_shadow_bake_listed")
+        skyKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_sky_bake")
+        listedSkyKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_sky_bake_listed")
     }
 
     func invalidate() {
         guard requested != nil || grid != nil || job != nil || unavailable != nil else { return }
         job = nil
         transition = Transition()
+        skyTransition = Transition()
         requested = nil
         cursor = 0
         generation = nil
         baked = []
         texture = nil
+        staging = nil
         grid = nil
         unavailable = nil
         bakedCasters = nil
@@ -270,26 +391,12 @@ final class MetalSurfaceShadowCache {
     /// Stills bypass the queue and finish all outstanding work in their own command buffer.
     func encode(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
                 preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?, lights: [GPURTShadowLight],
-                sky: Sky? = nil, casterGeneration: UInt64,
-                accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
-                commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
-        let skyLayer = sky.map { _ in lights.count }
+                sky: Sky? = nil, casterGeneration: UInt64, trace: TraceContext,
+                stats: inout RendererStats) -> Output? {
         let lights = sky.map { lights + [skyLight(layer: lights.count, sky: $0)] } ?? lights
-        let output = encodeLayers(scene: scene, settings: settings, incremental: incremental, preview: preview,
-                                  fade: fade, sharedOrder: sharedOrder, lights: lights,
-                                  casterGeneration: casterGeneration, accelerationFrame: accelerationFrame,
-                                  commandBuffer: commandBuffer, stats: &stats)
-        return output.map { var withSky = $0; withSky.skyLayer = skyLayer; return withSky }
-    }
-
-    /// `encode` over `lights`, the sky's layer among them.
-    private func encodeLayers(scene: SceneRenderSnapshot, settings: RendererLightmapSettings, incremental: Bool,
-                              preview: Bool, fade: Bool, sharedOrder: [LightmapAtlasLayout.ChartKey]?,
-                              lights: [GPURTShadowLight], casterGeneration: UInt64,
-                              accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
-                              commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Output? {
         let items = scene.items.filter(\.isLightmapped)
         guard !items.isEmpty else { invalidate(); return nil }
+
         let receivers = items.map {
             Receiver(mesh: RenderMeshResourceKey(meshID: $0.meshID, contentVersion: $0.meshContentVersion),
                      world: LightmapAtlasLayout.worldKey($0.worldMatrix))
@@ -300,24 +407,14 @@ final class MetalSurfaceShadowCache {
 
         // Wait for two matching snapshots. Animated cutaways can replace every wall each tick.
         let request = Request(layout: key, generation: casterGeneration, lights: lights)
-        let now = fade ? CACurrentMediaTime() : 0
-        if !fade {
-            transition = Transition()
-            fadingRegions = nil
-        }
+        let now = CACurrentMediaTime()
+        if !fade { fadingRegions = nil }
         if preview {
             // Intensity edits leave the visibility key intact. Never resume a partial bake here.
-            guard let grid, let texture, grid.key == key, generation == casterGeneration, local == nil,
-                  baked.elementsEqual(lights, by: { $0 == $1 }) else {
-                transition = Transition()
-                return nil
-            }
-            return Output(mask: texture, charts: grid.charts, regions: nil)
+            return local == nil ? standingLayers(for: request, live: incremental, now: now, stats: &stats) : nil
         }
-        if incremental, let output = encodeLocalUpdate(
-            scene: scene, key: key, settings: settings, fade: fade, now: now, lights: lights,
-            casterGeneration: casterGeneration, accelerationFrame: accelerationFrame,
-            commandBuffer: commandBuffer, stats: &stats) {
+        if incremental, let output = encodeLocalUpdate(scene: scene, request: request, settings: settings, fade: fade,
+                                                       now: now, trace: trace, stats: &stats) {
             return output
         }
         abandonLocalUpdate()
@@ -328,7 +425,7 @@ final class MetalSurfaceShadowCache {
             if weight > 0 {
                 stats.surfaceShadowMapWeight = 1 - weight
                 stats.surfaceShadowBakePending = true
-                return Output(mask: texture, charts: grid.charts, regions: nil)
+                return Output(mask: texture, charts: grid.charts, skyLayer: Self.skyLayer(of: lights))
             }
         }
         if request != requested {
@@ -338,77 +435,111 @@ final class MetalSurfaceShadowCache {
             cursor = 0
             if incremental {
                 stats.surfaceShadowBakePending = true
-                return nil
+                return standingLayers(for: request, live: true, now: now, stats: &stats)
             }
         }
-        guard prepareGrid(key: key, items: items, settings: settings, incremental: incremental, stats: &stats),
-              let grid, let pipeline else { return nil }
-        prepareTexture(grid: grid, lightCount: lights.count)
-        guard let texture else { return nil }
-
-        if generation != casterGeneration {
-            baked = Array(repeating: nil, count: lights.count)
-            generation = casterGeneration
-            bakedCasters = nil
-            fadingRegions = nil
-            cursor = 0
-        }
-        let dirty = lights.indices.filter { baked[$0] != lights[$0] }
-        guard !dirty.isEmpty else {
-            if bakedCasters == nil { bakedCasters = SurfaceShadowCasters(scene: scene) }
-            return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
-        }
-
-        guard let frame = accelerationFrame(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        encoder.label = "Bake surface RT visibility"
-        encoder.setTexture(texture, index: 0)
-        encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
-        for blas in frame.bottomLevelAccelerationStructures {
-            encoder.useResource(blas, usage: .read)
-        }
-        var kernels = KernelBinding(cache: self, encoder: encoder, shadow: pipeline, sky: skyPipeline)
-        var budget = incremental ? Self.texelsPerFrame : Int.max
-        var completed = 0
-        // Two lights traced whole in one pass start at the same texel: binding it again is redundant.
-        var boundOffset: Int?
-        for index in dirty where budget > 0 {
-            var light = lights[index]
-            guard let state = kernels.bind(for: light) else { break }
-            let cost = light.isSky ? skyTexelCost : 1
-            let count = min(grid.count - cursor, budget / cost)
-            guard count > 0 else { break }
-            let offset = cursor * MemoryLayout<LightmapAtlasLayout.Texel>.stride
-            if boundOffset != offset {
-                encoder.setBuffer(grid.texels, offset: offset, index: 0)
-                boundOffset = offset
-            }
-            encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
-            encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth,
-                                                                   height: 1, depth: 1))
-            stats.rayTracedShadowRayCount += count * Self.samples(for: light)
-            budget -= count * cost
-            cursor += count
-            // A partial overwrite invalidates even the old light if it moves back.
-            baked[index] = nil
-            if cursor == grid.count {
-                baked[index] = light
-                completed += 1
-                cursor = 0
-            }
-        }
-        encoder.endEncoding()
-        totalBakedLayers += completed
-        stats.surfaceShadowLayerBakeCount = completed
-        stats.surfaceShadowBakePending = completed < dirty.count
-        guard !stats.surfaceShadowBakePending else { return nil }
-
-        bakedCasters = SurfaceShadowCasters(scene: scene)
-        return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
+        return encodeWholeAtlas(scene: scene, items: items, request: request, settings: settings,
+                                incremental: incremental, now: now, trace: trace, stats: &stats)
     }
 
     // MARK: - Whole atlas
+
+    /// Traces the layers that are not the scene's, a frame's share of them when `incremental`.
+    private func encodeWholeAtlas(scene: SceneRenderSnapshot, items: [RenderGeometrySnapshot], request: Request,
+                                  settings: RendererLightmapSettings, incremental: Bool, now: CFTimeInterval,
+                                  trace: TraceContext, stats: inout RendererStats) -> Output? {
+        let lights = request.lights
+        let hasSky = Self.skyLayer(of: lights) != nil
+        // The kernels compile and the acceleration structure grows while the atlas is laid out.
+        let shadowState = lights.count > (hasSky ? 1 : 0) ? kernel.result(waits: !incremental) : .finished(nil)
+        let skyState = hasSky ? skyKernel.result(waits: !incremental) : .finished(nil)
+        guard prepareGrid(key: request.layout, items: items, settings: settings, incremental: incremental,
+                          stats: &stats), let grid else {
+            if incremental, stats.surfaceShadowBakePending { _ = trace.acceleration() }
+            return nil
+        }
+        prepareTexture(grid: grid, lightCount: lights.count)
+        guard let texture else { return nil }
+
+        if generation != request.generation {
+            baked = Array(repeating: nil, count: lights.count)
+            generation = request.generation
+            bakedCasters = nil
+            fadingRegions = nil
+            skyTransition = Transition()
+            cursor = 0
+        }
+        let dirty = lights.indices.filter { baked[$0] != lights[$0] }
+        if !dirty.isEmpty {
+            guard case .finished(let shadow) = shadowState, case .finished(let sky) = skyState else {
+                stats.surfaceShadowBakePending = true
+                return standingLayers(for: request, live: true, now: now, stats: &stats)
+            }
+            switch trace.acceleration() {
+            case .unavailable:
+                return nil
+            case .building:
+                stats.surfaceShadowBakePending = true
+                return standingLayers(for: request, live: true, now: now, stats: &stats)
+            case .ready(let frame):
+                guard traceLayers(dirty, of: lights, shadow: shadow, sky: sky, texture: texture, grid: grid,
+                                  frame: frame, incremental: incremental, trace: trace, stats: &stats) else {
+                    return nil
+                }
+            }
+        }
+        if !stats.surfaceShadowBakePending, bakedCasters == nil {
+            bakedCasters = SurfaceShadowCasters(scene: scene)
+            // The next edit will want them at once.
+            if incremental {
+                listedKernel.prepare()
+                if hasSky { listedSkyKernel.prepare() }
+            }
+        }
+        return standingLayers(for: request, live: incremental, now: now, stats: &stats)
+    }
+
+    /// Traces the `dirty` layers in turn: whole ones for a still, a frame's share for a live frame. False when
+    /// nothing could be encoded.
+    private func traceLayers(_ dirty: [Int], of lights: [GPURTShadowLight], shadow: MTLComputePipelineState?,
+                             sky: MTLComputePipelineState?, texture: MTLTexture, grid: Grid,
+                             frame: MetalRTAccelerationStructureFrame, incremental: Bool, trace: TraceContext,
+                             stats: inout RendererStats) -> Bool {
+        guard let target = incremental ? prepareStaging(for: texture) : texture else { return false }
+
+        let layers = LayerTrace(cache: self, label: "Bake surface RT visibility", target: target, grid: grid,
+                                frame: frame, shadow: shadow, sky: sky, commandBuffer: trace.commandBuffer)
+        defer { layers.end() }
+        var spending = Spending(isListed: false, isUnlimited: !incremental)
+        var completed = 0
+        // A still traces its own layers whole: what a live frame has begun lies in the staging layer.
+        if !incremental { cursor = 0 }
+        for index in dirty {
+            let light = lights[index]
+            if cursor == 0 { meter.beginLayer(of: spending.kind(of: light)) }
+            let count = spending.take(grid.count - cursor, for: light, budget: budget)
+            guard count > 0, layers.trace(light, layer: incremental ? 0 : index, texels: cursor, count: count) else {
+                break
+            }
+
+            stats.rayTracedShadowRayCount += count * Self.samples(for: light)
+            cursor += count
+            guard cursor == grid.count else { break }
+
+            if incremental {
+                layers.end()
+                copyLayer(0, of: target, to: index, of: texture, commandBuffer: trace.commandBuffer)
+            }
+            baked[index] = light
+            completed += 1
+            cursor = 0
+        }
+        measure(spending, trace: trace)
+        totalBakedLayers += completed
+        stats.surfaceShadowLayerBakeCount = completed
+        stats.surfaceShadowBakePending = completed < dirty.count
+        return true
+    }
 
     /// Lays the atlas out for `key`, off the render worker when `incremental`; true once a grid for it is ready.
     private func prepareGrid(key: LayoutKey, items: [RenderGeometrySnapshot], settings: RendererLightmapSettings,
@@ -457,29 +588,138 @@ final class MetalSurfaceShadowCache {
         generation = nil
     }
 
-    /// The complete atlas, fading in over the maps (where a local update traced it, or everywhere) while a fade runs.
-    private func finishedOutput(texture: MTLTexture, grid: Grid, fade: Bool, now: CFTimeInterval,
-                                stats: inout RendererStats) -> Output {
-        guard fade else { return Output(mask: texture, charts: grid.charts, regions: nil) }
+    /// The layer live frames trace into, the size of the atlas `texture`.
+    private func prepareStaging(for texture: MTLTexture) -> MTLTexture? {
+        if let staging, staging.width == texture.width, staging.height == texture.height { return staging }
 
-        stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now)
-        if stats.surfaceShadowMapWeight <= 0 { fadingRegions = nil }
-        stats.surfaceShadowRegionCount = fadingRegions?.boxes.count ?? 0
-        return Output(mask: texture, charts: grid.charts, regions: fadingRegions)
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = texture.pixelFormat
+        descriptor.width = texture.width
+        descriptor.height = texture.height
+        descriptor.storageMode = .private
+        descriptor.usage = .shaderWrite
+        staging = device.makeTexture(descriptor: descriptor)
+        staging?.label = "Surface RT visibility staging"
+        return staging
+    }
+
+    private func copyLayer(_ sourceLayer: Int, of source: MTLTexture, to layer: Int, of destination: MTLTexture,
+                           commandBuffer: MTLCommandBuffer) {
+        guard let encoder = commandBuffer.makeBlitCommandEncoder() else { return }
+
+        encoder.label = "Copy surface RT visibility layer"
+        encoder.copy(from: source, sourceSlice: sourceLayer, sourceLevel: 0, to: destination,
+                     destinationSlice: layer, destinationLevel: 0, sliceCount: 1, levelCount: 1)
+        encoder.endEncoding()
+    }
+
+    /// The layers of the atlas that are the scene's as `request` has it, each easing in over what stood in for it
+    /// when `live`; nil when none is. The maps shade the lights until all of theirs are traced, and the rooms' mean
+    /// share of the sky stands in for its layer, so neither waits for the other.
+    private func standingLayers(for request: Request, live: Bool, now: CFTimeInterval,
+                                stats: inout RendererStats) -> Output? {
+        guard let grid, let texture, grid.key == request.layout, generation == request.generation,
+              baked.count == request.lights.count else {
+            transition = Transition()
+            skyTransition = Transition()
+            return nil
+        }
+
+        let sky = Self.skyLayer(of: request.lights)
+        let lights = request.lights.indices.filter { $0 != sky }
+        let hasLights = !lights.isEmpty && lights.allSatisfy { baked[$0] == request.lights[$0] }
+        let hasSky = sky.map { baked[$0] == request.lights[$0] } ?? false
+        var output = Output(mask: texture, charts: grid.charts, hasLights: hasLights, skyLayer: hasSky ? sky : nil)
+        guard live else { return hasLights || hasSky ? output : nil }
+
+        if hasLights {
+            stats.surfaceShadowMapWeight = 1 - transition.fadeIn(at: now)
+            if stats.surfaceShadowMapWeight <= 0 { fadingRegions = nil }
+            stats.surfaceShadowRegionCount = fadingRegions?.boxes.count ?? 0
+            output.regions = fadingRegions
+        } else {
+            transition = Transition()
+        }
+        if hasSky {
+            output.skyWeight = skyTransition.fadeIn(at: now)
+            stats.surfaceSkyWeight = output.skyWeight
+        } else {
+            skyTransition = Transition()
+        }
+        return hasLights || hasSky ? output : nil
+    }
+
+    /// The sky's layer among `lights`, the last, if it is traced.
+    private static func skyLayer(of lights: [GPURTShadowLight]) -> Int? {
+        lights.last?.isSky == true ? lights.count - 1 : nil
+    }
+
+    // MARK: - Budget
+
+    /// What one frame's traces have taken of its budget, over kinds of trace that cost unlike amounts.
+    private struct Spending {
+        let isListed: Bool
+        /// Whether the frame traces all there is: a still.
+        let isUnlimited: Bool
+        /// The share of the frame left, 0...1.
+        private var remaining = 1.0
+        /// The only kind traced so far with the budget it had; nil once there are two.
+        private(set) var measured: (kind: SurfaceShadowTraceMeter.Kind, texels: Int)?
+        private var hasTaken = false
+
+        init(isListed: Bool, isUnlimited: Bool) {
+            self.isListed = isListed
+            self.isUnlimited = isUnlimited
+        }
+
+        /// Whether the frame's whole budget went to one kind, so that its time says what the budget costs.
+        var isMeasurable: Bool { !isUnlimited && measured != nil && remaining <= 0.01 }
+
+        func kind(of light: GPURTShadowLight) -> SurfaceShadowTraceMeter.Kind {
+            SurfaceShadowTraceMeter.Kind(isSky: light.isSky, isListed: isListed)
+        }
+
+        /// How many of `count` texels of `light` the frame still has room for, taken from it.
+        mutating func take(_ count: Int, for light: GPURTShadowLight,
+                           budget: (SurfaceShadowTraceMeter.Kind) -> Int) -> Int {
+            guard !isUnlimited else { return count }
+
+            let kind = kind(of: light)
+            let texels = budget(kind)
+            let taken = min(count, Int(Double(texels) * remaining))
+            guard taken > 0 else { return 0 }
+
+            remaining = taken < count ? 0 : remaining - Double(taken) / Double(texels)
+            measured = !hasTaken || measured?.kind == kind ? (kind, texels) : nil
+            hasTaken = true
+            return taken
+        }
+    }
+
+    /// Texels a live frame may trace of `kind`.
+    private func budget(for kind: SurfaceShadowTraceMeter.Kind) -> Int {
+        meter.texels(for: kind, initialTexels: Self.initialTexelsPerFrame / (kind.isSky ? skyTexelCost : 1))
+    }
+
+    private func measure(_ spending: Spending, trace: TraceContext) {
+        guard spending.isMeasurable, let measured = spending.measured else { return }
+
+        meter.measure(measured.kind, texels: measured.texels, displayInterval: trace.displayInterval,
+                      commandBuffer: trace.commandBuffer)
     }
 
     // MARK: - Local update
 
     /// Brings a complete atlas up to date where casters moved, if that is all that changed: the maps stand in
     /// around them until their texels are traced again. Nil when the atlas must be handled whole.
-    private func encodeLocalUpdate(
-        scene: SceneRenderSnapshot, key: LayoutKey, settings: RendererLightmapSettings, fade: Bool,
-        now: CFTimeInterval, lights: [GPURTShadowLight], casterGeneration: UInt64,
-        accelerationFrame: () -> MetalRTAccelerationStructureFrame?, commandBuffer: MTLCommandBuffer,
-        stats: inout RendererStats
-    ) -> Output? {
+    private func encodeLocalUpdate(scene: SceneRenderSnapshot, request: Request, settings: RendererLightmapSettings,
+                                   fade: Bool, now: CFTimeInterval, trace: TraceContext,
+                                   stats: inout RendererStats) -> Output? {
+        let lights = request.lights
+        let casterGeneration = request.generation
         var update = local ?? LocalUpdate()
-        guard let grid, grid.key == key, let texture, let generation, let bakedCasters,
+        guard let grid, grid.key == request.layout, let texture, let generation, let bakedCasters,
               generation != casterGeneration || !update.touched.isEmpty,
               baked.count == lights.count, baked.elementsEqual(lights, by: { $0 == $1 }) else { return nil }
         let casters = SurfaceShadowCasters(scene: scene)
@@ -489,7 +729,8 @@ final class MetalSurfaceShadowCache {
         }
 
         // The maps take the regions over, fading in while the atlas there is still whole.
-        let output = Output(mask: texture, charts: grid.charts, regions: regions)
+        let output = Output(mask: texture, charts: grid.charts, regions: regions,
+                            skyLayer: Self.skyLayer(of: lights))
         let atlasShare = fade ? transition.fadeOut(at: now) : 0
         fadingRegions = nil
         stats.surfaceShadowMapWeight = 1 - atlasShare
@@ -509,8 +750,8 @@ final class MetalSurfaceShadowCache {
             return output
         }
         update.touched = regions.boxes
-        guard traceListed(lists, lights: lights, texture: texture, grid: grid, update: &update,
-                          accelerationFrame: accelerationFrame, commandBuffer: commandBuffer, stats: &stats) else {
+        guard traceListed(lists, lights: lights, texture: texture, grid: grid, update: &update, trace: trace,
+                          stats: &stats) else {
             local = update
             return output
         }
@@ -518,12 +759,12 @@ final class MetalSurfaceShadowCache {
         // Complete again: the atlas is the scene's, and it fades in where it was traced.
         self.generation = casterGeneration
         self.bakedCasters = casters
-        requested = Request(layout: key, generation: casterGeneration, lights: lights)
+        requested = request
         cursor = 0
         local = nil
         stats.surfaceShadowBakePending = false
         fadingRegions = fade ? regions : nil
-        return finishedOutput(texture: texture, grid: grid, fade: fade, now: now, stats: &stats)
+        return standingLayers(for: request, live: true, now: now, stats: &stats)
     }
 
     /// The texels to trace again for `regions`, per light; nil while they are being picked.
@@ -546,49 +787,47 @@ final class MetalSurfaceShadowCache {
 
     /// Traces the listed texels again within the frame's budget; true once every light's are done.
     private func traceListed(_ lists: [SurfaceShadowTexelSelection.List], lights: [GPURTShadowLight],
-                             texture: MTLTexture, grid: Grid, update: inout LocalUpdate,
-                             accelerationFrame: () -> MetalRTAccelerationStructureFrame?,
-                             commandBuffer: MTLCommandBuffer, stats: inout RendererStats) -> Bool {
+                             texture: MTLTexture, grid: Grid, update: inout LocalUpdate, trace: TraceContext,
+                             stats: inout RendererStats) -> Bool {
         while update.light < lists.count, lists[update.light].count == 0 {
             update.light += 1
         }
         guard update.light < lists.count else { return true }
-        guard let frame = accelerationFrame(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        let shadowState = listedKernel.result(waits: false)
+        let skyState = lights.contains(where: \.isSky) ? listedSkyKernel.result(waits: false) : .finished(nil)
+        guard case .finished(let shadow) = shadowState, case .finished(let sky) = skyState,
+              case .ready(let frame) = trace.acceleration(),
+              let staging = prepareStaging(for: texture) else { return false }
 
-        encoder.label = "Trace moved surface RT visibility"
-        encoder.setTexture(texture, index: 0)
-        encoder.setBuffer(grid.texels, offset: 0, index: 0)
-        encoder.setAccelerationStructure(frame.topLevelAccelerationStructure, bufferIndex: 2)
-        for blas in frame.bottomLevelAccelerationStructures {
-            encoder.useResource(blas, usage: .read)
-        }
-        var kernels = KernelBinding(cache: self, encoder: encoder, shadow: listedPipeline, sky: listedSkyPipeline)
-        var budget = Self.texelsPerFrame
-        while budget > 0, update.light < lists.count {
+        let layers = LayerTrace(cache: self, label: "Trace moved surface RT visibility", target: staging, grid: grid,
+                                frame: frame, shadow: shadow, sky: sky, commandBuffer: trace.commandBuffer)
+        defer { layers.end() }
+        var spending = Spending(isListed: true, isUnlimited: false)
+        while update.light < lists.count {
             let list = lists[update.light]
-            var light = lights[update.light]
-            let cost = light.isSky ? skyTexelCost : 1
-            if let indices = list.indices, update.cursor < list.count {
-                guard let state = kernels.bind(for: light) else { break }
-                let count = min(list.count - update.cursor, budget / cost)
+            let light = lights[update.light]
+            if let indices = list.indices, list.count > 0 {
+                let count = spending.take(list.count - update.cursor, for: light, budget: budget)
                 guard count > 0 else { break }
-                encoder.setBytes(&light, length: MemoryLayout<GPURTShadowLight>.stride, index: 1)
-                encoder.setBuffer(indices, offset: update.cursor * MemoryLayout<UInt32>.stride, index: 4)
-                encoder.dispatchThreads(
-                    MTLSize(width: count, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: state.threadExecutionWidth, height: 1, depth: 1))
+
+                if update.cursor == 0 {
+                    layers.end()
+                    copyLayer(update.light, of: texture, to: 0, of: staging, commandBuffer: trace.commandBuffer)
+                }
+                guard layers.trace(light, layer: 0, listed: indices, from: update.cursor, count: count) else { break }
+
                 stats.rayTracedShadowRayCount += count * Self.samples(for: light)
                 stats.surfaceShadowRetracedTexelCount += count
-                budget -= count * cost
                 update.cursor += count
+                guard update.cursor >= list.count else { break }
+
+                layers.end()
+                copyLayer(0, of: staging, to: update.light, of: texture, commandBuffer: trace.commandBuffer)
             }
-            if update.cursor >= list.count {
-                update.light += 1
-                update.cursor = 0
-            }
+            update.light += 1
+            update.cursor = 0
         }
-        encoder.endEncoding()
+        measure(spending, trace: trace)
         return update.light >= lists.count
     }
 
