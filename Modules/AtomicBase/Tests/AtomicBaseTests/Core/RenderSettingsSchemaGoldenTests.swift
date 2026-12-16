@@ -89,10 +89,7 @@ final class RenderSettingsSchemaGoldenTests: XCTestCase {
     private static let deliberatelyUneditableProperties = [
         "shadow.cachesRayTracedShadowsOnSurfaces",
         "shadow.fadesSurfaceShadows",
-        "shadow.interiorDaylight.gains.bounce",
-        "shadow.interiorDaylight.gains.directional",
-        "shadow.interiorDaylight.gains.glow",
-        "shadow.interiorDaylight.gains.sky",
+        "shadow.interiorDaylight.daylightGain",
         "shadow.interiorDaylight.portals",
         "shadow.interiorDaylight.roomPortals",
         "shadow.interiorDaylight.rooms",

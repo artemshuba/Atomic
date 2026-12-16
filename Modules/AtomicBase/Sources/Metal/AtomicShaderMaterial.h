@@ -286,13 +286,6 @@ static inline float3 atomic_invert_view_transform(float3 displayColor,
         float3 x = (-linear + sqrt(discriminant)) / max(2.0 * leading, float3(1e-6));
         return max(x, float3(0.0)) / exposureMultiplier;
     }
-    if (toneMappingMode == 4) { // Highlight roll-off: y = k + s * t / (1 + t), t = (x - k) / s
-        const float knee = 0.8;
-        const float span = 1.0 - knee;
-        float3 over = min((y - knee) / span, float3(0.9995));
-        float3 x = select(y, knee + span * over / (1.0 - over), over > 0.0);
-        return x / exposureMultiplier;
-    }
     // Mode 0 (no tone map): the composite only clamps, so the inverse is the exposure division alone.
     return y / exposureMultiplier;
 }

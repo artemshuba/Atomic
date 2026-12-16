@@ -563,8 +563,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             uniforms.interiorDaylightGrid = SIMD4<Float>(rooms.origin.x, rooms.origin.y,
                                                          Float(rooms.columns), Float(rooms.rows))
             uniforms.interiorDaylightHeights = SIMD4<Float>(
-                rooms.floorHeight, rooms.ceilingHeight, 0, 0)
-            uniforms.interiorDaylightGains = options.shadowSettings.interiorDaylight.gains.packed
+                rooms.floorHeight, rooms.ceilingHeight, max(options.shadowSettings.interiorDaylight.daylightGain, 0), 0)
         }
 
         // Where each cascade's window lies in its wrapped map (`DirectionalShadowWindow`).

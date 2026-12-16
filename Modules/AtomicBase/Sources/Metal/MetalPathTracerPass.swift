@@ -224,7 +224,6 @@ final class MetalPathTracerPass {
     private var lightsBufferKey: [RenderLight]?
     private var portalsBufferKey: [RendererSkyPortal] = []
     private var daylightScaleBufferKey: Float = 1
-    private var directionalScaleBufferKey: Float?
     private var emissiveLightsBuffer: MTLBuffer?
     /// The host's environment cube (``setEnvironmentCube(_:)``).
     private var environmentCube: EnvironmentCube?
@@ -720,8 +719,7 @@ final class MetalPathTracerPass {
         }
         if transportHistoryDidReset { reservoirHistoryValid = false }
         if historyDidReset { denoiseHistoryValid = false }
-        updateLights(snapshot.lights, portals: qualitySettings.skyPortals, daylightScale: qualitySettings.daylightScale,
-                     directionalScale: qualitySettings.directionalScale)
+        updateLights(snapshot.lights, portals: qualitySettings.skyPortals, daylightScale: qualitySettings.daylightScale)
         let emissiveListRebuilt = updateEmissiveLights(snapshot)
         stats.pathTracerEmissiveRebuildCount = emissiveListRebuilt ? 1 : 0
         stats.pathTracerEmissiveTriangleCount = emissiveLightsCount
@@ -1564,16 +1562,13 @@ final class MetalPathTracerPass {
         metalRTPrimitiveMapCount = count
     }
 
-    private func updateLights(_ lights: [RenderLight], portals: [RendererSkyPortal], daylightScale: Float,
-                              directionalScale: Float?) {
+    private func updateLights(_ lights: [RenderLight], portals: [RendererSkyPortal], daylightScale: Float) {
         guard lights != lightsBufferKey || portals != portalsBufferKey || daylightScale != daylightScaleBufferKey
-            || directionalScale != directionalScaleBufferKey || lightsBuffer == nil else { return }
-        let gpuLights = Self.packLights(lights, portals: portals, daylightScale: daylightScale,
-                                        directionalScale: directionalScale)
+            || lightsBuffer == nil else { return }
+        let gpuLights = Self.packLights(lights, portals: portals, daylightScale: daylightScale)
         lightsBufferKey = lights
         portalsBufferKey = portals
         daylightScaleBufferKey = daylightScale
-        directionalScaleBufferKey = directionalScale
         lightsBuffer = makeBuffer(from: gpuLights)
     }
 
@@ -2710,16 +2705,12 @@ final class MetalPathTracerPass {
     /// The analytic lights, then the sky portals that fit (type 5: a rect the environment shines
     /// through, sampled by the environment estimator and never lit by the light loop). Directional and
     /// ambient lights, the daylight, are drawn `daylightScale` times brighter
-    /// (``RendererPathTracerSettings/daylightScale``), the directional ones `directionalScale` where it is given.
+    /// (``RendererPathTracerSettings/daylightScale``).
     static func packLights(_ lights: [RenderLight], portals: [RendererSkyPortal] = [],
-                           daylightScale: Float = 1, directionalScale: Float? = nil) -> [GPULight] {
+                           daylightScale: Float = 1) -> [GPULight] {
         var result = Array(repeating: GPULight.empty, count: MetalRenderer.maxPathTracerAnalyticLights)
         for (index, light) in lights.prefix(MetalRenderer.maxPathTracerAnalyticLights).enumerated() {
-            let scale: Float = switch light.type {
-            case .directional: directionalScale ?? daylightScale
-            case .ambient: daylightScale
-            default: 1
-            }
+            let isDaylight = light.type == .directional || light.type == .ambient
             result[index] = GPULight(
                 positionAndType: SIMD4<Float>(
                     light.position.x,
@@ -2737,7 +2728,7 @@ final class MetalPathTracerPass {
                     light.color.x,
                     light.color.y,
                     light.color.z,
-                    light.intensity * scale
+                    light.intensity * (isDaylight ? daylightScale : 1)
                 ),
                 shadowData: SIMD4<Float>(
                     light.castsShadows ? 1 : 0,

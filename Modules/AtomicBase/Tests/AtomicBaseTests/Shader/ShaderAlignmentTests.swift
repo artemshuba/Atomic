@@ -540,9 +540,8 @@ final class ShaderAlignmentTests: XCTestCase {
         // 1568 → 1712: where the shadow maps stand in for the cached surface shadows.
         // 1712 → 1760: interior daylight (the sky layer and the room grid).
         // 1760 → 1920: optional volumetric bounds and footprint.
-        // 1920 → 1936: gains on the light in a room.
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1936)
-        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1936)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.size, 1920)
+        XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.stride, 1920)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricFootprint), 1792)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricBoundsMin), 1760)
         XCTAssertEqual(MemoryLayout<RasterFrameUniformsLayout>.offset(of: \.volumetricBoundsMax), 1776)
@@ -1103,7 +1102,6 @@ private struct RasterFrameUniformsLayout {
     var volumetricBoundsMin: SIMD4<Float>
     var volumetricBoundsMax: SIMD4<Float>
     var volumetricFootprint: SIMD32<UInt32>
-    var interiorDaylightGains: SIMD4<Float>
 }
 
 /// Mirror of the public `ShaderMaterialFrame` (AtomicShaderMaterial.h). The engine binds the full
@@ -1174,7 +1172,6 @@ private struct ShaderMaterialFrameLayout {
     var volumetricBoundsMin: SIMD4<Float>
     var volumetricBoundsMax: SIMD4<Float>
     var volumetricFootprint: SIMD32<UInt32>
-    var interiorDaylightGains: SIMD4<Float>
 }
 
 private struct RasterDrawUniformsLayout {

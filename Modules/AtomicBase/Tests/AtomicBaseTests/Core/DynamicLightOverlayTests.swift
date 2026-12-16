@@ -41,7 +41,6 @@ final class DynamicLightOverlayTests: XCTestCase {
     func testFalloffShaderValueMapping() {
         XCTAssertEqual(LightDistanceFalloff.smooth.shaderValue, 0)
         XCTAssertEqual(LightDistanceFalloff.linear.shaderValue, 1)
-        XCTAssertEqual(LightDistanceFalloff.inverseSquare.shaderValue, 2)
         XCTAssertEqual(LightComponent().distanceFalloff, .smooth, "default preserves existing look")
         XCTAssertEqual(
             RenderLight(type: .point, position: .zero, direction: Vector3(0, -1, 0),

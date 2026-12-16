@@ -77,10 +77,6 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable, Ren
     /// curve is nearly flat, so the transition into white is gradual and the ring disappears. Below
     /// the knee the two modes differ by ≈1.2% — a slightly brighter, otherwise identical filmic look.
     case acesApproximationNormalized = 3
-    /// Colours as they are up to 0.8, then an ease into white that only infinity reaches: for a scene lit for display,
-    /// as with ``none``, where a few places (sun on a floor, a lamp by a wall) run far past white. Nothing below the
-    /// knee moves, unlike with the filmic curves.
-    case highlightRolloff = 4
 
     public var renderSettingTitle: String {
         switch self {
@@ -88,7 +84,6 @@ public enum RendererToneMappingMode: Int, CaseIterable, Sendable, Equatable, Ren
         case .reinhard: "Reinhard"
         case .acesApproximation: "ACES Approximation"
         case .acesApproximationNormalized: "ACES (Normalized White)"
-        case .highlightRolloff: "Highlight Roll-Off"
         }
     }
 }
@@ -1738,9 +1733,6 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     /// bright as in the realtime renderer. Default `1`; clamped to `0…maximumDaylightScale`. Changing it
     /// restarts accumulation.
     public var daylightScale: Float = 1
-    /// How much brighter the directional lights are drawn, where the sun and the sky need scales of their own; `nil`
-    /// (the default) takes ``daylightScale``. Clamped like it. Changing it restarts accumulation.
-    public var directionalScale: Float?
 
     /// Bounds for ``frameBudgetMilliseconds``: below a millisecond a slice is mostly overhead; past 100 ms the
     /// budget no longer keeps anything interactive.
@@ -1750,8 +1742,8 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
     public static let maximumTemporalSamplesPerFrame = 16
     /// Upper bound for `restirCandidateCount`.
     public static let maximumRestirCandidateCount = 32
-    /// Upper bound for `daylightScale` and `directionalScale`: 10 EV, a clear day's sun over a scene lit for display.
-    public static let maximumDaylightScale: Float = 1024
+    /// Upper bound for `daylightScale`: 6 EV.
+    public static let maximumDaylightScale: Float = 64
 
     /// Creates sanitized path-tracer quality settings.
     public init(
@@ -1848,9 +1840,6 @@ public struct RendererPathTracerSettings: Equatable, Sendable {
         sanitizedCopy.daylightScale = daylightScale.isFinite
             ? min(max(daylightScale, 0), RendererPathTracerSettings.maximumDaylightScale)
             : 1
-        sanitizedCopy.directionalScale = directionalScale.flatMap {
-            $0.isFinite ? min(max($0, 0), RendererPathTracerSettings.maximumDaylightScale) : nil
-        }
         return sanitizedCopy
     }
 

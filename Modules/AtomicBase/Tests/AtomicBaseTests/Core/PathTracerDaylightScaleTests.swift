@@ -35,25 +35,12 @@ final class PathTracerDaylightScaleTests: XCTestCase {
         }
     }
 
-    func testTheSunTakesAScaleOfItsOwn() {
-        let sun = RenderLight(type: .directional, position: Vector3(0, 0, 0), direction: Vector3(0, -1, 0),
-                              color: Vector3(1, 1, 1), intensity: 2, range: 1)
-        let ambient = RenderLight(type: .ambient, position: Vector3(0, 0, 0), direction: Vector3(0, -1, 0),
-                                  color: Vector3(1, 1, 1), intensity: 2, range: 1)
-
-        let packed = MetalPathTracerPass.packLights([sun, ambient], daylightScale: Self.daylightScale,
-                                                    directionalScale: 10)
-
-        XCTAssertEqual(packed[0].colorAndIntensity.w, 20)
-        XCTAssertEqual(packed[1].colorAndIntensity.w, 2 * Self.daylightScale, accuracy: 1e-5)
-    }
-
     func testSettingsClampTheScale() {
         var settings = RendererPathTracerSettings()
         XCTAssertEqual(settings.daylightScale, 1)
         settings.daylightScale = -2
         XCTAssertEqual(settings.sanitized().daylightScale, 0)
-        settings.daylightScale = 1_000_000
+        settings.daylightScale = 1000
         XCTAssertEqual(settings.sanitized().daylightScale, RendererPathTracerSettings.maximumDaylightScale)
         settings.daylightScale = .nan
         XCTAssertEqual(settings.sanitized().daylightScale, 1)

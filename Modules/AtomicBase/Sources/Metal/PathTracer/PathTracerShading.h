@@ -3,7 +3,6 @@
 
 constant uint previewToneMappingReinhard = 1;
 constant uint previewToneMappingACESApproximation = 2;
-constant uint previewToneMappingHighlightRolloff = 4;
 
 static inline float3 preview_aces(float3 color) {
     const float a = 2.51;
@@ -22,9 +21,6 @@ static inline float3 preview_apply_view_transform(float3 linearColor, float expo
     }
     if (toneMappingMode == previewToneMappingACESApproximation) {
         return preview_aces(exposedColor);
-    }
-    if (toneMappingMode == previewToneMappingHighlightRolloff) {
-        return atomic_highlight_rolloff(exposedColor);
     }
     return exposedColor;
 }
@@ -117,6 +113,15 @@ static inline float preview_volumetric_hg_phase(float cosTheta, float anisotropy
 // carve the same light shafts out of the medium. The shadow ray is gated by the light's castsShadows
 // flag (shadowData.x), matching both the raster volumetrics (only shadow-mapped lights occlude the
 // medium) and the PT direct-lighting loop.
+// Punctual (point/spot) distance attenuation over the light's finite range, matching the raster
+// forward path (`punctual_distance_attenuation` in AtomicForwardShading.h) so both backends agree on
+// a light's reach. `falloffMode` (PathTracerLight.volumetricData.z): 0 = smooth quadratic window
+// (1 - d/r)^2 (default), 1 = linear (1 - d/r). Both are exactly zero at range.
+static inline float pt_punctual_distance_attenuation(float distanceToLight, float range, float falloffMode) {
+    float window = 1.0 - saturate(distanceToLight / max(range, 0.0001));
+    return falloffMode > 0.5 ? window : window * window;
+}
+
 template<typename Scene>
 static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
                                                 float3 viewRayDirection,
@@ -148,7 +153,7 @@ static inline float3 preview_volumetric_light_radiance(float3 samplePosition,
         }
         lightDirection = toLight / distanceToLight;
         shadowMaxDistance = max(distanceToLight - 0.002, 0.001);
-        attenuation = atomic_punctual_attenuation(distanceToLight, light.directionAndRange.w,
+        attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                        light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
@@ -425,7 +430,7 @@ static inline float3 preview_direct_lighting(PreviewHit hit,
                     // bulb around its light), which must not shadow its own light.
                     float bodyRadius = max(light.shadowData.y, 0.0) * ptLightBodyScale;
                     shadowMaxDistance = max(distanceToLight - bodyRadius - 0.002, 0.001);
-                    attenuation = atomic_punctual_attenuation(distanceToLight, light.directionAndRange.w,
+                    attenuation = pt_punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                                    light.volumetricData.z);
                     if (isSpot) {
                         float3 spotAxis = normalize(light.directionAndRange.xyz);

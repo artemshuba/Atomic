@@ -1,7 +1,7 @@
 schema title=Render Settings namespace=scene.render
 setting includesPostProcessing title=Post help=- control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[includesPostProcessing]
 setting exposure title=Exposure help=- control=float range=-16.0...16.0 step=0.05 visible(default)=true visible(allOff)=true visible(allOn)=true writes=[exposure]
-setting toneMappingMode title=Tone Map help=- control=choice options=[None|Reinhard|ACES Approximation|ACES (Normalized White)|Highlight Roll-Off] visible(default)=true visible(allOff)=true visible(allOn)=true writes=[toneMappingMode]
+setting toneMappingMode title=Tone Map help=- control=choice options=[None|Reinhard|ACES Approximation|ACES (Normalized White)] visible(default)=true visible(allOff)=true visible(allOn)=true writes=[toneMappingMode]
 group bloom title=Bloom help=- visible(default)=true visible(allOff)=true visible(allOn)=true
 setting bloom.isEnabled title=Bloom help=- control=toggle visible(default)=true visible(allOff)=true visible(allOn)=true writes=[bloom.isEnabled]
 setting bloom.threshold title=Threshold help=- control=float range=0.0...16.0 step=0.05 visible(default)=true visible(allOff)=false visible(allOn)=true writes=[bloom.threshold]

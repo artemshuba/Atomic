@@ -41,6 +41,16 @@ float3 apply_fog(float3 linearColor, float3 worldPos, constant FrameUniforms& fr
     return mix(linearColor, frame.fogColorAndDensity.rgb, fogFactor);
 }
 
+// Punctual (point/spot) distance attenuation over the light's finite range. `falloffMode` is the
+// per-light curve selector (SceneLight.volumetricData.z): 0 = smooth quadratic window (1 - d/r)^2,
+// the default look; 1 = linear (1 - d/r), the classic lightmap-era falloff where a light visibly
+// reaches most of its authored range. Both curves are exactly zero at range, so range-based light
+// culling and tiling stay valid for every mode. Directional and area lights never call this.
+static inline float punctual_distance_attenuation(float distanceToLight, float range, float falloffMode) {
+    float window = 1.0 - saturate(distanceToLight / max(range, 0.0001));
+    return falloffMode > 0.5 ? window : window * window;
+}
+
 // A point light's shade (`LightShade`): its light leaves whole through the shade's two openings round its axis
 // and through the fabric at the shade's transmittance, with edges as soft as the bulb looks from the rims.
 // `lightToSurface` is the unit direction from the light to the surface. Packed in `SceneLight` for a point
@@ -113,7 +123,7 @@ static float3 volumetric_light_radiance(float3 samplePosition,
             return float3(0.0);
         }
         lightDirection = toLight / distanceToLight;
-        attenuation = atomic_punctual_attenuation(distanceToLight, light.directionAndRange.w,
+        attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                     light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
@@ -862,7 +872,7 @@ static float3 additive_light_overlay(float3 albedo,
         float3 toLight = light.positionAndType.xyz - worldPos;
         float distanceToLight = length(toLight);
         float3 lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
-        float attenuation = atomic_punctual_attenuation(distanceToLight, light.directionAndRange.w,
+        float attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                           light.volumetricData.z);
         if (isSpot) {
             float3 spotAxis = normalize(light.directionAndRange.xyz);
@@ -1654,11 +1664,9 @@ static float4 shade_surface(ForwardSurface surface,
     // openings it sees — traced on the surface atlas, else the room's mean — and the room adds the light its
     // surfaces bounce. A surface with a place in the atlas outside every room still sees only the sky it traced.
     bool interiorSky = false;
-    // The gains on the light in a room (`RendererInteriorLightGains`): the outside keeps its own light.
-    float directionalGain = 1.0;
-    // What the room's surfaces send back, for the reflections, and the sky's gain there.
-    float3 roomRadiance = float3(0.0);
-    float interiorSkyGain = 1.0;
+    // The daylight's gain in a room (`daylightGain`): the sky, the bounce and the directional lights, as a camera
+    // exposed for the rooms.
+    float interiorGain = 1.0;
     if ((features & forwardFeatureInteriorDaylight) != 0) {
         float4 room = interior_room_light(frame, roomLightTexture, worldPos, N,
                                           material.lightmap.x > 0.0);
@@ -1686,11 +1694,8 @@ static float4 shade_surface(ForwardSurface surface,
             diffuseIrradiance = openSky * skyVisibility;
         }
         if (room.a >= 0.0) {
-            interiorSkyGain = frame.interiorDaylightGains.x;
-            directionalGain = frame.interiorDaylightGains.z;
-            explicitEmission *= frame.interiorDaylightGains.w;
-            roomRadiance = room.rgb * frame.interiorDaylightGains.y;
-            diffuseIrradiance = diffuseIrradiance * interiorSkyGain + roomRadiance;
+            interiorGain = frame.interiorDaylightHeights.z;
+            diffuseIrradiance = (diffuseIrradiance + room.rgb) * interiorGain;
         }
     }
 
@@ -1820,10 +1825,7 @@ static float4 shade_surface(ForwardSurface surface,
     // Sky occlusion of the environment reflection (the same Lagarde mapping as below): a floor under a
     // ceiling stops mirroring the sky.
     if (skyOcclusionActive || interiorSky) {
-        float skySpecularVisibility = specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
-        indirectSpecular *= skySpecularVisibility * interiorSkyGain;
-        // The rest of the lobe meets the room's own surfaces.
-        indirectSpecular += roomRadiance * specularLobeWeight * (1.0 - skySpecularVisibility);
+        indirectSpecular *= specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
     }
     // Under cover the probes stand in for the sky the lobe no longer sees: a floor indoors keeps a
     // soft sheen of the room's light instead of going flat.
@@ -2066,7 +2068,7 @@ static float4 shade_surface(ForwardSurface surface,
             float3 toLight = light.positionAndType.xyz - worldPos;
             float distanceToLight = length(toLight);
             lightDir = distanceToLight > 0.0001 ? toLight / distanceToLight : float3(0, 1, 0);
-            attenuation = atomic_punctual_attenuation(distanceToLight, light.directionAndRange.w,
+            attenuation = punctual_distance_attenuation(distanceToLight, light.directionAndRange.w,
                                                         light.volumetricData.z);
             if (isSpot) {
                 // Cone falloff: full intensity inside the inner half-angle, smoothly to zero at the
@@ -2092,7 +2094,7 @@ static float4 shade_surface(ForwardSurface surface,
             radiance *= point_light_shade(light, -lightDir);
         }
         if (isDirectional) {
-            radiance *= directionalGain;
+            radiance *= interiorGain;
         }
         if (isDirectional && sunShelterActive) {
             // The sun through a window counts as daylight under the roof, scaled as the sky is there.
