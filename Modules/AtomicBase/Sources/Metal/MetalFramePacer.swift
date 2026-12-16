@@ -86,6 +86,16 @@ final class MetalFramePacer {
         framesInFlight.beginFrame()
     }
 
+    /// Whether ``beginSlot()`` would return at once.
+    var hasFreeSlot: Bool { framesInFlight.hasFreeSlot }
+
+    /// Runs `handler` on the main thread, in a later turn, once a slot is free.
+    func whenSlotIsFree(_ handler: @MainActor @escaping @Sendable () -> Void) {
+        framesInFlight.whenSlotIsFree {
+            DispatchQueue.main.async { MainActor.assumeIsolated(handler) }
+        }
+    }
+
     /// Releases a slot for a frame abandoned before any command buffer was committed.
     func abandonSlot(_ frameSlot: Int) {
         framesInFlight.signalFrameCompleted(slot: frameSlot)
@@ -151,6 +161,10 @@ final class MetalFramePacer {
         var rendersOffscreenTarget = false
         /// Optional immutable diagnostics captured before the worker is admitted.
         var presentationObservation: MetalPresentationObservation? = nil
+        /// Watches whether frames reach the display in time, where the renderer adapts its resolution.
+        var resolutionMeter: RasterResolutionMeter? = nil
+        /// Seconds between the display's refreshes.
+        var displayInterval: CFTimeInterval = 0
         /// Captured on main; the worker never reads mutable view/screen settings.
         var minimumPresentationDuration: TimeInterval? = nil
         /// Uploads pending mesh buffers (worker thread, before graph execution).
@@ -233,6 +247,7 @@ final class MetalFramePacer {
                         statsBox.stats.frameStatus = .rendered
                         request.markEncodedFrame()
                         request.presentationObservation?.observe(presentable)
+                        request.resolutionMeter?.observe(presentable, displayInterval: request.displayInterval)
                         if let duration = request.minimumPresentationDuration {
                             cmd.present(presentable, afterMinimumDuration: duration)
                         } else {

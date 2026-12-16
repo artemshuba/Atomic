@@ -316,6 +316,36 @@ final class RasterSampleCountAndScaleTests: XCTestCase {
 
     // MARK: - Helpers
 
+    // MARK: - Adaptive resolution
+
+    /// A view whose GPU was late draws its movement smaller, and the first frame at rest in full again.
+    func testAMovingViewIsDrawnSmallerAndAViewAtRestInFull() throws {
+        let view = try makeHostedView()
+        let renderer = try makeRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        XCTAssertFalse(renderer.adaptsRasterResolution, "off by default")
+        renderer.adaptsRasterResolution = true
+        renderer.resolutionMeter = RasterResolutionMeter(level: 2)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+        let camera = try XCTUnwrap(scene.activeCamera)
+
+        let first = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(first.rasterRenderWidth, 256, "a view that has not moved")
+
+        camera.position = camera.position + Vector3(0.1, 0, 0)
+        let moving = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(moving.frameStatus, .rendered)
+        XCTAssertEqual(moving.rasterRenderWidth, 179)
+        XCTAssertTrue(renderer.wantsContinuousRendering, "a frame in full is still to come")
+
+        RunLoop.main.run(until: Date().addingTimeInterval(CameraMotion.restDelay * 2))
+        let resting = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(resting.rasterRenderWidth, 256)
+    }
+
     private func makeRenderer() throws -> MetalRenderer {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
         return try MetalRenderer()

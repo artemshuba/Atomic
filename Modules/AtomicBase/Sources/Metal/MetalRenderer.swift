@@ -118,6 +118,16 @@ public final class MetalRenderer: @MainActor Renderer {
         get { rasterResolutionScaleStorage }
         set { rasterResolutionScaleStorage = max(0.5, min(1, newValue)) }
     }
+    /// Whether the live raster view lowers its resolution while the camera or something in the scene moves and the GPU
+    /// makes frames late, its own load or another program's: down to 0.6 of ``rasterResolutionScale``, in steps, and
+    /// back as it recovers. A view at rest is drawn in full, and editor chrome always is. Off by default.
+    public var adaptsRasterResolution = false {
+        didSet { if adaptsRasterResolution != oldValue { resolutionMeter = RasterResolutionMeter() } }
+    }
+    /// Test seam: a test puts in one that starts lower.
+    var resolutionMeter = RasterResolutionMeter()
+    /// Whether the last live frame was drawn below the host's own scale, so that one in full is still to come.
+    private var drewReducedForMotion = false
     /// Active debug visualization mode.
     public var debugViewMode: RendererDebugViewMode
     /// A group of channels host surface shaders write instead of their lighting, for baking them into
@@ -336,7 +346,10 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
     /// check (compared before jitter so jitter itself never re-arms the window).
     private var taaPreviousViewProjection: Matrix4x4?
+    /// The width the last TAA frame was rendered at, pixels.
+    private var taaRenderWidth = 0
     private var cameraMotion = CameraMotion()
+    private var sceneMotion = SceneMotion()
     /// Previous frame's camera position, for the teleport heuristic.
     private var taaPreviousCameraPosition: Vector3?
     /// Scene identity of the last TAA frame; a different scene object invalidates history.
@@ -635,6 +648,39 @@ public final class MetalRenderer: @MainActor Renderer {
     /// When `false`, such a request is coalesced (dropped) instead, so a frame costs main preparation
     /// plus worker encoding. Default `true`.
     public var overlapsFrameCaptureWithEncoding = true
+    /// Whether a live frame that cannot start yet, because the one before still encodes or the GPU is behind, is put
+    /// off instead of holding the main thread until it can. It goes on by itself, with the scene as it is by then; a frame
+    /// asked for meanwhile is coalesced into it. Off by default. Needs ``overlapsFrameCaptureWithEncoding``.
+    public var postponesBusyFrames = false
+    /// A live frame waiting to start (``postponesBusyFrames``).
+    private struct PostponedFrame {
+        var scene: Scene
+        var cameraOverride: Node?
+        /// Taken where the frame before still encoded: the time is free. Nil where the GPU is behind, and where the
+        /// scene would go on meanwhile and have it taken again.
+        let capture: LiveFrameCapture?
+        /// What the scene showed when the frame was put off.
+        let view: PostponedView
+        let postponedAt: CFTimeInterval
+        let completion: @MainActor (RenderFrameOutcome) -> Void
+    }
+    private var postponedFrame: PostponedFrame?
+    /// What a scene shows, as far as tells whether it goes on while a frame waits.
+    private struct PostponedView: Equatable {
+        let camera: simd_float4x4?
+        let revisions: [UInt64]
+
+        @MainActor
+        init(scene: Scene, cameraOverride: Node?) {
+            camera = (cameraOverride ?? scene.activeCamera)?.worldMatrix.simdMatrix
+            revisions = MetalRenderer.revisions(of: scene)
+        }
+    }
+    /// Whether the last postponed frame showed the scene as it was when put off. Where input moves the camera between
+    /// two frames it does not, and a capture taken ahead is taken twice.
+    private var sceneKeepsWhilePostponed = true
+    /// Test seam: whether a live frame is waiting to start.
+    var isFramePostponed: Bool { postponedFrame != nil }
     /// Test seam: ahead captures discarded because something they read changed before admission.
     private(set) var retakenAheadCaptureCount = 0
     var cullsShadowCastersPerCascade: Bool {
@@ -708,6 +754,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // Shader materials whose pipelines are building draw their fallback until a frame takes them over.
             return (antiAliasingStorage.isTemporal && taaSettleFramesRemaining > 0)
                 || hasPendingShaderMaterialPipelines
+                || drewReducedForMotion
                 || (probeVolumeTraceActive && stats.probeVolumeUpdatePending)
                 || (lightmapTraceActive && stats.lightmapBakePending)
                 || (shadowSettings.cachesRayTracedShadowsOnSurfaces && isSurfaceShadowAtlasChanging)
@@ -1063,6 +1110,7 @@ public final class MetalRenderer: @MainActor Renderer {
             spatialUpscaler: self.spatialUpscaler,
             forwardPass: self.forwardPass
         )
+        renderWorker.idleHandler = { [weak self] in self?.resumePostponedFrame() }
     }
 
     /// Sets the HDR/environment texture and optional source URL used for IBL cache identity.
@@ -1407,6 +1455,7 @@ public final class MetalRenderer: @MainActor Renderer {
         presentationHandler = nil
         lightTilingHandler = nil
         statisticsHandler = nil
+        dropPostponedFrame(.skipped)
         resourcePreparer.cancelAll()
         clearResourceCache()
         isTornDown = true
@@ -1486,6 +1535,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// finishes. Earlier callbacks still complete but cannot republish/prune the reset state. This
     /// is not a GPU drain: submitted commands keep their retained resources until completion.
     public func clearResourceCache() {
+        dropPostponedFrame(.coalesced)
         renderWorker.waitUntilIdleEncoding()
         // Supersedes every pending preparation (late completions cannot refill the cleared cache) and
         // drops the pins of prepared tickets.
@@ -1941,11 +1991,61 @@ public final class MetalRenderer: @MainActor Renderer {
             && capture.target == forwardRenderTargetSnapshot(drawableSize: drawableSize)
     }
 
+    /// Puts a frame off where starting it would hold the main thread; false where it can start now.
+    private func postponeIfBusy(scene: Scene, cameraOverride: Node?,
+                                completion: @MainActor @escaping (RenderFrameOutcome) -> Void) -> Bool {
+        if postponedFrame != nil {
+            // The waiting frame shows what this one would: its capture is taken again where the scene went on.
+            postponedFrame?.scene = scene
+            postponedFrame?.cameraOverride = cameraOverride
+            completion(.coalesced)
+            return true
+        }
+        let isEncoding = renderWorker.hasAsyncFrameInFlight
+        guard isEncoding || !framePacer.hasFreeSlot else { return false }
+
+        var capture: LiveFrameCapture?
+        let now = CACurrentMediaTime()
+        if isEncoding, sceneKeepsWhilePostponed, framePacer.hasFreeSlot, library != nil, forwardPass.isReady,
+           let cameraNode = cameraOverride ?? scene.activeCamera,
+           let camera = cameraNode.getComponent(CameraComponent.self) {
+            capture = captureLiveFrame(scene: scene, cameraNode: cameraNode, camera: camera, captureStart: now)
+        }
+        postponedFrame = PostponedFrame(scene: scene, cameraOverride: cameraOverride, capture: capture,
+                                        view: PostponedView(scene: scene, cameraOverride: cameraOverride),
+                                        postponedAt: CACurrentMediaTime(), completion: completion)
+        if !isEncoding { resumePostponedFrame() }
+        return true
+    }
+
+    /// Starts the postponed frame if nothing holds it any more; else it is tried again once that is over.
+    private func resumePostponedFrame() {
+        guard let frame = postponedFrame, !renderWorker.hasAsyncFrameInFlight else { return }
+        guard framePacer.hasFreeSlot else {
+            framePacer.whenSlotIsFree { [weak self] in self?.resumePostponedFrame() }
+            return
+        }
+
+        postponedFrame = nil
+        sceneKeepsWhilePostponed = frame.view == PostponedView(scene: frame.scene, cameraOverride: frame.cameraOverride)
+        renderFrame(scene: frame.scene, cameraOverride: frame.cameraOverride, allowsAsyncWorkerSubmission: true,
+                    postponed: frame, completion: frame.completion)
+    }
+
+    /// Gives a waiting frame up, for a renderer whose resources or host are going.
+    private func dropPostponedFrame(_ outcome: RenderFrameOutcome) {
+        guard let frame = postponedFrame else { return }
+
+        postponedFrame = nil
+        frame.completion(outcome)
+    }
+
     private func renderFrame(
         scene: Scene,
         cameraOverride: Node?,
         allowsAsyncWorkerSubmission: Bool,
         isAccumulatedStillFrame: Bool = false,
+        postponed: PostponedFrame? = nil,
         completion: @MainActor @escaping (RenderFrameOutcome) -> Void
     ) {
         guard !isTornDown, accumulatedStillTarget == nil || isAccumulatedStillFrame else {
@@ -1955,13 +2055,17 @@ public final class MetalRenderer: @MainActor Renderer {
         if !usesAsyncWorkerSubmission && renderWorker.hasAsyncFrameInFlight {
             renderWorker.waitUntilIdleEncoding()
         }
+        if usesAsyncWorkerSubmission, postponesBusyFrames, overlapsFrameCaptureWithEncoding, postponed == nil,
+           postponeIfBusy(scene: scene, cameraOverride: cameraOverride, completion: completion) {
+            return
+        }
         // Frame pipelining: while the previous asynchronous frame still encodes, collect and capture
         // this one — that reads only the scene, the collector and value settings, never pass state —
         // then finish the previous frame (wait for its encoding, run its main completion in order)
         // before anything below touches pass state. A frame then costs the worker's encoding plus the
         // rest of preparation, not all of preparation plus encoding, and no tick is dropped.
-        var aheadCapture: LiveFrameCapture?
-        var pipelineWaitSeconds: CFTimeInterval = 0
+        var aheadCapture = postponed?.capture
+        var pipelineWaitSeconds = postponed.map { CACurrentMediaTime() - $0.postponedAt } ?? 0
         if usesAsyncWorkerSubmission, overlapsFrameCaptureWithEncoding, renderWorker.hasAsyncFrameInFlight {
             if library != nil, forwardPass.isReady,
                let cameraNode = cameraOverride ?? scene.activeCamera,
@@ -2035,13 +2139,14 @@ public final class MetalRenderer: @MainActor Renderer {
         let capture: LiveFrameCapture
         if let aheadCapture, liveFrameCaptureIsCurrent(aheadCapture, scene: scene, cameraNode: cameraNode) {
             capture = aheadCapture
-            frameStats.cpuPipelineWaitTimeSeconds = pipelineWaitSeconds
             frameStats.pipelinedFrameCapture = true
         } else {
             if aheadCapture != nil { retakenAheadCaptureCount += 1 }
             capture = captureLiveFrame(scene: scene, cameraNode: cameraNode, camera: camera,
                                        captureStart: aheadCapture == nil ? frameStart : CACurrentMediaTime())
         }
+        // A frame put off with no capture began only now: its wait is in none of its times.
+        if aheadCapture != nil { frameStats.cpuPipelineWaitTimeSeconds = pipelineWaitSeconds }
         let submission = capture.submission
         frameStats.cpuCollectTimeSeconds = capture.collectSeconds
         if let itemsSeconds = capture.collectItemsSeconds, let sortSeconds = capture.collectSortSeconds {
@@ -2174,6 +2279,7 @@ public final class MetalRenderer: @MainActor Renderer {
             readTiling = nil
             publishTiling = nil
         }
+        if adaptsRasterResolution { resolutionMeter.measure(cmd) }
         framePacer.installSlotCompletionHandler(on: cmd, frameSlot: frameSlot,
             beforeSlotRelease: readTiling, afterSlotRelease: publishTiling)
         gpuCompletion = MetalCommandCompletionGroup(commands: [(cmd, "live raster")], policy: commandCompletionPolicy,
@@ -2338,7 +2444,13 @@ public final class MetalRenderer: @MainActor Renderer {
         // path (post ready) so the reduced scene color has somewhere to land before the upscale; at
         // full scale (`1`) or without it, this is byte-identical to the native path. The reduced size
         // is at least 1×1, and clamped so a rounded scale of 1 short-circuits to the native path.
-        let rasterScale = rasterResolutionScaleStorage
+        let motionTime = CACurrentMediaTime()
+        let isCameraMoving = cameraMotion.isMoving(to: viewProjectionMatrix, size: drawableSize, at: motionTime)
+        let isSceneMoving = sceneMotion.isMoving(to: scene.revisions.renderTransformRevision, at: motionTime)
+        let motionScale = adaptsRasterResolution && usesAsyncWorkerSubmission
+            ? resolutionMeter.scale(isMoving: isCameraMoving || isSceneMoving, at: motionTime) : 1
+        drewReducedForMotion = motionScale < 1
+        let rasterScale = rasterResolutionScaleStorage * motionScale
         let drawableWidth = rasterFrameSnapshot.target.width
         let drawableHeight = rasterFrameSnapshot.target.height
         let scaledRenderWidth = max(1, Int((Float(drawableWidth) * rasterScale).rounded()))
@@ -2596,6 +2708,9 @@ public final class MetalRenderer: @MainActor Renderer {
                 contentSettles = true
             }
             taaSceneIdentity = sceneIdentity
+            // A frame at another scale takes the accumulated one over and settles to its own sharpness.
+            if taaRenderWidth != renderWidth { contentSettles = true }
+            taaRenderWidth = renderWidth
             if let previousPosition = taaPreviousCameraPosition,
                (cameraPosition - previousPosition).length() > antiAliasingStorage.temporalCameraTeleportDistance {
                 restartTemporalHistory()
@@ -2668,7 +2783,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
             incrementalShadows: accumulatedStillTarget == nil,
             displayInterval: displayInterval,
-            isCameraMoving: cameraMotion.isMoving(to: viewProjectionMatrix, size: drawableSize, at: CACurrentMediaTime()),
+            isCameraMoving: isCameraMoving,
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
             content: contentPlan,
@@ -2793,6 +2908,8 @@ public final class MetalRenderer: @MainActor Renderer {
             presentationObservation: presentationHandler.map {
                 MetalPresentationObservation(frameIndex: statsBox.stats.frameIndex, handler: $0)
             },
+            resolutionMeter: adaptsRasterResolution ? resolutionMeter : nil,
+            displayInterval: displayInterval,
             minimumPresentationDuration: view.flatMap { view in
                 MetalFramePacer.minimumPresentationDuration(
                     preferredFPS: view.preferredFramesPerSecond,

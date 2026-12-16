@@ -13,7 +13,8 @@ import simd
 ///
 /// History targets are renderer-owned **render targets**, not uploads — the static-scene
 /// zero-upload assertions are unaffected. A size change (resize, render-scale change)
-/// automatically invalidates the history; content discontinuities (scene swap, camera teleport,
+/// that keeps the frame's shape (render scale) carries the history on, any other
+/// invalidates it; content discontinuities (scene swap, camera teleport,
 /// AA-mode toggle) invalidate it via ``invalidateHistory()`` from the renderer.
 ///
 /// Jitter: the companion sequence is ``jitterOffset(index:)`` — the same centered Halton(2,3)
@@ -34,9 +35,8 @@ final class MetalTemporalAAPass: @unchecked Sendable {
 
     private let device: MTLDevice
     private var pipeline: MTLRenderPipelineState?
-    private var historyTextures: [MTLTexture?] = [nil, nil]
-    private var historyIndex = 0
-    private var historyValid = false
+    private var history = TemporalHistoryTextures(format: historyPixelFormat, usage: [.renderTarget, .shaderRead],
+                                                  label: "TAA History")
 
     init(device: MTLDevice) {
         self.device = device
@@ -51,15 +51,14 @@ final class MetalTemporalAAPass: @unchecked Sendable {
 
     /// Releases the history targets and invalidates accumulation.
     func reset() {
-        historyTextures = [nil, nil]
-        invalidateHistory()
+        history.reset()
     }
 
     /// Restarts temporal accumulation: the next resolve outputs the current frame unblended.
     /// Call on content discontinuities (scene swap, camera teleport, AA-mode toggle, renderer
-    /// reset). Size changes invalidate automatically inside ``encode``.
+    /// reset). A frame of another shape invalidates automatically inside ``encode``.
     func invalidateHistory() {
-        historyValid = false
+        history.invalidate()
     }
 
     /// The centered Halton(2,3) sub-pixel jitter for frame `index`, in pixels (each component in
@@ -92,7 +91,7 @@ final class MetalTemporalAAPass: @unchecked Sendable {
     ///     transparent, SSR, volumetrics), rendered with the jittered projection.
     ///   - motion: The velocity target (``MetalVelocityPass/motionTexture``), jitter-free pixels.
     ///   - motionDepth: The velocity pass depth (for closest-depth velocity dilation).
-    ///   - width:/height: Render size in pixels; a change invalidates history automatically.
+    ///   - width:/height: Render size in pixels; a change of shape invalidates history.
     ///   - feedback: History blend factor (``RendererAntiAliasingSettings/temporalFeedback``).
     ///   - hdrResolve: `true` when `sceneColor` carries scene-referred linear HDR (HDR
     ///     ordering): the resolve then uses the Karis luminance-weighted blend for firefly
@@ -113,11 +112,9 @@ final class MetalTemporalAAPass: @unchecked Sendable {
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
         guard let pipeline, width > 0, height > 0 else { return nil }
-        guard let targets = historyTargets(width: width, height: height) else { return nil }
-
-        let readIndex = historyIndex
-        let writeIndex = 1 - historyIndex
-        guard let readHistory = targets[readIndex], let writeHistory = targets[writeIndex] else { return nil }
+        guard let (readHistory, writeHistory) = history.textures(width: width, height: height, device: device) else {
+            return nil
+        }
 
         let descriptor = MTLRenderPassDescriptor()
         descriptor.colorAttachments[0].texture = writeHistory
@@ -131,37 +128,13 @@ final class MetalTemporalAAPass: @unchecked Sendable {
         encoder.setFragmentTexture(motion, index: 2)
         encoder.setFragmentTexture(motionDepth, index: 3)
         var uniforms = GPUTemporalAAUniforms(
-            params: SIMD4<Float>(feedback, historyValid ? 1 : 0, hdrResolve ? 1 : 0, passesAlpha ? 1 : 0)
+            params: SIMD4<Float>(feedback, history.isValid ? 1 : 0, hdrResolve ? 1 : 0, passesAlpha ? 1 : 0)
         )
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<GPUTemporalAAUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
-        historyIndex = writeIndex
-        historyValid = true
+        history.advance()
         return writeHistory
-    }
-
-    /// Ensures both history targets exist at `width`×`height`; a size change reallocates and
-    /// invalidates accumulation.
-    private func historyTargets(width: Int, height: Int) -> [MTLTexture?]? {
-        if let existing = historyTextures[0], existing.width == width, existing.height == height {
-            return historyTextures
-        }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: Self.historyPixelFormat, width: width, height: height, mipmapped: false)
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let a = device.makeTexture(descriptor: descriptor),
-              let b = device.makeTexture(descriptor: descriptor) else {
-            historyTextures = [nil, nil]
-            return nil
-        }
-        a.label = "TAA History A"
-        b.label = "TAA History B"
-        historyTextures = [a, b]
-        historyIndex = 0
-        historyValid = false
-        return historyTextures
     }
 }

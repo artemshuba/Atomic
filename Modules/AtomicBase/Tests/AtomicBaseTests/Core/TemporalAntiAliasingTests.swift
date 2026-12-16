@@ -258,6 +258,29 @@ final class TemporalAntiAliasingTests: XCTestCase {
         XCTAssertEqual(pixel.z, 1, accuracy: 0.02, "clamped history must resolve to the current blue (b)")
     }
 
+    /// A frame at another scale takes the history over; one of another shape starts over.
+    func testHistoryCarriesOnAcrossARenderScaleButNotAnotherShape() throws {
+        let device = try makeHarness().device
+        var history = TemporalHistoryTextures(format: .r16Float, usage: .shaderRead, label: "Test")
+
+        _ = try XCTUnwrap(history.textures(width: 3024, height: 1704, device: device))
+        XCTAssertNil(history.accumulated, "nothing accumulated yet")
+        history.advance()
+        let full = try XCTUnwrap(history.accumulated)
+
+        for (width, height) in [(2570, 1448), (2117, 1193), (1814, 1022), (3024, 1704)] {
+            let pair = try XCTUnwrap(history.textures(width: width, height: height, device: device))
+            XCTAssertTrue(history.isValid, "\(width)")
+            XCTAssertEqual(pair.write.width, width)
+            XCTAssertEqual(pair.write.height, height)
+            if width == 2570 { XCTAssertTrue(pair.read === full) }
+            history.advance()
+        }
+
+        _ = history.textures(width: 3024, height: 1500, device: device)
+        XCTAssertFalse(history.isValid)
+    }
+
     /// `invalidateHistory` restarts accumulation: the next frame is a passthrough even though
     /// history exists.
     func testInvalidateHistoryRestartsAccumulation() throws {

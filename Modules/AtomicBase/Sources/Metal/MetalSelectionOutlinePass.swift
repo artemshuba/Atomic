@@ -290,7 +290,6 @@ final class MetalSelectionOutlinePass: @unchecked Sendable {
             encoder.setDepthBias(depthBias.constant, slopeScale: depthBias.slopeScale, clamp: 0)
         }
         encoder.setFrontFacing(.counterClockwise)
-        encoder.setCullMode(.back)
         encoder.setViewport(MTLViewport(
             originX: 0,
             originY: 0,

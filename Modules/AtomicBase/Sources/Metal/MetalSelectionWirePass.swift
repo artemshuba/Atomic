@@ -153,9 +153,14 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         // Scan the hot POD array to find selected items by ID, materializing the full snapshot façade
         // only for the (few) matches the wireframe pass actually draws.
         let store = snapshot.visibleItems
-        var wireItems: [RasterRenderItemSnapshot] = []
+        // A smooth mesh has no edges to draw: an encoder for it alone would end without work.
+        var wireItems: [(item: RasterRenderItemSnapshot, buffers: WireBuffers)] = []
         for (index, item) in store.hot.enumerated() where settings.targetIDs.contains(item.objectID) {
-            wireItems.append(RasterRenderItemSnapshot(hot: item, cold: store.cold[index]))
+            let item = RasterRenderItemSnapshot(hot: item, cold: store.cold[index])
+            guard let buffers = cachedFeatureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle),
+                  buffers.vertexBuffer != nil, buffers.vertexCount > 0 else { continue }
+
+            wireItems.append((item, buffers))
         }
         guard !wireItems.isEmpty else { return }
 
@@ -198,8 +203,8 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         encoder.setVertexBytes(&frameUniforms, length: MemoryLayout<GPUFrameUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&wireUniforms, length: MemoryLayout<GPUSelectionWireUniforms>.stride, index: 0)
 
-        for item in wireItems {
-            drawWireMesh(item: item, edgeStyle: edgeStyle, encoder: encoder)
+        for (item, buffers) in wireItems {
+            drawWireMesh(item: item, buffers: buffers, encoder: encoder)
         }
 
         encoder.endEncoding()
@@ -220,14 +225,10 @@ final class MetalSelectionWirePass: @unchecked Sendable {
 
     private func drawWireMesh(
         item: RasterRenderItemSnapshot,
-        edgeStyle: RendererObjectEdgeStyle,
+        buffers: WireBuffers,
         encoder: MTLRenderCommandEncoder
     ) {
-        guard let buffers = cachedFeatureEdgeBuffers(for: item.mesh, edgeStyle: edgeStyle),
-              let vertexBuffer = buffers.vertexBuffer,
-              buffers.vertexCount > 0 else { return }
-
-        encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
+        encoder.setVertexBuffer(buffers.vertexBuffer, offset: 0, index: 0)
         for transform in item.copyTransforms {
             var drawUniforms = GPUDrawUniforms(model: transform.world.metalSIMD, normalMatrix: transform.normal)
             encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<GPUDrawUniforms>.stride, index: 2)

@@ -157,4 +157,97 @@ final class FramePipelineTests: XCTestCase {
                        "a capture the completion invalidated is retaken, so the frame shows the moved camera")
         XCTAssertEqual(frames[1].frameStatus, .rendered)
     }
+
+    /// A renderer that postpones, on a view of its own.
+    private func makePostponingRenderer(_ view: MTKView) throws -> MetalRenderer {
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        XCTAssertFalse(renderer.postponesBusyFrames, "off by default")
+        renderer.postponesBusyFrames = true
+        return renderer
+    }
+
+    func testABusyRequestIsPutOffWithoutHoldingTheMainThread() throws {
+        let view = try makeHostedView()
+        let renderer = try makePostponingRenderer(view)
+        let (scene, _) = makeScene()
+        var outcomes: [String: RenderFrameOutcome] = [:]
+        let done = expectation(description: "every request answers")
+        done.expectedFulfillmentCount = 3
+        func request(_ name: String) {
+            renderer.render(scene: scene, cameraOverride: nil) { outcomes[name] = $0; done.fulfill() }
+        }
+
+        request("first")
+        request("second")
+        XCTAssertTrue(renderer.isFramePostponed, "the first frame's completion needs the main thread's next turn")
+        XCTAssertNil(outcomes["second"])
+        request("third")
+
+        XCTAssertEqual(outcomes["third"], .coalesced, "one frame waits for both")
+        wait(for: [done], timeout: 30)
+        XCTAssertEqual(outcomes["first"], .presented)
+        XCTAssertEqual(outcomes["second"], .presented)
+        XCTAssertFalse(renderer.isFramePostponed)
+        XCTAssertEqual(renderer.retakenAheadCaptureCount, 0, "nothing changed while it waited")
+    }
+
+    func testAPostponedFrameShowsTheSceneAsItIsWhenItStarts() throws {
+        let view = try makeHostedView()
+        let renderer = try makePostponingRenderer(view)
+        let (scene, camera) = makeScene()
+        let done = expectation(description: "two frames")
+        done.expectedFulfillmentCount = 2
+
+        for _ in 0..<2 { renderer.render(scene: scene, cameraOverride: nil) { _ in done.fulfill() } }
+        camera.position = camera.position + Vector3(0.5, 0, 0)
+        wait(for: [done], timeout: 30)
+
+        XCTAssertEqual(renderer.retakenAheadCaptureCount, 1)
+
+        // The scene goes on while frames wait: the next one is captured once, when it starts.
+        let more = expectation(description: "two more")
+        more.expectedFulfillmentCount = 2
+        for _ in 0..<2 { renderer.render(scene: scene, cameraOverride: nil) { _ in more.fulfill() } }
+        camera.position = camera.position + Vector3(0.5, 0, 0)
+        wait(for: [more], timeout: 30)
+
+        XCTAssertEqual(renderer.retakenAheadCaptureCount, 1)
+    }
+
+    func testAPostponedFrameAnswersWhenTheRendererIsTornDown() throws {
+        let view = try makeHostedView()
+        let renderer = try makePostponingRenderer(view)
+        let (scene, _) = makeScene()
+        let done = expectation(description: "both answer")
+        done.expectedFulfillmentCount = 2
+
+        for _ in 0..<2 { renderer.render(scene: scene, cameraOverride: nil) { _ in done.fulfill() } }
+        renderer.teardown()
+
+        XCTAssertFalse(renderer.isFramePostponed)
+        wait(for: [done], timeout: 30)
+    }
+
+    /// A burst far past the frames in flight: the ones the GPU has no slot for wait too, and the last still comes.
+    func testPostponedFramesDrainWhileTheGPUIsBehind() throws {
+        let view = try makeHostedView()
+        let renderer = try makePostponingRenderer(view)
+        let (scene, _) = makeScene()
+        var outcomes: [RenderFrameOutcome] = []
+        let done = expectation(description: "every request answers")
+        done.expectedFulfillmentCount = 40
+
+        for index in 0..<40 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.001 * Double(index)) {
+                renderer.render(scene: scene, cameraOverride: nil) { outcomes.append($0); done.fulfill() }
+            }
+        }
+        wait(for: [done], timeout: 30)
+
+        XCTAssertFalse(renderer.isFramePostponed)
+        XCTAssertTrue(outcomes.allSatisfy { $0 == .presented || $0 == .coalesced }, "\(outcomes)")
+        XCTAssertEqual(outcomes.last, .presented)
+    }
 }

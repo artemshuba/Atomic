@@ -79,4 +79,26 @@ final class MetalFramesInFlightTests: XCTestCase {
         framesInFlight.signalFrameCompleted(slot: slot0)
         framesInFlight.signalFrameCompleted(slot: slot2)
     }
+
+    func testAHandlerForAFreeSlotRunsAtOnceOrWithTheNextCompletion() {
+        let frames = MetalFramesInFlight(maxFramesInFlight: 1)
+        let ran = NSLock()
+        nonisolated(unsafe) var count = 0
+        let handler: @Sendable () -> Void = { ran.withLock { count += 1 } }
+
+        XCTAssertTrue(frames.hasFreeSlot)
+        frames.whenSlotIsFree(handler)
+        XCTAssertEqual(count, 1)
+
+        let slot = frames.beginFrame()
+        XCTAssertFalse(frames.hasFreeSlot)
+        frames.whenSlotIsFree(handler)
+        XCTAssertEqual(count, 1)
+        frames.signalFrameCompleted(slot: slot)
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(frames.hasFreeSlot)
+
+        frames.signalFrameCompleted(slot: frames.beginFrame())
+        XCTAssertEqual(count, 2, "a handler runs once")
+    }
 }

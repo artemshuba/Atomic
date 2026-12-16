@@ -43,20 +43,19 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
     private let temporalPipeline: MTLComputePipelineState
 
     /// Ping-pong AO history for the temporal accumulation (pass-owned persistents, like the shadow
-    /// pass's depth array). `historyValid` is false until the first accumulated frame after an
-    /// (re)allocation — the shader then passes the current estimate through (feedback 0). All
+    /// pass's depth array). It is invalid until the first accumulated frame after a
+    /// change of the frame's shape — the shader then passes the current estimate through (feedback 0). All
     /// history state is touched only from the render worker's serial encode; `resetHistory` (main
     /// thread, frame assembly) communicates through the locked pending flag instead.
-    private var historyTextures: [MTLTexture] = []
-    private var historyIndex = 0
-    private(set) var historyValid = false
+    private var history = TemporalHistoryTextures(format: .r16Float, usage: [.shaderRead, .shaderWrite],
+                                                  label: "AO History")
     private let pendingHistoryReset = OSAllocatedUnfairLock(initialState: false)
 
     /// The most recently accumulated AO factor (r16Float, AO-target resolution), or `nil` before the
     /// first temporal frame. Test seam: lets a regression test measure the *accumulated* AO signal
     /// itself rather than its product with the lit color.
     var accumulatedTextureForTesting: MTLTexture? {
-        historyValid && historyIndex < historyTextures.count ? historyTextures[historyIndex] : nil
+        history.accumulated
     }
 
     init(device: MTLDevice, library: MTLLibrary) throws {
@@ -118,29 +117,27 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
         encoder: MTLComputeCommandEncoder
     ) -> Bool {
         if pendingHistoryReset.withLock({ let pending = $0; $0 = false; return pending }) {
-            historyValid = false
+            history.invalidate()
         }
-        guard ensureHistory(width: current.width, height: current.height) else { return false }
+        guard let (readHistory, writeHistory) = history.textures(width: current.width, height: current.height,
+                                                                 device: device) else { return false }
 
-        let readIndex = historyIndex
-        let writeIndex = 1 - historyIndex
         var uniforms = postUniforms
-        uniforms.aoUpsampleParams.w = historyValid ? min(max(feedback, 0), 0.98) : 0
+        uniforms.aoUpsampleParams.w = history.isValid ? min(max(feedback, 0), 0.98) : 0
 
         // The graph owns `target` as a transient; the history is a pass-owned persistent the graph
         // must not alias, so the dispatch writes both.
         encoder.setComputePipelineState(temporalPipeline)
         encoder.setTexture(current, index: 0)
-        encoder.setTexture(historyTextures[readIndex], index: 1)
+        encoder.setTexture(readHistory, index: 1)
         encoder.setTexture(motion, index: 2)
-        encoder.setTexture(historyTextures[writeIndex], index: 3)
+        encoder.setTexture(writeHistory, index: 3)
         encoder.setTexture(target, index: 4)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
         encoder.setThreadgroupMemoryLength(Self.temporalTileLength, index: 0)
         dispatchWholeGroups(encoder, over: target)
 
-        historyIndex = writeIndex
-        historyValid = true
+        history.advance()
         return true
     }
 
@@ -177,29 +174,5 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
                                              height: (target.height + size.height - 1) / size.height,
                                              depth: 1),
                                      threadsPerThreadgroup: size)
-    }
-
-    private func ensureHistory(width: Int, height: Int) -> Bool {
-        if historyTextures.count == 2,
-           historyTextures[0].width == width, historyTextures[0].height == height {
-            return true
-        }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r16Float, width: width, height: height, mipmapped: false)
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .private
-        guard let first = device.makeTexture(descriptor: descriptor),
-              let second = device.makeTexture(descriptor: descriptor) else {
-            historyTextures = []
-            historyValid = false
-            return false
-        }
-        first.label = "AO History A"
-        second.label = "AO History B"
-        historyTextures = [first, second]
-        historyIndex = 0
-        historyValid = false
-        return true
     }
 }

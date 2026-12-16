@@ -14,6 +14,8 @@ final class MetalFramesInFlight: @unchecked Sendable {
     private let slotLock = NSLock()
     private var freeSlots: [Int]
     private var leasedSlots: Set<Int> = []
+    /// Runs once the next slot is free.
+    private var freeSlotHandler: (@Sendable () -> Void)?
 
     init(maxFramesInFlight: Int = 3) {
         precondition(maxFramesInFlight > 0)
@@ -42,6 +44,21 @@ final class MetalFramesInFlight: @unchecked Sendable {
         return leaseAvailableSlot()
     }
 
+    /// Whether ``beginFrame()`` would return at once. Only a caller that begins every frame may rely on it staying so.
+    var hasFreeSlot: Bool {
+        slotLock.withLock { !freeSlots.isEmpty }
+    }
+
+    /// Runs `handler` once a slot is free: at once if one is, else when the next frame completes, on the thread that
+    /// completes it. A later call replaces a handler still waiting.
+    func whenSlotIsFree(_ handler: @escaping @Sendable () -> Void) {
+        let isFree = slotLock.withLock {
+            if freeSlots.isEmpty { freeSlotHandler = handler }
+            return !freeSlots.isEmpty
+        }
+        if isFree { handler() }
+    }
+
     private func leaseAvailableSlot() -> Int {
         slotLock.lock()
         defer { slotLock.unlock() }
@@ -58,8 +75,11 @@ final class MetalFramesInFlight: @unchecked Sendable {
         if wasLeased {
             freeSlots.append(slot)
         }
+        let handler = freeSlotHandler
+        freeSlotHandler = nil
         slotLock.unlock()
         precondition(wasLeased, "frame slot \(slot) was completed or abandoned twice")
         semaphore.signal()
+        handler?()
     }
 }

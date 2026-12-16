@@ -140,6 +140,9 @@ final class MetalRenderWorker: @unchecked Sendable {
         }
     }
 
+    /// Runs on the main thread after an asynchronous frame's completion, with the worker free for the next one.
+    @MainActor var idleHandler: (() -> Void)?
+
     init(maxFramesInFlight: Int, label: String = "Atomic.MetalRenderWorker") {
         self.maxFramesInFlight = max(1, maxFramesInFlight)
         self.serialQueue = DispatchQueue(label: label, qos: .userInteractive)
@@ -260,6 +263,7 @@ final class MetalRenderWorker: @unchecked Sendable {
                 asyncFrameInFlight = false
                 inFlightJob = nil
                 asyncStateLock.unlock()
+                MainActor.assumeIsolated { idleHandler?() }
             }
         )
         asyncStateLock.lock()
