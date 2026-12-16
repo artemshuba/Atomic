@@ -162,19 +162,21 @@ struct GPUFrameUniforms {
                                SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) =
         (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
     /// Daylight in closed rooms (``RendererInteriorDaylightSettings``): x = the surface atlas layer of sky
-    /// visibility, -1 none; y = the room grid (texture 41) is bound (0/1); z = how far in front of a surface its
-    /// room is looked up, metres; w = cell size, metres. Appended slot.
+    /// visibility, -1 none; y = 1 where the room grid (texture 41) is bound, plus the share of the old light it
+    /// holds below the new, else 0; z = how far in front of a surface its room is looked up, metres; w = cell size,
+    /// metres. Appended slot.
     var interiorDaylightParams = SIMD4<Float>(-1, 0, 0, 0)
     /// The room grid's world (x, z) origin, then its columns and rows. Appended slot.
     var interiorDaylightGrid: SIMD4<Float> = .zero
     /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room; w = the weight of
-    /// the sky's layer over the room's mean share of the sky (``setSkyLayer(_:weight:)``). Appended slot.
+    /// the sky's layer over what stands in for it (``setSkyLayer(_:weight:)``). Appended slot.
     var interiorDaylightHeights: SIMD4<Float> = .zero
     var volumetricBoundsMin: SIMD4<Float> = .zero
     var volumetricBoundsMax: SIMD4<Float> = .zero
     var volumetricFootprint: SIMD32<UInt32> = .zero
 
-    /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in.
+    /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in: 0...1 over the
+    /// room's mean share of the sky, 1...2 over the layer after it, which holds the sky as it was before.
     mutating func setSkyLayer(_ layer: Int?, weight: Float) {
         interiorDaylightParams.x = Float(layer ?? -1)
         interiorDaylightHeights.w = weight

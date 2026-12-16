@@ -37,6 +37,12 @@ final class MetalLightmapPass: @unchecked Sendable {
             let key = LightmapAtlasLayout.worldKey(world)
             return placements.first { $0.world == key }?.scaleOffset ?? .zero
         }
+
+        /// The `uv1` scale and offset of a draw that reads the place of the mesh `source` names, wherever it is
+        /// drawn itself: a wall on its way down keeps the light it stood in.
+        func scaleOffset(source: RenderMeshResourceKey) -> SIMD4<Float> {
+            byMesh[source]?.first?.scaleOffset ?? .zero
+        }
     }
 
     /// How much bake work one call may encode.

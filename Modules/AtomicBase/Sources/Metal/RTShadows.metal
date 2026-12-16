@@ -391,6 +391,105 @@ static float rt_shadow_bake_visibility(RTShadowLight light, float3 position, flo
     return (visibility + more * float(rtShadowPenumbraFactor)) / float(1u + rtShadowPenumbraFactor);
 }
 
+// How far a texel is moved out of the body it lies in, in metres: more than a thick wall, crossed aslant.
+constant float rtSurfaceBodyReach = 0.6;
+// How far past that body's face the texel is moved, in metres.
+constant float rtSurfaceBodyClearance = 0.02;
+// How far off the surface the body is looked for, in metres: where the rays to the light start.
+constant float rtSurfaceBodyHeight = 0.01;
+// How far past a face the next one is looked for, in metres: over the touching ends of two walls.
+constant float rtSurfaceBodyStep = 0.002;
+// How far the directions out of a body are turned off the surface's axes, radians: walls meet along the diagonals, and
+// a ray in the plane they meet in is in neither.
+constant float rtSurfaceBodyTurn = 0.1;
+// Bodies a texel is taken through along one direction: walls that touch or overlap at a corner.
+constant uint rtSurfaceBodyCount = 4u;
+
+// The distance from `origin` along unit `direction` to the first face seen from inside, where a body ends; negative
+// where another body begins before it, and with nothing ahead. The faces of two touching bodies lie in one plane, and
+// a ray that met either would take one at random: the ends are looked for alone, then the beginnings short of them and
+// clear of the plane the ray may start in.
+static float rt_surface_body_end(float3 origin, float3 direction,
+                                 instance_acceleration_structure accelerationStructure) {
+    constexpr uint rasterShadowMask = 4u;
+    intersector<triangle_data, instancing> endIntersector;
+    endIntersector.assume_geometry_type(geometry_type::triangle);
+    // The engine's counter-clockwise fronts, as a ray meets them.
+    endIntersector.set_triangle_front_facing_winding(winding::clockwise);
+    endIntersector.set_triangle_cull_mode(triangle_cull_mode::front);
+    endIntersector.accept_any_intersection(false);
+    auto end = endIntersector.intersect(ray(origin, direction, 0.0, 1.0e3), accelerationStructure, rasterShadowMask);
+    if (end.type == intersection_type::none) return -1.0;
+    if (end.distance <= 2.0 * rtSurfaceBodyStep) return end.distance;
+
+    intersector<triangle_data, instancing> startIntersector;
+    startIntersector.assume_geometry_type(geometry_type::triangle);
+    startIntersector.set_triangle_front_facing_winding(winding::clockwise);
+    startIntersector.set_triangle_cull_mode(triangle_cull_mode::back);
+    startIntersector.accept_any_intersection(true);
+    ray before(origin, direction, rtSurfaceBodyStep, end.distance - rtSurfaceBodyStep);
+    bool startsBefore = startIntersector.intersect(before, accelerationStructure, rasterShadowMask).type
+        != intersection_type::none;
+    return startsBefore ? -1.0 : end.distance;
+}
+
+// How far along unit `direction` the bodies around `origin` end, one after another; negative when not within reach.
+static float rt_surface_bodies_exit(float3 origin, float3 direction,
+                                    instance_acceleration_structure accelerationStructure) {
+    float travelled = 0.0;
+    for (uint i = 0; i < rtSurfaceBodyCount; ++i) {
+        float end = rt_surface_body_end(origin + direction * travelled, direction, accelerationStructure);
+        if (end < 0.0) return travelled > 0.0 ? travelled : -1.0;
+        travelled += end + rtSurfaceBodyStep;
+        if (travelled > rtSurfaceBodyReach) return -1.0;
+    }
+    return -1.0;
+}
+
+// Whether the surface facing `normal` goes on at `position`.
+static bool rt_surface_continues(float3 position, float3 normal,
+                                 instance_acceleration_structure accelerationStructure) {
+    intersector<triangle_data, instancing> surfaceIntersector;
+    surfaceIntersector.assume_geometry_type(geometry_type::triangle);
+    surfaceIntersector.accept_any_intersection(true);
+    ray down(position + normal * rtSurfaceBodyHeight, -normal, 0.0, 2.0 * rtSurfaceBodyHeight);
+    return surfaceIntersector.intersect(down, accelerationStructure).type != intersection_type::none;
+}
+
+// Where the light of a texel is traced from. A floor runs on under its walls, and a wall behind those that meet it:
+// there the texel lies in another body and no light reaches it, a dark strip wherever that body is not drawn. Such a
+// texel takes the light of the nearest point beside the body that is still on the surface. It is in a body when rays
+// both ways along one of the surface's axes end at faces seen from inside; most texels are clear after one or two. The
+// rays are not cut at the reach: a wall runs on past it along itself, and that texel is in it all the same. They add
+// about a fifth to the atlas's tracing.
+static float3 rt_surface_texel_origin(float3 position, float3 normal,
+                                      instance_acceleration_structure accelerationStructure) {
+    if (dot(normal, normal) < 0.25) return position;
+    float3 origin = position + normal * rtSurfaceBodyHeight;
+    float3 across = abs(normal.y) > 0.9 ? float3(1.0, 0.0, 0.0) : normalize(cross(float3(0.0, 1.0, 0.0), normal));
+    float3 along = cross(normal, across);
+    bool isBuried = (rt_surface_body_end(origin, across, accelerationStructure) >= 0.0
+                     && rt_surface_body_end(origin, -across, accelerationStructure) >= 0.0)
+        || (rt_surface_body_end(origin, along, accelerationStructure) >= 0.0
+            && rt_surface_body_end(origin, -along, accelerationStructure) >= 0.0);
+    if (!isBuried) return position;
+
+    // The diagonals too: where two walls meet, neither axis leads out of both.
+    float nearest = INFINITY;
+    float3 beside = position;
+    for (uint i = 0; i < 8u; ++i) {
+        float angle = float(i) * M_PI_F / 4.0 + rtSurfaceBodyTurn;
+        float3 direction = across * cos(angle) + along * sin(angle);
+        float exit = rt_surface_bodies_exit(origin, direction, accelerationStructure);
+        if (exit < 0.0 || exit >= nearest) continue;
+        float3 point = position + direction * (exit + rtSurfaceBodyClearance);
+        if (!rt_surface_continues(point, normal, accelerationStructure)) continue;
+        nearest = exit;
+        beside = point;
+    }
+    return beside;
+}
+
 // LightmapAtlasLayout.Texel.position, including the packed atlas coordinate.
 kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(0)]],
                            device const float4* texels [[buffer(0)]], // position, normal per texel
@@ -403,7 +502,8 @@ kernel void rt_shadow_bake(texture2d_array<float, access::write> mask [[texture(
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     RTShadowLight light = lights[gid.y];
-    float visibility = rt_shadow_bake_visibility(light, position.xyz, normal, samples, rt_shadow_hash(packed),
+    float3 origin = rt_surface_texel_origin(position.xyz, normal, accelerationStructure);
+    float visibility = rt_shadow_bake_visibility(light, origin, normal, samples, rt_shadow_hash(packed),
                                                  accelerationStructure);
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
@@ -422,7 +522,8 @@ kernel void rt_shadow_bake_listed(texture2d_array<float, access::write> mask [[t
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
     RTShadowLight light = lights[0];
-    float visibility = rt_shadow_bake_visibility(light, position.xyz, normal, samples, rt_shadow_hash(packed),
+    float3 origin = rt_surface_texel_origin(position.xyz, normal, accelerationStructure);
+    float visibility = rt_shadow_bake_visibility(light, origin, normal, samples, rt_shadow_hash(packed),
                                                  accelerationStructure);
     mask.write(float4(visibility), coord, uint(light.params.z));
 }
@@ -646,7 +747,8 @@ kernel void rt_sky_bake(texture2d_array<float, access::write> mask [[texture(0)]
     float3 normal = texels[2 * gid + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
-    float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
+    float3 origin = rt_surface_texel_origin(position.xyz, normal, accelerationStructure);
+    float visibility = rt_sky_visibility(origin, normal, samples, rt_shadow_hash(packed),
                                          accelerationStructure, rooms, portalRanges, grid, portals,
                                          portalIndices);
     mask.write(float4(visibility), coord, uint(sky.params.z));
@@ -669,7 +771,8 @@ kernel void rt_sky_bake_listed(texture2d_array<float, access::write> mask [[text
     float3 normal = texels[2 * indices[gid] + 1].xyz;
     uint packed = as_type<uint>(position.w);
     uint2 coord = uint2(packed & 65535u, packed >> 16u);
-    float visibility = rt_sky_visibility(position.xyz, normal, samples, rt_shadow_hash(packed),
+    float3 origin = rt_surface_texel_origin(position.xyz, normal, accelerationStructure);
+    float visibility = rt_sky_visibility(origin, normal, samples, rt_shadow_hash(packed),
                                          accelerationStructure, rooms, portalRanges, grid, portals,
                                          portalIndices);
     mask.write(float4(visibility), coord, uint(sky.params.z));

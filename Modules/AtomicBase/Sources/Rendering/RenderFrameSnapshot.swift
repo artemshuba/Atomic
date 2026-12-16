@@ -411,6 +411,8 @@ public struct RasterRenderItemHot: Sendable {
     let instanceGeneration: UInt64
     /// GPU resource cache key for the mesh used by this item.
     public let mesh: RenderMeshResourceKey
+    /// The mesh whose place in the surface atlas the item reads instead of its own (``Mesh/lightmapSource``).
+    let lightmapSource: RenderMeshResourceKey?
     /// Dense per-collect identity of ``mesh`` (see ``RenderItem/meshIdentitySlot``). A raster pass
     /// resolves each mesh's GPU buffers once per frame into an array indexed by this slot, so the
     /// draw loop indexes an array instead of locking the resource cache and hashing ``mesh`` per draw.
@@ -494,6 +496,9 @@ public struct RasterRenderItemHot: Sendable {
         self.instanceCount = item.instanceCount
         self.instanceGeneration = item.instances?.generation ?? 0
         self.mesh = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
+        self.lightmapSource = mesh.lightmapSource.map {
+            RenderMeshResourceKey(meshID: $0.meshID, contentVersion: $0.contentVersion)
+        }
         self.meshSlot = item.meshIdentitySlot
         self.geometryKind = isNonIndexed ? .nonIndexed : .indexed
         self.vertexCount = vertexCount

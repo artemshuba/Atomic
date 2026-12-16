@@ -1367,20 +1367,51 @@ static float surface_shadow_region_share(constant FrameUniforms& frame, float3 w
     return share;
 }
 
-// The room grid's cell in front of a surface (`RendererRoomLightGrid`): rgb = the light the room bounces, a = its
-// share of the sky for surfaces outside the atlas; a < 0 outside every room, and outside the grid or the storey.
-// Looked up `faceOffset` along the normal, so each face of a wall reads the room it faces. Nearest cell: a
-// filtered lookup would carry one room's light through the wall into the next.
-static float4 interior_room_light(constant FrameUniforms& frame, texture2d<float> roomLightTexture,
-                                  float3 worldPos, float3 N) {
+// Sets a wall's cells apart in the sky share's channel (`RendererRoomLightGrid.Cell.wallMark`): added to it within a
+// wall; at or below its negative, a room's edge under an outer wall.
+constant float interiorWallMark = 2.0;
+// How far behind its surface a thing's own room is looked up, in metres: past a wall's cells for one set flush
+// against the wall, within them for a door's leaf and for what hangs on the wall.
+constant float interiorBodyDepth = 0.06;
+
+// The room grid's cell at `probe`, as stored; a < 0 outside the grid or the storey too. Nearest cell: a filtered
+// lookup would carry one room's light through the wall into the next.
+static float4 interior_room_cell(constant FrameUniforms& frame, texture2d<float> roomLightTexture, float3 probe) {
     float4 outside = float4(0.0, 0.0, 0.0, -1.0);
-    if (frame.interiorDaylightParams.y < 0.5) return outside;
-    float3 probe = worldPos + N * frame.interiorDaylightParams.z;
     if (probe.y < frame.interiorDaylightHeights.x || probe.y > frame.interiorDaylightHeights.y) return outside;
     float2 cell = floor((probe.xz - frame.interiorDaylightGrid.xy) / max(frame.interiorDaylightParams.w, 1.0e-3));
     float2 counts = frame.interiorDaylightGrid.zw;
     if (any(cell < 0.0) || any(cell >= counts)) return outside;
-    return roomLightTexture.read(uint2(cell));
+    float4 room = roomLightTexture.read(uint2(cell));
+    // The light before the last change, below the grid, while the new one eases in.
+    float oldShare = frame.interiorDaylightParams.y - 1.0;
+    return oldShare > 0.0 ? mix(room, roomLightTexture.read(uint2(cell + float2(0.0, counts.y))), oldShare) : room;
+}
+
+// The room a surface is in (`RendererRoomLightGrid`): rgb = the light the room bounces, a = its share of the sky for
+// surfaces outside the atlas; a < 0 outside every room.
+// A surface on the atlas (`isShell`: a wall, a floor) is looked up `faceOffset` along its normal, so each face of a
+// wall reads the room it faces, and a floor under an outer wall the room it belongs to. Anything else is in the room its body stands in: looked up in front of itself, what
+// stands close to a wall would read what lies behind that wall. Only what stands within a wall, a door or a window's
+// frame, belongs to the room it faces; where that is outside and the thing is not (a skirting's end against the outer
+// wall), to the one it is in.
+static float4 interior_room_light(constant FrameUniforms& frame, texture2d<float> roomLightTexture,
+                                  float3 worldPos, float3 N, bool isShell) {
+    if (frame.interiorDaylightParams.y < 0.5) return float4(0.0, 0.0, 0.0, -1.0);
+    if (!isShell) {
+        float4 body = interior_room_cell(frame, roomLightTexture, worldPos - N * interiorBodyDepth);
+        if (body.a >= 0.0 && body.a < interiorWallMark) return body;
+    }
+    float4 room = interior_room_cell(frame, roomLightTexture, worldPos + N * frame.interiorDaylightParams.z);
+    if (!isShell && room.a < 0.0) {
+        room = interior_room_cell(frame, roomLightTexture, worldPos);
+    }
+    if (room.a >= interiorWallMark) {
+        room.a -= interiorWallMark;
+    } else if (isShell && room.a <= -interiorWallMark) {
+        room.a = -room.a - interiorWallMark;
+    }
+    return room;
 }
 
 static float4 shade_surface(ForwardSurface surface,
@@ -1429,9 +1460,11 @@ static float4 shade_surface(ForwardSurface surface,
     }
     float4 baseColor = surface.baseColor;
     bool surfaceShadows = frame.rtShadowOptions.z > 0.5;
+    // A draw reading another mesh's place has none where that mesh has no such face (`Mesh.readingLightmap`).
+    bool onSurfaceAtlas = material.lightmap.x > 0.0 && surface.lightmapUV.x >= 0.0;
     float mapWeight = frame.rtShadowOptions.w;
     bool rtShadowsActive = (features & forwardFeatureRayTracedShadows) != 0 && frame.rtShadowOptions.x > 0.5
-        && (!surfaceShadows || material.lightmap.x > 0.0);
+        && (!surfaceShadows || onSurfaceAtlas);
     float3 N = surface.N;
     float3 viewDir = surface.viewDir;
     float NdotV = surface.NdotV;
@@ -1635,15 +1668,23 @@ static float4 shade_surface(ForwardSurface surface,
     // exposed for the rooms.
     float interiorGain = 1.0;
     if ((features & forwardFeatureInteriorDaylight) != 0) {
-        float4 room = interior_room_light(frame, roomLightTexture, worldPos, N);
+        float4 room = interior_room_light(frame, roomLightTexture, worldPos, N,
+                                          material.lightmap.x > 0.0);
         int skyLayer = int(frame.interiorDaylightParams.x);
-        if (skyLayer >= 0 && surfaceShadows && material.lightmap.x > 0.0) {
+        if (skyLayer >= 0 && surfaceShadows && onSurfaceAtlas) {
             float traced = rt_shadow_visibility(rtShadowMask, uint(skyLayer), true, surface.lightmapUV,
                                                 material.lightmap, fragCoord.xy);
-            // A layer just traced eases in over what stood in for it.
-            float standIn = room.a >= 0.0 ? room.a : skyVisibility;
+            // A layer just traced eases in over what stood in for it: the sky as it was traced before, or the room's
+            // mean share of it.
             float weight = frame.interiorDaylightHeights.w;
-            skyVisibility = weight < 1.0 ? mix(standIn, traced, weight) : traced;
+            if (weight > 1.0 && weight < 2.0) {
+                float before = rt_shadow_visibility(rtShadowMask, uint(skyLayer) + 1u, true, surface.lightmapUV,
+                                                    material.lightmap, fragCoord.xy);
+                traced = mix(before, traced, weight - 1.0);
+            } else if (weight < 1.0) {
+                traced = mix(room.a >= 0.0 ? room.a : skyVisibility, traced, weight);
+            }
+            skyVisibility = traced;
             interiorSky = true;
         } else if (room.a >= 0.0) {
             skyVisibility = room.a;
@@ -1662,7 +1703,7 @@ static float4 shade_surface(ForwardSurface surface,
     // light there (the sky through openings, every bounce of the sun and the lamps) in place of the ambient,
     // the probes and SSGI. Decided first, so the probes and SSGI leave such a surface alone.
     bool lightmapActive = (features & forwardFeatureLightmap) != 0 && frame.lightmapParams.x > 0.5
-        && material.lightmap.x > 0.0;
+        && onSurfaceAtlas;
 
     // Probe volume: inside the volume the probes' irradiance — sky through openings,
     // the sun's bounce, emissive surfaces — replaces the ambient and environment terms, scaled by the

@@ -342,12 +342,15 @@ struct MetalFrameGraphBuilder {
             context.rtShadowPlan = inputs.content.rayTracedShadows
             context.forwardEnvironment = inputs.content.environment
             context.forwardOptions = inputs.content.options
+            context.forwardOptions.easesRoomLight = inputs.incrementalShadows
+                && rasterFrameSnapshot.settings.shadowSettings.fadesSurfaceShadows
             context.frameUniforms = forwardPass.makeFrameUniforms(
                 snapshot: rasterFrameSnapshot, viewProjection: vp, cameraPosition: cameraPosition,
                 time: rasterFrameSnapshot.time,
                 shadowFrame: shadowFrame, environment: context.forwardEnvironment,
                 shadows: context.forwardShadows, options: context.forwardOptions
             )
+            statsBox.stats.oldRoomLightShare = forwardPass.oldRoomLightShare
             if hdrOrderingActive {
                 // HDR ordering: every world-content writer that shares these frame uniforms
                 // (forward, sky, particles, section-cut caps, transparents) emits scene-referred

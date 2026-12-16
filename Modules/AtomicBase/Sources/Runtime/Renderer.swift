@@ -2068,7 +2068,8 @@ public struct RendererShadowSettings: Equatable, Sendable {
     /// During a light-only drag keep geometry and indirect settings fixed. Reuse indirect light
     /// and defer tracing until the host clears this flag and requests a frame. Live raster only.
     public var isPreviewingLightChange = false
-    /// Briefly blend complete surface visibility with regular maps on live blocker edits.
+    /// Briefly blend complete surface visibility with regular maps on live blocker edits, and the rooms' light and
+    /// sky before an edit with those after it (``interiorDaylight``).
     public var fadesSurfaceShadows = false
     /// The sky's shadow on the ambient and environment terms (``RendererSkyOcclusionSettings``). Off by
     /// default.
@@ -3184,6 +3185,9 @@ public struct RendererStats: Equatable, Sendable {
     /// Weight of the atlas's layer of the sky over the rooms' mean share of it, 0...1: between the two while the
     /// layer eases in (``RendererInteriorDaylightSettings/tracesSkyOnSurfaces``). Zero without the layer.
     public var surfaceSkyWeight: Float = 0
+    /// The share the rooms' light before the last change still has over the new one, 0...1, while it eases
+    /// (``RendererInteriorDaylightSettings/rooms``). Zero once the new light is whole.
+    public var oldRoomLightShare: Float = 0
     /// Number of direct shadow atlas layers completed this frame. Zero on a cache hit.
     public var surfaceShadowLayerBakeCount: Int = 0
     /// World boxes where the shadow maps stand in for the atlas this frame, around casters that moved since

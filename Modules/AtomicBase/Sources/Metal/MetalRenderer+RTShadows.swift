@@ -29,7 +29,7 @@ extension MetalRenderer {
     /// Whether the surface atlas needs more frames: it is being prepared or traced, or its layers are easing in.
     var isSurfaceShadowAtlasChanging: Bool {
         stats.surfaceShadowBakePending || stats.surfaceShadowMapWeight > 0
-            || (stats.surfaceSkyWeight > 0 && stats.surfaceSkyWeight < 1)
+            || (stats.surfaceSkyWeight > 0 && stats.surfaceSkyWeight < 1) || stats.oldRoomLightShare > 0
     }
 
     /// Seconds between the refreshes the view draws at, or a 120 Hz display's without a view.

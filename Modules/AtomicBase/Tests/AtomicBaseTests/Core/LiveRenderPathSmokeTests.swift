@@ -345,15 +345,79 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(updated, try XCTUnwrap(try atlasBytes(fresh)))
     }
 
-    /// Every layer of the renderer's surface shadow atlas, read back as bytes.
+    /// A live edit that gives a room another sky and another bounce eases both in, with fades on; off, both are there
+    /// at once.
+    func testTheRoomsLightEasesFromOneEditToTheNext() throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let view = try makeHostedView(size: 128)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 5, 8), lookAt: .zero)
+        scene.addMesh(name: "Floor", mesh: Primitives.plane(width: 8, depth: 8).withLightmapCharts(),
+                      material: BasicMaterial())
+
+        func daylight(bounce: Float, portals: [Int]) -> RendererInteriorDaylightSettings {
+            let cell = RendererRoomLightGrid.Cell(bounce: SIMD3(repeating: bounce), skyShare: 0.1, room: 0)
+            return RendererInteriorDaylightSettings(
+                tracesSkyOnSurfaces: true,
+                rooms: RendererRoomLightGrid(origin: SIMD2(-4, -4), cellSize: 1, columns: 8, rows: 8, floorHeight: -1,
+                                             ceilingHeight: 3, cells: Array(repeating: cell, count: 64)),
+                portals: [Float(-4), 4].map {
+                    RendererSkyPortal(center: Vector3($0, 1.25, 0), normal: Vector3(1, 0, 0),
+                                      widthAxis: Vector3(0, 0, 1), width: 4, height: 2.5)
+                },
+                roomPortals: [portals])
+        }
+        func settle() -> [RendererStats] {
+            var frames = [RendererStats]()
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                frames.append(renderFrame(renderer: renderer, scene: scene, view: view, driver: driver))
+                if !renderer.isSurfaceShadowAtlasChanging { return frames }
+            }
+            XCTFail("The rooms' light never settled")
+            return frames
+        }
+
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        renderer.shadowSettings.fadesSurfaceShadows = true
+        renderer.shadowSettings.interiorDaylight = daylight(bounce: 0.1, portals: [0])
+        XCTAssertEqual(settle().last?.surfaceSkyWeight, 1, "The first sky was left half way in")
+
+        renderer.shadowSettings.interiorDaylight = daylight(bounce: 0.4, portals: [0, 1])
+        let frames = settle()
+        let bounce = frames.map(\.oldRoomLightShare)
+        XCTAssertGreaterThan(try XCTUnwrap(bounce.first), 0.5, "The old bounce is still there at first")
+        XCTAssertEqual(bounce, bounce.sorted(by: >))
+        XCTAssertEqual(bounce.last, 0)
+        let arriving = frames.map(\.surfaceSkyWeight).filter { $0 < 1 }
+        XCTAssertFalse(arriving.isEmpty, "The new sky came in at once")
+        XCTAssertEqual(arriving, arriving.sorted())
+
+        renderer.shadowSettings.fadesSurfaceShadows = false
+        renderer.shadowSettings.interiorDaylight = daylight(bounce: 0.1, portals: [0])
+        for frame in settle() {
+            XCTAssertEqual(frame.oldRoomLightShare, 0)
+            XCTAssertEqual(frame.surfaceSkyWeight, 1)
+        }
+    }
+
+    /// Every layer of the renderer's surface shadow atlas in use, read back as bytes: not the spare one after the
+    /// sky's, which holds a replaced sky while the new one eases in.
     private func atlasBytes(_ renderer: MetalRenderer) throws -> [UInt8]? {
         guard let atlas = renderer.rtShadowPass?.surfaceCache.atlas,
               let queue = atlas.device.makeCommandQueue(),
               let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return nil }
+        let layerCount = atlas.arrayLength - (renderer.tracesSkyOnSurfaces ? 1 : 0)
         let layerBytes = atlas.width * atlas.height
-        let buffer = try XCTUnwrap(atlas.device.makeBuffer(length: layerBytes * atlas.arrayLength,
+        let buffer = try XCTUnwrap(atlas.device.makeBuffer(length: layerBytes * layerCount,
                                                            options: .storageModeShared))
-        for layer in 0..<atlas.arrayLength {
+        for layer in 0..<layerCount {
             blit.copy(from: atlas, sourceSlice: layer, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                       sourceSize: MTLSize(width: atlas.width, height: atlas.height, depth: 1), to: buffer,
                       destinationOffset: layer * layerBytes, destinationBytesPerRow: atlas.width,

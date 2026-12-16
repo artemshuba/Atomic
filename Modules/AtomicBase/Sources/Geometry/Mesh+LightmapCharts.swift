@@ -49,7 +49,7 @@ public extension Mesh {
 }
 
 /// Groups a mesh's triangles into flat charts and packs them (``Mesh/withLightmapCharts(gap:)``).
-private enum LightmapChartBuilder {
+enum LightmapChartBuilder {
     /// One flat chart: triangles on one plane that touch, and the plane's 2D frame.
     struct Chart {
         var triangles: [Int]
@@ -67,9 +67,9 @@ private enum LightmapChartBuilder {
     }
 
     /// Two faces count as one plane when their normals agree to this cosine…
-    private static let planeNormalTolerance: Float = 0.999
+    static let planeNormalTolerance: Float = 0.999
     /// …and their planes lie this close, in metres.
-    private static let planeDistanceTolerance: Float = 0.001
+    static let planeDistanceTolerance: Float = 0.001
     /// Positions closer than this, in metres, are one point when joining triangles into pieces.
     private static let weldTolerance: Float = 0.0005
     /// A plane this close to level lays its chart along world x and z.
@@ -104,15 +104,10 @@ private enum LightmapChartBuilder {
         // Planes first: a face normal and its distance from the origin.
         var planes: [(normal: SIMD3<Float>, distance: Float, triangles: [Int])] = []
         for (index, triangle) in triangles.enumerated() {
-            let p0 = point(vertices[Int(triangle[0])].position)
-            let p1 = point(vertices[Int(triangle[1])].position)
-            let p2 = point(vertices[Int(triangle[2])].position)
-            let cross = simd_cross(p1 - p0, p2 - p0)
-            let length = simd_length(cross)
-            guard length > 1e-12 else { continue }
+            guard let (normal, distance) = plane(of: triangle.map { point(vertices[Int($0)].position) }) else {
+                continue
+            }
 
-            let normal = cross / length
-            let distance = simd_dot(normal, p0)
             if let plane = planes.firstIndex(where: {
                 simd_dot($0.normal, normal) > planeNormalTolerance
                     && abs($0.distance - distance) < planeDistanceTolerance
@@ -166,8 +161,18 @@ private enum LightmapChartBuilder {
         return placements
     }
 
+    /// The unit normal of the triangle `points` and its plane's distance from the origin; nil for a sliver.
+    static func plane(of points: [SIMD3<Float>]) -> (normal: SIMD3<Float>, distance: Float)? {
+        let cross = simd_cross(points[1] - points[0], points[2] - points[0])
+        let length = simd_length(cross)
+        guard length > 1e-12 else { return nil }
+
+        let normal = cross / length
+        return (normal, simd_dot(normal, points[0]))
+    }
+
     /// Two axes in the plane: along world x and z for a level plane, else level and up.
-    private static func frame(for normal: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
+    static func frame(for normal: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
         if abs(normal.y) > levelPlaneCosine {
             return (SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 0, 1))
         }
@@ -216,7 +221,7 @@ private enum LightmapChartBuilder {
                      Int32((position.z / weldTolerance).rounded()))
     }
 
-    private static func point(_ position: Vector3) -> SIMD3<Float> {
+    static func point(_ position: Vector3) -> SIMD3<Float> {
         SIMD3<Float>(position.x, position.y, position.z)
     }
 }

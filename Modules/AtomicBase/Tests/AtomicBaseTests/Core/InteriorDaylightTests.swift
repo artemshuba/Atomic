@@ -32,6 +32,10 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertEqual(RendererRoomLightGrid.Cell.outside.packed.w, -1)
         let cell = RendererRoomLightGrid.Cell(bounce: SIMD3(-1, 0.5, 2), skyShare: 1.5)
         XCTAssertEqual(cell.packed, SIMD4<Float>(0, 0.5, 2, 1))
+        let inWall = RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.25, isInWall: true)
+        XCTAssertEqual(inWall.packed.w, 2.25)
+        let edge = RendererRoomLightGrid.Cell(bounce: .zero, skyShare: nil, isInWall: true, edgeSkyShare: 0.25)
+        XCTAssertEqual(edge.packed.w, -2.25)
     }
 
     func testSkyLayerDarkensTheFloorUnderASlabOnly() async throws {

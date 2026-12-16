@@ -97,6 +97,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         var usesInstancedMeshDrawing: Bool = true
         /// The surface channel group host surfaces write instead of their lighting, if any.
         var surfaceChannelView: SurfaceChannelView? = nil
+        /// Whether the rooms' light eases from what it was to what it is: live frames only.
+        var easesRoomLight: Bool = false
     }
 
     enum LayerMode {
@@ -137,6 +139,8 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     private let reducedResolutionLightTiling: MetalForwardLightTiling
     /// The interior daylight's room grid (fragment `texture(41)`).
     private let roomLightGrid: MetalRoomLightGridTexture
+    /// The share the rooms' light before the last change still had in the last frame, 0...1.
+    private(set) var oldRoomLightShare: Float = 0
 
     /// - Parameter frameSlotCount: Independent per-frame slot count for the CPU-written light/tiling
     ///   buffers (see `MetalForwardLightTiling`): the renderer's frames-in-flight count plus one extra
@@ -553,9 +557,9 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         // Interior daylight's room grid: off unless the host gave a valid one. The sky layer comes with the surface
         // atlas, in the RT shadow pass.
         let rooms = options.shadowSettings.interiorDaylight.rooms
-        roomLightGrid.update(to: rooms)
+        oldRoomLightShare = roomLightGrid.update(to: rooms, eases: options.easesRoomLight, at: CACurrentMediaTime())
         if let rooms, roomLightGrid.texture != nil {
-            uniforms.interiorDaylightParams = SIMD4<Float>(-1, 1, rooms.faceOffset, rooms.cellSize)
+            uniforms.interiorDaylightParams = SIMD4<Float>(-1, 1 + oldRoomLightShare, rooms.faceOffset, rooms.cellSize)
             uniforms.interiorDaylightGrid = SIMD4<Float>(rooms.origin.x, rooms.origin.y,
                                                          Float(rooms.columns), Float(rooms.rows))
             uniforms.interiorDaylightHeights = SIMD4<Float>(

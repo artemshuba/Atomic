@@ -99,7 +99,8 @@ final class MetalSurfaceShadowCache {
         var hasLights = true
         /// The sky's layer once it is the scene's; nil: the rooms' mean share of the sky stands in.
         var skyLayer: Int?
-        /// The share of the sky's layer over the rooms' mean, 0...1.
+        /// The share of the sky's layer, as `GPUFrameUniforms.setSkyLayer(_:weight:)` has it: 0...1 over the rooms'
+        /// mean, above 1 over the sky traced before, in the layer after it.
         var skyWeight: Float = 1
     }
 
@@ -272,6 +273,8 @@ final class MetalSurfaceShadowCache {
     private var transition = Transition()
     /// The sky layer's own arrival: it comes after the lights', which need not wait for it.
     private var skyTransition = Transition()
+    /// A sky traced again easing in over the one before it, which the spare layer holds; nil when none is.
+    private var skyCrossfade: Transition?
     /// The casters of the complete atlas at ``generation``: what a local update compares the scene with.
     private var bakedCasters: SurfaceShadowCasters?
     private var local: LocalUpdate?
@@ -384,6 +387,7 @@ final class MetalSurfaceShadowCache {
         job = nil
         transition = Transition()
         skyTransition = Transition()
+        skyCrossfade = nil
         requested = nil
         cursor = 0
         generation = nil
@@ -438,7 +442,8 @@ final class MetalSurfaceShadowCache {
             if weight > 0 {
                 stats.surfaceShadowMapWeight = 1 - weight
                 stats.surfaceShadowBakePending = true
-                return Output(mask: texture, charts: grid.charts, skyLayer: Self.skyLayer(of: lights))
+                return Output(mask: texture, charts: grid.charts, skyLayer: Self.skyLayer(of: lights),
+                              skyWeight: skyWeight(at: now))
             }
         }
         if request != requested {
@@ -471,7 +476,8 @@ final class MetalSurfaceShadowCache {
             if incremental, stats.surfaceShadowBakePending { _ = trace.acceleration() }
             return nil
         }
-        prepareTexture(grid: grid, lightCount: lights.count)
+        // After the sky's layer, a spare one for the sky it replaces.
+        prepareTexture(grid: grid, layerCount: lights.count + (hasSky ? 1 : 0))
         guard let texture else { return nil }
 
         if generation != request.generation {
@@ -480,6 +486,7 @@ final class MetalSurfaceShadowCache {
             bakedCasters = nil
             fadingRegions = nil
             skyTransition = Transition()
+            skyCrossfade = nil
             cursor = 0
         }
         let dirty = lights.indices.filter {
@@ -587,16 +594,16 @@ final class MetalSurfaceShadowCache {
         return grid != nil
     }
 
-    /// Makes the atlas texture for `grid` with a layer per light, unless the one there fits.
-    private func prepareTexture(grid: Grid, lightCount: Int) {
-        guard texture?.arrayLength != lightCount else { return }
+    /// Makes the atlas texture for `grid` with `layerCount` layers, unless the one there fits.
+    private func prepareTexture(grid: Grid, layerCount: Int) {
+        guard texture?.arrayLength != layerCount else { return }
 
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type2DArray
         descriptor.pixelFormat = .r8Unorm
         descriptor.width = grid.width
         descriptor.height = grid.height
-        descriptor.arrayLength = lightCount
+        descriptor.arrayLength = layerCount
         descriptor.storageMode = .private
         descriptor.usage = [.shaderRead, .shaderWrite]
         texture = device.makeTexture(descriptor: descriptor)
@@ -658,13 +665,30 @@ final class MetalSurfaceShadowCache {
             transition = Transition()
         }
         if hasSky {
-            output.skyWeight = skyTransition.fadeIn(at: now)
-            stats.surfaceSkyWeight = output.skyWeight
+            output.skyWeight = skyWeight(at: now)
+            stats.surfaceSkyWeight = output.skyWeight > 1 ? output.skyWeight - 1 : output.skyWeight
         } else {
             skyTransition = Transition()
+            skyCrossfade = nil
         }
         return hasLights || hasSky ? output : nil
     }
+
+    /// The sky layer's share at `now` (``Output/skyWeight``).
+    private func skyWeight(at now: CFTimeInterval) -> Float {
+        let weight = max(skyTransition.fadeIn(at: now), Self.leastSkyShare)
+        guard weight >= 1, let crossfaded = skyCrossfade?.fadeIn(at: now) else { return weight }
+        guard crossfaded < 1 else {
+            skyCrossfade = nil
+            return 1
+        }
+
+        return 1 + max(crossfaded, Self.leastSkyShare)
+    }
+
+    /// The least share a sky that eases in has. At none, the first frame would read as one with no sky to come, and
+    /// nothing would ask for the next; over an older sky, as one where the new sky is wholly there.
+    private static let leastSkyShare: Float = 0.001
 
     /// The sky's layer among `lights`, the last, if it is traced.
     private static func skyLayer(of lights: [GPURTShadowLight]) -> Int? {
@@ -750,7 +774,8 @@ final class MetalSurfaceShadowCache {
         var isAtlasFree = true
         if let regions {
             // The maps take the regions over, fading in while the atlas there is still whole.
-            output = Output(mask: texture, charts: grid.charts, regions: regions, skyLayer: Self.skyLayer(of: lights))
+            output = Output(mask: texture, charts: grid.charts, regions: regions, skyLayer: Self.skyLayer(of: lights),
+                            skyWeight: skyWeight(at: now))
             let atlasShare = fade ? transition.fadeOut(at: now) : 0
             fadingRegions = nil
             stats.surfaceShadowMapWeight = 1 - atlasShare
@@ -777,8 +802,8 @@ final class MetalSurfaceShadowCache {
             return output
         }
         update.touched = regions?.boxes ?? []
-        guard traceListed(lists, lights: lights, texture: texture, grid: grid, update: &update, trace: trace,
-                          stats: &stats) else {
+        guard traceListed(lists, lights: lights, texture: texture, grid: grid, fade: fade, update: &update,
+                          trace: trace, stats: &stats) else {
             local = update
             return output
         }
@@ -820,10 +845,11 @@ final class MetalSurfaceShadowCache {
         return lists
     }
 
-    /// Traces the listed texels again within the frame's budget; true once every light's are done.
+    /// Traces the listed texels again within the frame's budget; true once every light's are done. With `fade` the
+    /// sky that was there is kept for the new one to ease in over.
     private func traceListed(_ lists: [SurfaceShadowTexelSelection.List], lights: [GPURTShadowLight],
-                             texture: MTLTexture, grid: Grid, update: inout LocalUpdate, trace: TraceContext,
-                             stats: inout RendererStats) -> Bool {
+                             texture: MTLTexture, grid: Grid, fade: Bool, update: inout LocalUpdate,
+                             trace: TraceContext, stats: inout RendererStats) -> Bool {
         while update.light < lists.count, lists[update.light].count == 0 {
             update.light += 1
         }
@@ -857,6 +883,11 @@ final class MetalSurfaceShadowCache {
                 guard update.cursor >= list.count else { break }
 
                 layers.end()
+                if light.isSky, fade {
+                    copyLayer(update.light, of: texture, to: update.light + 1, of: texture,
+                              commandBuffer: trace.commandBuffer)
+                    skyCrossfade = Transition()
+                }
                 copyLayer(0, of: staging, to: update.light, of: texture, commandBuffer: trace.commandBuffer)
             }
             update.light += 1

@@ -22,10 +22,16 @@ struct LightmapAtlasLayout {
     }
 
     /// Texels kept free around each chart, so the bilinear lookup at its edge reads its own light.
-    private static let chartPadding = 2
+    private static let chartPadding = 3
     /// How far outside a triangle, in texels, a texel centre may lie and still belong to it, so the
     /// texels along a chart's edge are baked rather than dilated.
     private static let edgeReach: Float = 0.75
+    /// The same for the shadows' denser grid, in texels: every bilinear tap needs a value, diagonal taps at
+    /// corners too.
+    private static let shadowEdgeReach: Float = 1.42
+    /// How far inside a chart's edge, in metres, the shadows of the texels beyond it are traced: on the edge itself
+    /// they would see past the surface, a floor's from under its outer wall.
+    private static let shadowEdgeInset: Float = 0.02
     /// Growth of the texel size each time the charts do not fit the largest atlas.
     private static let texelGrowth: Float = 1.25
     /// Room left over the charts' total area when choosing the atlas width.
@@ -177,8 +183,9 @@ struct LightmapAtlasLayout {
             scaleOffsets[keys[index]] = SIMD4<Float>(scale.x, scale.y, offset.x, offset.y)
             appendTexels(of: item, chartOrigin: packing.origins[index] &* factor,
                          chartSize: packing.sizes[index] &* factor,
-                         // Every bilinear tap needs a value, including diagonal taps at corners.
-                         edgeReach: refineForShadows ? 1.42 : edgeReach,
+                         edgeReach: refineForShadows
+                            ? max(shadowEdgeReach, Mesh.lightmapReach / texelSize * Float(factor)) : edgeReach,
+                         edgeInset: refineForShadows ? shadowEdgeInset / texelSize * Float(factor) : 0,
                          toTexel: { uv in ((uv - lower) / texelSize + origin) * Float(factor) }, into: &texels)
         }
         return LightmapAtlasLayout(width: packing.width * factor, height: packing.height * factor,
@@ -187,9 +194,10 @@ struct LightmapAtlasLayout {
     }
 
     /// Finds, for every texel of one chart, the nearest of the item's triangles, and keeps the texels on
-    /// or just beside one.
+    /// or just beside one. Those beside lie `edgeInset` texels inside its edge.
     private static func appendTexels(of item: RenderGeometrySnapshot, chartOrigin: SIMD2<Int>, chartSize: SIMD2<Int>,
-                                     edgeReach: Float, toTexel: (SIMD2<Float>) -> SIMD2<Float>, into texels: inout [Texel]) {
+                                     edgeReach: Float, edgeInset: Float, toTexel: (SIMD2<Float>) -> SIMD2<Float>,
+                                     into texels: inout [Texel]) {
         var candidates = [Candidate](repeating: Candidate(), count: chartSize.x * chartSize.y)
         let vertices = item.vertices
         let indices = item.indices
@@ -210,7 +218,8 @@ struct LightmapAtlasLayout {
 
             let normal = simd_normalize(cross)
             rasterizeTriangle(flat: flat, world: world, normal: normal, chartOrigin: chartOrigin,
-                              chartSize: chartSize, edgeReach: edgeReach, candidates: &candidates)
+                              chartSize: chartSize, edgeReach: edgeReach, edgeInset: edgeInset,
+                              candidates: &candidates)
         }
 
         for y in 0..<chartSize.y {
@@ -228,7 +237,7 @@ struct LightmapAtlasLayout {
 
     private static func rasterizeTriangle(flat: [SIMD2<Float>], world: [SIMD3<Float>], normal: SIMD3<Float>,
                                           chartOrigin: SIMD2<Int>, chartSize: SIMD2<Int>, edgeReach: Float,
-                                          candidates: inout [Candidate]) {
+                                          edgeInset: Float, candidates: inout [Candidate]) {
         let lower = simd_min(simd_min(flat[0], flat[1]), flat[2])
         let upper = simd_max(simd_max(flat[0], flat[1]), flat[2])
         let minX = max(Int((lower.x - edgeReach).rounded(.down)), chartOrigin.x)
@@ -240,9 +249,15 @@ struct LightmapAtlasLayout {
         for y in minY...maxY {
             for x in minX...maxX {
                 let centre = SIMD2<Float>(Float(x) + 0.5, Float(y) + 0.5)
-                let (distance, weights) = nearestPoint(centre, flat[0], flat[1], flat[2])
+                var (distance, weights) = nearestPoint(centre, flat[0], flat[1], flat[2])
                 let slot = (y - chartOrigin.y) * chartSize.x + (x - chartOrigin.x)
                 guard distance <= edgeReach, distance < candidates[slot].distance else { continue }
+
+                if distance > 0, edgeInset > 0 {
+                    let edge = flat[0] * weights.x + flat[1] * weights.y + flat[2] * weights.z
+                    let inside = edge + (edge - centre) / distance * edgeInset
+                    weights = nearestPoint(inside, flat[0], flat[1], flat[2]).1
+                }
                 candidates[slot] = Candidate(
                     distance: distance,
                     position: world[0] * weights.x + world[1] * weights.y + world[2] * weights.z,

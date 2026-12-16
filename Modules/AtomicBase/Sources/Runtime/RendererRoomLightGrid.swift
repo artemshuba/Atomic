@@ -21,18 +21,39 @@ public struct RendererRoomLightGrid: Equatable, Sendable {
         /// The cell's room, an index into ``RendererInteriorDaylightSettings/roomPortals``. `nil`: the sky's rays from
         /// here aim at every portal.
         public var room: Int?
+        /// Whether a wall's body reaches into the cell. What stands in such a cell (a door, a window's frame) looks
+        /// its room up in front of itself, as the walls do; what stands clear of the walls is in the room it
+        /// stands in, whatever it faces.
+        public var isInWall: Bool
+        /// For a cell of an outer wall, past the room's edge and so outside (``skyShare`` is `nil`): the sky share of
+        /// the room whose floor runs on under that wall, with its ``bounce`` and ``room``. Surfaces on the surface
+        /// atlas keep the room's light there, so the floor does not darken at its edge where the wall is not drawn;
+        /// everything else is outside.
+        public var edgeSkyShare: Float?
 
         /// Creates a cell.
-        public init(bounce: SIMD3<Float>, skyShare: Float?, room: Int? = nil) {
+        public init(bounce: SIMD3<Float>, skyShare: Float?, room: Int? = nil, isInWall: Bool = false,
+                    edgeSkyShare: Float? = nil) {
             self.bounce = bounce
             self.skyShare = skyShare
             self.room = room
+            self.isInWall = isInWall
+            self.edgeSkyShare = edgeSkyShare
         }
 
-        /// The cell as the shader reads it: rgb = bounce, a = sky share, negative outside every room.
+        /// The cell as the shader reads it: rgb = bounce, a = sky share, ``wallMark`` more within a wall; outside
+        /// every room -1, and at a room's edge as far below -``wallMark`` as its sky share. Mirrors
+        /// `interior_room_light`.
         var packed: SIMD4<Float> {
-            SIMD4<Float>(simd_max(bounce, .zero), skyShare.map { min(max($0, 0), 1) } ?? -1)
+            func clamped(_ share: Float) -> Float { min(max(share, 0), 1) }
+            let share = skyShare.map { clamped($0) + (isInWall ? Self.wallMark : 0) }
+                ?? edgeSkyShare.map { -Self.wallMark - clamped($0) }
+                ?? -1
+            return SIMD4<Float>(simd_max(bounce, .zero), share)
         }
+
+        /// Sets a wall's cells apart in the sky share's channel; mirrors `interiorWallMark`.
+        private static let wallMark: Float = 2
     }
 
     /// The step a surface looks up its room in front of itself, in metres: more than half the thickest wall's,
@@ -49,7 +70,8 @@ public struct RendererRoomLightGrid: Equatable, Sendable {
     /// World Y range the grid applies to: the storey's floor and its ceiling.
     public var floorHeight: Float
     public var ceilingHeight: Float
-    /// How far in front of a surface its room is looked up, in metres.
+    /// How far in front of a surface its room is looked up, in metres: one on the surface atlas, or standing in a
+    /// cell ``Cell/isInWall``.
     public var faceOffset: Float
     /// `columns × rows` cells, row by row. A grid whose count differs is ignored.
     public var cells: [Cell]

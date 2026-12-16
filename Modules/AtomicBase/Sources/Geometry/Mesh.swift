@@ -22,6 +22,20 @@ import os
 ///   outward-facing geometry, and ``MaterialCullMode`` to opt a genuinely two-sided surface out of
 ///   culling instead of fighting the winding.
 public struct Mesh: Sendable {
+    /// Names the geometry of a lightmapped mesh for another to read its light.
+    public struct LightmapSource: Hashable, Sendable {
+        /// The source's ``Mesh/id``.
+        public let meshID: UUID
+        /// The source's ``Mesh/contentVersion``.
+        public let contentVersion: UInt64
+
+        /// Names `mesh` as it is now.
+        public init(_ mesh: Mesh) {
+            meshID = mesh.id
+            contentVersion = mesh.contentVersion
+        }
+    }
+
     /// Logical asset identity. GPU resources additionally require the content generation.
     public let id: UUID
     /// Vertex data. Assigning a new array recomputes ``bounds`` and bumps ``contentVersion`` once.
@@ -71,6 +85,9 @@ public struct Mesh: Sendable {
     /// in metres (``withLightmapCharts(gap:)`` writes them). The realtime renderer gives each such
     /// mesh a place in its lightmap atlas when ``RendererLightmapSettings`` is on. Default `false`.
     public var isLightmapped = false
+    /// The lightmapped mesh whose place in the atlas this one reads, for a mesh drawn in another's place
+    /// (``readingLightmap(of:)`` sets it with the `uv1` it needs). `nil`, the default: its own place, if any.
+    public var lightmapSource: LightmapSource?
 
     /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
     /// does not run the ``vertices`` setter's recompute/bump per element.

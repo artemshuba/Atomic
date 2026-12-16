@@ -186,12 +186,13 @@ struct FrameUniforms {
                                       // z = widest directional penumbra tangent, w = widest lamp radius (m)
     float4 surfaceShadowRegions[8];   // per box: [2i].xyz = lower corner, [2i + 1].xyz = upper corner
     // --- Interior daylight (append-only; see `interior_daylight`) ---
-    float4 interiorDaylightParams;    // x = surface atlas layer of sky visibility (-1 none), y = room grid bound (0/1),
+    float4 interiorDaylightParams;    // x = surface atlas layer of sky visibility (-1 none), y = 1 with a room grid bound,
+                                      // plus the old light's share while it eases,
                                       // z = room lookup offset in front of a surface (m), w = grid cell size (m)
     float4 interiorDaylightGrid;      // xy = world (x, z) of the grid's origin, z = columns, w = rows
     float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling,
-                                      // z = the daylight's gain in a room, w = the sky layer's weight over the
-                                      // room's mean share of the sky
+                                      // z = the daylight's gain in a room, w = the sky layer's weight: 0...1 over
+                                      // the room's mean share of the sky, 1...2 over the old sky's layer after it
     float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
     float4 volumetricBoundsMax; // xyz = upper corner, w = footprint mask enabled
     uint volumetricFootprint[32]; // X bits for each Z row

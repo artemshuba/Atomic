@@ -19,7 +19,8 @@ struct SurfaceSkyChange {
         // A storey has a handful of rooms and thousands of cells.
         var known: [RoomPair: Bool] = [:]
         let changed = zip(oldGrid.cells, grid.cells).map { oldCell, cell in
-            guard cell.skyShare != nil else { return false }
+            // A room's edge too: the floor there takes the light of the room beside it.
+            guard cell.skyShare != nil || cell.edgeSkyShare != nil else { return false }
 
             let pair = RoomPair(old: oldCell.room, new: cell.room)
             if let differs = known[pair] { return differs }

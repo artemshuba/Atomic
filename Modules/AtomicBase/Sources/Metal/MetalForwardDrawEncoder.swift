@@ -775,6 +775,7 @@ final class MetalForwardDrawEncoder: @unchecked Sendable {
     /// it reads none. Instanced draws never do: the lightmap covers single placed meshes.
     private func lightmapScaleOffset(for item: RasterRenderItemHot) -> SIMD4<Float> {
         guard let lightmapCharts, item.instanceCount <= 1 else { return .zero }
+        if let source = item.lightmapSource { return lightmapCharts.scaleOffset(source: source) }
         return lightmapCharts.scaleOffset(mesh: item.mesh, world: item.worldMatrix)
     }
 
