@@ -38,6 +38,7 @@ constant uint surfaceChannelSheenParameters = 7;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant uint toneMappingACESApproximationNormalized = 3;
+constant uint toneMappingHighlightRolloff = 4;
 
 // The forward-lighting budgets (`maxForwardLights`, `maxForwardLightsPerTile`, …) come from
 // AtomicLightingABI.h — they used to be declared here *and* in the engine's own shaders, which is exactly
@@ -132,6 +133,10 @@ static float3 apply_view_transform(float3 linearColor, constant FrameUniforms& f
 
     if (toneMappingMode == toneMappingACESApproximationNormalized) {
         return aces_fitted_approximation_normalized(exposedColor);
+    }
+
+    if (toneMappingMode == toneMappingHighlightRolloff) {
+        return atomic_highlight_rolloff(exposedColor);
     }
 
     return exposedColor;

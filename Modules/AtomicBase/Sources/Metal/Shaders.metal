@@ -62,6 +62,7 @@ constant uint debugViewAmbientOcclusion = 9;
 constant uint toneMappingReinhard = 1;
 constant uint toneMappingACESApproximation = 2;
 constant uint toneMappingACESApproximationNormalized = 3;
+constant uint toneMappingHighlightRolloff = 4;
 // `pi` is shared via ShaderCommon.h; the forward-lighting budgets come from AtomicLightingABI.h (via
 // ShaderCommon.h) so this file and the public AtomicSurfaceShader.h can no longer disagree about them.
 
@@ -178,6 +179,10 @@ float3 apply_view_transform(float3 linearColor, constant FrameUniforms& frame) {
 
     if (toneMappingMode == toneMappingACESApproximationNormalized) {
         return aces_fitted_approximation_normalized(exposedColor);
+    }
+
+    if (toneMappingMode == toneMappingHighlightRolloff) {
+        return atomic_highlight_rolloff(exposedColor);
     }
 
     return exposedColor;

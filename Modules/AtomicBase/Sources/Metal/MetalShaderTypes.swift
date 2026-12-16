@@ -168,12 +168,15 @@ struct GPUFrameUniforms {
     var interiorDaylightParams = SIMD4<Float>(-1, 0, 0, 0)
     /// The room grid's world (x, z) origin, then its columns and rows. Appended slot.
     var interiorDaylightGrid: SIMD4<Float> = .zero
-    /// The room grid's world Y range: x = floor, y = ceiling; z = the daylight's gain in a room; w = the weight of
+    /// The room grid's world Y range: x = floor, y = ceiling; z = unused; w = the weight of
     /// the sky's layer over what stands in for it (``setSkyLayer(_:weight:)``). Appended slot.
     var interiorDaylightHeights: SIMD4<Float> = .zero
     var volumetricBoundsMin: SIMD4<Float> = .zero
     var volumetricBoundsMax: SIMD4<Float> = .zero
     var volumetricFootprint: SIMD32<UInt32> = .zero
+    /// The gains on the light in a room (``RendererInteriorLightGains``): x = the sky, y = the bounce, z = directional
+    /// lights, w = glow. Appended slot.
+    var interiorDaylightGains = SIMD4<Float>(repeating: 1)
 
     /// Sets the surface atlas's layer of the sky, nil for none, and its weight while it eases in: 0...1 over the
     /// room's mean share of the sky, 1...2 over the layer after it, which holds the sky as it was before.

@@ -61,7 +61,7 @@ public enum LightIntensityUnit: String, CaseIterable, Codable, Equatable, Sendab
     }
 }
 
-/// Distance-falloff curve of a finite (point/spot) light over its ``LightComponent/range``. Both
+/// Distance-falloff curve of a finite (point/spot) light over its ``LightComponent/range``. All
 /// curves reach exactly zero at `range`, so light culling and tiling are unaffected by the choice.
 public enum LightDistanceFalloff: Equatable, Sendable {
     /// Smooth quadratic window `(1 − d/range)²` — the default, and the previous behavior for every
@@ -71,12 +71,17 @@ public enum LightDistanceFalloff: Equatable, Sendable {
     /// lightmap-era falloff — a light of a given range visibly reaches most of that range, which
     /// suits additive dynamic lights over baked lighting (see ``DynamicLightOverlay``).
     case linear
+    /// Inverse square, as real light falls off: `1 / d²`, the light's intensity being what it gives at one metre,
+    /// under a window `(1 − (d/range)⁴)²` that leaves it whole over most of the range. For lights authored in
+    /// physical units; give it a range at which its light no longer matters. Within 10 cm it stays as it is there.
+    case inverseSquare
 
-    /// GPU encoding packed into the light buffer (0 = smooth, 1 = linear).
+    /// GPU encoding packed into the light buffer (0 = smooth, 1 = linear, 2 = inverse square).
     var shaderValue: Float {
         switch self {
         case .smooth: return 0
         case .linear: return 1
+        case .inverseSquare: return 2
         }
     }
 
@@ -86,6 +91,7 @@ public enum LightDistanceFalloff: Equatable, Sendable {
         switch self {
         case .smooth: return "smooth"
         case .linear: return "linear"
+        case .inverseSquare: return "inverseSquare"
         }
     }
 
@@ -95,6 +101,7 @@ public enum LightDistanceFalloff: Equatable, Sendable {
         switch sceneName.lowercased() {
         case "smooth": self = .smooth
         case "linear": self = .linear
+        case "inversesquare": self = .inverseSquare
         default: return nil
         }
     }

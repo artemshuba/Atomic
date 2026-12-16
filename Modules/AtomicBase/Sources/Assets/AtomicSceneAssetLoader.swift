@@ -387,6 +387,8 @@ private struct SceneRenderSettingsFile: Decodable, Sendable {
             return .acesApproximation
         case "acesApproximationNormalized", "aces_approximation_normalized", "aces_normalized":
             return .acesApproximationNormalized
+        case "highlightRolloff", "highlight_rolloff":
+            return .highlightRolloff
         case let value?:
             throw AtomicSceneAssetLoaderError.unsupportedRenderSetting(path: path, value: value)
         }

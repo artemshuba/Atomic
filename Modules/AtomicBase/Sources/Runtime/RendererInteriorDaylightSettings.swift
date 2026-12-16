@@ -13,8 +13,10 @@ import Foundation
 /// - **Rooms** (``rooms``): what each room adds to the ambient term (the light its surfaces bounce) and how much
 ///   sky a surface without a place in the atlas sees there. A surface looks the room up a short step in front of
 ///   it, so each face of a wall reads its own room.
-/// - **Gain** (``daylightGain``): inside a room the sky, the bounce and the directional lights are scaled by it,
-///   as a camera exposed for the rooms; lamps keep their light.
+/// - **Gains** (``gains``): inside a room the sky, the bounce, the directional lights and what glows are each scaled,
+///   while the outside keeps the light the scene is drawn in. A host that knows its lights in physical units exposes
+///   the rooms for them this way; one gain for the daylight alone (``init(tracesSkyOnSurfaces:rooms:portals:roomPortals:daylightGain:)``)
+///   shifts its balance with the lamps, which keep their light.
 ///
 /// Off by default: output is unchanged until a host enables it. The path tracer computes this light itself and
 /// ignores these settings.
@@ -31,17 +33,25 @@ public struct RendererInteriorDaylightSettings: Equatable, Sendable {
     /// room has openings here, and when a room's list changes only that room's sky is traced again. An opening left
     /// out gives the room no light, so leave out only what it cannot see. A room without a list sees every portal.
     public var roomPortals: [[Int]]
-    /// The gain on the daylight inside the rooms, 1 as outside. Needs ``rooms``.
-    public var daylightGain: Float
+    /// The gains on the light inside the rooms, 1 as outside. Needs ``rooms``.
+    public var gains: RendererInteriorLightGains
 
     /// Creates interior daylight settings.
     public init(tracesSkyOnSurfaces: Bool = false, rooms: RendererRoomLightGrid? = nil,
-                portals: [RendererSkyPortal] = [], roomPortals: [[Int]] = [], daylightGain: Float = 1) {
+                portals: [RendererSkyPortal] = [], roomPortals: [[Int]] = [],
+                gains: RendererInteriorLightGains = RendererInteriorLightGains()) {
         self.tracesSkyOnSurfaces = tracesSkyOnSurfaces
         self.rooms = rooms
         self.portals = portals
         self.roomPortals = roomPortals
-        self.daylightGain = daylightGain
+        self.gains = gains
+    }
+
+    /// Creates interior daylight settings with one gain on the sky, the bounce and the directional lights.
+    public init(tracesSkyOnSurfaces: Bool = false, rooms: RendererRoomLightGrid? = nil,
+                portals: [RendererSkyPortal] = [], roomPortals: [[Int]] = [], daylightGain: Float) {
+        self.init(tracesSkyOnSurfaces: tracesSkyOnSurfaces, rooms: rooms, portals: portals, roomPortals: roomPortals,
+                  gains: RendererInteriorLightGains(sky: daylightGain, bounce: daylightGain, directional: daylightGain))
     }
 
     /// Whether any of it changes the picture.

@@ -191,12 +191,41 @@ struct FrameUniforms {
                                       // z = room lookup offset in front of a surface (m), w = grid cell size (m)
     float4 interiorDaylightGrid;      // xy = world (x, z) of the grid's origin, z = columns, w = rows
     float4 interiorDaylightHeights;   // x = world Y of the storey's floor, y = of its ceiling,
-                                      // z = the daylight's gain in a room, w = the sky layer's weight: 0...1 over
+                                      // z = unused, w = the sky layer's weight: 0...1 over
                                       // the room's mean share of the sky, 1...2 over the old sky's layer after it
     float4 volumetricBoundsMin; // xyz = world-space lower corner, w = bounded medium (0/1)
     float4 volumetricBoundsMax; // xyz = upper corner, w = footprint mask enabled
     uint volumetricFootprint[32]; // X bits for each Z row
+    // --- Interior light gains (append-only; `RendererInteriorLightGains`) ---
+    float4 interiorDaylightGains;     // in a room: x = the sky, y = the room's bounce, z = directional lights, w = glow
 };
+
+// Punctual (point/spot) distance attenuation over the light's finite range, shared by the raster and the path
+// tracer. `falloffMode` is the per-light curve selector (`LightDistanceFalloff`): 0 = smooth quadratic window
+// (1 - d/r)^2, the default look; 1 = linear (1 - d/r), the classic lightmap-era falloff where a light visibly
+// reaches most of its authored range; 2 = inverse square, as real light, under a window that keeps it whole until
+// near the range. Every curve is exactly zero at range, so range-based light culling and tiling stay valid.
+// Directional and area lights never call this.
+constant float atomicInverseSquareMinDistance = 0.1; // m: nearer than a bulb's own size a point light blows up
+static inline float atomic_punctual_attenuation(float distanceToLight, float range, float falloffMode) {
+    float share = saturate(distanceToLight / max(range, 0.0001));
+    if (falloffMode > 1.5) {
+        float window = 1.0 - share * share * share * share;
+        float nearest = max(distanceToLight, atomicInverseSquareMinDistance);
+        return window * window / (nearest * nearest);
+    }
+    float window = 1.0 - share;
+    return falloffMode > 0.5 ? window : window * window;
+}
+
+// The highlight roll-off (`RendererToneMappingMode.highlightRolloff`): as it is up to the knee, then eased into white,
+// which it reaches only at infinity. Per channel, so a lamp's core goes white as on film.
+constant float atomicHighlightKnee = 0.8;
+static inline float3 atomic_highlight_rolloff(float3 color) {
+    float span = 1.0 - atomicHighlightKnee;
+    float3 over = max(color - atomicHighlightKnee, 0.0) / span;
+    return min(color, atomicHighlightKnee) + span * over / (1.0 + over);
+}
 
 // A bounded medium may leave parts of its footprint empty. Test before sampling any lights.
 static inline bool atomic_medium_contains(float3 point, float4 lower, float4 upper, constant uint* rows) {

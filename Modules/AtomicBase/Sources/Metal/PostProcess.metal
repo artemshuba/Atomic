@@ -63,6 +63,12 @@ static float3 raster_post_apply_view_transform(float3 linearColor, constant Rast
                       / (exposedColor * (c * exposedColor + d) + e);
         return saturate(mapped / whiteScale);
     }
+    if (toneMappingMode == 4) { // Highlight roll-off; mirrors `atomic_highlight_rolloff` in AtomicLightingABI.h
+        const float knee = 0.8;
+        const float span = 1.0 - knee;
+        float3 over = max(exposedColor - knee, 0.0) / span;
+        return min(exposedColor, knee) + span * over / (1.0 + over);
+    }
     return min(exposedColor, float3(1.0));
 }
 

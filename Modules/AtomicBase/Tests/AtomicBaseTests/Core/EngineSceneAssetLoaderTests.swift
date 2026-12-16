@@ -308,7 +308,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             guard case .unsupportedLightDistanceFalloff(_, let falloff, _) = error else {
                 return XCTFail("Unexpected loader error: \(error)")
             }
-            XCTAssertEqual(falloff, "inverseSquare")
+            XCTAssertEqual(falloff, "cubic")
         }
     }
 
@@ -830,6 +830,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
             case .reinhard: name = "reinhard"
             case .acesApproximation: name = "acesApproximation"
             case .acesApproximationNormalized: name = "acesApproximationNormalized"
+            case .highlightRolloff: name = "highlightRolloff"
             }
             let json = """
             {"formatVersion": 1, "nodes": [],
@@ -1259,7 +1260,7 @@ final class AtomicSceneAssetLoaderTests: XCTestCase {
     private static let unknownFalloffSceneJSON = """
     {
       "lights": [
-        { "name": "Odd", "type": "point", "distanceFalloff": "inverseSquare" }
+        { "name": "Odd", "type": "point", "distanceFalloff": "cubic" }
       ]
     }
     """

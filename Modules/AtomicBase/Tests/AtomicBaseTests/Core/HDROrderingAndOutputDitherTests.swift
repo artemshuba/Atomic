@@ -320,6 +320,7 @@ final class HDROrderingAndOutputDitherTests: XCTestCase {
         XCTAssertEqual(RendererToneMappingMode.reinhard.rawValue, 1)
         XCTAssertEqual(RendererToneMappingMode.acesApproximation.rawValue, 2)
         XCTAssertEqual(RendererToneMappingMode.acesApproximationNormalized.rawValue, 3)
+        XCTAssertEqual(RendererToneMappingMode.highlightRolloff.rawValue, 4)
         XCTAssertTrue(RendererToneMappingMode.allCases.contains(.acesApproximationNormalized))
     }
 
