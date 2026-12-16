@@ -187,6 +187,28 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertGreaterThan(outside.y, 40)
     }
 
+    func testMetalInARoomWithoutSkyReflectsTheRoom() async throws {
+        let renderer = try MetalRenderer()
+        let scene = makeScene(withSlab: false)
+        let metal = BasicMaterial(color: Vector3(0.8, 0.8, 0.8))
+        metal.metallic = 1
+        metal.roughness = 0.4
+        scene.addMesh(name: "Plate", mesh: Primitives.plane(width: 6, depth: 6), material: metal,
+                      position: Vector3(0, 0.1, 0))
+
+        func plate(bounce: Float) async throws -> Int {
+            renderer.shadowSettings.interiorDaylight.rooms = roomGrid { _ in
+                RendererRoomLightGrid.Cell(bounce: SIMD3(repeating: bounce), skyShare: 0)
+            }
+            return try await floor(renderer: renderer, scene: scene).covered
+        }
+
+        let dark = try await plate(bounce: 0)
+        let lit = try await plate(bounce: 0.4)
+        XCTAssertLessThan(dark, 10, "Nothing to reflect")
+        XCTAssertGreaterThan(lit, dark + 40, "The room's surfaces in the metal")
+    }
+
     // MARK: - Scene
 
     /// A room 4 m square and 2.5 m high around the origin, open along its x = 2 side: a grey charted floor and

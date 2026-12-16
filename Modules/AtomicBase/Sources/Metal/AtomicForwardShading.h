@@ -1667,6 +1667,8 @@ static float4 shade_surface(ForwardSurface surface,
     // The daylight's gain in a room (`daylightGain`): the sky, the bounce and the directional lights, as a camera
     // exposed for the rooms.
     float interiorGain = 1.0;
+    // What the room's surfaces send back, for the reflections.
+    float3 roomRadiance = float3(0.0);
     if ((features & forwardFeatureInteriorDaylight) != 0) {
         float4 room = interior_room_light(frame, roomLightTexture, worldPos, N,
                                           material.lightmap.x > 0.0);
@@ -1696,6 +1698,7 @@ static float4 shade_surface(ForwardSurface surface,
         if (room.a >= 0.0) {
             interiorGain = frame.interiorDaylightHeights.z;
             diffuseIrradiance = (diffuseIrradiance + room.rgb) * interiorGain;
+            roomRadiance = room.rgb * interiorGain;
         }
     }
 
@@ -1825,7 +1828,10 @@ static float4 shade_surface(ForwardSurface surface,
     // Sky occlusion of the environment reflection (the same Lagarde mapping as below): a floor under a
     // ceiling stops mirroring the sky.
     if (skyOcclusionActive || interiorSky) {
-        indirectSpecular *= specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
+        float skySpecularVisibility = specular_occlusion_from_visibility(NdotV, skyVisibility, specularRoughness);
+        indirectSpecular *= skySpecularVisibility;
+        // The rest of the lobe meets the room's own surfaces: metal in a room would be black without them.
+        indirectSpecular += roomRadiance * specularLobeWeight * (1.0 - skySpecularVisibility);
     }
     // Under cover the probes stand in for the sky the lobe no longer sees: a floor indoors keeps a
     // soft sheen of the room's light instead of going flat.

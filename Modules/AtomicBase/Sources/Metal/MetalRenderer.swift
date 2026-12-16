@@ -336,6 +336,7 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Previous frame's unjittered view-projection, for the settle logic's "did the camera move"
     /// check (compared before jitter so jitter itself never re-arms the window).
     private var taaPreviousViewProjection: Matrix4x4?
+    private var cameraMotion = CameraMotion()
     /// Previous frame's camera position, for the teleport heuristic.
     private var taaPreviousCameraPosition: Vector3?
     /// Scene identity of the last TAA frame; a different scene object invalidates history.
@@ -2667,6 +2668,7 @@ public final class MetalRenderer: @MainActor Renderer {
         let graphInputs = MetalFrameGraphBuilder.FrameGraphInputs(
             incrementalShadows: accumulatedStillTarget == nil,
             displayInterval: displayInterval,
+            isCameraMoving: cameraMotion.isMoving(to: viewProjectionMatrix, size: drawableSize, at: CACurrentMediaTime()),
             commandBuffer: cmd,
             renderPassDescriptor: rpd,
             content: contentPlan,

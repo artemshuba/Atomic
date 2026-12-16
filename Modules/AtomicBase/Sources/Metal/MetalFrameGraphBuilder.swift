@@ -15,6 +15,8 @@ struct MetalFrameGraphBuilder {
         let incrementalShadows: Bool
         /// Seconds between the display's refreshes, which the surface atlas's traces keep a frame within.
         let displayInterval: CFTimeInterval
+        /// Whether the camera moves (``CameraMotion``).
+        let isCameraMoving: Bool
         let commandBuffer: MTLCommandBuffer
         let renderPassDescriptor: MTLRenderPassDescriptor
         let content: RasterContentPlan
@@ -410,6 +412,7 @@ struct MetalFrameGraphBuilder {
                 height: graphHeight,
                 frameSlot: frameSlot,
                 displayInterval: inputs.displayInterval,
+                isCameraMoving: inputs.isCameraMoving,
                 commandBuffer: cmd,
                 stats: &statsBox.stats
             ) else {

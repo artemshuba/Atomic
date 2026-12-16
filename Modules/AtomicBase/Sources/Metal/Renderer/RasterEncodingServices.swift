@@ -580,6 +580,7 @@ extension RasterPassBundle {
         height: Int,
         frameSlot: Int,
         displayInterval: CFTimeInterval = 0,
+        isCameraMoving: Bool = false,
         commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats
     ) -> (mask: MTLTexture, layerCount: Int, charts: MetalLightmapPass.Charts?, regions: SurfaceShadowRegions?,
@@ -606,7 +607,8 @@ extension RasterPassBundle {
                         coordinator.prepareSurfaceShadowAcceleration(snapshot: sceneSnapshot, inPortions: incremental,
                                                                      commandBuffer: commandBuffer)
                     },
-                    commandBuffer: commandBuffer, displayInterval: displayInterval),
+                    commandBuffer: commandBuffer, displayInterval: displayInterval,
+                    isCameraMoving: isCameraMoving, frameSize: SIMD2(width, height)),
                 stats: &stats
             ) else { return nil }
             return (cached.mask, cached.hasLights ? plan.lights.count : 0, cached.charts, cached.regions,

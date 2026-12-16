@@ -118,6 +118,10 @@ final class MetalSurfaceShadowCache {
         let commandBuffer: MTLCommandBuffer
         /// Seconds between the display's refreshes: what a live frame must fit in.
         let displayInterval: CFTimeInterval
+        /// Whether the camera moves, so that a late frame would show.
+        let isCameraMoving: Bool
+        /// The size of the frame, pixels.
+        let frameSize: SIMD2<Int>
     }
 
     /// Switches a pass between the lights' kernel and the sky's as it moves from one layer to the next, binding
@@ -421,6 +425,7 @@ final class MetalSurfaceShadowCache {
                             limit: settings.maxAtlasSize, sharedOrder: sharedOrder)
         guard key != unavailable else { return nil }
 
+        if incremental { meter.beginFrame(size: trace.frameSize) }
         // Wait for two matching snapshots. Animated cutaways can replace every wall each tick.
         let request = Request(layout: key, generation: casterGeneration, lights: lights,
                               skyAim: lights.last?.isSky == true ? self.sky?.aimKey ?? 0 : 0)
@@ -539,7 +544,7 @@ final class MetalSurfaceShadowCache {
         for index in dirty {
             let light = lights[index]
             if cursor == 0 { meter.beginLayer(of: spending.kind(of: light)) }
-            let count = spending.take(grid.count - cursor, for: light, budget: budget)
+            let count = spending.take(grid.count - cursor, for: light) { budget(for: $0, trace: trace) }
             guard count > 0, layers.trace(light, layer: incremental ? 0 : index, texels: cursor, count: count) else {
                 break
             }
@@ -737,9 +742,11 @@ final class MetalSurfaceShadowCache {
         }
     }
 
-    /// Texels a live frame may trace of `kind`.
-    private func budget(for kind: SurfaceShadowTraceMeter.Kind) -> Int {
-        meter.texels(for: kind, initialTexels: Self.initialTexelsPerFrame / (kind.isSky ? skyTexelCost : 1))
+    /// Texels a live frame may trace of `kind`; none while the camera moves and a trace would make the frame late.
+    private func budget(for kind: SurfaceShadowTraceMeter.Kind, trace: TraceContext) -> Int {
+        guard !trace.isCameraMoving || !meter.yieldsToCamera(kind) else { return 0 }
+
+        return meter.texels(for: kind, initialTexels: Self.initialTexelsPerFrame / (kind.isSky ? skyTexelCost : 1))
     }
 
     private func measure(_ spending: Spending, trace: TraceContext) {
@@ -868,7 +875,7 @@ final class MetalSurfaceShadowCache {
             let list = lists[update.light]
             let light = lights[update.light]
             if let indices = list.indices, list.count > 0 {
-                let count = spending.take(list.count - update.cursor, for: light, budget: budget)
+                let count = spending.take(list.count - update.cursor, for: light) { budget(for: $0, trace: trace) }
                 guard count > 0 else { break }
 
                 if update.cursor == 0 {

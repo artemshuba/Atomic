@@ -30,6 +30,12 @@ import os
 final class MetalAmbientOcclusionPass: @unchecked Sendable {
     /// Threads per threadgroup for every stage: an 8×8 tile of AO texels.
     private static let threadgroupSize = MTLSize(width: 8, height: 8, depth: 1)
+    /// Bytes of the tile a temporal threadgroup shares: a float for each texel of its 8×8 tile with a margin of one
+    /// (`RASTER_AO_BOX_SIDE`), in the 16-byte steps Metal asks for.
+    private static let temporalTileLength = (10 * 10 * MemoryLayout<Float>.stride + 15) / 16 * 16
+    /// Bytes of the tile a denoise threadgroup shares: two floats for each texel of its 8×8 tile with the widest
+    /// kernel's margin of three (`RASTER_AO_KERNEL_SIDE`).
+    private static let denoiseTileLength = (14 * 14 * MemoryLayout<SIMD2<Float>>.stride + 15) / 16 * 16
 
     private let device: MTLDevice
     private let estimatePipeline: MTLComputePipelineState
@@ -130,7 +136,8 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
         encoder.setTexture(historyTextures[writeIndex], index: 3)
         encoder.setTexture(target, index: 4)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
-        dispatch(encoder, over: target)
+        encoder.setThreadgroupMemoryLength(Self.temporalTileLength, index: 0)
+        dispatchWholeGroups(encoder, over: target)
 
         historyIndex = writeIndex
         historyValid = true
@@ -154,12 +161,22 @@ final class MetalAmbientOcclusionPass: @unchecked Sendable {
         encoder.setTexture(sceneDepth, index: 1)
         encoder.setTexture(target, index: 2)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPURasterPostUniforms>.stride, index: 0)
-        dispatch(encoder, over: target)
+        encoder.setThreadgroupMemoryLength(Self.denoiseTileLength, index: 0)
+        dispatchWholeGroups(encoder, over: target)
     }
 
     private func dispatch(_ encoder: MTLComputeCommandEncoder, over target: MTLTexture) {
         encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
                                 threadsPerThreadgroup: Self.threadgroupSize)
+    }
+
+    /// Dispatches groups that all have every thread, past the target's edge too: each fills its part of the shared tile.
+    private func dispatchWholeGroups(_ encoder: MTLComputeCommandEncoder, over target: MTLTexture) {
+        let size = Self.threadgroupSize
+        encoder.dispatchThreadgroups(MTLSize(width: (target.width + size.width - 1) / size.width,
+                                             height: (target.height + size.height - 1) / size.height,
+                                             depth: 1),
+                                     threadsPerThreadgroup: size)
     }
 
     private func ensureHistory(width: Int, height: Int) -> Bool {
