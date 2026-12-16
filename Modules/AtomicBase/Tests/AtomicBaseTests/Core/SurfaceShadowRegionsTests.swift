@@ -1,62 +1,77 @@
-import Metal
-import simd
 import XCTest
 
 @testable import AtomicBase
 
-/// Where cached surface shadows give way to the maps after a caster moved.
+/// Where cached surface shadows give way to the maps after a caster moved, as `surface_shadow_select` picks the texels
+/// to trace again there.
 final class SurfaceShadowRegionsTests: XCTestCase {
+    private typealias Probe = SurfaceShadowSelectionProbe
+
     private let box = AxisAlignedBoundingBox(min: Vector3(-0.5, 0, -0.5), max: Vector3(0.5, 1, 0.5))
 
-    func testGapIsHowFarTheRayMissesTheBox() {
-        let lower = box.min.simd
-        let upper = box.max.simd
-        // Straight up through the box: inside by half its width.
-        XCTAssertEqual(SurfaceShadowRegions.gap(from: SIMD3(0, -1, 0), along: SIMD3(0, 1, 0), reach: 10,
-                                                lower: lower, upper: upper), -0.5, accuracy: 1.0e-5)
-        // Straight up one metre beside it.
-        XCTAssertEqual(SurfaceShadowRegions.gap(from: SIMD3(1.5, -1, 0), along: SIMD3(0, 1, 0), reach: 10,
-                                                lower: lower, upper: upper), 1, accuracy: 1.0e-5)
-        // Toward it, but the light is half a metre short of it.
-        XCTAssertEqual(SurfaceShadowRegions.gap(from: SIMD3(0, -1, 0), along: SIMD3(0, 1, 0), reach: 0.5,
-                                                lower: lower, upper: upper), 0.5, accuracy: 1.0e-5)
-        // Away from it.
-        XCTAssertGreaterThan(SurfaceShadowRegions.gap(from: SIMD3(0, -1, 0), along: SIMD3(0, -1, 0), reach: 10,
-                                                      lower: lower, upper: upper), 0.9)
-        // Diagonally through a corner.
-        let diagonal = simd_normalize(SIMD3<Float>(1, 1, 0))
-        XCTAssertLessThanOrEqual(SurfaceShadowRegions.gap(from: SIMD3(-1, -0.5, 0), along: diagonal, reach: 10,
-                                                          lower: lower, upper: upper), 0)
+    func testTheSurfacesUnderAMovedBoxArePickedAndNoneFar() throws {
+        let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
+        let margin = regions.margin
+
+        let picked = try Probe().pick(
+            [
+                .init(SIMD3(0, 0, 0)),
+                .init(SIMD3(0.6, 0, 0)),  // within the margin
+                .init(SIMD3(0.5 + margin * 1.5, 0, 0)),  // where the maps' share falls to none
+                .init(SIMD3(0.5 + margin * 2.2, 0, 0)),
+                .init(SIMD3(3, 0, 0)),
+                .init(SIMD3(0, 2, 0))  // over the box: its rays to the sun lead away from it
+            ],
+            regions: regions, lights: [Probe.sun])
+
+        XCTAssertEqual(picked, [[0, 1, 2]])
+    }
+
+    func testALampPicksOnlyWhatLiesBehindTheBox() throws {
+        let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
+        let lamp = GPURTShadowLight(positionOrDirectionAndType: SIMD4(-3, 0.5, 0, 0), params: SIMD4(0.01, 10, 0, 0))
+        let near = GPURTShadowLight(positionOrDirectionAndType: SIMD4(2, 0.5, 0, 0), params: SIMD4(0.01, 10, 0, 0))
+
+        let points: [Probe.Point] = [.init(SIMD3(3, 0.5, 0)), .init(SIMD3(-2, 0.5, 0)), .init(SIMD3(3, 0.5, 6))]
+
+        XCTAssertEqual(try Probe().pick(points, regions: regions, lights: [lamp, near]), [[0], [1]],
+                       "A lamp short of the box casts no shadow of it")
     }
 
     func testTheSkyIsTracedAgainWithinItsReachOfAMovedBoxOnly() throws {
         let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
-        let sky = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, GPURTShadowLight.skyType),
-                                   params: .zero)
-        XCTAssertTrue(sky.isSky)
-        XCTAssertEqual(regions.share(at: SIMD3(0, 0.5, 0), light: sky), 1, "inside the box")
-        XCTAssertEqual(regions.share(at: SIMD3(0.5 + SurfaceShadowRegions.skyReach, 0.5, 0), light: sky), 1)
-        XCTAssertEqual(regions.share(at: SIMD3(0.5 + SurfaceShadowRegions.skyReach + regions.margin + 0.1, 0.5, 0),
-                                     light: sky), 0)
-    }
+        let reach = 0.5 + SurfaceShadowRegions.skyReach
 
-    func testTheMapsTakeOverUnderAMovedBoxAndNowhereFar() throws {
-        let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
-        let sun = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, 1), params: SIMD4(0.01, 0, 0, 0))
-        XCTAssertEqual(regions.share(at: SIMD3(0, 0, 0), light: sun), 1)
-        XCTAssertEqual(regions.share(at: SIMD3(0.6, 0, 0), light: sun), 1, "within the margin")
-        XCTAssertEqual(regions.share(at: SIMD3(3, 0, 0), light: sun), 0)
-        let between = regions.share(at: SIMD3(0.5 + regions.margin * 1.5, 0, 0), light: sun)
-        XCTAssertGreaterThan(between, 0)
-        XCTAssertLessThan(between, 1)
+        let picked = try Probe().pick(
+            [
+                .init(SIMD3(0, 0.5, 0)),  // inside the box
+                .init(SIMD3(reach, 0.5, 0)),
+                .init(SIMD3(reach + regions.margin + 0.1, 0.5, 0))
+            ],
+            regions: regions, lights: [Probe.sky])
+
+        XCTAssertTrue(Probe.sky.isSky)
+        XCTAssertEqual(picked, [[0, 1]])
     }
 
     func testAWideLampWidensTheRegion() throws {
         let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
-        let point = SIMD3<Float>(2.5, -2, 0)
         let small = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 3, 0, 0), params: SIMD4(0.01, 10, 0, 0))
         let wide = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 3, 0, 0), params: SIMD4(0.8, 10, 0, 0))
-        XCTAssertGreaterThan(regions.share(at: point, light: wide), regions.share(at: point, light: small))
+
+        XCTAssertEqual(try Probe().pick([.init(SIMD3(3.7, -2, 0))], regions: regions, lights: [small, wide]),
+                       [[], [0]])
+    }
+
+    /// Lists longer than a SIMD group hold every picked texel once.
+    func testEveryTexelIsListedOnce() throws {
+        let regions = try XCTUnwrap(SurfaceShadowRegions(boxes: [box], texelSize: 0.05))
+        let points = (0..<10_000).map { index in
+            Probe.Point(SIMD3(index.isMultiple(of: 3) ? 0 : 50, 0, 0))
+        }
+
+        XCTAssertEqual(try Probe().pick(points, regions: regions, lights: [Probe.sun]),
+                       [points.indices.filter { $0.isMultiple(of: 3) }])
     }
 
     func testMoreBoxesThanTheUniformsHoldAreJoined() throws {
@@ -69,28 +84,5 @@ final class SurfaceShadowRegionsTests: XCTestCase {
         XCTAssertEqual(regions.boxes[0].max.x, 5.5)
         XCTAssertEqual(try XCTUnwrap(SurfaceShadowRegions(boxes: [boxes[0], boxes[0]], texelSize: 0)).boxes.count, 1)
         XCTAssertNil(SurfaceShadowRegions(boxes: [], texelSize: 0.05))
-    }
-
-    /// A moving caster asks for a new selection every frame; those it has left behind must not be worked through.
-    func testACancelledSelectionPicksNothing() throws {
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let texel = LightmapAtlasLayout.Texel(position: SIMD4(0, 0, 0, 0), normal: SIMD4(0, 1, 0, 0))
-        let texels = try XCTUnwrap(device.makeBuffer(bytes: [texel], length: MemoryLayout.stride(ofValue: texel),
-                                                     options: .storageModeShared))
-        let sun = GPURTShadowLight(positionOrDirectionAndType: SIMD4(0, 1, 0, 1), params: SIMD4(0.01, 0, 0, 0))
-        func makeSelection() -> SurfaceShadowTexelSelection {
-            SurfaceShadowTexelSelection(regions: SurfaceShadowRegions(boxes: [box], texelSize: 0.05), lights: [sun],
-                                        skies: nil, skyAim: 0, texels: texels, count: 1, device: device)
-        }
-
-        let wanted = makeSelection()
-        wanted.run()
-        guard case .finished(let lists) = wanted.result() else { return XCTFail("It ran to its end") }
-        XCTAssertEqual(lists?.map(\.count), [1])
-
-        let left = makeSelection()
-        left.cancel()
-        left.run()
-        guard case .selecting = left.result() else { return XCTFail("It was cancelled") }
     }
 }

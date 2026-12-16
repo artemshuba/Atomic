@@ -3,6 +3,7 @@
 
 #include <metal_stdlib>
 #include "AtomicAerialPerspective.h"
+#include "AtomicSurfaceShadowRegions.h"
 using namespace metal;
 
 // =============================================================================
@@ -1322,32 +1323,9 @@ static float rt_shadow_visibility(texture2d_array<float> mask, uint layer, bool 
     return mask.sample(atlas, uv * chart.xy + chart.zw, layer, level(0)).r;
 }
 
-// How much `[lower, upper]` must grow on every side for the ray from `origin` along unit `direction`,
-// `reach` long, to touch it: zero or less when it already does. Per axis the ray lies within the grown
-// slab for t in [(near - grow)/|d|, (far + grow)/|d|]; each pair of those intervals and [0, reach] must
-// overlap. Mirrors `SurfaceShadowRegions.gap`.
-static float surface_shadow_box_gap(float3 origin, float3 direction, float reach, float3 lower, float3 upper) {
-    float3 magnitude = abs(direction);
-    bool3 forward = direction >= 0.0;
-    float3 nearSide = select(origin - upper, lower - origin, forward);
-    float3 farSide = select(origin - lower, upper - origin, forward);
-    float3 toEnd = nearSide - reach * magnitude;
-    float gap = max(max(max(toEnd.x, toEnd.y), toEnd.z), max(max(-farSide.x, -farSide.y), -farSide.z));
-    for (uint a = 0; a < 3; ++a) {
-        for (uint b = 0; b < 3; ++b) {
-            float sum = magnitude[a] + magnitude[b];
-            if (a != b && sum > 1.0e-6) {
-                gap = max(gap, (nearSide[a] * magnitude[b] - farSide[b] * magnitude[a]) / sum);
-            }
-        }
-    }
-    return gap;
-}
-
-// The share of the shadow maps over the cached surface shadows for a light `reach` away toward unit
-// `toLight`: whole where a ray to it, widened by the light's penumbra, passes within the margin of a box
-// around casters that moved since the atlas was traced, falling to none over the margin beyond. With no
-// boxes, the map weight covers the whole atlas. Mirrors `SurfaceShadowRegions.share`.
+// The share of the shadow maps over the cached surface shadows for a light `reach` away toward unit `toLight`, around
+// all the boxes of casters that moved since the atlas was traced. With no boxes, the map weight covers the whole
+// atlas. `surface_shadow_select` picks the texels to trace again by the same measure.
 static float surface_shadow_region_share(constant FrameUniforms& frame, float3 worldPos, float3 toLight,
                                          float reach, bool isDirectional) {
     uint count = min(uint(frame.surfaceShadowRegionParams.x), 4u);
@@ -1357,12 +1335,9 @@ static float surface_shadow_region_share(constant FrameUniforms& frame, float3 w
                                : frame.surfaceShadowRegionParams.w / max(reach, 1.0e-3);
     float share = 0.0;
     for (uint i = 0; i < count; ++i) {
-        float3 lower = frame.surfaceShadowRegions[2 * i].xyz;
-        float3 upper = frame.surfaceShadowRegions[2 * i + 1].xyz;
-        float gap = surface_shadow_box_gap(worldPos, toLight, reach, lower, upper);
-        float along = clamp(dot((lower + upper) * 0.5 - worldPos, toLight) + length(upper - lower) * 0.5, 0.0, reach);
-        float allowed = margin + cone * along;
-        share = max(share, 1.0 - smoothstep(allowed, allowed + margin, gap));
+        share = max(share, surface_shadow_box_share(worldPos, toLight, reach, cone, margin,
+                                                    frame.surfaceShadowRegions[2 * i].xyz,
+                                                    frame.surfaceShadowRegions[2 * i + 1].xyz));
     }
     return share;
 }

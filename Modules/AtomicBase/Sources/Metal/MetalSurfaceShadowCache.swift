@@ -260,11 +260,7 @@ final class MetalSurfaceShadowCache {
         var touched: [AxisAlignedBoundingBox] = []
         /// The caster generation the selection and trace are for; a change restarts them.
         var generation: UInt64?
-        var selection: SurfaceShadowTexelSelection? {
-            didSet {
-                if oldValue !== selection { oldValue?.cancel() }
-            }
-        }
+        var selection: SurfaceShadowTexelSelection?
         /// The light whose texels are being traced, and how far through its list.
         var light = 0
         var cursor = 0
@@ -339,6 +335,7 @@ final class MetalSurfaceShadowCache {
     private let listedKernel: SurfaceShadowKernel
     private let skyKernel: SurfaceShadowKernel
     private let listedSkyKernel: SurfaceShadowKernel
+    private let selectionKernel: SurfaceShadowKernel
     private(set) var totalBakedLayers = 0
     /// The atlas as it stands: one R8 layer per traced light.
     var atlas: MTLTexture? { texture }
@@ -384,6 +381,7 @@ final class MetalSurfaceShadowCache {
         listedKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_shadow_bake_listed")
         skyKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_sky_bake")
         listedSkyKernel = SurfaceShadowKernel(device: device, library: library, function: "rt_sky_bake_listed")
+        selectionKernel = SurfaceShadowKernel(device: device, library: library, function: "surface_shadow_select")
     }
 
     func invalidate() {
@@ -402,7 +400,6 @@ final class MetalSurfaceShadowCache {
         grid = nil
         unavailable = nil
         bakedCasters = nil
-        local?.selection?.cancel()
         local = nil
         fadingRegions = nil
     }
@@ -519,6 +516,7 @@ final class MetalSurfaceShadowCache {
             bakedCasters = SurfaceShadowCasters(scene: scene)
             // The next edit will want them at once.
             if incremental {
+                selectionKernel.prepare()
                 listedKernel.prepare()
                 if hasSky { listedSkyKernel.prepare() }
             }
@@ -804,7 +802,8 @@ final class MetalSurfaceShadowCache {
             return output
         }
         guard isAtlasFree,
-              let lists = selectedTexels(for: regions, request: request, grid: grid, update: &update) else {
+              let lists = selectedTexels(for: regions, request: request, grid: grid, update: &update,
+                                         queue: trace.commandBuffer.commandQueue) else {
             local = update
             return output
         }
@@ -830,20 +829,23 @@ final class MetalSurfaceShadowCache {
     /// The texels to trace again for `regions` and for the rooms that see the sky through other openings, per light;
     /// nil while they are being picked.
     private func selectedTexels(for regions: SurfaceShadowRegions?, request: Request, grid: Grid,
-                                update: inout LocalUpdate) -> [SurfaceShadowTexelSelection.List]? {
+                                update: inout LocalUpdate,
+                                queue: MTLCommandQueue) -> [SurfaceShadowTexelSelection.List]? {
         let selected = update.selection
         if selected == nil || selected?.regions != regions || selected?.lights != request.lights
             || selected?.skyAim != request.skyAim {
-            let skies = bakedSky.flatMap { old in
-                sky.flatMap { new in old.aimKey == new.aimKey ? nil : (old: old.sky, new: new.sky) }
+            guard case .finished(let pipeline?) = selectionKernel.result(waits: false) else { return nil }
+
+            let skyChange = bakedSky.flatMap { old in
+                sky.flatMap { new in old.aimKey == new.aimKey ? nil : SurfaceSkyChange(from: old.sky, to: new.sky) }
             }
-            let selection = SurfaceShadowTexelSelection(regions: regions, lights: request.lights, skies: skies,
-                                                        skyAim: request.skyAim, texels: grid.texels,
-                                                        count: grid.count, device: device)
+            let selection = SurfaceShadowTexelSelection(regions: regions, lights: request.lights,
+                                                        skyAim: request.skyAim)
+            selection.encode(texels: grid.texels, count: grid.count, skyChange: skyChange, pipeline: pipeline,
+                             queue: queue)
             update.selection = selection
             update.light = 0
             update.cursor = 0
-            layoutQueue.async { selection.run() }
         }
         guard case .finished(let lists) = update.selection?.result() else { return nil }
 
@@ -874,7 +876,7 @@ final class MetalSurfaceShadowCache {
         while update.light < lists.count {
             let list = lists[update.light]
             let light = lights[update.light]
-            if let indices = list.indices, list.count > 0 {
+            if list.count > 0 {
                 let count = spending.take(list.count - update.cursor, for: light) { budget(for: $0, trace: trace) }
                 guard count > 0 else { break }
 
@@ -882,7 +884,9 @@ final class MetalSurfaceShadowCache {
                     layers.end()
                     copyLayer(update.light, of: texture, to: 0, of: staging, commandBuffer: trace.commandBuffer)
                 }
-                guard layers.trace(light, layer: 0, listed: indices, from: update.cursor, count: count) else { break }
+                guard layers.trace(light, layer: 0, listed: list.indices, from: update.cursor, count: count) else {
+                    break
+                }
 
                 stats.rayTracedShadowRayCount += count * Self.samples(for: light)
                 stats.surfaceShadowRetracedTexelCount += count
@@ -959,7 +963,6 @@ final class MetalSurfaceShadowCache {
             generation = nil
             bakedCasters = nil
         }
-        local.selection?.cancel()
         self.local = nil
     }
 }

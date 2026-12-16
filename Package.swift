@@ -109,6 +109,7 @@ let package = Package(
                 .copy("Metal/AtomicPanelSurface.h"),
                 .copy("Metal/AtomicForwardShading.h"),
                 .copy("Metal/AtomicAerialPerspective.h"),
+                .copy("Metal/AtomicSurfaceShadowRegions.h"),
                 // Baked Heitz LTC (Linearly Transformed Cosines) fit tables for
                 // analytic area lights. 64x64 RGBA float32 each: the Minv
                 // inverse-transform matrix table and the magnitude/Fresnel table.

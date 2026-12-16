@@ -8,8 +8,10 @@ struct SurfaceSkyChange {
         let new: Int?
     }
 
-    private let grid: RendererRoomLightGrid
-    private let changed: [Bool]
+    /// The rooms after the change.
+    let grid: RendererRoomLightGrid
+    /// Per cell of ``grid``, 1 where it sees other openings: what `surface_shadow_select` looks a surface up in.
+    let changedCells: [UInt8]
 
     /// What differs from `old` to `new`, two skies over rooms of one shape; nil when nothing does.
     init?(from old: SurfaceSky, to new: SurfaceSky) {
@@ -31,19 +33,12 @@ struct SurfaceSkyChange {
         guard changed.contains(true) else { return nil }
 
         self.grid = grid
-        self.changed = changed
+        changedCells = changed.map { $0 ? 1 : 0 }
     }
 
-    /// Whether the surface at `position`, facing along `normal`, looks its room up in a changed cell: the lookup of
-    /// `rt_sky_visibility`.
-    func contains(_ position: SIMD3<Float>, normal: SIMD3<Float>) -> Bool {
-        let point = position + normal * grid.faceOffset
-        guard point.y >= grid.floorHeight, point.y <= grid.ceilingHeight else { return false }
-
-        let column = ((point.x - grid.origin.x) / grid.cellSize).rounded(.down)
-        let row = ((point.z - grid.origin.y) / grid.cellSize).rounded(.down)
-        guard column >= 0, row >= 0, column < Float(grid.columns), row < Float(grid.rows) else { return false }
-
-        return changed[Int(row) * grid.columns + Int(column)]
+    /// Writes where ``changedCells`` lie into `selection`.
+    func write(to selection: inout GPUSurfaceShadowSelection) {
+        selection.grid = SIMD4(grid.origin.x, grid.origin.y, Float(grid.columns), Float(grid.rows))
+        selection.gridParams = SIMD4(grid.cellSize, grid.floorHeight, grid.ceilingHeight, grid.faceOffset)
     }
 }

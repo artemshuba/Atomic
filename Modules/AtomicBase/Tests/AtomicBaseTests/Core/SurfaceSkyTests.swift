@@ -36,14 +36,19 @@ final class SurfaceSkyTests: XCTestCase {
         let up = SIMD3<Float>(0, 1, 0)
 
         let change = try XCTUnwrap(SurfaceSkyChange(from: old, to: new))
+        let picked = try SurfaceShadowSelectionProbe().pick(
+            [
+                .init(SIMD3(-1.5, 0, 0.5), normal: up),  // in the first room
+                .init(SIMD3(1.5, 0, 0.5), normal: up),  // in the second
+                .init(SIMD3(-9, 0, 0.5), normal: up),  // past the grid
+                .init(SIMD3(-1.5, 9, 0.5), normal: up),  // over the storey
+                // A wall's face lies on the line between the rooms; it belongs to the one it faces.
+                .init(SIMD3(0, 1, 0.5), normal: SIMD3(-1, 0, 0)),
+                .init(SIMD3(0, 1, 0.5), normal: SIMD3(1, 0, 0))
+            ],
+            regions: nil, lights: [SurfaceShadowSelectionProbe.sky, SurfaceShadowSelectionProbe.sun], skyChange: change)
 
-        XCTAssertTrue(change.contains(SIMD3(-1.5, 0, 0.5), normal: up), "In the first room")
-        XCTAssertFalse(change.contains(SIMD3(1.5, 0, 0.5), normal: up), "In the second")
-        XCTAssertFalse(change.contains(SIMD3(-9, 0, 0.5), normal: up), "Past the grid")
-        XCTAssertFalse(change.contains(SIMD3(-1.5, 9, 0.5), normal: up), "Over the storey")
-        // A wall's face lies on the line between the rooms; it belongs to the one it faces.
-        XCTAssertTrue(change.contains(SIMD3(0, 1, 0.5), normal: SIMD3(-1, 0, 0)))
-        XCTAssertFalse(change.contains(SIMD3(0, 1, 0.5), normal: SIMD3(1, 0, 0)))
+        XCTAssertEqual(picked, [[0, 4], []], "The sky's only: the sun's rays aim at no openings")
         XCTAssertNil(SurfaceSkyChange(from: old, to: makeSky(roomPortals: [[0], [1]], bounce: 1)))
     }
 

@@ -841,6 +841,30 @@ struct GPURTSkyPortal {
     }
 }
 
+/// The lower and the upper corner of each ``SurfaceShadowRegions`` box, as the shaders read them.
+typealias GPUSurfaceShadowBoxes = (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+                                   SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>)
+
+/// Which atlas texels to trace again for one light, for `surface_shadow_select` — mirrors the MSL
+/// `SurfaceShadowSelection`.
+struct GPUSurfaceShadowSelection {
+    /// xyz = world position or unit direction toward the light, w = type, as in ``GPURTShadowLight``.
+    var light: SIMD4<Float>
+    /// x = box count, y = margin (m), z = a directional light's penumbra tangent, the radius of any other, or the
+    /// sky's reach around a box (m), w = how far a directional light's rays go (m).
+    var params: SIMD4<Float> = .zero
+    /// The boxes around moved casters.
+    var boxes: GPUSurfaceShadowBoxes = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+    /// xy = world (x, z) of the room grid's origin, z = columns, w = rows; no columns where no openings changed.
+    var grid: SIMD4<Float> = .zero
+    /// x = cell size (m), y = world Y of the storey's floor, z = of its ceiling, w = room lookup offset (m).
+    var gridParams: SIMD4<Float> = .zero
+
+    init(light: GPURTShadowLight) {
+        self.light = light.positionOrDirectionAndType
+    }
+}
+
 /// Uniforms for the ray-traced shadow trace/denoise kernels — mirrors the MSL `RTShadowUniforms`.
 struct GPURTShadowUniforms {
     /// Clip → world, to reconstruct each pixel's world position from device depth.

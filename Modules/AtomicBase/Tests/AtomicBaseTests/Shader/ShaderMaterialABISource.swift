@@ -52,6 +52,7 @@ enum ShaderMaterialABISource {
         source = source.replacingOccurrences(of: "#include \"AtomicLightingABI.h\"", with: try read("AtomicLightingABI.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicShaderMaterial.h\"", with: try read("AtomicShaderMaterial.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicForwardShading.h\"", with: try read("AtomicForwardShading.h"))
+        source = source.replacingOccurrences(of: "#include \"AtomicSurfaceShadowRegions.h\"", with: try read("AtomicSurfaceShadowRegions.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicPanelSurface.h\"", with: try read("AtomicPanelSurface.h"))
         source = source.replacingOccurrences(of: "#include \"AtomicAerialPerspective.h\"", with: try read("AtomicAerialPerspective.h"))
         return source
