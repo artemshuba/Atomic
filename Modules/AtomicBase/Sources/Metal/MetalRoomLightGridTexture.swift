@@ -14,7 +14,7 @@ final class MetalRoomLightGridTexture {
     static let easeDuration = MetalSurfaceShadowCache.Transition.fadeInDuration
 
     private let device: MTLDevice
-    private var grid: RendererRoomLightGrid?
+    private(set) var grid: RendererRoomLightGrid?
     /// The texture for ``grid``; nil when there is none or it could not be made.
     private(set) var texture: MTLTexture?
     /// The cells the rooms ease from and when they began to; nil once the new light is whole.
@@ -35,6 +35,10 @@ final class MetalRoomLightGridTexture {
             texels = grid.flatMap { $0.isValid ? $0.cells.map { SIMD4<Float16>($0.packed) } : nil } ?? []
             easing = old.map { (keepingPlaces(of: $0), now) }
             texture = grid.flatMap { texels.isEmpty ? nil : makeTexture(columns: $0.columns, rows: $0.rows) }
+        } else {
+            // An equal grid may lie in another array: with it kept, the next frame's comparison sees one storage
+            // instead of going through every cell.
+            self.grid = grid
         }
         guard eases else {
             easing = nil

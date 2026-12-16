@@ -187,6 +187,22 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertGreaterThan(outside.y, 40)
     }
 
+    func testAnEqualGridInOtherStorageIsKeptForTheNextComparison() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let rooms = MetalRoomLightGridTexture(device: device)
+        func address(_ grid: RendererRoomLightGrid?) -> UnsafeRawPointer? {
+            grid?.cells.withUnsafeBytes(\.baseAddress)
+        }
+
+        let first = roomGrid { _ in .outside }
+        let second = roomGrid { _ in .outside }
+        rooms.update(to: first)
+        let texture = rooms.texture
+        rooms.update(to: second)
+        XCTAssertEqual(address(rooms.grid), address(second))
+        XCTAssertTrue(rooms.texture === texture, "the light is the same")
+    }
+
     func testMetalInARoomWithoutSkyReflectsTheRoom() async throws {
         let renderer = try MetalRenderer()
         let scene = makeScene(withSlab: false)

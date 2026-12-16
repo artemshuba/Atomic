@@ -75,7 +75,7 @@ final class MetalSurfaceShadowCache {
 
     /// A sky with its keys, which take a pass over every cell of its grid.
     private struct KeyedSky {
-        let sky: SurfaceSky
+        var sky: SurfaceSky
         let shapeKey: Float
         let aimKey: Int
         let longestPortalList: Int
@@ -921,6 +921,10 @@ final class MetalSurfaceShadowCache {
             }
             self.sky = keyed
             skyRoomTexture.update(to: sky.rooms)
+        } else {
+            // An equal sky may lie in other arrays: with these kept, the next frame's comparison sees one storage
+            // instead of going through every cell.
+            self.sky?.sky = sky
         }
         return GPURTShadowLight(positionOrDirectionAndType: SIMD4<Float>(0, 1, 0, GPURTShadowLight.skyType),
                                 params: SIMD4<Float>(0, 0, Float(layer), self.sky?.shapeKey ?? 0))
