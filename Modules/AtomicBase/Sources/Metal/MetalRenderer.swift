@@ -1787,6 +1787,12 @@ public final class MetalRenderer: @MainActor Renderer {
         return settings
     }
 
+    /// Whether `texture` is a drawable of a view whose size in pixels is `size`. The view drops the fraction of a size
+    /// a host gave it, so less than a pixel apart is the same size.
+    private nonisolated static func isTexture(_ texture: MTLTexture, ofDrawableSize size: CGSize) -> Bool {
+        abs(CGFloat(texture.width) - size.width) < 1 && abs(CGFloat(texture.height) - size.height) < 1
+    }
+
     private func forwardRenderTargetSnapshot(drawableSize: CGSize) -> RenderFrameTargetSnapshot {
         RenderFrameTargetSnapshot(
             width: max(1, Int(drawableSize.width.rounded())),
@@ -2869,10 +2875,14 @@ public final class MetalRenderer: @MainActor Renderer {
         // body (see `MetalFramePacer.submit`), so it never crosses a thread boundary. Returns nil on a nil
         // `nextDrawable()`, which the pacer maps to a `.skippedDrawableUnavailable` frame. `nil` closure ⇒
         // the drawable was acquired + bound on main above.
+        // A view resized since `drawableSize` was read hands the worker a drawable of the new size. The frame's
+        // attachments, viewports and scissor rects are of the old one, so it is skipped the same way: the resize
+        // has asked for a frame of its own.
         let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?
         if acquiresDrawableOnWorker, let drawableLayer {
             acquireDrawableOnWorker = {
-                guard let workerDrawable = drawableLayer.nextDrawable() else { return nil }
+                guard let workerDrawable = drawableLayer.nextDrawable(),
+                      Self.isTexture(workerDrawable.texture, ofDrawableSize: drawableSize) else { return nil }
                 bindDrawableTexture(workerDrawable.texture)
                 return workerDrawable
             }

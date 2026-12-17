@@ -142,7 +142,8 @@ final class MetalFramePacer {
         /// Acquires the drawable **on the worker** via `CAMetalLayer.nextDrawable()`, immediately before
         /// the drawable-writing passes, and binds its texture into the frame's render-pass descriptor +
         /// context. Returns the acquired drawable to `present`, or `nil` if `nextDrawable()` returned nil
-        /// (the pool was exhausted / the layer had no drawable within its timeout). `nil` closure ⇒
+        /// (the pool was exhausted / the layer had no drawable within its timeout) or a drawable of another
+        /// size than the frame's (the view was resized meanwhile). `nil` closure ⇒
         /// main-actor acquisition (``drawable`` is set). Runs strictly on the worker; the drawable it
         /// creates is used and presented in the same closure and never escapes the worker thread.
         let acquireDrawableOnWorker: (() -> (any CAMetalDrawable)?)?

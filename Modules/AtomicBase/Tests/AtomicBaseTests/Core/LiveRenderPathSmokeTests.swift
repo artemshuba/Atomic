@@ -1321,6 +1321,56 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
+    /// A view resized after its frame was prepared, before the worker took a drawable, hands the worker a drawable of
+    /// the new size. The frame is made for the old one: its attachments and the outline's scissor rect reach past a
+    /// smaller drawable, which Metal's API validation stops the app for. Such a frame is not
+    /// drawn, and the next one, of the new size, is.
+    func testDrawableOfAnotherSizeSkipsTheFrame() throws {
+        for adaptsResolution in [false, true] {
+            for resized in [CGSize(width: 256, height: 300), CGSize(width: 800, height: 600)] {
+                let view = try makeHostedView()
+                let layer = try XCTUnwrap(view.layer as? CAMetalLayer)
+                let renderer = try MetalRenderer()
+                try renderer.attachTo(view: view)
+                renderer.updateDrawableSize(to: view.drawableSize)
+                renderer.adaptsRasterResolution = adaptsResolution
+                let driver = DrawDriver()
+                view.delegate = driver
+                let scene = makeStaticScene()
+                let selected = try XCTUnwrap(scene.root.children.last { $0.name == "Floor" })
+                renderer.objectOutlines = RendererObjectOutlineSettings(targetIDs: [RendererObjectID(node: selected)])
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(renderer.stats.frameStatus, .rendered)
+
+                ResizingMetalLayer.resize(layer, to: resized)
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(layer.drawableSize, resized, "the layer was resized as the worker asked for a drawable")
+                XCTAssertEqual(renderer.stats.frameStatus, .skippedDrawableUnavailable)
+                XCTAssertFalse(renderer.stats.didRenderFrame)
+
+                view.drawableSize = resized
+                renderer.updateDrawableSize(to: resized)
+                renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+                XCTAssertEqual(renderer.stats.frameStatus, .rendered, "the next frame is of the new size")
+            }
+        }
+    }
+
+    /// A view drops the fraction of a size a host gives it; its drawables are of the frame's size all the same.
+    func testDrawableOfAFractionalSizeIsDrawn() throws {
+        let view = try makeHostedView()
+        let size = CGSize(width: 511.5, height: 300.8)
+        view.drawableSize = size
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: size)
+        let driver = DrawDriver()
+        view.delegate = driver
+
+        let stats = renderFrame(renderer: renderer, scene: makeStaticScene(), view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+    }
+
     // MARK: - Burst submission (coalescing + frames-in-flight balance)
 
     func testBurstDrawsDoNotDeadlockOrLeakFrameSlots() throws {
