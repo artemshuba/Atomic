@@ -2121,6 +2121,10 @@ static float4 shade_surface(ForwardSurface surface,
                                                 surface.lightmapUV, material.lightmap, fragCoord.xy);
             shadowVisibility = mix(traced, shadowVisibility, lightMapWeight);
         }
+        // Wholly in shadow: every lobe but the light through thin parts is zero. Most lamps of a home are behind walls.
+        if (shadowVisibility <= 0.0 && subsurfaceAmount <= 0.0) {
+            continue;
+        }
         float3 unshadowedRadiance = radiance;
         radiance *= shadowVisibility * forward_micro_shadow(NdotL, ambientOcclusion);
         if (lightIndex == shadowedLightIndex) {

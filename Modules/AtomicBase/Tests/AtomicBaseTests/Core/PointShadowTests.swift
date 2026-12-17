@@ -16,12 +16,13 @@ final class PointShadowTests: XCTestCase {
     }
 
     func testAPolesShadowIsNotLost() async throws {
-        // Twice the light's distance away, the disk of 4 texels is about 5 cm across.
+        // Twice the light's distance away, the disk of 4 texels is about 5 cm across: wider than the pole's shadow,
+        // which is a half-shadow throughout.
         let row = try await renderRow(occluder: 0.02, softness: 4)
         let lit = row[4]
 
         XCTAssertGreaterThan(lit, 80)
-        XCTAssertLessThan(row.min() ?? lit, lit * 0.75, "a pole of 2 cm still casts a shadow")
+        XCTAssertLessThan(row.min() ?? lit, lit * 0.9, "a pole of 2 cm still casts a shadow")
     }
 
     /// A caster right under a bulb of some size is left out of its shadow map, where a point light's still casts:

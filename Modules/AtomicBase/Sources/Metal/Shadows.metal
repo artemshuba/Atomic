@@ -524,9 +524,10 @@ static float point_shadow_tap(int index,
                               texturecube_array<float> pointShadowTexture,
                               sampler pointShadowSampler) {
     float2 offset = (rotation * shadowPoissonDisk[index]) * diskRadius;
-    // A cube lookup takes a direction of any length.
+    // A cube lookup takes a direction of any length. The cube has one level: naming it keeps the material sampler's
+    // anisotropy out, which costs samples and widens the shadows of thin things.
     float3 sampleDirection = direction + tangent * offset.x + bitangent * offset.y;
-    float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice).r;
+    float storedDistance = pointShadowTexture.sample(pointShadowSampler, sampleDirection, slice, level(0)).r;
     return currentDistance > storedDistance ? 0.0 : 1.0;
 }
 
