@@ -65,6 +65,23 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertEqual(Double(covered), Double(open), accuracy: 6, "The slab lies outside every room: not a roof")
     }
 
+    func testTheFloorInAnOuterWallsDoorwaySeesNoSkyInTheClosedDoor() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let renderer = try MetalRenderer()
+        let scene = makeScene(withSlab: true)
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        renderer.shadowSettings.interiorDaylight.tracesSkyOnSurfaces = true
+        // The slab's half of the floor lies within an outer wall, past its room's edge.
+        renderer.shadowSettings.interiorDaylight.rooms = roomGrid { x in
+            x < 0 ? RendererRoomLightGrid.Cell(bounce: .zero, skyShare: nil, isInWall: true, edgeSkyShare: 0)
+                : .outside
+        }
+
+        let (covered, open) = try await settledFloor(renderer: renderer, scene: scene)
+        XCTAssertGreaterThan(open, 40)
+        XCTAssertLessThan(covered, open / 2, "What hides the sky within the wall is not the sky")
+    }
+
     func testPortalsLightTheRoomAsTheHemisphereDoesWithLessNoise() async throws {
         guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
         let scene = makeRoomScene()

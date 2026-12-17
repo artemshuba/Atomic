@@ -551,6 +551,8 @@ constant float rtSkyRoomLookBack = 0.05;
 constant float rtSkyRayOffset = 0.01;
 // How far toward its middle an opening's rim is checked, as a share of its half-extent.
 constant float rtSkyPortalRimInset = 0.98;
+// Sets the cells of an outer wall past its room apart from the open; mirrors `RendererRoomLightGrid.Cell.wallMark`.
+constant float rtSkyRoomEdge = 2.0;
 // The golden angle, radians: successive samples turn by it, so any run of them spreads over the hemisphere.
 constant float rtSkyGoldenAngle = 2.39996323;
 
@@ -559,13 +561,15 @@ static float2 rt_sky_room_cell(float3 position, constant RTSkyRooms& grid) {
     return floor((position.xz - grid.grid.xy) / max(grid.params.x, 1.0e-3));
 }
 
-// Without a grid every hit stays in the house: only rays that leave the scene see the sky.
-static bool rt_sky_point_in_room(float3 position, texture2d<float> rooms, constant RTSkyRooms& grid) {
-    if (grid.params.w < 0.5) return true;
-    if (position.y < grid.params.y || position.y > grid.params.z) return false;
+// The sky share of the cell `position` is in (`RendererRoomLightGrid.Cell.packed`): negative outside every room, and at
+// most -`rtSkyRoomEdge` there within an outer wall. Without a grid everything is in the house: only rays that leave the
+// scene see the sky.
+static float rt_sky_room_share(float3 position, texture2d<float> rooms, constant RTSkyRooms& grid) {
+    if (grid.params.w < 0.5) return 0.0;
+    if (position.y < grid.params.y || position.y > grid.params.z) return -1.0;
     float2 cell = rt_sky_room_cell(position, grid);
-    if (any(cell < 0.0) || any(cell >= grid.grid.zw)) return false;
-    return rooms.read(uint2(cell)).a >= 0.0;
+    if (any(cell < 0.0) || any(cell >= grid.grid.zw)) return -1.0;
+    return rooms.read(uint2(cell)).a;
 }
 
 // The share of the cosine-weighted hemisphere of `normal` at `origin` that the rectangle `corners` covers: its form
@@ -784,7 +788,7 @@ static float rt_sky_visibility(float3 position, float3 normal, uint samples, uin
                                constant RTSkyPortal* portals, constant uint* portalIndices) {
     if (dot(normal, normal) < 0.25) return 1.0;
     float3 lookup = position + normal * grid.portals.z;
-    if (grid.portals.x > 0.5 && grid.params.w > 0.5 && rt_sky_point_in_room(lookup, rooms, grid)) {
+    if (grid.portals.x > 0.5 && grid.params.w > 0.5 && rt_sky_room_share(lookup, rooms, grid) >= 0.0) {
         uint2 range = portalRanges.read(uint2(rt_sky_room_cell(lookup, grid))).xy;
         return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, range, portals, portalIndices,
                                       grid, accelerationStructure);
@@ -800,6 +804,9 @@ static float rt_sky_visibility(float3 position, float3 normal, uint samples, uin
     // The nearest hit: the room it ends in decides.
     skyIntersector.accept_any_intersection(false);
     constexpr uint rasterShadowMask = 4u;
+    // Rooms end within their outer walls. From a doorway's floor past that edge a ray meets the closed door or the
+    // frame without leaving the house: there what ends at the edge is no sky either.
+    bool startsAtEdge = rt_sky_room_share(origin, rooms, grid) <= -rtSkyRoomEdge;
     float seen = 0.0;
     for (uint s = 0; s < samples; ++s) {
         float u = (float(s) + 0.5) / float(samples);
@@ -818,7 +825,9 @@ static float rt_sky_visibility(float3 position, float3 normal, uint samples, uin
             continue;
         }
         float3 end = origin + direction * max(hit.distance - rtSkyRoomLookBack, 0.0);
-        seen += rt_sky_point_in_room(end, rooms, grid) ? 0.0 : 1.0;
+        float share = rt_sky_room_share(end, rooms, grid);
+        bool endsInHouse = share >= 0.0 || (startsAtEdge && share <= -rtSkyRoomEdge);
+        seen += endsInHouse ? 0.0 : 1.0;
     }
     return seen / float(max(samples, 1u));
 }
