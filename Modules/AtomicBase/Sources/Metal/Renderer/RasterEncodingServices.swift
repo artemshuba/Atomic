@@ -237,7 +237,7 @@ extension RasterPassBundle {
         commandBuffer: MTLCommandBuffer
     ) -> MTLTexture? {
         let (width, height) = MetalScreenSpaceReflectionPass.injectionSize(width: frameWidth, height: frameHeight)
-        guard screenSpaceReflectionPass.hasPreviousColor(width: width, height: height) else { return nil }
+        guard screenSpaceReflectionPass.hasPreviousColor else { return nil }
         return screenSpaceReflectionPass.encodeInjection(
             uniforms: injectedReflectionTraceUniforms(
                 viewProjection: viewProjection, cameraPosition: cameraPosition, ditherFrame: ditherFrame),
@@ -262,7 +262,7 @@ extension RasterPassBundle {
         stats: inout RendererStats
     ) -> MTLTexture? {
         let (width, height) = MetalScreenSpaceReflectionPass.injectionSize(width: frameWidth, height: frameHeight)
-        guard screenSpaceReflectionPass.hasPreviousColor(width: width, height: height),
+        guard screenSpaceReflectionPass.hasPreviousColor,
               let pipeline = screenSpaceReflectionPass.injectionPrepassPipeline,
               let targets = screenSpaceReflectionPass.gBufferTargets(width: width, height: height),
               let encoder = commandBuffer.makeRenderCommandEncoder(

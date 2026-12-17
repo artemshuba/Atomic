@@ -57,9 +57,8 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// The dedicated reflection target from the temporally stabilized path, or `nil` when the frame
     /// composited SSR directly. Exposed for the `.screenSpaceReflections` debug buffer view.
     private(set) var reflectionTexture: MTLTexture?
-    private var historyTextures: [MTLTexture?] = [nil, nil]
-    private var historyIndex = 0
-    private var historyValid = false
+    private var history = TemporalHistoryTextures(format: reflectionPixelFormat, usage: [.renderTarget, .shaderRead],
+                                                  label: "SSR History")
     /// Injected reflections: the prepass and trace pipelines, the traced radiance + confidence the
     /// forward pass reads, the last frame's resolved color (with mips, for rough lobes) and the
     /// transform that frame was seen through.
@@ -218,7 +217,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         gBufferDepthTexture = nil
         colorSourceTexture = nil
         reflectionTexture = nil
-        historyTextures = [nil, nil]
+        history.reset()
         injectionTexture = nil
         previousColorTexture = nil
         previousColorLevels = []
@@ -230,7 +229,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// invalidate the TAA/SSGI histories (scene swap, camera teleport, mode toggle, TAA bypass) and
     /// on SSR settings changes (so parameter edits do not blend two looks).
     func invalidateHistory() {
-        historyValid = false
+        history.invalidate()
         previousViewProjection = nil
     }
 
@@ -244,11 +243,10 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         (max(1, (width + 1) / 2), max(1, (height + 1) / 2))
     }
 
-    /// Whether the last frame left a color of this (halved) size to reflect.
-    func hasPreviousColor(width: Int, height: Int) -> Bool {
-        guard previousViewProjection != nil, let color = previousColorTexture else { return false }
-        return color.width == width && color.height == height
-    }
+    /// Whether the last frame left a color to reflect. Its size may be another than this frame's: the trace reads it by
+    /// the place on the screen. A view that changes its resolution while it moves would lose its reflections for a frame
+    /// each time otherwise.
+    var hasPreviousColor: Bool { previousViewProjection != nil && previousColorTexture != nil }
 
     /// Traces this frame's reflections against a G-buffer and the last frame's color, and returns them
     /// for the forward pass. The G-buffer is `surface` and `depth` when given (the velocity pass's, at
@@ -346,7 +344,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
     /// `nil` before the stabilized path has produced a frame since the last invalidation. Test seam
     /// for the stability probe; not used on the render path.
     var accumulatedReflectionTextureForTesting: MTLTexture? {
-        historyValid ? historyTextures[historyIndex] : nil
+        history.accumulated
     }
 
     /// Ensures the G-buffer color + depth targets exist at `width`×`height`, returning both. Returns
@@ -428,34 +426,17 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         return texture
     }
 
-    /// Ensures the reflection-contribution target and its history ping-pong exist at
-    /// `width`×`height`. A size change reallocates and invalidates the history (the SSGI pattern).
-    private func temporalTargets(width: Int, height: Int) -> (reflection: MTLTexture, history: [MTLTexture])? {
-        guard width > 0, height > 0 else { return nil }
-        if let reflection = reflectionTexture,
-           let a = historyTextures[0], let b = historyTextures[1],
-           reflection.width == width, reflection.height == height {
-            return (reflection, [a, b])
-        }
+    /// The target one frame's reflections are traced into on the stabilized path, `width` × `height`.
+    private func reflectionTarget(width: Int, height: Int) -> MTLTexture? {
+        if let texture = reflectionTexture, texture.width == width, texture.height == height { return texture }
+
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: Self.reflectionPixelFormat, width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
-        guard let reflection = device.makeTexture(descriptor: descriptor),
-              let a = device.makeTexture(descriptor: descriptor),
-              let b = device.makeTexture(descriptor: descriptor) else {
-            reflectionTexture = nil
-            historyTextures = [nil, nil]
-            return nil
-        }
-        reflection.label = "SSR Reflection"
-        a.label = "SSR History A"
-        b.label = "SSR History B"
-        reflectionTexture = reflection
-        historyTextures = [a, b]
-        historyIndex = 0
-        historyValid = false
-        return (reflection, [a, b])
+        reflectionTexture = device.makeTexture(descriptor: descriptor)
+        reflectionTexture?.label = "SSR Reflection"
+        return reflectionTexture
     }
 
     /// The composite pipeline whose color format matches `colorFormat` (the direct pipeline's
@@ -503,18 +484,16 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         guard let activeTracePipeline, let temporalPipeline,
               let compositePipeline = compositePipeline(for: sceneColor.pixelFormat),
               let gBufferTexture, let gBufferDepthTexture,
-              let targets = temporalTargets(width: sceneColor.width, height: sceneColor.height) else {
+              let reflection = reflectionTarget(width: sceneColor.width, height: sceneColor.height),
+              let (readHistory, writeHistory) = history.textures(
+                  width: sceneColor.width, height: sceneColor.height, device: device) else {
             return false
         }
-        let readIndex = historyIndex
-        let writeIndex = 1 - historyIndex
-        let readHistory = targets.history[readIndex]
-        let writeHistory = targets.history[writeIndex]
 
         // 1) Trace: the direct path's fragment, retargeted at the reflection texture (no blending;
         //    misses write the clear zero, matching the direct path's no-op contribution).
         let traceDescriptor = MTLRenderPassDescriptor()
-        traceDescriptor.colorAttachments[0].texture = targets.reflection
+        traceDescriptor.colorAttachments[0].texture = reflection
         traceDescriptor.colorAttachments[0].loadAction = .clear
         traceDescriptor.colorAttachments[0].storeAction = .store
         traceDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
@@ -548,7 +527,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
             invViewProj: matrix_identity_float4x4,
             cameraPos: .zero,
             params0: .zero,
-            params1: SIMD4<Float>(0, feedback, historyValid ? 1 : 0, 0),
+            params1: SIMD4<Float>(0, feedback, history.isValid ? 1 : 0, 0),
             depthParams: .zero)
         let temporalDescriptor = MTLRenderPassDescriptor()
         temporalDescriptor.colorAttachments[0].texture = writeHistory
@@ -559,7 +538,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         }
         temporalEncoder.label = "SSR Temporal"
         temporalEncoder.setRenderPipelineState(temporalPipeline)
-        temporalEncoder.setFragmentTexture(targets.reflection, index: 0)
+        temporalEncoder.setFragmentTexture(reflection, index: 0)
         temporalEncoder.setFragmentTexture(readHistory, index: 1)
         temporalEncoder.setFragmentTexture(motion, index: 2)
         temporalEncoder.setFragmentBytes(&temporalUniforms, length: MemoryLayout<GPUSSGIUniforms>.stride, index: 0)
@@ -581,8 +560,7 @@ final class MetalScreenSpaceReflectionPass: @unchecked Sendable {
         compositeEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         compositeEncoder.endEncoding()
 
-        historyIndex = writeIndex
-        historyValid = true
+        history.advance()
         return true
     }
 

@@ -35,10 +35,11 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
 
     private var gatherTexture: MTLTexture?
     private var gatherDirectionTexture: MTLTexture?
-    private var historyTextures: [MTLTexture?] = [nil, nil]
-    private var directionHistoryTextures: [MTLTexture?] = [nil, nil]
-    private var historyIndex = 0
-    private var historyValid = false
+    private var history = TemporalHistoryTextures(format: pixelFormat, usage: [.renderTarget, .shaderRead],
+                                                  label: "SSGI History")
+    /// The directions the radiance in `history` comes from, accumulated with it.
+    private var directionHistory = TemporalHistoryTextures(
+        format: directionPixelFormat, usage: [.renderTarget, .shaderRead], label: "SSGI Direction History")
     private var outputTextures: [MTLTexture?] = [nil, nil]
     private var outputIndex = 0
     private var outputValid = false
@@ -70,24 +71,25 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
 
     /// The half-resolution direction ``injectionTexture`` comes from, accumulated with it.
     var directionTexture: MTLTexture? {
-        outputValid ? directionHistoryTextures[historyIndex] : nil
+        outputValid ? directionHistory.accumulated : nil
     }
 
     /// Releases every target and invalidates accumulation.
     func reset() {
         gatherTexture = nil
         gatherDirectionTexture = nil
-        historyTextures = [nil, nil]
-        directionHistoryTextures = [nil, nil]
+        history.reset()
+        directionHistory.reset()
         outputTextures = [nil, nil]
-        invalidateHistory()
+        outputValid = false
     }
 
     /// Restarts temporal accumulation *and* drops the injection output: the next frame's forward
     /// pass falls back to ambient/IBL (placeholder), and fresh bounce light converges from the
     /// following frame. Call on the same content discontinuities that invalidate the TAA history.
     func invalidateHistory() {
-        historyValid = false
+        history.invalidate()
+        directionHistory.invalidate()
         outputValid = false
     }
 
@@ -104,7 +106,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
     ///     normals from depth differences (the gather's fallback).
     ///   - motion: The velocity target (full-resolution pixel deltas current→previous).
     ///   - unjitteredViewProjection: The frame's jitter-free view-projection (matches `sceneDepth`).
-    ///   - width:/height: Full-resolution render size in pixels; a change invalidates history.
+    ///   - width:/height: Full-resolution render size in pixels; a change of shape invalidates history,
+    ///     a change of scale does not.
     ///   - settings: Sanitized SSGI settings (radius/quality; intensity applies at injection).
     ///   - feedback: Temporal history blend factor (shared with TAA's `temporalFeedback`).
     ///   - commandBuffer: The live frame's command buffer.
@@ -129,14 +132,11 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
         let halfWidth = max(1, width / 2)
         let halfHeight = max(1, height / 2)
         guard let (gather, gatherDirection) = gatherTargets(width: halfWidth, height: halfHeight),
-              let history = historyTargets(width: halfWidth, height: halfHeight),
+              let (readHistory, writeHistory) = history.textures(width: halfWidth, height: halfHeight, device: device),
+              let (readDirection, writeDirection) = directionHistory.textures(
+                  width: halfWidth, height: halfHeight, device: device),
               let outputs = outputTargets(width: width, height: height) else { return false }
 
-        let readIndex = historyIndex
-        let writeIndex = 1 - historyIndex
-        guard let readHistory = history[readIndex], let writeHistory = history[writeIndex],
-              let readDirection = directionHistoryTextures[readIndex],
-              let writeDirection = directionHistoryTextures[writeIndex] else { return false }
         let outputWriteIndex = 1 - outputIndex
         guard let outputWrite = outputs[outputWriteIndex] else { return false }
 
@@ -158,7 +158,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
                 Float(settings.quality.stepCount),
                 max(0.05, settings.radius * 0.1)
             ),
-            params1: SIMD4<Float>(Float(frameIndex % 1024), feedback, historyValid ? 1 : 0, sceneNormals != nil ? 1 : 0),
+            params1: SIMD4<Float>(
+                Float(frameIndex % 1024), feedback, history.isValid ? 1 : 0, sceneNormals != nil ? 1 : 0),
             depthParams: SIMD4<Float>(depthA, depthB, 0.1, projectionMatrix[1, 1])
         )
         frameIndex &+= 1
@@ -215,8 +216,8 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
             return false
         }
 
-        historyIndex = writeIndex
-        historyValid = true
+        history.advance()
+        directionHistory.advance()
         outputIndex = outputWriteIndex
         outputValid = true
         return true
@@ -234,27 +235,6 @@ final class MetalScreenSpaceGIPass: @unchecked Sendable {
                                             format: Self.directionPixelFormat)
         guard let gatherTexture, let gatherDirectionTexture else { return nil }
         return (gatherTexture, gatherDirectionTexture)
-    }
-
-    private func historyTargets(width: Int, height: Int) -> [MTLTexture?]? {
-        if let existing = historyTextures[0], existing.width == width, existing.height == height {
-            return historyTextures
-        }
-        guard let a = makeTarget(width: width, height: height, label: "SSGI History A"),
-              let b = makeTarget(width: width, height: height, label: "SSGI History B"),
-              let directionA = makeTarget(width: width, height: height, label: "SSGI Direction History A",
-                                          format: Self.directionPixelFormat),
-              let directionB = makeTarget(width: width, height: height, label: "SSGI Direction History B",
-                                          format: Self.directionPixelFormat) else {
-            historyTextures = [nil, nil]
-            directionHistoryTextures = [nil, nil]
-            return nil
-        }
-        historyTextures = [a, b]
-        directionHistoryTextures = [directionA, directionB]
-        historyIndex = 0
-        historyValid = false
-        return historyTextures
     }
 
     private func outputTargets(width: Int, height: Int) -> [MTLTexture?]? {

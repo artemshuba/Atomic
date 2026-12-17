@@ -113,8 +113,8 @@ final class MetalVelocityPass: @unchecked Sendable {
     private var reflectionSurfaceStorage: MTLTexture?
     /// Whether the last encode wrote ``reflectionSurfaceTexture``.
     private var lastEncodeWroteReflections = false
-    /// The reflection surface bound at fragment buffer 3 in the encoder being filled; `nil` while the
-    /// pass writes none.
+    /// The reflection surface bound at fragment buffer 3 in the encoder being filled; `nil` until its
+    /// first draw that writes one.
     private var boundReflectionSurface: SIMD2<Float>?
     private var motionTracker = ObjectMotionTracker()
     private let motionFlagLock = NSLock()
@@ -378,9 +378,6 @@ final class MetalVelocityPass: @unchecked Sendable {
         // motion is never dropped — the output is byte-identical either way (same per-vertex math).
         lastEncodeWroteNormals = normals != nil
         lastEncodeWroteReflections = reflectionSurface != nil
-        if reflectionSurface != nil {
-            bindReflectionSurface(Self.roughReflectionSurface, encoder: encoder)
-        }
         if usesInstancing,
            encodeInstancedRuns(
                items: items, cold: cold, deltas: deltas, frameSlot: frameSlot, clipPlane: clipPlane,
@@ -474,13 +471,9 @@ final class MetalVelocityPass: @unchecked Sendable {
     /// from the bound value. Instanced runs share a material, so their first item speaks for them.
     private func bindReflectionSurface(of item: RasterRenderItemHot, cold: [RasterRenderItemCold],
                                        encoder: MTLRenderCommandEncoder) {
-        guard boundReflectionSurface != nil else { return }
+        guard lastEncodeWroteReflections else { return }
         let surface = cold.indices.contains(item.coldIndex)
             ? cold[item.coldIndex].materialBox.reflectionSurface : Self.roughReflectionSurface
-        bindReflectionSurface(surface, encoder: encoder)
-    }
-
-    private func bindReflectionSurface(_ surface: SIMD2<Float>, encoder: MTLRenderCommandEncoder) {
         guard surface != boundReflectionSurface else { return }
         var value = surface
         encoder.setFragmentBytes(&value, length: MemoryLayout<SIMD2<Float>>.stride, index: 3)
