@@ -210,7 +210,7 @@ struct GPURasterPostUniforms {
     var aoDepthParams: SIMD4<Float> = .zero
     /// x = post-composite AO source mode (`0` inline full-resolution estimate, `1` reduced-resolution
     /// bilinear upsample, `2` reduced-resolution depth-aware bilateral upsample), y = bilateral depth
-    /// sigma in view metres, zw = reserved. Packed by
+    /// sigma in view metres, z = the frame's resolution over that of the view at rest (0 = 1), w = reserved. Packed by
     /// ``RendererAmbientOcclusionSettings/gpuUpsampleParams(reducedActive:)``. When mode is `0` the
     /// composite estimates AO inline and never samples the reduced AO texture. Appended slot — never
     /// reorder (shared GPU-layout rule).

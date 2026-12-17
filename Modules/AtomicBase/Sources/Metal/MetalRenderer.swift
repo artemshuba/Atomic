@@ -2812,6 +2812,7 @@ public final class MetalRenderer: @MainActor Renderer {
             renderWidth: renderWidth,
             renderHeight: renderHeight,
             renderViewportSize: renderViewportSize,
+            restingResolutionShare: usesRasterRenderScale ? motionScale : 1,
             chromeDepthTexture: chromeDepthTexture,
             postForwardDepth: postForwardDepth,
             forwardPipeline: hdrForwardPipeline ?? forwardPipeline,

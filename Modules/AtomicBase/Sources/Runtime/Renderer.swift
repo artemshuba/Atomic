@@ -1332,7 +1332,7 @@ extension RendererAmbientOcclusionSettings {
     /// `GPURasterPostUniforms.aoUpsampleParams` packing for the AO **denoise** pass (the pass has
     /// its own uniforms instance; the composite never sees these): y = bilateral depth sigma in
     /// view metres (same metric as the upsample), z = kernel radius in AO-target texels —
-    /// `denoiseStrength` widens it from 1 (tight 3×3) to 3 (7×7). x/w unused by the filter.
+    /// `denoiseStrength` widens it from 1 (tight 3×3) to 3 (7×7). The frame graph adds the resolution shares, x and w.
     var gpuDenoiseParams: SIMD4<Float> {
         SIMD4<Float>(0, 0.1, (1 + 2 * denoiseStrength).rounded(), 0)
     }

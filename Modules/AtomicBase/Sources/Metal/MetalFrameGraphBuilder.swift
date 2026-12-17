@@ -45,6 +45,9 @@ struct MetalFrameGraphBuilder {
         let renderWidth: Int
         let renderHeight: Int
         let renderViewportSize: CGSize
+        /// The frame's resolution over that of the same view at rest: below 1 while a busy view moves
+        /// (``MetalRenderer/adaptsRasterResolution``).
+        let restingResolutionShare: Float
         let chromeDepthTexture: MTLTexture?
         let postForwardDepth: MTLTexture?
         let forwardPipeline: MTLRenderPipelineState
@@ -295,8 +298,12 @@ struct MetalFrameGraphBuilder {
             // next temporal frame.
             ambientOcclusionPass?.resetHistory()
         }
-        let aoWidth = max(1, Int((Float(graphWidth) * ambientOcclusionSettings.resolutionScale).rounded()))
-        let aoHeight = max(1, Int((Float(graphHeight) * ambientOcclusionSettings.resolutionScale).rounded()))
+        // As many texels as in the view at rest, whatever the frame's own resolution: fewer would spread the occlusion
+        // wider, and it would come and go each time the resolution changes.
+        let aoScale = min(ambientOcclusionSettings.resolutionScale / inputs.restingResolutionShare, 1)
+        let aoRestingShare = aoScale * inputs.restingResolutionShare / ambientOcclusionSettings.resolutionScale
+        let aoWidth = max(1, Int((Float(graphWidth) * aoScale).rounded()))
+        let aoHeight = max(1, Int((Float(graphHeight) * aoScale).rounded()))
         let aoTextureDescriptor = RenderGraph.RenderGraphTextureDescriptor(
             width: aoWidth, height: aoHeight, format: MTLPixelFormat.r16Float.rawValue,
             usage: MTLTextureUsage([.shaderRead, .shaderWrite]).rawValue)
@@ -991,6 +998,7 @@ struct MetalFrameGraphBuilder {
                     aoTechniqueParams: ambientOcclusionSettings.gpuTechniqueParams(
                         temporalFrame: temporalDitherFrame)
                 )
+                aoUniforms.aoUpsampleParams.x = inputs.restingResolutionShare
                 ambientOcclusionPass.encode(
                     sceneDepth: aoFullDepth,
                     target: graphAmbientOcclusion,
@@ -1036,6 +1044,8 @@ struct MetalFrameGraphBuilder {
 
                 if aoDenoiseActive, let graphDenoised = context.ambientOcclusionDenoised {
                     aoUniforms.aoUpsampleParams = ambientOcclusionSettings.gpuDenoiseParams
+                    aoUniforms.aoUpsampleParams.x = aoRestingShare
+                    aoUniforms.aoUpsampleParams.w = inputs.restingResolutionShare
                     ambientOcclusionPass.encodeDenoise(
                         source: denoiseSource,
                         sceneDepth: aoFullDepth,
@@ -1262,6 +1272,12 @@ struct MetalFrameGraphBuilder {
                 var depthParams = ambientOcclusionSettings.gpuDepthParams(
                     projectionMatrix: rasterFrameSnapshot.camera.projectionMatrix)
                 depthParams.w = separateForeground ? 1 : 0
+                // Dedicated AO texture active this frame (reduced estimate and/or denoise) → composite
+                // reads/upsamples it; otherwise mode 0 keeps the inline full-resolution estimate. At
+                // resolutionScale 1 the "upsample" is a texel-aligned identity read.
+                var aoUpsampleParams = rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
+                    reducedActive: usesDedicatedAO)
+                aoUpsampleParams.z = inputs.restingResolutionShare
                 let postUniforms = GPURasterPostUniforms(
                     tintAndSaturation: rasterFrameSnapshot.settings.colorGrading.gpuTintAndSaturation,
                     gradeParams: rasterFrameSnapshot.settings.colorGrading.gpuParams,
@@ -1270,11 +1286,7 @@ struct MetalFrameGraphBuilder {
                     bloomOptions: rasterFrameSnapshot.settings.bloom.gpuOptions,
                     aoWorldParams: aoWorldParams,
                     aoDepthParams: depthParams,
-                    // Dedicated AO texture active this frame (reduced estimate and/or denoise) →
-                    // composite reads/upsamples it; otherwise mode 0 keeps the inline full-resolution
-                    // estimate. At resolutionScale 1 the "upsample" is a texel-aligned identity read.
-                    aoUpsampleParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuUpsampleParams(
-                        reducedActive: usesDedicatedAO),
+                    aoUpsampleParams: aoUpsampleParams,
                     aoTechniqueParams: rasterFrameSnapshot.settings.ambientOcclusion.gpuTechniqueParams(
                         temporalFrame: temporalDitherFrame),
                     // HDR ordering: the scene color is scene-referred HDR — the composite applies

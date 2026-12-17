@@ -17,7 +17,8 @@ struct RasterPostUniforms {
     float4 aoWorldParams;     // x = radius mode (0 pixels / 1 world), y = world radius (m), z = proj P11, w = SSGI occlusion handoff (0/1, composite only)
     float4 aoDepthParams;     // x/y = depth→view-distance terms A/B (viewDist = B / (depth + A)),
                               // z = RGB share encoded in scene alpha, w = OIT already in HDR colour
-    float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m), zw = reserved
+    float4 aoUpsampleParams;  // x = AO source mode (0 inline / 1 reduced bilinear / 2 reduced depth-aware), y = depth sigma (m),
+                              // z = the frame's resolution over the view's at rest, w = reserved; the AO chain's own passes use xzw otherwise (see each)
     float4 aoTechniqueParams; // x = technique (0 SSAO / 1 GTAO), y = GTAO slices, z = GTAO steps/side, w = GTAO temporal dither frame (0 when TAA is off)
     float4 viewTransformParams; // x = view transform deferred here (0/1), y = exposure stops, z = tone-map mode (1 Reinhard / 2 ACES / 3 ACES normalized-white), w = output dither amplitude in sRGB-encoded units (0 = off)
     float4 vignette;          // x = intensity (0 = off), y = radius (corner-normalized), z = softness, w = reserved
@@ -196,6 +197,21 @@ static float3 composite_weighted_oit(float3 opaqueColor,
 // Closest horizon sample, in texels (see the step distribution in `raster_gtao_factor`).
 #define GTAO_MIN_STEP_TEXELS 1.5
 
+// The frame's resolution over that of the same view at rest. What the AO chain measures in texels is meant for the
+// view at rest: in a frame drawn smaller while it moves the same counts would reach further over the surfaces, and
+// the occlusion would lighten and darken with every change of the resolution. The chain's passes carry it in
+// `aoUpsampleParams.x`, which is 0 where the composite estimates inline.
+static float raster_ao_resting_share(constant RasterPostUniforms& post) {
+    return post.aoUpsampleParams.x > 0.0 ? min(post.aoUpsampleParams.x, 1.0) : 1.0;
+}
+
+// Where an AO texel at `uv` reads the depth, whose texture has `dims` texels. At rest its centre lies on the corner of
+// four of them and the fetch takes the next one, half a texel on. Where the grids do not line up the fetch has no such
+// lean, and the occlusion would step aside by it.
+static float2 raster_ao_depth_uv(float2 uv, float2 dims, float restingShare) {
+    return restingShare > 0.0 && restingShare < 1.0 ? uv + 0.5 * restingShare / dims : uv;
+}
+
 // Reconstructs the view-space position (right-handed, camera looking down -Z) of a depth sample.
 // `viewZ = B / (depth + A)` is the positive view distance; xy invert the projection's scales
 // (P00 = P11 / aspect).
@@ -273,8 +289,11 @@ static float raster_gtao_factor(float2 uv,
     float worldRadius = max(post.aoWorldParams.y, 0.01);
     float viewDistance = -P.z;
     float projScale = 0.5 * post.aoWorldParams.z * dims.y;
-    float maxRadiusPixels = max(64.0, GTAO_MAX_RADIUS_FRACTION * dims.y);
+    float restingShare = raster_ao_resting_share(post);
+    float maxRadiusPixels = max(64.0 * restingShare, GTAO_MAX_RADIUS_FRACTION * dims.y);
     float radiusPixels = clamp(worldRadius * projScale / viewDistance, 1.0, maxRadiusPixels);
+    // The same radius in the view at rest, which the thresholds below are in.
+    float restingRadius = radiusPixels / restingShare;
 
     // Per-pixel rotation + step jitter: a decorrelated interleaved-gradient-noise pair over this
     // pass's own fragment grid. The coordinate must be the render-target pixel index — derived
@@ -336,7 +355,7 @@ static float raster_gtao_factor(float2 uv,
                 // neighbour texel's reconstruction sits a depth-quantum off the surface, and at a
                 // sub-texel distance that reads as a horizon (grazing planes self-occluded by a few
                 // percent).
-                float distributionBlend = saturate((radiusPixels - 16.0) / 48.0);
+                float distributionBlend = saturate((restingRadius - 16.0) / 48.0);
                 t = max(mix(t, t * t, distributionBlend), GTAO_MIN_STEP_TEXELS / radiusPixels);
                 float2 sampleUV = clamp(uv + sideSign * dir2 * (t * radiusPixels) * texel, minUV, maxUV);
                 // Same depth-lattice snap as the center: the reconstructed occluder must sit on
@@ -401,7 +420,7 @@ static float raster_gtao_factor(float2 uv,
     // sample snaps into the same one or two texels — and its residual is a systematic dark bias on
     // distant grazing surfaces. Fade to unoccluded across that information floor (the standard
     // far-field AO fade; XeGTAO/HBAO+ do the same for the same reason).
-    float texelFade = saturate((radiusPixels - 1.5) / 4.0);
+    float texelFade = saturate((restingRadius - 1.5) / 4.0);
     visibility = mix(1.0, visibility, texelFade);
     return saturate(1.0 - (1.0 - visibility) * clamp(post.aoParams.y, 0.0, 2.0));
 }
@@ -490,7 +509,9 @@ kernel void k_raster_ao_reduced(depth2d<float> sceneDepth [[texture(0)]],
         return;
     }
     float2 centre = raster_ao_texel_centre(gid);
-    float factor = raster_ssao_factor(centre / float2(size), centre, sceneDepth, post);
+    float2 uv = raster_ao_depth_uv(centre / float2(size), float2(sceneDepth.get_width(), sceneDepth.get_height()),
+                                   raster_ao_resting_share(post));
+    float factor = raster_ssao_factor(uv, centre, sceneDepth, post);
     target.write(float4(factor, 0.0, 0.0, 1.0), gid);
 }
 
@@ -578,7 +599,8 @@ kernel void k_raster_ao_temporal(texture2d<float> currentAO [[texture(0)]],
 // filter — raw noise at high intensity is otherwise visible even under TAA, whose neighborhood
 // clamp keeps rejecting a high-variance history. Uniforms contract (this pass's own uniforms
 // instance — the composite never sees it): aoUpsampleParams.y = bilateral depth sigma in view
-// metres, aoUpsampleParams.z = kernel radius in AO-target texels (1..3); aoDepthParams linearizes
+// metres, aoUpsampleParams.z = kernel radius in AO-target texels (1..3), x = the AO texels' share of those of the
+// view at rest and w = the frame's (see `raster_ao_resting_share`); aoDepthParams linearizes
 // sampled depth exactly like the composite's upsample, so edge behavior matches. Each tap weighs a
 // spatial gaussian against the view-depth difference to the center — occlusion smears across flat
 // surfaces (where the noise lives) but not across silhouettes.
@@ -601,9 +623,11 @@ kernel void k_raster_ao_denoise(texture2d<float> aoTexture [[texture(0)]],
     int radius = clamp(int(post.aoUpsampleParams.z), 1, RASTER_AO_MAX_RADIUS);
     int side = RASTER_AO_TILE + 2 * radius;
     int2 tileOrigin = int2(gid) - int2(lid) - radius;
+    float2 depthSize = float2(sceneDepth.get_width(), sceneDepth.get_height());
     for (int i = int(threadIndex); i < side * side; i += RASTER_AO_THREADS) {
         uint2 texel = raster_ao_clamped_texel(tileOrigin + int2(i % side, i / side), size);
-        float depth = sceneDepth.sample(pointSampler, raster_ao_texel_centre(texel) / float2(size));
+        float depth = sceneDepth.sample(pointSampler, raster_ao_depth_uv(raster_ao_texel_centre(texel) / float2(size),
+                                                                         depthSize, post.aoUpsampleParams.w));
         tile[i] = float2(aoTexture.read(texel).r, linearDepth ? depthB / (depth + depthA) : depth);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -615,7 +639,7 @@ kernel void k_raster_ao_denoise(texture2d<float> aoTexture [[texture(0)]],
     float centerMetric = tile[centre].y;
     float inverseSigmaDepth = 1.0 / max(post.aoUpsampleParams.y, 1e-4);
     // Spatial gaussian scaled to the kernel so the outermost ring still contributes (~0.32 weight).
-    float sigmaSpatial = max(float(radius) * 0.66, 1e-3);
+    float sigmaSpatial = max(float(radius) * 0.66 * raster_ao_resting_share(post), 1e-3);
     float invTwoSigmaSq = 1.0 / (2.0 * sigmaSpatial * sigmaSpatial);
 
     float aoAccum = 0.0;
@@ -660,14 +684,22 @@ static float raster_ssao_upsample(float2 uv,
 
     // Gather the 2x2 reduced-texel neighbourhood straddling the sample point.
     float2 baseTexel = floor(uv * dims - 0.5);
+    // At rest a pixel sits between its four texels the same way everywhere, and they count alike. In a frame drawn
+    // smaller the two grids drift past each other: a texel counts by how near it is, or their beat shows.
+    float2 nearness = uv * dims - 0.5 - baseTexel;
+    float restingShare = post.aoUpsampleParams.z;
+    float2 depthSize = float2(sceneDepth.get_width(), sceneDepth.get_height());
     float aoAccum = 0.0;
     float weightSum = 0.0;
     for (int oy = 0; oy <= 1; ++oy) {
         for (int ox = 0; ox <= 1; ++ox) {
             float2 tapUV = (baseTexel + float2(float(ox), float(oy)) + 0.5) * texel;
-            float tapDepth = sceneDepth.sample(pointSampler, tapUV);
+            float tapDepth = sceneDepth.sample(pointSampler, raster_ao_depth_uv(tapUV, depthSize, restingShare));
             float tapMetric = linear ? depthB / (tapDepth + depthA) : tapDepth;
             float weight = exp(-abs(tapMetric - centerMetric) / sigma);
+            if (restingShare > 0.0 && restingShare < 1.0) {
+                weight *= (ox == 1 ? nearness.x : 1.0 - nearness.x) * (oy == 1 ? nearness.y : 1.0 - nearness.y);
+            }
             aoAccum += aoTexture.sample(pointSampler, tapUV).r * weight;
             weightSum += weight;
         }
