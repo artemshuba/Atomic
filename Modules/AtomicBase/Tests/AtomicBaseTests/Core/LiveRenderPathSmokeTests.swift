@@ -407,27 +407,29 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         }
     }
 
-    /// Every layer of the renderer's surface shadow atlas in use, read back as bytes: not the spare one after the
-    /// sky's, which holds a replaced sky while the new one eases in.
+    /// Every layer of the renderer's surface shadow atlas in use, read back as the high bytes of its texels: not the
+    /// spare one after the sky's, which holds a replaced sky while the new one eases in.
     private func atlasBytes(_ renderer: MetalRenderer) throws -> [UInt8]? {
         guard let atlas = renderer.rtShadowPass?.surfaceCache.atlas,
               let queue = atlas.device.makeCommandQueue(),
               let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return nil }
         let layerCount = atlas.arrayLength - (renderer.tracesSkyOnSurfaces ? 1 : 0)
-        let layerBytes = atlas.width * atlas.height
+        let rowBytes = atlas.width * MemoryLayout<UInt16>.stride
+        let layerBytes = rowBytes * atlas.height
         let buffer = try XCTUnwrap(atlas.device.makeBuffer(length: layerBytes * layerCount,
                                                            options: .storageModeShared))
         for layer in 0..<layerCount {
             blit.copy(from: atlas, sourceSlice: layer, sourceLevel: 0, sourceOrigin: MTLOrigin(),
                       sourceSize: MTLSize(width: atlas.width, height: atlas.height, depth: 1), to: buffer,
-                      destinationOffset: layer * layerBytes, destinationBytesPerRow: atlas.width,
+                      destinationOffset: layer * layerBytes, destinationBytesPerRow: rowBytes,
                       destinationBytesPerImage: layerBytes)
         }
         blit.endEncoding()
         commands.commit()
         commands.waitUntilCompleted()
-        return Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt8.self),
-                                         count: buffer.length))
+        let texels = UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: UInt16.self),
+                                         count: buffer.length / MemoryLayout<UInt16>.stride)
+        return texels.map { UInt8($0 >> 8) }
     }
 
     func testSurfaceShadowAnimationUsesMapsThenSettlesInBoundedSlices() throws {

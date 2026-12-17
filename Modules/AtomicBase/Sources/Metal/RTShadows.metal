@@ -622,19 +622,104 @@ static bool rt_sky_portal_rim_disagrees(float3 origin, float3 normal, float3 cen
     return false;
 }
 
+// An opening as a point sees it, for points spread evenly over the solid angle it covers there (Ureña, Fajardo and
+// King 2013, "An Area-Preserving Parametrization for Spherical Rectangles").
+struct RTSkyPortalView {
+    float3 origin;
+    float3 x;
+    float3 y;
+    float3 z;
+    // The opening's plane and edges in (x, y, z) from `origin`.
+    float z0, x0, x1, y0, y1;
+    // The parametrization's own terms.
+    float b0, b1, k;
+    // The solid angle, steradians.
+    float solidAngle;
+};
+
+// The least solid angle the parametrization holds at in single precision, steradians: below it the opening's points
+// lie much alike, and an even spread over its area does as well.
+constant float rtSkyLeastSolidAngle = 1.0e-3;
+
+// The `index`th of the points in the unit square an opening is seen through: Roberts' R2 sequence. Whatever edge hides
+// part of the opening passes the points one at a time, so what a surface sees of it changes in small even steps. Every
+// texel takes the same points: points of its own would leave the texels' errors as blotches.
+static float2 rt_sky_portal_sample(uint index) {
+    return fract(0.5 + float(index + 1u) * float2(0.7548776662, 0.5698402910));
+}
+
+static RTSkyPortalView rt_sky_portal_view(float3 origin, float3 corner, float3 x, float3 y, float width,
+                                          float height) {
+    RTSkyPortalView view;
+    float3 toCorner = corner - origin;
+    float3 z = cross(x, y);
+    float z0 = dot(toCorner, z);
+    // The plane lies on the far side of z.
+    if (z0 > 0.0) {
+        z = -z;
+        z0 = -z0;
+    }
+    view.origin = origin;
+    view.x = x;
+    view.y = y;
+    view.z = z;
+    view.z0 = z0;
+    view.x0 = dot(toCorner, x);
+    view.y0 = dot(toCorner, y);
+    view.x1 = view.x0 + width;
+    view.y1 = view.y0 + height;
+
+    // The normals of the planes through the point and each edge, and the angles between them.
+    float3 v00 = float3(view.x0, view.y0, z0);
+    float3 v01 = float3(view.x0, view.y1, z0);
+    float3 v10 = float3(view.x1, view.y0, z0);
+    float3 v11 = float3(view.x1, view.y1, z0);
+    float3 n0 = normalize(cross(v00, v10));
+    float3 n1 = normalize(cross(v10, v11));
+    float3 n2 = normalize(cross(v11, v01));
+    float3 n3 = normalize(cross(v01, v00));
+    float g0 = acos(clamp(-dot(n0, n1), -1.0, 1.0));
+    float g1 = acos(clamp(-dot(n1, n2), -1.0, 1.0));
+    float g2 = acos(clamp(-dot(n2, n3), -1.0, 1.0));
+    float g3 = acos(clamp(-dot(n3, n0), -1.0, 1.0));
+    view.b0 = n0.z;
+    view.b1 = n2.z;
+    view.k = 2.0 * M_PI_F - g2 - g3;
+    view.solidAngle = g0 + g1 - view.k;
+    return view;
+}
+
+// The point of the opening at `u` in the unit square.
+static float3 rt_sky_portal_point(RTSkyPortalView view, float2 u) {
+    if (view.solidAngle < rtSkyLeastSolidAngle) {
+        return view.origin + view.x * mix(view.x0, view.x1, u.x) + view.y * mix(view.y0, view.y1, u.y)
+            + view.z * view.z0;
+    }
+    float angle = u.x * view.solidAngle + view.k;
+    float f = (cos(angle) * view.b0 - view.b1) / sin(angle);
+    float cosine = clamp((f > 0.0 ? 1.0 : -1.0) / sqrt(f * f + view.b0 * view.b0), -1.0, 1.0);
+    float x = clamp(-(cosine * view.z0) / max(sqrt(1.0 - cosine * cosine), 1.0e-7), view.x0, view.x1);
+    float d = sqrt(x * x + view.z0 * view.z0);
+    float h0 = view.y0 / sqrt(d * d + view.y0 * view.y0);
+    float h1 = view.y1 / sqrt(d * d + view.y1 * view.y1);
+    float h = mix(h0, h1, u.y);
+    float y = h * h < 1.0 - 1.0e-6 ? clamp(h * d / sqrt(1.0 - h * h), view.y0, view.y1)
+        : (h > 0.0 ? view.y1 : view.y0);
+    return view.origin + view.x * x + view.y * y + view.z * view.z0;
+}
+
 // The share of the sky a point in a room sees through the openings its room sees: `range` (first, count) of
-// `portalIndices`. Each opening's share of the cosine-weighted hemisphere is exact (`rt_sky_rect_form_factor`); rays to a jittered grid of points on it only say how much of
-// it is clear, weighted by what each point adds, `cos θ · cos θ' / d²`. This ratio estimator (Heitz et al. 2018,
-// "Combining analytic direct illumination and stochastic shadows") stays between 0 and 1: weighting each point's
-// ray by `1 / d²` alone blew up beside a tall window, where a point near the floor lies centimetres away, and left
-// the floor there speckled. What lies past an opening counts as sky, the ground as well, as for the hemisphere's
+// `portalIndices`. Each opening's share of the cosine-weighted hemisphere is exact (`rt_sky_rect_form_factor`); rays to
+// points on it only say how much of it is clear, weighted by what each point adds. This ratio estimator (Heitz et al.
+// 2018, "Combining analytic direct illumination and stochastic shadows") stays between 0 and 1. The points are spread
+// over the solid angle, not over the opening's area: from beside a window, centimetres off it, a few points near by
+// would stand for nearly all of its light, and the wall there came out speckled. What lies past an opening counts as sky, the ground as well, as for the hemisphere's
 // rays.
-static float rt_sky_through_portals(float3 origin, float3 normal, uint seed, uint2 range,
+static float rt_sky_through_portals(float3 origin, float3 normal, uint2 range,
                                     constant RTSkyPortal* portals, constant uint* portalIndices,
                                     constant RTSkyRooms& grid,
                                     instance_acceleration_structure accelerationStructure) {
     uint side = max(uint(grid.portals.y), 1u);
-    uint state = seed;
     float seen = 0.0;
     for (uint p = range.x; p < range.x + range.y; ++p) {
         RTSkyPortal portal = portals[portalIndices[p]];
@@ -651,10 +736,17 @@ static float rt_sky_through_portals(float3 origin, float3 normal, uint seed, uin
         float share = rt_sky_rect_form_factor(origin, normal, corners);
         if (share <= 0.0) continue;
 
-        // Where the first grid's rays disagree, something stands in the way of part of the opening: a grid twice
-        // as fine on each side traces it again, as `rt_shadow_bake_visibility` does a penumbra.
+        RTSkyPortalView view = rt_sky_portal_view(origin, corners[0], portal.widthAxis.xyz,
+                                                  cross(planeNormal, portal.widthAxis.xyz),
+                                                  2.0 * portal.centerAndHalfWidth.w,
+                                                  2.0 * portal.normalAndHalfHeight.w);
+        bool isEven = view.solidAngle >= rtSkyLeastSolidAngle;
+
+        // Where the first rays disagree, something stands in the way of part of the opening: four times as many more
+        // look at it again, as `rt_shadow_bake_visibility` does at a penumbra.
         float clear = 0.0;
         float total = 0.0;
+        uint drawn = 0;
         for (uint pass = 0; pass < 2; ++pass) {
             if (pass == 1 && (clear <= 0.0 || clear >= total)
                 && !rt_sky_portal_rim_disagrees(origin, normal, center, halfWidth, halfHeight, clear > 0.0,
@@ -663,14 +755,14 @@ static float rt_sky_through_portals(float3 origin, float3 normal, uint seed, uin
             }
             uint passSide = side << pass;
             for (uint i = 0; i < passSide * passSide; ++i) {
-                float2 u = rt_shadow_stratified(i, passSide * passSide, state) * 2.0 - 1.0;
-                float3 target = center + halfWidth * u.x + halfHeight * u.y;
+                float3 target = rt_sky_portal_point(view, rt_sky_portal_sample(drawn++));
                 float3 toTarget = target - origin;
                 float distance = length(toTarget);
                 float3 direction = toTarget / max(distance, 1.0e-4);
                 float cosReceiver = dot(normal, direction);
                 if (cosReceiver <= 0.0) continue;
-                float weight = cosReceiver * abs(dot(planeNormal, direction)) / max(distance * distance, 1.0e-4);
+                float weight = isEven ? cosReceiver
+                    : cosReceiver * abs(dot(planeNormal, direction)) / max(distance * distance, 1.0e-4);
                 total += weight;
                 if (!rt_shadow_occluded(origin, direction, max(distance - rtSkyRayOffset, 0.0),
                                         accelerationStructure)) {
@@ -694,8 +786,8 @@ static float rt_sky_visibility(float3 position, float3 normal, uint samples, uin
     float3 lookup = position + normal * grid.portals.z;
     if (grid.portals.x > 0.5 && grid.params.w > 0.5 && rt_sky_point_in_room(lookup, rooms, grid)) {
         uint2 range = portalRanges.read(uint2(rt_sky_room_cell(lookup, grid))).xy;
-        return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, seed, range, portals,
-                                      portalIndices, grid, accelerationStructure);
+        return rt_sky_through_portals(position + normal * rtSkyRayOffset, normal, range, portals, portalIndices,
+                                      grid, accelerationStructure);
     }
     float3 tangent;
     float3 bitangent;

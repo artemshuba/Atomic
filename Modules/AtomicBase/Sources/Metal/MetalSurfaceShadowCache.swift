@@ -3,7 +3,7 @@ import Metal
 import QuartzCore
 import simd
 
-/// One R8 layer per traced light. Render-worker owned, ordered with forward reads on the
+/// One R16 layer per traced light. Render-worker owned, ordered with forward reads on the
 /// renderer's command queue. A failed command buffer invalidates all published layers.
 final class MetalSurfaceShadowCache {
     private struct Receiver: Equatable {
@@ -337,7 +337,7 @@ final class MetalSurfaceShadowCache {
     private let listedSkyKernel: SurfaceShadowKernel
     private let selectionKernel: SurfaceShadowKernel
     private(set) var totalBakedLayers = 0
-    /// The atlas as it stands: one R8 layer per traced light.
+    /// The atlas as it stands: one R16 layer per traced light.
     var atlas: MTLTexture? { texture }
     private var unavailable: LayoutKey?
     private var grid: Grid?
@@ -603,7 +603,8 @@ final class MetalSurfaceShadowCache {
 
         let descriptor = MTLTextureDescriptor()
         descriptor.textureType = .type2DArray
-        descriptor.pixelFormat = .r8Unorm
+        // 16 bits: a room's share of the sky is a few hundredths, shown many times brighter. 8 bits showed as bands.
+        descriptor.pixelFormat = .r16Unorm
         descriptor.width = grid.width
         descriptor.height = grid.height
         descriptor.arrayLength = layerCount

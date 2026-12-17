@@ -33,6 +33,20 @@ final class SurfaceAtlasPlaceTests: XCTestCase {
         XCTAssertTrue(end.allSatisfy { $0.uv1.x < 0 }, "The source has no face on the new end's plane")
     }
 
+    /// A wall gains its neighbour's whole thickness at a corner whose other wall is gone, more than the atlas holds.
+    func testAFaceThatRunsOnPastTheAtlasReadsItsEdge() throws {
+        let source = box(from: Vector3(0, 0, 0), to: Vector3(2, 1, 0.2)).withLightmapCharts()
+        let longer = box(from: Vector3(0, 0, 0), to: Vector3(2.4, 1, 0.2))
+
+        let read = longer.readingLightmap(of: [source])
+
+        let held = source.vertices.map(\.uv1.x).max()! + Mesh.lightmapReach + 1e-4
+        let sides = read.vertices.filter { abs($0.normal.z) > 0.9 }
+        XCTAssertFalse(sides.isEmpty)
+        XCTAssertTrue(sides.allSatisfy { $0.uv1.x >= -Mesh.lightmapReach - 1e-4 && $0.uv1.x <= held })
+        XCTAssertTrue(sides.contains { $0.uv1 != Vector2(-1, -1) && $0.position.x > 2.3 }, "Its far end has a place too")
+    }
+
     func testAMeshNoSourceHoldsStaysAsItIs() {
         let source = box(from: Vector3(0, 0, 0), to: Vector3(2, 1, 0.2)).withLightmapCharts()
         let far = box(from: Vector3(0, 0, 3), to: Vector3(2, 1.5, 3.2)).withLightmapCharts()

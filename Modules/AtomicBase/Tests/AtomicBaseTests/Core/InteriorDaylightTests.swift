@@ -133,6 +133,74 @@ final class InteriorDaylightTests: XCTestCase {
         XCTAssertLessThan(stray / Double(count), 1.5, "A point on the opening centimetres away must not speckle")
     }
 
+    /// The wall at a right angle to a window right in the corner, its light cut by the window's post: blotches as if of
+    /// a coarse texture, and a ragged bright edge in the corner, if each texel looks at the window through points of
+    /// its own or through points spread evenly over the window's area.
+    func testTheWallBesideAWindowInTheCornerComesOutSmooth() async throws {
+        guard MTLCreateSystemDefaultDevice()?.supportsRaytracing == true else { throw XCTSkip("No hardware RT") }
+        let scene = makeRoomScene()
+        let grey = BasicMaterial(color: Vector3(0.7, 0.7, 0.7))
+        let cube = Primitives.cube(size: 1)
+        let vertices = cube.vertices.map { vertex in
+            var placed = vertex
+            placed.position = Vector3(vertex.position.x * 4, vertex.position.y * 2.5 + 1.25,
+                                      vertex.position.z * 0.1 - 1.95)
+            return placed
+        }
+        scene.addMesh(name: "Wall", mesh: Mesh(vertices: vertices, indices: cube.indices).withLightmapCharts(),
+                      material: grey)
+        // The wall the window is in, around it, then the window's post and the side of its frame.
+        let parts: [(position: Vector3, scale: Vector3)] = [
+            (Vector3(2.05, 0.4, 0), Vector3(0.1, 0.8, 4.2)),
+            (Vector3(2.05, 2.3, 0), Vector3(0.1, 0.4, 4.2)),
+            (Vector3(2.05, 1.25, 0.7), Vector3(0.1, 2.5, 2.8)),
+            (Vector3(1.94, 1.25, -1.3), Vector3(0.08, 2.5, 0.06)),
+            (Vector3(1.94, 1.25, -1.87), Vector3(0.08, 2.5, 0.06))
+        ]
+        for (index, part) in parts.enumerated() {
+            let node = scene.addMesh(name: "Window wall \(index)", mesh: Primitives.cube(size: 1), material: grey,
+                                     position: part.position, scale: part.scale)
+            node.getComponent(MeshComponent.self)?.isShadowOnly = true
+        }
+        let size = Self.besideOpeningImageSize
+        let camera = scene.addCamera(position: Vector3(1.2, 1.4, -0.2), lookAt: Vector3(1.2, 1.4, -1.9), fov: 50)
+        let renderer = try MetalRenderer()
+        renderer.shadowSettings.cachesRayTracedShadowsOnSurfaces = true
+        renderer.shadowSettings.interiorDaylight = RendererInteriorDaylightSettings(
+            tracesSkyOnSurfaces: true,
+            rooms: roomGrid { x in
+                x > -2 && x < 2 ? RendererRoomLightGrid.Cell(bounce: .zero, skyShare: 0.1) : .outside
+            },
+            portals: [RendererSkyPortal(center: Vector3(2, 1.45, -1.3), normal: Vector3(-1, 0, 0),
+                                        widthAxis: Vector3(0, 0, 1), width: 1.2, height: 1.3)],
+            daylightGain: 2)
+
+        var pixels = [UInt8]()
+        for _ in 0..<2 {
+            let frame = await renderer.renderImage(scene: scene, camera: camera,
+                                                   size: CGSize(width: size, height: size), supersampleFactor: 1)
+            pixels = try XCTUnwrap(frame).rgba8Pixels
+        }
+
+        // How far each pixel strays from the mean of the two a texel away up and down the wall, along which the light
+        // changes slowly.
+        func green(_ column: Int, _ row: Int) -> Double { Double(pixels[(row * size + column) * 4 + 1]) }
+        let step = 4
+        var stray = 0.0
+        var light = 0.0
+        var count = 0.0
+        for row in (size / 4)..<(size * 3 / 4) {
+            for column in (size / 4)..<(size * 15 / 16) {
+                let mean = (green(column, row - step) + green(column, row + step)) / 2
+                stray += abs(green(column, row) - mean)
+                light += mean
+                count += 1
+            }
+        }
+        XCTAssertGreaterThan(light / count, 20, "The window lights the wall")
+        XCTAssertLessThan(stray / count, 0.45, "Blotches")
+    }
+
     /// An opening a room cannot see costs it nothing and gives it nothing, whether its list leaves the opening out or
     /// the rays find it hidden; more openings than fit a frame's inline uniforms work too.
     func testARoomAimsOnlyAtTheOpeningsItsListNames() async throws {
