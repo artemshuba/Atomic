@@ -13,6 +13,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case compressedTextures = "materials.compressed_textures"
     case cullingVisibility = "renderer.culling_visibility"
     case debugViews = "editor.debug_views"
+    case directFrames = "renderer.direct_frames"
     case drawSubmission = "renderer.draw_submission"
     case dynamicLightOverlay = "lighting.dynamic_light_overlay"
     case fog = "environment.fog"

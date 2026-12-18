@@ -25,7 +25,7 @@ public enum CameraFieldOfViewAxis: String, Sendable, CaseIterable {
 /// to the vertical field of view the matrix needs whenever it is read, so a horizontal or fit lens
 /// keeps its authored angle when ``aspectRatio`` changes. With the default `.vertical` axis the
 /// authored angle *is* the vertical field of view.
-public struct CameraProjection: Equatable {
+public struct CameraProjection: Equatable, Sendable {
     /// Default vertical field of view in degrees.
     public static let defaultFieldOfViewYDegrees: Float = 65.0
     /// Largest field of view, in radians, along any axis (just under 180°).

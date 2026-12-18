@@ -531,6 +531,53 @@ public struct RasterRenderItemHot: Sendable {
 }
 
 extension RasterRenderItemHot {
+    /// The one object identity every direct item shares: direct items take no part in selection
+    /// outlines until they carry identities of their own.
+    private final class DirectItemIdentity: Sendable {
+        static let shared = DirectItemIdentity()
+    }
+
+    /// Projects item `index` of a direct frame into hot data, with the frame's dense `meshSlot` for its mesh.
+    init(direct item: DirectRenderItem, material: RasterMaterialProjection, meshSlot: UInt32, index: Int) {
+        let transmission = material.transmission
+        let kind = material.kind
+
+        self.objectID = RendererObjectID(rawValue: ObjectIdentifier(DirectItemIdentity.shared))
+        // The top bit keeps the host's identities apart from node visibility identities.
+        self.visibilityObjectID = item.id | (1 << 63)
+        self.instanceBufferIndex = index
+        self.instanceCount = 1
+        self.instanceGeneration = 0
+        self.mesh = item.mesh.key
+        self.lightmapSource = nil
+        self.meshSlot = meshSlot
+        self.geometryKind = item.mesh.isIndexed ? .indexed : .nonIndexed
+        self.vertexCount = item.mesh.vertexCount
+        self.triangleCount = item.mesh.triangleCount
+        self.localBounds = item.mesh.bounds
+        self.worldBounds = item.mesh.bounds?.transformed(by: item.worldMatrix)
+        self.worldMatrix = item.worldMatrix
+        self.normalMatrix = item.worldMatrix.normalMatrix
+        self.traversalIndex = index
+        self.renderLayer = .main
+        self.ignoresClipPlane = false
+        self.depthBias = .none
+        self.lightingChannels = .all
+        self.cullMode = material.cullMode
+        self.rasterTransmission = transmission
+        self.materialKind = kind
+        self.materialIdentitySlot = 0
+        self.isInstanceBatchEligible = false
+        self.depthPolicyHash = material.depthPolicyHash
+        self.castsShadow = transmission <= 0.001 && kind != .portalBackdrop
+        self.isAlphaCutout = material.opacityThreshold > 0
+        self.reducesResolution = material.reducesResolution
+        self.isAdditive = material.isAdditive
+        self.coldIndex = index
+    }
+}
+
+extension RasterRenderItemHot {
     /// World and normal matrices of copy `index`, read from the item's cold record when the pass has
     /// the cold array; a pass without it (an empty array) can only see ordinary items.
     func copyTransform(_ index: Int, cold: [RasterRenderItemCold]) -> (world: Matrix4x4, normal: simd_float3x3) {
@@ -1486,6 +1533,73 @@ public struct RenderFrameSnapshot: Sendable {
         self.init(submission: submission, camera: camera, settings: settings, target: target, time: time,
                   capturesRayTracedSceneSnapshot: capturesRayTracedSceneSnapshot,
                   reusingGeometryFrom: nil, materialCache: materialCache)
+    }
+
+    /// Captures a direct frame: its items become the visible store, those that cast shadows the shadow store.
+    /// Nothing is collected and no live object is read.
+    ///
+    /// - Parameters:
+    ///   - frame: The frame. Its materials must hold no texture references.
+    ///   - camera: The frame's camera, its aspect matched to `target`.
+    ///   - ambientLight: The ambient fill, resolved from the frame's environment.
+    init(
+        direct frame: DirectRenderFrame,
+        camera: RenderCameraSnapshot,
+        ambientLight: Vector3,
+        settings: RenderFrameSettingsSnapshot,
+        target: RenderFrameTargetSnapshot
+    ) {
+        var meshSlots: [RenderMeshResourceKey: UInt32] = [:]
+        var visibleHot: [RasterRenderItemHot] = []
+        var visibleCold: [RasterRenderItemCold] = []
+        var shadowHot: [RasterRenderItemHot] = []
+        var shadowCold: [RasterRenderItemCold] = []
+        var triangles = 0
+        var vertices = 0
+        for item in frame.items {
+            let slot = meshSlots[item.mesh.key] ?? UInt32(meshSlots.count)
+            meshSlots[item.mesh.key] = slot
+            let material = RasterMaterialProjection(item.material)
+            let cold = RasterRenderItemCold(nodeName: item.name, materialBox: material.box, instances: nil,
+                                            instanceRange: 0..<1)
+            visibleHot.append(RasterRenderItemHot(direct: item, material: material, meshSlot: slot,
+                                                  index: visibleHot.count))
+            visibleCold.append(cold)
+            if item.castsShadows {
+                shadowHot.append(RasterRenderItemHot(direct: item, material: material, meshSlot: slot,
+                                                     index: shadowHot.count))
+                shadowCold.append(cold)
+            }
+            triangles += item.mesh.triangleCount
+            vertices += item.mesh.vertexCount
+        }
+
+        self.camera = camera
+        self.settings = settings
+        self.target = target
+        self.time = frame.time.isFinite ? max(0, frame.time) : 0
+        self.visibleItems = RasterRenderItemStore(hot: visibleHot, cold: visibleCold)
+        self.shadowItems = RasterRenderItemStore(hot: shadowHot, cold: shadowCold)
+        self.activeTextureReferences = []
+        self.lights = frame.lights
+        self.particleBatches = []
+        self.environment = frame.environment
+        self.ambientLight = ambientLight
+        self.clipPlane = nil
+        self.clipCapMaterial = .default
+        self.volumetric = settings.volumetric
+        self.visitedNodeCount = 0
+        self.culledMeshCount = 0
+        self.sceneVertexCount = vertices
+        self.sceneTriangleCount = triangles
+        self.rayTracedSceneSnapshot = nil
+        self.geometryIdentity = nil
+        self.materialCaptures = []
+        self.materialContentKeys = []
+        self.materialSlots = []
+        self.materialCacheState = nil
+        self.capturedMaterialCount = frame.items.count
+        self.reusedItemStores = false
     }
 
     /// Collects a scene and captures the resulting worker-safe frame snapshot.
