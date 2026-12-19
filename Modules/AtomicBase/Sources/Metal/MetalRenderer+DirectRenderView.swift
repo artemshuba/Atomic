@@ -10,17 +10,17 @@ extension MetalRenderer {
     /// are built in the background; the first frame follows when they are there.
     ///
     /// - Parameters:
-    ///   - sampleCount: Samples per pixel, clamped to what the device supports.
+    ///   - setup: The samples per pixel and the host's own passes.
     ///   - source: Makes each frame, on the view's render thread.
     ///   - eventHandler: Told what became of the frames, off the main thread.
-    /// - Throws: ``MetalRendererError/rendererTornDown`` after ``teardown()``, ``MetalRendererError/deviceInitFailed``
-    ///   when Metal gives no command queue.
+    /// - Throws: ``DirectPassError`` when the graph of passes cannot run, ``MetalRendererError/rendererTornDown``
+    ///   after ``teardown()``, ``MetalRendererError/deviceInitFailed`` when Metal gives no command queue.
     public func makeDirectRenderView(
-        sampleCount: Int = 4,
+        setup: DirectRenderSetup = DirectRenderSetup(),
         source: @escaping DirectFrameSource,
         eventHandler: (@Sendable (DirectFrameEvent) -> Void)? = nil
     ) throws -> DirectRenderView {
-        let driver = try makeDirectFrameDriver(sampleCount: sampleCount, source: source, eventHandler: eventHandler)
+        let driver = try makeDirectFrameDriver(setup: setup, source: source, eventHandler: eventHandler)
         return DirectRenderView(driver: driver)
     }
 }

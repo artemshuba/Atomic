@@ -14,6 +14,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case cullingVisibility = "renderer.culling_visibility"
     case debugViews = "editor.debug_views"
     case directFrames = "renderer.direct_frames"
+    case directPasses = "renderer.direct_passes"
     case directViews = "renderer.direct_views"
     case drawSubmission = "renderer.draw_submission"
     case dynamicLightOverlay = "lighting.dynamic_light_overlay"

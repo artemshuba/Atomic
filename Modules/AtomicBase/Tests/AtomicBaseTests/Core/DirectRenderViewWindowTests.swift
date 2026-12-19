@@ -68,7 +68,7 @@ final class DirectRenderViewWindowTests: XCTestCase {
         try await preparation.value
         let orbit = Orbit(mesh: mesh)
         let log = DirectFrameEventLog()
-        let driver = try renderer.makeDirectFrameDriver(sampleCount: 4, admission: admission,
+        let driver = try renderer.makeDirectFrameDriver(setup: DirectRenderSetup(), admission: admission,
                                                         source: { orbit.step($0) }, eventHandler: { log.record($0) })
         let view = DirectRenderView(driver: driver)
         let window = NSWindow(contentRect: NSRect(x: x, y: 80, width: 360, height: 240),
@@ -113,6 +113,15 @@ final class DirectRenderViewWindowTests: XCTestCase {
             guard Date() < deadline else { return XCTFail("timed out waiting for \(what)") }
             try await runEventLoop(for: .milliseconds(5))
         }
+    }
+
+    /// Retires the view and waits for its last frames.
+    ///
+    /// A renderer torn down while a view encodes takes the meshes from under that frame. The frame is dropped
+    /// before its commit, but Metal's validation sees an encoder that binds and draws nothing.
+    private func end(_ rig: Rig) async throws {
+        rig.view.retire()
+        try await wait("the last frames") { rig.driver.leaseCount == 0 }
     }
 
     /// Holds the main thread as a busy interface would and returns when it did.
@@ -173,6 +182,7 @@ final class DirectRenderViewWindowTests: XCTestCase {
               + "\(completions.count), shown \(times.count) of \(shown.count) reported, longest display gap "
               + String(format: "%.1f ms", longestGap * 1000))
         XCTAssertFalse(shown.isEmpty, "no presentation evidence")
+        try await end(rig)
         withExtendedLifetime(ticket) {}
     }
 
@@ -188,7 +198,7 @@ final class DirectRenderViewWindowTests: XCTestCase {
         slow.driver.encodedFrameHook = { Thread.sleep(forTimeInterval: Self.stall) }
         let before = (slow.log.submitted.count, other.log.submitted.count)
         // In the meantime the interface does all it can to the slow view.
-        slow.view.setSampleCount(1, of: renderer)
+        try slow.view.use(DirectRenderSetup(sampleCount: 1), of: renderer)
         slow.view.takeSettings(from: renderer)
         slow.window.setContentSize(NSSize(width: 400, height: 260))
         let gap = try await longestMainThreadGap(during: 1.5)
@@ -197,6 +207,8 @@ final class DirectRenderViewWindowTests: XCTestCase {
         XCTAssertLessThan(gap, Self.stall / 2, "the main thread waited for a frame")
         XCTAssertGreaterThan(slow.log.submitted.count, before.0 + 2, "the slow view goes on")
         XCTAssertGreaterThan(other.log.submitted.count, before.1 + 10, "and does not slow the other")
+        try await end(slow)
+        try await end(other)
         withExtendedLifetime(tickets) {}
     }
 
@@ -209,7 +221,7 @@ final class DirectRenderViewWindowTests: XCTestCase {
 
         for cycle in 0..<12 {
             rig.window.setContentSize(NSSize(width: 300 + 20 * cycle, height: 220 + 10 * cycle))
-            rig.view.setSampleCount(cycle.isMultiple(of: 2) ? 1 : 4, of: renderer)
+            try rig.view.use(DirectRenderSetup(sampleCount: cycle.isMultiple(of: 2) ? 1 : 4), of: renderer)
             try await runEventLoop(for: .milliseconds(30))
         }
         let size = rig.view.convertToBacking(rig.view.bounds).size
@@ -225,8 +237,7 @@ final class DirectRenderViewWindowTests: XCTestCase {
         rig.view.isHidden = false
         try await wait("the orbit again") { rig.log.submitted.count > hidden + 5 }
 
-        rig.view.retire()
-        try await wait("the last frames") { rig.driver.leaseCount == 0 }
+        try await end(rig)
         let atEnd = rig.log.entries.count
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(rig.log.entries.count, atEnd, "nothing after the end")

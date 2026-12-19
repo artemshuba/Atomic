@@ -92,7 +92,8 @@ final class DirectFrameDriverTests: XCTestCase {
     }
 
     /// A visible view with its first pipelines and its meshes ready, and a frame requested.
-    private func makeRig(sampleCount: Int = 1, admission: DirectFrameAdmission? = nil,
+    private func makeRig(sampleCount: Int = 1, passes: DirectPassGraph = DirectPassGraph(),
+                         admission: DirectFrameAdmission? = nil,
                          renderer: MetalRenderer? = nil) async throws -> Rig {
         let renderer = try renderer ?? MetalRenderer()
         let meshes = [Self.triangle(), Primitives.cube(size: 1)]
@@ -103,7 +104,8 @@ final class DirectFrameDriverTests: XCTestCase {
         let frame = makeFrame(meshes)
         script.show(frame)
         let driver = try renderer.makeDirectFrameDriver(
-            sampleCount: sampleCount, admission: admission, source: { script.step($0) },
+            setup: DirectRenderSetup(sampleCount: sampleCount, passes: passes), admission: admission,
+            source: { script.step($0) },
             eventHandler: { log.record($0) })
         addTeardownBlock { @MainActor in
             driver.retire()
@@ -441,7 +443,7 @@ final class DirectFrameDriverTests: XCTestCase {
         gate.signaledValue = 1
         try await wait("the slot") { rig.driver.leaseCount == 0 }
         XCTAssertThrowsError(try rig.renderer.makeDirectFrameDriver(
-            sampleCount: 1, source: { _ in nil }, eventHandler: nil))
+            setup: DirectRenderSetup(), source: { _ in nil }, eventHandler: nil))
     }
 
     // MARK: Failures

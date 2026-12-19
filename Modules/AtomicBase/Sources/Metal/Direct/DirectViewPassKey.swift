@@ -5,6 +5,8 @@ import Metal
 struct DirectViewPassKey: Sendable {
     /// Samples per pixel.
     var sampleCount: Int
+    /// The host's own passes.
+    var hostPasses = DirectPassGraph()
     /// The shader materials registered with the passes.
     var shaderMaterials: [MetalShaderMaterialDefinition] = []
 }

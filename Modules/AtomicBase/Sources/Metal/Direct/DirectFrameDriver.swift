@@ -283,10 +283,16 @@ final class DirectFrameDriver: @unchecked Sendable {
             return .postponed(.unavailable)
         }
         commandBuffer.label = "Atomic Direct View"
-        guard passes.encode(step.frame, look: box.look, into: drawable.texture, frameSlot: lease.slot,
-                            commandBuffer: commandBuffer) else {
+        switch passes.encode(step.frame, look: box.look, into: drawable.texture, frameSlot: lease.slot,
+                             commandBuffer: commandBuffer) {
+        case .encoded:
+            break
+        case .unavailable:
             lease.abandon()
             return .postponed(.unavailable)
+        case .failed(let failure):
+            lease.abandon()
+            return .failed(failure)
         }
         encodedFrameHook?()
 
@@ -323,11 +329,7 @@ final class DirectFrameDriver: @unchecked Sendable {
     }
 
     private func failure(of frame: DirectRenderFrame) -> RenderFailure? {
-        if case .cubemap = frame.environment.background {
-            return RenderFailure(stage: "direct frame", message: "Direct views do not draw environment maps yet.")
-        }
-
-        return frame.failure(isResident: resources.cache.hasValidBuffers(for:))
+        frame.directViewFailure(isResident: resources.cache.hasValidBuffers(for:))
     }
 
     /// Commits the frame. Its slot returns when the GPU is done, whatever becomes of the display or of the

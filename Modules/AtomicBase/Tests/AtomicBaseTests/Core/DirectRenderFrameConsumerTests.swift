@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import XCTest
 import AtomicBase
 
@@ -44,7 +45,7 @@ final class DirectRenderFrameConsumerTests: XCTestCase {
     func testHostMakesALiveViewThroughPublicAPI() throws {
         let renderer = try MetalRenderer()
         defer { renderer.teardown() }
-        let view = try renderer.makeDirectRenderView(sampleCount: 4, source: { tick in
+        let view = try renderer.makeDirectRenderView(setup: DirectRenderSetup(sampleCount: 4), source: { tick in
             let angle = Float(tick.presentationTime)
             let camera = DirectRenderCamera(worldMatrix: .rotationY(angle) * .translation(Vector3(0, 0, 4)))
             return DirectFrameStep(frame: DirectRenderFrame(camera: camera, items: []), isAnimating: true)
@@ -55,8 +56,43 @@ final class DirectRenderFrameConsumerTests: XCTestCase {
         view.frame = NSRect(x: 0, y: 0, width: 64, height: 48)
         view.setNeedsFrame()
         view.takeSettings(from: renderer)
-        view.setSampleCount(1, of: renderer)
+        try view.use(DirectRenderSetup(sampleCount: 1), of: renderer)
         view.retire()
         view.retire()
+    }
+    /// The same host puts a pass of its own between the stock picture and the output, in a still and a view alike.
+    @MainActor
+    func testHostAddsItsOwnPassThroughPublicAPI() async throws {
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        let library = try await renderer.device.makeLibrary(source: """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v_host(uint id [[vertex_id]]) { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); }
+            fragment float4 f_host(float4 p [[position]], texture2d<float> scene [[texture(0)]]) {
+                return float4(1 - scene.read(uint2(p.xy)).rgb, 1);
+            }
+            """, options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v_host")
+        descriptor.fragmentFunction = library.makeFunction(name: "f_host")
+        descriptor.colorAttachments[0].pixelFormat = renderer.directOutputPixelFormat
+        let pipeline = try await renderer.device.makeRenderPipelineState(descriptor: descriptor)
+
+        var passes = DirectPassGraph()
+        passes.addPass(DirectFramePass("invert", reads: [.sceneColor], writes: [.output]) { context in
+            context.encoder.setRenderPipelineState(pipeline)
+            context.encoder.setFragmentTexture(try context.texture(.sceneColor), index: 0)
+            context.encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        })
+        XCTAssertEqual(try passes.check().passes, [DirectPassOrder.stockPassName, "invert"])
+
+        let setup = DirectRenderSetup(passes: passes)
+        let frame = DirectRenderFrame(
+            camera: DirectRenderCamera(worldMatrix: .identity()), items: [],
+            environment: SceneEnvironment(background: .color(Vector3(1, 0, 0), colorEncoding: .linear)))
+        let image = try await renderer.renderImage(frame, size: Self.imageSize, setup: setup)
+        XCTAssertEqual(Array(image.rgba8Pixels.prefix(4)), [0, 255, 255, 255])
+        try renderer.makeDirectRenderView(setup: setup, source: { _ in DirectFrameStep(frame: frame) }).retire()
     }
 }

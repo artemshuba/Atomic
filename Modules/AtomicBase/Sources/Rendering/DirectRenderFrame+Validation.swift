@@ -17,6 +17,15 @@ extension DirectRenderFrame {
         return residencyFailure(isResident: isResident)
     }
 
+    /// Why a direct view, or a still of its kind, cannot draw the frame; nil when it can.
+    func directViewFailure(isResident: (RenderMeshResourceKey) -> Bool) -> RenderFailure? {
+        if case .cubemap = environment.background {
+            return RenderFailure(stage: "direct frame", message: "Direct views do not draw environment maps yet.")
+        }
+
+        return failure(isResident: isResident)
+    }
+
     /// The failure of a frame whose meshes are not all resident; nil when they are. A direct frame never
     /// uploads: its meshes are prepared ahead and kept by their tickets.
     func residencyFailure(isResident: (RenderMeshResourceKey) -> Bool) -> RenderFailure? {

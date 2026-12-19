@@ -4502,30 +4502,50 @@ public final class MetalRenderer: @MainActor Renderer {
             defaultClearColor: configuration.metalClearColor, colorFormat: configuration.colorFormat)
     }
 
-    /// `requested` samples per pixel, or the nearest lower count the device supports.
-    func supportedDirectViewSampleCount(_ requested: Int) -> Int {
-        Self.supportedRasterSampleCount(requested, device: device)
+    /// The format direct views and stills draw their output in.
+    var directColorPixelFormat: MTLPixelFormat { configuration.metalColorPixelFormat }
+
+    /// `setup` as this device can draw it, its graph checked.
+    func directViewPassKey(for setup: DirectRenderSetup) throws(DirectPassError) -> DirectViewPassKey {
+        try setup.passes.check()
+        return DirectViewPassKey(sampleCount: Self.supportedRasterSampleCount(setup.sampleCount, device: device),
+                                 hostPasses: setup.passes)
     }
 
     /// Makes what takes a direct view's frames to the GPU, on a command queue of its own.
     func makeDirectFrameDriver(
-        sampleCount: Int, admission: DirectFrameAdmission? = nil, source: @escaping DirectFrameSource,
+        setup: DirectRenderSetup, admission: DirectFrameAdmission? = nil, source: @escaping DirectFrameSource,
         eventHandler: (@Sendable (DirectFrameEvent) -> Void)?
     ) throws -> DirectFrameDriver {
-        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
-        guard let queue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
-
-        queue.label = "Atomic Direct View"
+        let passKey = try directViewPassKey(for: setup)
         let driver = DirectFrameDriver(
-            resources: DirectFrameDriver.Resources(device: device, queue: queue, library: try shaderLibrary(),
-                                                   cache: resourceCache,
-                                                   colorPixelFormat: configuration.metalColorPixelFormat),
-            admission: admission ?? directViewAdmission, look: directViewLook,
-            passKey: DirectViewPassKey(sampleCount: supportedDirectViewSampleCount(sampleCount)),
+            resources: try makeDirectResources(queueLabel: "Atomic Direct View"),
+            admission: admission ?? directViewAdmission, look: directViewLook, passKey: passKey,
             completionPolicy: commandCompletionPolicy, source: source, eventHandler: eventHandler)
         directFrameDrivers.removeAll { $0.driver == nil }
         directFrameDrivers.append(WeakDirectFrameDriver(driver: driver))
         return driver
+    }
+
+    /// Makes what draws a still with a direct view's passes, on a command queue of its own.
+    func makeDirectStill(width: Int, height: Int, setup: DirectRenderSetup) throws -> DirectStill {
+        let passKey = try directViewPassKey(for: setup)
+        guard configuration.colorFormat != .extendedLinear else {
+            throw RenderFailure(stage: "direct still", message: "Stills of extended linear output are not supported.")
+        }
+
+        return DirectStill(resources: try makeDirectResources(queueLabel: "Atomic Direct Still"), look: directViewLook,
+                           passKey: passKey, completionPolicy: commandCompletionPolicy, width: width, height: height)
+    }
+
+    /// What direct passes are built from: this renderer's device, shaders and meshes, and a queue of their own.
+    private func makeDirectResources(queueLabel: String) throws -> DirectFrameDriver.Resources {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
+        guard let queue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
+
+        queue.label = queueLabel
+        return DirectFrameDriver.Resources(device: device, queue: queue, library: try shaderLibrary(),
+                                           cache: resourceCache, colorPixelFormat: directColorPixelFormat)
     }
 
     /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer

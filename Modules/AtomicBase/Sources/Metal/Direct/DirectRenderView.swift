@@ -7,7 +7,7 @@ import QuartzCore
 
 /// An AppKit view that draws frames given as values (``DirectRenderFrame``) on a render thread of its own.
 ///
-/// Make one with ``MetalRenderer/makeDirectRenderView(sampleCount:source:eventHandler:)`` and ask for frames
+/// Make one with ``MetalRenderer/makeDirectRenderView(setup:source:eventHandler:)`` and ask for frames
 /// with ``setNeedsFrame()``. Its ``DirectFrameSource`` then makes each frame on the render thread, at the
 /// display's pace, and goes on as long as it says something moves. Once the view has its size the main
 /// thread takes no part: frames keep coming while it is busy, and it never waits for them, whether the view
@@ -17,7 +17,8 @@ import QuartzCore
 /// ``MetalRenderer/teardown()`` ends it too.
 ///
 /// What it draws is the stock forward picture without post-processing: the sun's shadows only, basic and
-/// fallback materials, no environment maps and no physical atmosphere.
+/// fallback materials, no environment maps and no physical atmosphere. Passes of the host's
+/// (``DirectRenderSetup/passes``) may change it on the way to the display.
 public final class DirectRenderView: NSView {
     private let metalLayer = CAMetalLayer()
     private let driver: DirectFrameDriver
@@ -59,11 +60,13 @@ public final class DirectRenderView: NSView {
         driver.updateLook(renderer.directViewLook)
     }
 
-    /// The samples per pixel of the following frames, clamped to what the device supports. The pipelines are
-    /// built in the background, and frames go on with the present ones until then.
-    public func setSampleCount(_ sampleCount: Int, of renderer: MetalRenderer) {
-        let supported = renderer.supportedDirectViewSampleCount(sampleCount)
-        driver.replacePasses { $0.sampleCount = supported }
+    /// Draws the following frames with `setup`. Its pipelines are built in the background, and frames go on
+    /// with the present ones until then.
+    ///
+    /// - Throws: When the graph of passes cannot run; the view then keeps the setup it has.
+    public func use(_ setup: DirectRenderSetup, of renderer: MetalRenderer) throws(DirectPassError) {
+        let passKey = try renderer.directViewPassKey(for: setup)
+        driver.replacePasses { $0 = passKey }
     }
 
     /// Ends the view: no frame is submitted from here on, and at most an event already being delivered
