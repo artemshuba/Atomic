@@ -45,7 +45,9 @@ extension RasterPassBundle {
         )
     }
 
-    static func forwardRenderOptions(from settings: RenderFrameSettingsSnapshot) -> MetalForwardRenderPass.RenderOptions {
+    nonisolated static func forwardRenderOptions(
+        from settings: RenderFrameSettingsSnapshot
+    ) -> MetalForwardRenderPass.RenderOptions {
         MetalForwardRenderPass.RenderOptions(
             debugViewMode: settings.debugViewMode,
             exposure: settings.exposure,

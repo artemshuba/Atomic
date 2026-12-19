@@ -51,3 +51,26 @@ extension MeshDepthBias {
         encoder.setDepthBias(-constant, slopeScale: -slopeScale, clamp: pullsTowardCamera ? -clamp : clamp)
     }
 }
+
+extension SceneBackground {
+    /// What the colour target is cleared to under this background.
+    func metalClearColor(rendererDefault: MTLClearColor) -> MTLClearColor {
+        switch self {
+        case .rendererDefault:
+            return rendererDefault
+        case .color(let color, let colorEncoding):
+            return Self.opaqueClearColor(colorEncoding.decodeToLinear(color))
+        case .proceduralSky(let sky):
+            // The sky fullscreen pass overwrites every pixel, so this clear is only a fallback;
+            // use the horizon tone so any uncovered pixel blends in.
+            return Self.opaqueClearColor(sky.colorEncoding.decodeToLinear(sky.horizonColor))
+        case .cubemap:
+            // The skybox samples the environment cubemap over every pixel; this clear is only a fallback.
+            return MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        }
+    }
+
+    private static func opaqueClearColor(_ linear: Vector3) -> MTLClearColor {
+        MTLClearColor(red: Double(linear.x), green: Double(linear.y), blue: Double(linear.z), alpha: 1)
+    }
+}

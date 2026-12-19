@@ -881,6 +881,10 @@ public final class MetalRenderer: @MainActor Renderer {
     private static let renderViewSlotOffset = offscreenFrameSlot + 1
     private static let rasterFrameSlotCount = renderViewSlotOffset + renderViewSlotCount
     private let renderViewSlots = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.renderViewSlotCount)
+    /// The frames in flight of this renderer's direct views, apart from its own live frames and stills.
+    private let directViewAdmission = DirectFrameAdmission()
+    /// The direct views' drivers made so far, for ``teardown()`` to retire. Their views own them.
+    private var directFrameDrivers: [WeakDirectFrameDriver] = []
     /// Owns the frames-in-flight throttle, drawable-acquisition timing, and the live-frame submission
     /// policy. The offscreen path bypasses it.
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
@@ -1456,6 +1460,9 @@ public final class MetalRenderer: @MainActor Renderer {
         lightTilingHandler = nil
         statisticsHandler = nil
         dropPostponedFrame(.skipped)
+        // Before the meshes go. Nothing here waits for the views' render threads or the GPU.
+        directFrameDrivers.forEach { $0.driver?.retire() }
+        directFrameDrivers = []
         resourcePreparer.cancelAll()
         clearResourceCache()
         isTornDown = true
@@ -4471,33 +4478,54 @@ public final class MetalRenderer: @MainActor Renderer {
 
     /// Why `frame` cannot render, checked before anything is encoded; nil when it can.
     private func directFrameFailure(_ frame: DirectRenderFrame) -> RenderFailure? {
-        for item in frame.items {
-            switch item.material {
-            case .basic, .fallback:
-                continue
-            default:
-                return RenderFailure(stage: "direct frame",
-                                     message: "Item \(item.id) has a material direct frames do not support yet.")
-            }
-        }
-        return directFrameResidencyFailure(frame)
+        frame.failure(isResident: resourceCache.hasValidBuffers(for:))
     }
 
-    /// The failure of a frame whose meshes are not all resident; nil when they are. A direct frame never
-    /// uploads: its meshes are prepared ahead and kept by their tickets.
+    /// The failure of a frame whose meshes are not all resident; nil when they are.
     private func directFrameResidencyFailure(_ frame: DirectRenderFrame) -> RenderFailure? {
-        let missing = frame.items.filter { $0.mesh.vertexCount > 0 && !resourceCache.hasValidBuffers(for: $0.mesh.key) }
-        guard !missing.isEmpty else { return nil }
-
-        return RenderFailure(stage: "direct frame residency",
-                             message: "\(missing.count) of the frame's items draw meshes that are not resident: "
-                                + "prepare them with prepareResources(for:) and keep the ticket.")
+        frame.residencyFailure(isResident: resourceCache.hasValidBuffers(for:))
     }
 
     /// The ambient fill a direct frame's environment resolves to, as a scene's collection resolves it.
     private func directAmbientLight(_ environment: SceneEnvironment) -> Vector3 {
-        let ambient = environment.ambientLight.resolved(rendererDefault: sceneRenderCollector.defaultAmbientLight)
-        return Vector3(min(ambient.x, 1), min(ambient.y, 1), min(ambient.z, 1))
+        environment.resolvedAmbientLight(rendererDefault: sceneRenderCollector.defaultAmbientLight)
+    }
+
+    /// The settings a direct view draws with, as they are now.
+    var directViewLook: DirectViewLook {
+        var settings = forwardRenderSettingsSnapshot()
+        // Its lookup tables belong to the renderer's own passes; without them the sun would be black.
+        settings.atmosphere.isEnabled = false
+
+        return DirectViewLook(
+            settings: settings, defaultAmbientLight: sceneRenderCollector.defaultAmbientLight,
+            defaultClearColor: configuration.metalClearColor, colorFormat: configuration.colorFormat)
+    }
+
+    /// `requested` samples per pixel, or the nearest lower count the device supports.
+    func supportedDirectViewSampleCount(_ requested: Int) -> Int {
+        Self.supportedRasterSampleCount(requested, device: device)
+    }
+
+    /// Makes what takes a direct view's frames to the GPU, on a command queue of its own.
+    func makeDirectFrameDriver(
+        sampleCount: Int, admission: DirectFrameAdmission? = nil, source: @escaping DirectFrameSource,
+        eventHandler: (@Sendable (DirectFrameEvent) -> Void)?
+    ) throws -> DirectFrameDriver {
+        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
+        guard let queue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
+
+        queue.label = "Atomic Direct View"
+        let driver = DirectFrameDriver(
+            resources: DirectFrameDriver.Resources(device: device, queue: queue, library: try shaderLibrary(),
+                                                   cache: resourceCache,
+                                                   colorPixelFormat: configuration.metalColorPixelFormat),
+            admission: admission ?? directViewAdmission, look: directViewLook,
+            passKey: DirectViewPassKey(sampleCount: supportedDirectViewSampleCount(sampleCount)),
+            completionPolicy: commandCompletionPolicy, source: source, eventHandler: eventHandler)
+        directFrameDrivers.removeAll { $0.driver == nil }
+        directFrameDrivers.append(WeakDirectFrameDriver(driver: driver))
+        return driver
     }
 
     /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer
@@ -4798,31 +4826,7 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func clearColor(for background: SceneBackground) -> MTLClearColor {
-        switch background {
-        case .rendererDefault:
-            return configuration.metalClearColor
-        case .color(let color, let colorEncoding):
-            let linearColor = colorEncoding.decodeToLinear(color)
-            return MTLClearColor(
-                red: Double(linearColor.x),
-                green: Double(linearColor.y),
-                blue: Double(linearColor.z),
-                alpha: 1
-            )
-        case .proceduralSky(let sky):
-            // The sky fullscreen pass overwrites every pixel, so this clear is only a fallback;
-            // use the horizon tone so any uncovered pixel blends in.
-            let linearColor = sky.colorEncoding.decodeToLinear(sky.horizonColor)
-            return MTLClearColor(
-                red: Double(linearColor.x),
-                green: Double(linearColor.y),
-                blue: Double(linearColor.z),
-                alpha: 1
-            )
-        case .cubemap:
-            // The skybox samples the environment cubemap over every pixel; this clear is only a fallback.
-            return MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        }
+        background.metalClearColor(rendererDefault: configuration.metalClearColor)
     }
 
     private func updateShadowDiagnostics(

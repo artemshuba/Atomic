@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 import AtomicBase
 
@@ -37,5 +38,25 @@ final class DirectRenderFrameConsumerTests: XCTestCase {
         let centre = (16 * image.width + 16) * 4
         XCTAssertGreaterThan(image.rgba8Pixels[centre], 64, "the triangle covers the centre")
         XCTAssertEqual(image.rgba8Pixels[0], 0, "the corner shows the black background")
+    }
+    /// The same host puts a live view in its window and ends it.
+    @MainActor
+    func testHostMakesALiveViewThroughPublicAPI() throws {
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        let view = try renderer.makeDirectRenderView(sampleCount: 4, source: { tick in
+            let angle = Float(tick.presentationTime)
+            let camera = DirectRenderCamera(worldMatrix: .rotationY(angle) * .translation(Vector3(0, 0, 4)))
+            return DirectFrameStep(frame: DirectRenderFrame(camera: camera, items: []), isAnimating: true)
+        }, eventHandler: { event in
+            if case .failed(let failure) = event { print(failure.message) }
+        })
+
+        view.frame = NSRect(x: 0, y: 0, width: 64, height: 48)
+        view.setNeedsFrame()
+        view.takeSettings(from: renderer)
+        view.setSampleCount(1, of: renderer)
+        view.retire()
+        view.retire()
     }
 }
