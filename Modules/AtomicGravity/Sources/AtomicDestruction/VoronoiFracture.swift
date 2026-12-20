@@ -27,6 +27,15 @@ public struct FractureBond: Sendable, Equatable {
     public let area: Float
     /// Shared-face centroid, in the source object's local space (same space as `FractureChunk.localCenter`).
     public let centroid: Vector3
+
+    /// Connects two authored chunks in ascending index order, using local-space contact geometry.
+    public init(chunkA: Int, chunkB: Int, area: Float, centroid: Vector3) {
+        precondition(chunkA >= 0 && chunkA < chunkB && area.isFinite && area >= 0)
+        self.chunkA = chunkA
+        self.chunkB = chunkB
+        self.area = area
+        self.centroid = centroid
+    }
 }
 
 /// The result of a Voronoi fracture bake: the chunks plus the adjacency (bond) graph between them.
