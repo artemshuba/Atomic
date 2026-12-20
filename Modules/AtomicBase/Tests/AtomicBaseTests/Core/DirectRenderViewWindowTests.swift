@@ -11,6 +11,8 @@ final class DirectRenderViewWindowTests: XCTestCase {
     /// How long a window may take to come on screen before the test is skipped.
     private static let appearanceTimeout: TimeInterval = 3
     private nonisolated static let stall: TimeInterval = 0.2
+    /// Under one step of an 8-bit colour, which no eye sees. The display shows no frame of a window at zero.
+    private static let unseenAlpha: CGFloat = 0.005
 
     /// An orbit round the origin, and every camera position it was asked for.
     private final class Orbit: Sendable {
@@ -74,7 +76,6 @@ final class DirectRenderViewWindowTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: x, y: 80, width: 360, height: 240),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.level = .floating
         window.contentView = view
         addTeardownBlock { @MainActor in
             view.retire()
@@ -85,9 +86,15 @@ final class DirectRenderViewWindowTests: XCTestCase {
         return Rig(window: window, view: view, driver: driver, orbit: orbit, log: log)
     }
 
-    /// Puts the window on screen; skips the test on a Mac whose display shows nothing.
+    /// Puts the window on screen, unseen; skips the test on a Mac whose display shows nothing.
+    ///
+    /// The window is all but clear and lets the mouse through: whoever works at the Mac neither sees it nor loses a
+    /// click to it. It still floats, since the display shows no frame of a window that others cover.
     private func show(_ window: NSWindow) async throws {
         NSApplication.shared.setActivationPolicy(.accessory)
+        window.alphaValue = Self.unseenAlpha
+        window.ignoresMouseEvents = true
+        window.level = .floating
         window.orderFrontRegardless()
 
         let deadline = Date(timeIntervalSinceNow: Self.appearanceTimeout)
@@ -258,7 +265,6 @@ final class DirectRenderViewWindowTests: XCTestCase {
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 200, height: 160), styleMask: [.titled],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.level = .floating
         window.contentView = view
         defer { window.close() }
         try await show(window)
