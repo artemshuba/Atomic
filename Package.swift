@@ -77,6 +77,8 @@ let package = Package(
         // AtomicAnimation: skeletal animation and skinning; the core has no AtomicBase.
         .library(name: "AtomicAnimationCore", targets: ["AtomicAnimationCore"]),
         .library(name: "AtomicAnimation", targets: ["AtomicAnimation"]),
+        // Horizontal wind samples and spreading surface fire.
+        .library(name: "AtomicEnvironment", targets: ["AtomicEnvironment"]),
         // AtomicTerrain: heightfield terrain; the core has no AtomicBase.
         .library(name: "AtomicTerrainCore", targets: ["AtomicTerrainCore"]),
         .library(name: "AtomicTerrain", targets: ["AtomicTerrain"])
@@ -153,6 +155,12 @@ let package = Package(
                 .process("Resources")
             ]
         ),
+
+        // MARK: AtomicEnvironment
+
+        .target(name: "AtomicEnvironment", path: "Modules/AtomicEnvironment/Sources"),
+        .testTarget(name: "AtomicEnvironmentTests", dependencies: ["AtomicEnvironment"],
+                    path: "Modules/AtomicEnvironment/Tests"),
 
         // MARK: AtomicGraph
 
