@@ -90,11 +90,22 @@ public struct SurfaceFire: Sendable {
     /// Transfers heat, consumes fuel and advances embers by one fixed tick.
     /// - Performance: linear in the grid area. Reuses one heat buffer across ticks.
     public mutating func advance(wind: WindField) {
+        advance(velocityAt: wind.velocity(at:))
+    }
+
+    /// Advances one tick using a local horizontal velocity in m/s at each
+    /// burning cell and flying ember. Positions are world XZ in metres.
+    /// Nonfinite samples are treated as calm.
+    public mutating func advance(velocityAt: (SIMD2<Float>) -> SIMD2<Float>) {
+        func sample(_ p: SIMD2<Float>) -> SIMD2<Float> {
+            let v = velocityAt(p)
+            return v.x.isFinite && v.y.isFinite ? v : .zero
+        }
         // Only cells burning at the start of this tick can warm their neighbours.
         for i in cells.indices where cells[i].burning {
             let x = i % width, z = i / width
             let point = center(of: i)
-            let flow = wind.velocity(at: point)
+            let flow = sample(point)
             let energy = min(Self.step, cells[i].remaining) * (1 - 0.65 * cells[i].moisture)
             for dz in -1...1 where z + dz >= 0 && z + dz < height {
                 for dx in -1...1 where x + dx >= 0 && x + dx < width {
@@ -126,7 +137,7 @@ public struct SurfaceFire: Sendable {
         }
         for i in embers.indices.reversed() {
             let p = embers[i].position
-            embers[i].position += wind.velocity(at: p) * (Self.step * 0.53)
+            embers[i].position += sample(p) * (Self.step * 0.53)
             embers[i].age += 1
             guard let j = index(at: embers[i].position) else {
                 embers.remove(at: i)

@@ -38,6 +38,21 @@ struct SurfaceFireTests {
         #expect(left.cells[8].burning && !left.cells[11].burning)
     }
 
+    @Test func convergingFlowAndInvalidSamples() {
+        var grid = field()
+        grid.ignite(at: SIMD2(-2, 0))
+        grid.ignite(at: SIMD2(2, 0))
+        for _ in 0..<24 {
+            grid.advance { SIMD2($0.x < 0 ? 4 : -4, 0) }
+        }
+        #expect(grid.cells[8].burning && grid.cells[12].burning)
+        #expect(!grid.cells[5].burning && !grid.cells[15].burning)
+        var calm = field()
+        calm.ignite(at: .zero)
+        for _ in 0..<24 { calm.advance { _ in SIMD2(.nan, .infinity) } }
+        #expect(calm.cells[9].burning && calm.cells[11].burning)
+    }
+
     @Test func moistureDelaysIgnitionAndHeatCools() {
         var damp = field(moisture: 0.8)
         damp.ignite(at: .zero)
