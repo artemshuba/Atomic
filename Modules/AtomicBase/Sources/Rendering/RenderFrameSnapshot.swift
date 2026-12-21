@@ -309,10 +309,22 @@ struct RasterMaterialProjection {
 
 /// One immutable material capture, shared by reference among the items that draw it.
 ///
-/// Besides the capture it carries a raster backend's binding prepared from it, so that frames which
-/// reuse the capture skip the preparation (``preparedBinding(at:)``). That is the one mutable part,
-/// behind a lock.
+/// Besides the capture it carries the bindings raster backends prepared from it, so that frames which
+/// reuse the capture skip the preparation (``preparedBinding(for:at:)``). Those are the one mutable part,
+/// behind a lock, and each is its owner's alone: renderers that share a capture never replay each
+/// other's.
 final class RasterMaterialBox: @unchecked Sendable {
+    /// A binding one owner prepared, and the owner's resource generation it was prepared at.
+    private struct PreparedBinding {
+        let owner: MaterialBindingOwner
+        let generation: UInt64
+        let value: AnyObject
+    }
+
+    /// How many owners' bindings a capture keeps at once: a live view and an output or two. Past that the
+    /// oldest goes, and its owner prepares once more.
+    private static let maximumBindingOwners = 4
+
     let value: RasterMaterialSnapshot
     /// The registered shader a shader material draws with; `nil` for every other material. Read by the
     /// draw loop to pick a pipeline without copying the material out of the box.
@@ -323,8 +335,8 @@ final class RasterMaterialBox: @unchecked Sendable {
     /// metallic (``RenderFrameSnapshot/reflectionSurface(of:)``).
     let reflectionSurface: SIMD2<Float>
     private let bindingLock = NSLock()
-    /// The backend's prepared binding and the backend resource generation it was prepared at.
-    private var binding: (generation: UInt64, value: AnyObject)?
+    /// The bindings prepared from this capture, the most recently stored last.
+    private var bindings: [PreparedBinding] = []
 
     init(_ value: RasterMaterialSnapshot) {
         self.value = value
@@ -342,20 +354,27 @@ final class RasterMaterialBox: @unchecked Sendable {
         }
     }
 
-    /// The binding a backend prepared from this capture at resource `generation`, or `nil` when it
-    /// prepared none or prepared it at another generation.
-    func preparedBinding(at generation: UInt64) -> AnyObject? {
+    /// The binding `owner` prepared from this capture at its resource `generation`, or `nil` when it
+    /// prepared none or prepared it at another generation. Another owner's binding is never returned.
+    func preparedBinding(for owner: MaterialBindingOwner, at generation: UInt64) -> AnyObject? {
         bindingLock.lock()
         defer { bindingLock.unlock() }
-        guard let binding, binding.generation == generation else { return nil }
+        guard let binding = bindings.last(where: { $0.owner == owner }), binding.generation == generation else {
+            return nil
+        }
         return binding.value
     }
 
-    /// Keeps a backend's binding prepared from this capture at resource `generation`.
-    func storePreparedBinding(_ value: AnyObject, generation: UInt64) {
+    /// Keeps `owner`'s binding prepared from this capture at its resource `generation`, in place of the
+    /// one it kept before.
+    func storePreparedBinding(_ value: AnyObject, for owner: MaterialBindingOwner, generation: UInt64) {
         bindingLock.lock()
         defer { bindingLock.unlock() }
-        binding = (generation, value)
+        bindings.removeAll { $0.owner == owner }
+        if bindings.count == Self.maximumBindingOwners {
+            bindings.removeFirst()
+        }
+        bindings.append(PreparedBinding(owner: owner, generation: generation, value: value))
     }
 }
 

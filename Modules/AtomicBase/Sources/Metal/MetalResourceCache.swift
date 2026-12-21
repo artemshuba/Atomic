@@ -53,6 +53,9 @@ final class MetalResourceCache: @unchecked Sendable {
     }
 
     let device: MTLDevice
+    /// The owner of the material bindings prepared from this cache's textures: its
+    /// ``textureContentGeneration`` means nothing to another cache.
+    let bindingOwner = MaterialBindingOwner.make()
     private let textureLoader: TextureLoader
     /// Internal failure-injection seam, invoked synchronously under the cache lock. It must copy
     /// the supplied bytes before returning, exactly like MTLDevice.makeBuffer(bytes:length:options:).
@@ -548,10 +551,21 @@ final class MetalResourceCache: @unchecked Sendable {
         return created.texture
     }
 
+    /// How many threads have dynamic textures prepared for a frame they encode: none once every frame
+    /// ended, however it ended.
+    var preparedDynamicTextureScopeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return preparedDynamicTexturesByThread.count
+    }
+
     /// Resolves every active dynamic texture before raster passes start, encoding any required mip
     /// generation into the frame's own command buffer. Subsequent material bindings on this thread see
     /// exactly this prepared revision and cannot trigger a second update in the middle of graph encoding.
-    /// Pair every call with ``finishDynamicTexturePreparation()`` after all frame passes are encoded.
+    /// Pair every call with ``finishDynamicTexturePreparation()`` after all frame passes are encoded, in one
+    /// synchronous section that ends it on every exit (`defer`): the prepared textures are found by the
+    /// calling thread, so a section that suspended and went on on another thread would miss them, and
+    /// a section left open would leave them to the next unrelated lookup on this thread.
     func prepareDynamicTextures(
         retaining activeTextureReferences: Set<TextureReference>,
         commandBuffer: MTLCommandBuffer,

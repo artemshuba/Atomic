@@ -209,6 +209,12 @@ final class MetalEncoderStateCache {
         encoder.setDepthStencilState(state)
     }
 
+    /// The textures bound on the tracked fragment slots of the current encoder, for tests that check which
+    /// allocation a binding replayed.
+    var boundFragmentTextures: [ObjectIdentifier] {
+        fragmentTextures.compactMap { $0 ?? nil }
+    }
+
     func setFragmentTexture(_ texture: MTLTexture?, index: Int, on encoder: MTLRenderCommandEncoder) {
         reuseOrBegin(encoder)
         if suppressFragmentTextures { return }

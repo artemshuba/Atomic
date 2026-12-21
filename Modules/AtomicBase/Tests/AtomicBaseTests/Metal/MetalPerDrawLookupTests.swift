@@ -4,7 +4,7 @@ import XCTest
 
 /// What passes look up for each draw is kept between frames, and never past a change: mesh buffers by
 /// the draw's mesh slot (`MetalResourceCache.cachedBuffers(for:slot:)`) and prepared material
-/// bindings with their frame capture (`RasterMaterialBox.preparedBinding(at:)`).
+/// bindings with their frame capture (`RasterMaterialBox.preparedBinding(for:at:)`).
 final class MetalPerDrawLookupTests: XCTestCase {
     func testSlotLookupFollowsTheKeyAndForgetsPrunedBuffers() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(), "no Metal device")
@@ -32,11 +32,15 @@ final class MetalPerDrawLookupTests: XCTestCase {
         let binding = MetalPreparedMaterialBinding(
             MetalPreparedMaterial(kind: .basic, uniforms: MaterialUniforms.surface(), maps: []))
 
-        XCTAssertNil(material.preparedBinding(at: 4))
-        material.storePreparedBinding(binding, generation: 4)
-        XCTAssertTrue(material.preparedBinding(at: 4) === binding)
-        XCTAssertNil(material.preparedBinding(at: 5), "the textures changed")
-        XCTAssertNil(RasterMaterialBox(.fallback(cullMode: .back)).preparedBinding(at: 4), "another capture")
+        let owner = MaterialBindingOwner.make()
+
+        XCTAssertNil(material.preparedBinding(for: owner, at: 4))
+        material.storePreparedBinding(binding, for: owner, generation: 4)
+        XCTAssertTrue(material.preparedBinding(for: owner, at: 4) === binding)
+        XCTAssertNil(material.preparedBinding(for: owner, at: 5), "the textures changed")
+        XCTAssertNil(material.preparedBinding(for: MaterialBindingOwner.make(), at: 4), "another owner")
+        XCTAssertNil(RasterMaterialBox(.fallback(cullMode: .back)).preparedBinding(for: owner, at: 4),
+                     "another capture")
     }
 
     func testAMaterialIsPreparedOnceAcrossEncodersAndFrames() throws {
@@ -69,6 +73,6 @@ final class MetalPerDrawLookupTests: XCTestCase {
 
         XCTAssertEqual(stats.textureUploadCount, 1)
         XCTAssertEqual(stats.textureCacheHitCount, 1, "the second frame's preparation reads the loaded texture; later ones keep it")
-        XCTAssertNotNil(material.preparedBinding(at: cache.textureContentGeneration))
+        XCTAssertNotNil(material.preparedBinding(for: cache.bindingOwner, at: cache.textureContentGeneration))
     }
 }

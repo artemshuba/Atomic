@@ -170,14 +170,20 @@ final class RenderOutcomeRegressionTests: XCTestCase {
         for mode in [RendererMode.realtime, .pathTracer] {
             let fixture = try liveFixture(mode: mode, asyncWorker: true)
             defer { fixture.driver.onDraw = nil; fixture.renderer.teardown(); fixture.window.contentView = nil }
+            // A dynamic texture makes each frame prepare its revision; a failed frame must end that too.
+            let asset = DynamicTextureAsset(width: 1, height: 1, mipmapped: false, initialBytes: [200, 40, 40, 255])
+            fixture.scene.addMesh(name: "Screen", mesh: Primitives.cube(size: 0.5),
+                                  material: TextureMaterial(diffuse: .dynamic(asset, colorEncoding: .linear)))
             fixture.renderer.debugFrameEncodingFailure = .failedRenderEncoding
             for _ in 0..<5 {
                 guard case .failed(let cause) = draw(fixture) else { return XCTFail("Encoding failure reported success") }
                 XCTAssertEqual(cause.stage, "frame encoding")
                 XCTAssertEqual(fixture.renderer.stats.frameStatus, .failedRenderEncoding)
+                XCTAssertEqual(fixture.renderer.preparedDynamicTextureScopeCount, 0)
             }
             fixture.renderer.debugFrameEncodingFailure = nil
             XCTAssertEqual(draw(fixture), .presented)
+            XCTAssertEqual(fixture.renderer.preparedDynamicTextureScopeCount, 0)
         }
         #else
         throw XCTSkip("Frame-encoding failure injection is available only in Debug")

@@ -29,7 +29,7 @@ struct MetalPreparedMaterial {
     let maps: [Map]
 }
 
-/// A prepared material kept with its capture (``RasterMaterialBox/preparedBinding(at:)``) for later
+/// A prepared material kept with its capture (``RasterMaterialBox/preparedBinding(for:at:)``) for later
 /// frames.
 final class MetalPreparedMaterialBinding {
     let prepared: MetalPreparedMaterial

@@ -156,8 +156,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         drawLightingChannels = lightingChannels
         drawLightmap = lightmap
         let textureGeneration = state.textureGeneration(of: resourceCache, on: encoder)
-        if let kept = material.preparedBinding(at: textureGeneration) as? MetalPreparedMaterialBinding,
-           Self.prepared(kept.prepared, covers: usage) {
+        let kept = material.preparedBinding(for: resourceCache.bindingOwner, at: textureGeneration)
+        if let kept = kept as? MetalPreparedMaterialBinding, Self.prepared(kept.prepared, covers: usage) {
             bind(kept.prepared, usage: usage, state: state, encoder: encoder)
             return
         }
@@ -183,7 +183,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         // A preparation from textures that are the same every frame stays with the capture for later
         // frames; one with a dynamic or animated map is kept for this encoder only.
         if mapsAreFrameInvariant {
-            material.storePreparedBinding(MetalPreparedMaterialBinding(prepared), generation: textureGeneration)
+            material.storePreparedBinding(MetalPreparedMaterialBinding(prepared), for: resourceCache.bindingOwner,
+                                          generation: textureGeneration)
         } else {
             state.storePreparedMaterial(prepared, for: material)
         }

@@ -1538,6 +1538,12 @@ public final class MetalRenderer: @MainActor Renderer {
         resourceCache.cachedTexture(reference)
     }
 
+    /// Diagnostics for tests: how many threads still have dynamic textures prepared for a frame
+    /// (``MetalResourceCache/preparedDynamicTextureScopeCount``).
+    var preparedDynamicTextureScopeCount: Int {
+        resourceCache.preparedDynamicTextureScopeCount
+    }
+
     /// Diagnostics for tests: cached static/dynamic texture entries and mesh generations.
     var resourceCacheEntryCounts: (textures: Int, meshGenerations: Int) {
         (resourceCache.textureResourceCacheCount, resourceCache.meshBufferCacheCount)
@@ -2948,12 +2954,6 @@ public final class MetalRenderer: @MainActor Renderer {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
-                self.resourceCache.prepareDynamicTextures(
-                    retaining: rasterFrameSnapshot.activeTextureReferences,
-                    commandBuffer: cmd,
-                    scope: .liveFrameSlot(frameSlot),
-                    stats: &statsBox.stats
-                )
             },
             runGraph: {
                 // Encoding ownership is acquired before this closure runs, on either the worker or
@@ -2961,8 +2961,17 @@ public final class MetalRenderer: @MainActor Renderer {
                 self.forwardPass.resetOverflowDiagnostics()
                 defer {
                     statsBox.stats.forwardTileLightOverflowCount = self.forwardPass.lastTileLightOverflowCount
-                    self.resourceCache.finishDynamicTexturePreparation()
                 }
+                // The frame's dynamic textures are prepared on its command buffer, after its mesh
+                // uploads, in the same synchronous section that encodes the graph and ends their
+                // preparation however it exits: the material bindings find them by this thread.
+                self.resourceCache.prepareDynamicTextures(
+                    retaining: rasterFrameSnapshot.activeTextureReferences,
+                    commandBuffer: cmd,
+                    scope: .liveFrameSlot(frameSlot),
+                    stats: &statsBox.stats
+                )
+                defer { self.resourceCache.finishDynamicTexturePreparation() }
                 #if DEBUG
                 if let failure = injectedEncodingFailure { context.pipelineFailure = failure; return }
                 #endif
