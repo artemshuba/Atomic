@@ -97,7 +97,7 @@ final class ManualResourcePreparationExecutor: ResourcePreparationExecutor, @unc
 
 /// FIFO queues per priority. Not thread-safe; owners lock.
 private struct PriorityWorkQueues {
-    private var queues: [[@Sendable () -> Void]] = Array(repeating: [], count: ResourcePreparationPriority.allCases.count)
+    private var queues: [[(@Sendable () -> Void)?]] = Array(repeating: [], count: ResourcePreparationPriority.allCases.count)
     private var heads: [Int] = Array(repeating: 0, count: ResourcePreparationPriority.allCases.count)
 
     var count: Int {
@@ -111,9 +111,11 @@ private struct PriorityWorkQueues {
     mutating func popFirst() -> (@Sendable () -> Void)? {
         for index in queues.indices.reversed() where heads[index] < queues[index].count {
             let work = queues[index][heads[index]]
+            // A busy queue may never drain. Release the capture now and compact amortized O(1).
+            queues[index][heads[index]] = nil
             heads[index] += 1
-            if heads[index] == queues[index].count {
-                queues[index].removeAll(keepingCapacity: true)
+            if heads[index] >= queues[index].count - heads[index] {
+                queues[index].removeFirst(heads[index])
                 heads[index] = 0
             }
             return work
@@ -148,8 +150,14 @@ final class MetalResourcePreparer: @unchecked Sendable {
     /// its upload was committed and before it completed.
     private var uploadGate: (event: MTLSharedEvent, value: UInt64)?
 
+    /// Test seam for observing lifetimes independently of cache counters, including deferred jobs.
+    typealias SettlementObserver = @Sendable (AnyObject, ResourcePreparationTicket, [MTLResource]) -> Void
+    private let observeSettlement: SettlementObserver?
+
     init(device: MTLDevice, cache: MetalResourceCache,
-         executor: any ResourcePreparationExecutor = BoundedResourcePreparationExecutor()) {
+         executor: any ResourcePreparationExecutor = BoundedResourcePreparationExecutor(),
+         observeSettlement: SettlementObserver? = nil) {
+        self.observeSettlement = observeSettlement
         self.device = device
         self.cache = cache
         self.executor = executor
@@ -255,10 +263,13 @@ final class MetalResourcePreparer: @unchecked Sendable {
                                           skipPending: skipPending)
         let job = Job(ticket: ticket, pinID: pinID, plan: plan,
                       meshes: plan.meshTokens.compactMap { meshesByKey[$0.key] })
-        ticket.setCancellationHandler { [weak self, job] in
-            job.markCancelled()
-            self?.cache.cancelPreparation(pinID: job.pinID, textureTokens: job.plan.textureTokens,
-                                          meshTokens: job.plan.meshTokens)
+        // liveJobs owns pending work. A settled ticket can still release its pin, but must
+        // never keep the job, source meshes or staging allocations alive.
+        ticket.setCancellationHandler { [weak cache, weak job] in
+            let pending = job
+            pending?.markCancelled()
+            cache?.cancelPreparation(pinID: pinID, textureTokens: pending?.plan.textureTokens ?? [],
+                                     meshTokens: pending?.plan.meshTokens ?? [])
         }
         guard !plan.isEmpty else {
             // Everything is already resident (pinned above): nothing to load.
@@ -457,6 +468,15 @@ final class MetalResourcePreparer: @unchecked Sendable {
     }
 
     private func settle(_ job: Job) {
+        if let observeSettlement {
+            let staged = job.stagedResources()
+            var resources: [MTLResource] = staged.textures.compactMap { $0 }
+            for case let mesh? in staged.meshes {
+                resources.append(mesh.vertices)
+                if let indices = mesh.indices { resources.append(indices) }
+            }
+            observeSettlement(job, job.ticket, resources)
+        }
         lock.lock()
         liveJobs.removeValue(forKey: job.ticket.id)
         lock.unlock()
