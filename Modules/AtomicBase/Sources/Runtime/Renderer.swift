@@ -3179,9 +3179,9 @@ public struct RendererStats: Equatable, Sendable {
     /// static scene means the IBL source identity is churning and the convolution re-runs per frame.
     public var iblPrepareCount: Int = 0
     /// Static point-light cube-shadow slices re-rendered this frame (6 faces each). With
-    /// `Renderer.cacheStaticShadows` on, an unchanged light over an unchanged caster set must reuse
-    /// its retained cube slice, so a settled frame stays at `0`. Counts slices actually re-rendered,
-    /// not slices present.
+    /// `Renderer.cacheStaticShadows` on, an unchanged light reuses its retained cube slice while the casters
+    /// within its range stay as they are, so a settled frame stays at `0`, and moving one object redraws only
+    /// the lights it is or was near. Counts slices actually re-rendered, not slices present.
     public var pointShadowRerenderCount: Int = 0
     /// Spot- and area-light shadow-map slices re-rendered this frame. With `Renderer.cacheStaticShadows`
     /// on, an unchanged light over an unchanged caster set reuses its slice, so a settled frame stays at

@@ -3159,7 +3159,6 @@ public final class MetalRenderer: @MainActor Renderer {
                     position: light.position,
                     range: light.range,
                     slice: slice,
-                    id: light.nodeID,
                     sourceRadius: light.sourceRadius
                 )
             }

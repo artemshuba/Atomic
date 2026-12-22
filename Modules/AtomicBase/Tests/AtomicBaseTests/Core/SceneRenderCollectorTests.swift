@@ -491,9 +491,9 @@ final class SceneRenderCollectorTests: XCTestCase {
 
         // The point pass draws from the frame snapshot only, whose caster flag drops transmissive
         // surfaces when the snapshot is captured.
-        let pointSource = try String(contentsOf: baseURL.appendingPathComponent("MetalPointShadowPass.swift"),
+        let pointSource = try String(contentsOf: baseURL.appendingPathComponent("PointShadowCubeContent.swift"),
                                      encoding: .utf8)
-        XCTAssertTrue(pointSource.contains("where item.castsShadow"))
+        XCTAssertTrue(pointSource.contains("items[index].castsShadow"))
         let snapshotSource = try String(
             contentsOf: baseURL.appendingPathComponent("../Rendering/RenderFrameSnapshot.swift").standardizedFileURL,
             encoding: .utf8)

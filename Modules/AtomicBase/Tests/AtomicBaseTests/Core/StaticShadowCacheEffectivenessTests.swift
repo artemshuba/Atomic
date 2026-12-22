@@ -5,12 +5,13 @@ import XCTest
 /// Behavioral cache-hit + invalidation coverage for the static point-light cube-shadow cache
 /// (``MetalPointShadowPass``) and the `RendererStats.pointShadowRerenderCount` counter.
 ///
-/// With `cacheStaticShadows` on, a shadow-casting point light whose position/range/identity and whose
-/// caster set are unchanged must reuse its retained cube slice — re-rasterizing 6 faces of the whole
+/// With `cacheStaticShadows` on, a shadow-casting point light whose position/range and whose casters
+/// within that range are unchanged must reuse its retained cube slice — re-rasterizing 6 faces of the whole
 /// caster set every frame is expensive and produces byte-identical output (the retained private texture
 /// is sampled either way), so it is invisible to correctness tests. These run two shadow passes with
 /// unchanged input and assert the slice re-renders exactly once (`pointShadowRerenderCount == 0` on the
-/// second pass), plus invalidation when a caster moves (caster generation bumps) or the light moves.
+/// second pass), plus invalidation when a caster in range or the light moves.
+/// `PointShadowReachTests` covers which casters a light answers to.
 ///
 ///
 /// The spot pass (spot and area lights) has the same cache, keyed on the light's pose,
@@ -72,9 +73,7 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         let pass = try makeConfiguredPass(device: device)
         let (submission, camera) = try makeCasterSubmission()
         let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
-        // Stable identity for the light across passes (the cache keys on the node id).
-        let node = Node(name: "Light")
-        let light = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: ObjectIdentifier(node))
+        let light = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0)
         let generation: UInt64 = 0x1234
 
         let first = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
@@ -88,32 +87,6 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         )
     }
 
-    /// A moved caster bumps the caster generation, invalidating every cached slice, so the light's slice
-    /// re-renders once more.
-    @MainActor
-    func testCasterMovementInvalidatesShadow() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let resourceCache = MetalResourceCache(device: device)
-        let pass = try makeConfiguredPass(device: device)
-        let (submission, camera) = try makeCasterSubmission()
-        let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
-        let node = Node(name: "Light")
-        let light = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: ObjectIdentifier(node))
-
-        _ = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
-        let settled = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x1, queue: queue, resourceCache: resourceCache)
-        XCTAssertEqual(settled, 0)
-
-        // A different caster generation models a caster moving/appearing/disappearing.
-        let afterCasterMove = try runPass(pass, snapshot: snapshot, light: light, casterGeneration: 0x2, queue: queue, resourceCache: resourceCache)
-        XCTAssertEqual(
-            afterCasterMove,
-            1,
-            "A caster-generation change must re-render the point shadow slice exactly once."
-        )
-    }
-
     /// Moving the light itself changes its slice content, so its shadow re-renders once more.
     @MainActor
     func testLightMovementInvalidatesShadow() throws {
@@ -123,16 +96,14 @@ final class StaticShadowCacheEffectivenessTests: XCTestCase {
         let pass = try makeConfiguredPass(device: device)
         let (submission, camera) = try makeCasterSubmission()
         let snapshot = RenderFrameSnapshot(submission: submission, camera: camera)
-        let node = Node(name: "Light")
-        let identity = ObjectIdentifier(node)
         let generation: UInt64 = 0x9
 
-        let stationary = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0, id: identity)
+        let stationary = MetalPointShadowPass.Light(position: Vector3(1, 2, 1), range: 10, slice: 0)
         _ = try runPass(pass, snapshot: snapshot, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         let settled = try runPass(pass, snapshot: snapshot, light: stationary, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(settled, 0)
 
-        let moved = MetalPointShadowPass.Light(position: Vector3(2, 2, 1), range: 10, slice: 0, id: identity)
+        let moved = MetalPointShadowPass.Light(position: Vector3(2, 2, 1), range: 10, slice: 0)
         let afterMove = try runPass(pass, snapshot: snapshot, light: moved, casterGeneration: generation, queue: queue, resourceCache: resourceCache)
         XCTAssertEqual(
             afterMove,
