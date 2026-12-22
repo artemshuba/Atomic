@@ -212,42 +212,6 @@ public struct RenderCameraSnapshot: Sendable {
         self.aperture = camera.aperture
         self.focusDistance = camera.focusDistance
     }
-
-    /// Creates a camera snapshot from values, as ``init(camera:)`` captures one from a camera on a node at
-    /// `worldMatrix` with `projection`: no live camera or node is needed.
-    ///
-    /// - Parameters:
-    ///   - worldMatrix: The camera's object-to-world transform; the camera looks along its local `-Z`.
-    ///   - projection: The camera's projection, its aspect ratio already matched to the target.
-    ///   - aperture: Lens aperture radius for path-traced depth of field; `0` is a pinhole.
-    ///   - focusDistance: Focus-plane distance, ignored while `aperture` is `0`.
-    public init(
-        worldMatrix: Matrix4x4,
-        projection: CameraProjection,
-        aperture: Float = 0,
-        focusDistance: Float = CameraComponent.defaultFocusDistance
-    ) {
-        func direction(_ local: Vector3) -> Vector3 {
-            let transformed = worldMatrix * Vector4(local.x, local.y, local.z, 0)
-            return Vector3(transformed.x, transformed.y, transformed.z).normalized()
-        }
-
-        self.position = Vector3(worldMatrix[3], worldMatrix[7], worldMatrix[11])
-        self.forward = direction(Vector3(0, 0, -1))
-        self.right = direction(Vector3(1, 0, 0))
-        self.up = direction(Vector3(0, 1, 0))
-        self.viewMatrix = worldMatrix.inverse
-        self.projectionMatrix = projection.matrix
-        self.viewProjectionMatrix = projection.matrix * worldMatrix.inverse
-        self.fieldOfViewYRadians = projection.fieldOfViewYRadians
-        self.aspectRatio = projection.aspectRatio
-        self.nearClip = projection.nearClip
-        self.farClip = projection.farClip
-        self.principalPointOffset = projection.principalPointOffset
-        self.aperture = (aperture.isFinite && aperture > 0) ? aperture : 0
-        self.focusDistance = (focusDistance.isFinite && focusDistance > 0)
-            ? focusDistance : CameraComponent.minimumFocusDistance
-    }
 }
 
 /// A `Sendable` per-object capture (geometry, transforms, bounds, material) used to build

@@ -890,10 +890,6 @@ public final class MetalRenderer: @MainActor Renderer {
     private static let renderViewSlotOffset = offscreenFrameSlot + 1
     private static let rasterFrameSlotCount = renderViewSlotOffset + renderViewSlotCount
     private let renderViewSlots = MetalFramesInFlight(maxFramesInFlight: MetalRenderer.renderViewSlotCount)
-    /// The frames in flight of this renderer's direct views, apart from its own live frames and stills.
-    private let directViewAdmission = DirectFrameAdmission()
-    /// The direct views' drivers made so far, for ``teardown()`` to retire. Their views own them.
-    private var directFrameDrivers: [WeakDirectFrameDriver] = []
     /// Owns the frames-in-flight throttle, drawable-acquisition timing, and the live-frame submission
     /// policy. The offscreen path bypasses it.
     private let framePacer = MetalFramePacer(maxFramesInFlight: MetalRenderer.maxFramesInFlight)
@@ -1471,9 +1467,6 @@ public final class MetalRenderer: @MainActor Renderer {
         lightTilingHandler = nil
         statisticsHandler = nil
         dropPostponedFrame(.skipped)
-        // Before the meshes go. Nothing here waits for the views' render threads or the GPU.
-        directFrameDrivers.forEach { $0.driver?.retire() }
-        directFrameDrivers = []
         resourcePreparer.cancelAll()
         clearResourceCache()
         isTornDown = true
@@ -1537,11 +1530,6 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Diagnostics for tests: whether `reference` is resident in the texture cache.
     func isTextureResident(_ reference: TextureReference) -> Bool {
         resourceCache.hasCachedTexture(reference)
-    }
-
-    /// Diagnostics for tests: whether the mesh generation `key` is resident in the mesh cache.
-    func isMeshResident(_ key: RenderMeshResourceKey) -> Bool {
-        resourceCache.hasValidBuffers(for: key)
     }
 
     /// Diagnostics for tests: the resident texture for `reference`, if any.
@@ -3605,28 +3593,12 @@ public final class MetalRenderer: @MainActor Renderer {
             )
         }
 
-        return await renderRasterStill(.scene(scene, camera: cameraNode), size: size, options: options)
-    }
-
-    /// Renders a still of a direct frame: the stock raster path draws the frame's values, with no
-    /// ``Scene`` collected (see ``DirectRenderFrame``). Returns nil, describing why in ``lastRenderFailure``,
-    /// in path-tracer mode, when a mesh of the frame is not resident, when a material is not yet
-    /// supported by direct frames, on an encoding or GPU failure and on task cancellation. A failed frame
-    /// uploads, releases and clears nothing.
-    public func renderImage(_ frame: DirectRenderFrame, size: CGSize,
-                            options: RenderImageOptions = RenderImageOptions()) async -> RenderedImage? {
-        guard renderMode == .realtime else {
-            lastRenderFailure = RenderFailure(stage: "direct frame",
-                                              message: "Direct frames render through the raster path only.")
-            return nil
-        }
-
-        return await renderRasterStill(.direct(frame), size: size, options: options)
+        return await renderRasterStill(scene: scene, camera: cameraNode, size: size, options: options)
     }
 
     /// A raster still. The scene and the renderer's settings are read when its turn comes, before the first
     /// suspension when no other still is under way; then the main actor is free until the GPU is done.
-    private func renderRasterStill(_ input: RasterStillInput, size: CGSize,
+    private func renderRasterStill(scene: Scene, camera cameraNode: Node, size: CGSize,
                                    options: RenderImageOptions) async -> RenderedImage? {
         await stillQueue.enter()
         defer { stillQueue.leave() }
@@ -3635,7 +3607,7 @@ public final class MetalRenderer: @MainActor Renderer {
             lastRenderFailure = cancellation
             return nil
         }
-        guard let still = encodeRasterOutput(input, size: size, options: options) else {
+        guard let still = encodeRasterOutput(scene: scene, camera: cameraNode, size: size, options: options) else {
             return nil
         }
 
@@ -3837,7 +3809,8 @@ public final class MetalRenderer: @MainActor Renderer {
         defer { if !submitted { renderViewSlots.signalFrameCompleted(slot: slot) } }
         let previousRevision = surface.revision
         _ = encodeRasterOutput(
-            .scene(scene, camera: cameraNode),
+            scene: scene,
+            camera: cameraNode,
             size: CGSize(width: surface.width, height: surface.height),
             options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: false),
             renderViewSurface: surface,
@@ -3881,7 +3854,8 @@ public final class MetalRenderer: @MainActor Renderer {
     }
 
     private func encodeRasterOutput(
-        _ input: RasterStillInput,
+        scene: Scene,
+        camera cameraNode: Node,
         size: CGSize,
         options: RenderImageOptions,
         renderViewSurface: RenderViewSurface? = nil,
@@ -3907,24 +3881,14 @@ public final class MetalRenderer: @MainActor Renderer {
 
         guard (try? loadCoreResourcesIfNeeded()) != nil,
               let pipeline = forwardPass.singleSamplePipeline,
-              let downsamplePipeline else {
+              let downsamplePipeline,
+              let camera = cameraNode.getComponent(CameraComponent.self) else {
             return nil
-        }
-        // A scene draws through its camera node's camera; a direct frame brings its own.
-        var sceneCamera: CameraComponent?
-        if case .scene(_, let cameraNode) = input {
-            guard let camera = cameraNode.getComponent(CameraComponent.self) else { return nil }
-            sceneCamera = camera
         }
         guard !options.includesPostProcessing || rasterPostProcessPass.isReady else {
             return nil
         }
-        if case .direct(let frame) = input, let failure = directFrameFailure(frame) {
-            lastRenderFailure = failure
-            return nil
-        }
-
-        applySceneBackgroundEnvironment(input.environment.background)
+        applySceneBackgroundEnvironment(scene.environment.background)
         let colorFormat = configuration.metalColorPixelFormat
         let dynamicTextureScope: DynamicTexturePreparationScope
         if let renderViewSurface {
@@ -4004,35 +3968,14 @@ public final class MetalRenderer: @MainActor Renderer {
                 depthStencilFormat: .depth32Float
             )
 
-            // A scene is collected now; a direct frame is captured as it is. Either way the passes below
-            // read only the snapshot.
-            var submission: SceneRenderSubmission?
-            let rasterFrameSnapshot: RenderFrameSnapshot
-            switch input {
-            case .scene(let scene, _):
-                guard let sceneCamera else { return false }
-                let collected = captureSceneStill(scene, camera: sceneCamera, target: target,
-                                                  settings: frameSettings, frameTarget: frameTarget,
-                                                  options: options, stats: &stats)
-                submission = collected.submission
-                rasterFrameSnapshot = collected.snapshot
-            case .direct(let frame):
-                rasterFrameSnapshot = RenderFrameSnapshot(
-                    direct: frame,
-                    camera: frame.camera.snapshot(width: target.targetWidth, height: target.targetHeight),
-                    ambientLight: directAmbientLight(frame.environment),
-                    settings: frameSettings,
-                    target: frameTarget)
-                stats.sceneTriangleCount = rasterFrameSnapshot.sceneTriangleCount
-            }
+            // The passes below read only the snapshot.
+            let (submission, rasterFrameSnapshot) = captureSceneStill(
+                scene, camera: camera, target: target, settings: frameSettings, frameTarget: frameTarget,
+                options: options, stats: &stats)
             let viewProjectionMatrix = rasterFrameSnapshot.camera.viewProjectionMatrix
             let cameraPosition = rasterFrameSnapshot.camera.position
             defer {
-                // Only a scene's frame decides residency: a direct frame neither hands off preparation
-                // pins nor releases what the scene keeps.
-                if let submission, case .scene(let scene, _) = input {
-                    pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
-                }
+                pruneRendererCachesIfNeeded(scene: scene, submission: submission, stats: &stats)
                 if collectsDetailedStats {
                     stats.meshBufferCacheCount = resourceCache.meshBufferCacheCount
                     stats.meshBufferMemoryByteCount = resourceCache.meshBufferMemoryByteCount
@@ -4110,31 +4053,23 @@ public final class MetalRenderer: @MainActor Renderer {
                 from: rasterFrameSnapshot, shadowFrame: shadowFrame, updatesShadowSlotOwners: false,
                 cachesPointShadows: false, reusesCascadeTexels: stillsReuseCascadeTexels
             )
-            // A scene uploads what it lacks; a direct frame draws resident meshes only.
-            if let submission {
-                var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
-                var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
+            var meshUploadRequestKeys = Set<RenderMeshResourceKey>()
+            var meshUploadRequests = frameResourcePreparer.prepareVisibleMeshes(
+                submission: submission,
+                snapshot: rasterFrameSnapshot,
+                culledObjectIDs: nil,
+                requestedKeys: &meshUploadRequestKeys,
+                stats: &stats
+            )
+            if shadowStage.needsShadowMeshes {
+                meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
                     submission: submission,
                     snapshot: rasterFrameSnapshot,
-                    culledObjectIDs: nil,
                     requestedKeys: &meshUploadRequestKeys,
                     stats: &stats
-                )
-                if shadowStage.needsShadowMeshes {
-                    meshUploadRequests.append(contentsOf: frameResourcePreparer.prepareShadowMeshes(
-                        submission: submission,
-                        snapshot: rasterFrameSnapshot,
-                        requestedKeys: &meshUploadRequestKeys,
-                        stats: &stats
-                    ))
-                }
-                guard resourceCache.uploadBuffers(for: meshUploadRequests, frameSlot: frameSlot,
-                                                  stats: &stats) else {
-                    stats.frameStatus = .failedRenderEncoding
-                    return false
-                }
-            } else if case .direct(let frame) = input, let failure = directFrameResidencyFailure(frame) {
-                lastRenderFailure = failure
+                ))
+            }
+            guard resourceCache.uploadBuffers(for: meshUploadRequests, frameSlot: frameSlot, stats: &stats) else {
                 stats.frameStatus = .failedRenderEncoding
                 return false
             }
@@ -4422,8 +4357,7 @@ public final class MetalRenderer: @MainActor Renderer {
             // The still's aspect override has been restored by the scene-encode closure by now, but
             // the world-radius AO terms only read aspect-independent projection entries (P11 and
             // the depth column), so the live-aspect projection matrix is safe here.
-            let postProjectionMatrix = sceneCamera?.projectionMatrix
-                ?? input.directCameraProjectionMatrix ?? Matrix4x4.identity()
+            let postProjectionMatrix = camera.projectionMatrix
             let postUniforms = GPURasterPostUniforms(
                 tintAndSaturation: postSettings.colorGrading.gpuTintAndSaturation,
                 gradeParams: postSettings.colorGrading.gpuParams,
@@ -4511,80 +4445,6 @@ public final class MetalRenderer: @MainActor Renderer {
             capturesRayTracedSceneSnapshot: tracesRays
         )
         return (submission, frame)
-    }
-
-    // MARK: - Direct frames
-
-    /// Why `frame` cannot render, checked before anything is encoded; nil when it can.
-    private func directFrameFailure(_ frame: DirectRenderFrame) -> RenderFailure? {
-        frame.failure(isResident: resourceCache.hasValidBuffers(for:))
-    }
-
-    /// The failure of a frame whose meshes are not all resident; nil when they are.
-    private func directFrameResidencyFailure(_ frame: DirectRenderFrame) -> RenderFailure? {
-        frame.residencyFailure(isResident: resourceCache.hasValidBuffers(for:))
-    }
-
-    /// The ambient fill a direct frame's environment resolves to, as a scene's collection resolves it.
-    private func directAmbientLight(_ environment: SceneEnvironment) -> Vector3 {
-        environment.resolvedAmbientLight(rendererDefault: sceneRenderCollector.defaultAmbientLight)
-    }
-
-    /// The settings a direct view draws with, as they are now.
-    var directViewLook: DirectViewLook {
-        var settings = forwardRenderSettingsSnapshot()
-        // Its lookup tables belong to the renderer's own passes; without them the sun would be black.
-        settings.atmosphere.isEnabled = false
-
-        return DirectViewLook(
-            settings: settings, defaultAmbientLight: sceneRenderCollector.defaultAmbientLight,
-            defaultClearColor: configuration.metalClearColor, colorFormat: configuration.colorFormat)
-    }
-
-    /// The format direct views and stills draw their output in.
-    var directColorPixelFormat: MTLPixelFormat { configuration.metalColorPixelFormat }
-
-    /// `setup` as this device can draw it, its graph checked.
-    func directViewPassKey(for setup: DirectRenderSetup) throws(DirectPassError) -> DirectViewPassKey {
-        try setup.passes.check()
-        return DirectViewPassKey(sampleCount: Self.supportedRasterSampleCount(setup.sampleCount, device: device),
-                                 hostPasses: setup.passes)
-    }
-
-    /// Makes what takes a direct view's frames to the GPU, on a command queue of its own.
-    func makeDirectFrameDriver(
-        setup: DirectRenderSetup, admission: DirectFrameAdmission? = nil, source: @escaping DirectFrameSource,
-        eventHandler: (@Sendable (DirectFrameEvent) -> Void)?
-    ) throws -> DirectFrameDriver {
-        let passKey = try directViewPassKey(for: setup)
-        let driver = DirectFrameDriver(
-            resources: try makeDirectResources(queueLabel: "Atomic Direct View"),
-            admission: admission ?? directViewAdmission, look: directViewLook, passKey: passKey,
-            completionPolicy: commandCompletionPolicy, source: source, eventHandler: eventHandler)
-        directFrameDrivers.removeAll { $0.driver == nil }
-        directFrameDrivers.append(WeakDirectFrameDriver(driver: driver))
-        return driver
-    }
-
-    /// Makes what draws a still with a direct view's passes, on a command queue of its own.
-    func makeDirectStill(width: Int, height: Int, setup: DirectRenderSetup) throws -> DirectStill {
-        let passKey = try directViewPassKey(for: setup)
-        guard configuration.colorFormat != .extendedLinear else {
-            throw RenderFailure(stage: "direct still", message: "Stills of extended linear output are not supported.")
-        }
-
-        return DirectStill(resources: try makeDirectResources(queueLabel: "Atomic Direct Still"), look: directViewLook,
-                           passKey: passKey, completionPolicy: commandCompletionPolicy, width: width, height: height)
-    }
-
-    /// What direct passes are built from: this renderer's device, shaders and meshes, and a queue of their own.
-    private func makeDirectResources(queueLabel: String) throws -> DirectFrameDriver.Resources {
-        guard !isTornDown else { throw MetalRendererError.rendererTornDown }
-        guard let queue = device.makeCommandQueue() else { throw MetalRendererError.deviceInitFailed }
-
-        queue.label = queueLabel
-        return DirectFrameDriver.Resources(device: device, queue: queue, library: try shaderLibrary(),
-                                           cache: resourceCache, colorPixelFormat: directColorPixelFormat)
     }
 
     /// Progressive path-tracer still (see the ``Renderer`` protocol requirement). For a non-path-tracer
