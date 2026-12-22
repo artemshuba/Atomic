@@ -206,6 +206,36 @@ final class DirectionalShadowCacheTests: XCTestCase {
                        Set([box(0, 0, 0), box(5, 0, 0), box(6, 0, 0), box(9, 0, 0)].map { "\($0)" }))
     }
 
+    /// A scene built again draws the same things from new nodes: only what differs is drawn again.
+    func testCastersThatComeBackUnderNewKeysAreNoChange() {
+        let before = (0..<4).map {
+            DirectionalShadowCache.Caster(key: UInt64($0), signature: $0 / 2, bounds: box(Float($0) * 5, 0, 0))
+        }
+        var after = before
+        for index in after.indices {
+            after[index].key += 100
+        }
+        XCTAssertEqual(DirectionalShadowCache.changes(from: before, to: after), .none)
+
+        after[3].bounds = box(40, 0, 0)
+        let changes = DirectionalShadowCache.changes(from: before, to: after)
+        XCTAssertEqual(Set(changes.bounds.map { "\($0)" }), Set([box(15, 0, 0), box(40, 0, 0)].map { "\($0)" }))
+        XCTAssertFalse(DirectionalShadowCache.changes(from: before, to: Array(after.dropLast())).bounds.isEmpty)
+    }
+
+    /// Thousands of casters change at once when a host builds another scene: joining them must not hold up a frame.
+    func testMergingManyRectanglesStaysCheapAndCoversThemAll() {
+        let rects = (0..<4000).map { index in
+            let column = index % 80 * 7, row = index / 80 * 9
+            return GridRect(columns: column..<(column + 2), rows: row..<(row + 3))
+        }
+        let start = ContinuousClock.now
+        let merged = DirectionalShadowCache.merged(rects)
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(200))
+        XCTAssertLessThanOrEqual(merged.count, DirectionalShadowCache.maxRectsPerCascade)
+        XCTAssertTrue(rects.allSatisfy { rect in merged.contains { $0.intersection(rect) == rect } })
+    }
+
     func testMergingJoinsOnlyRectanglesThatCostNoMoreTogether() {
         let strip = GridRect(columns: 0..<4, rows: 0..<64)
         let band = GridRect(columns: 4..<64, rows: 0..<3)
@@ -221,7 +251,7 @@ final class DirectionalShadowCacheTests: XCTestCase {
 /// map and show the picture drawing every cascade whole shows.
 @MainActor
 final class DirectionalShadowCacheRenderTests: XCTestCase {
-    private func makeScene() -> (Scene, Node) {
+    private func makeScene(post: Mesh = Primitives.cube(size: 1)) -> (Scene, Node) {
         let scene = Scene(environment: SceneEnvironment(
             background: .color(Vector3(0.4, 0.5, 0.6), colorEncoding: .linear),
             ambientLight: .color(Vector3(0.12, 0.12, 0.14))
@@ -233,7 +263,6 @@ final class DirectionalShadowCacheRenderTests: XCTestCase {
         sun.lookAt(target: .zero)
         scene.addMesh(name: "Ground", mesh: Primitives.plane(width: 240, depth: 240),
                       material: BasicMaterial(color: Vector3(0.5, 0.55, 0.5)), castsShadows: false)
-        let post = Primitives.cube(size: 1)
         let material = BasicMaterial(color: Vector3(0.7, 0.4, 0.25), roughness: 0.7)
         for x in stride(from: -40, through: 40, by: 5) {
             for z in stride(from: -60, through: 10, by: 5) {
@@ -243,6 +272,36 @@ final class DirectionalShadowCacheRenderTests: XCTestCase {
             }
         }
         return (scene, camera)
+    }
+
+    /// A host that builds its scene again after an edit hands over new nodes with the meshes it had: the maps keep
+    /// what they hold but where the edit was, and show it.
+    func testASceneBuiltAgainDrawsOnlyWhatChangedAndTheSamePicture() async throws {
+        let size = CGSize(width: 192, height: 128)
+        let post = Primitives.cube(size: 1)
+        let cached = try MetalRenderer()
+        cached.stillsReuseCascadeTexels = true
+        let (before, firstCamera) = makeScene(post: post)
+        _ = await cached.renderImage(scene: before, camera: firstCamera, size: size, supersampleFactor: 1)
+
+        let (after, camera) = makeScene(post: post)
+        let moved = try XCTUnwrap(after.root.children.first {
+            $0.name == "Post" && $0.position.x == 0 && $0.position.z == -5
+        })
+        moved.position.x += 1.5
+        let keptImage = await cached.renderImage(scene: after, camera: camera, size: size, supersampleFactor: 1)
+        let stats = cached.lastOffscreenRasterStats
+        let wholeImage = await (try MetalRenderer()).renderImage(scene: after, camera: camera, size: size,
+                                                                 supersampleFactor: 1)
+
+        let kept = try XCTUnwrap(keptImage), whole = try XCTUnwrap(wholeImage)
+        let differing = zip(kept.rgba8Pixels, whole.rgba8Pixels).filter { abs(Int($0) - Int($1)) > 2 }.count
+        XCTAssertLessThanOrEqual(differing, kept.rgba8Pixels.count / 1000)
+        let mapSize = cached.shadowSettings.mapSize
+        let drawn = Double(stats.shadowCascadeDrawnTexelCount)
+            / Double(mapSize * mapSize * cached.activeDirectionalCascades.count)
+        XCTAssertGreaterThan(drawn, 0)
+        XCTAssertLessThan(drawn, 0.25)
     }
 
     func testAPanningCameraDrawsAFractionOfTheMapsAndTheSamePicture() async throws {

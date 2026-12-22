@@ -115,6 +115,90 @@ final class OrbitCameraRigTests: XCTestCase {
         resetInput()
     }
 
+    /// Pointer events at 60 Hz under a 120 Hz display: without easing every other frame repeats the last.
+    @MainActor
+    func testAnEasedDragMovesTheCameraInEveryFrame() {
+        let input = Input()
+        input.setLeftMouseButtonPressed(true)
+
+        XCTAssertGreaterThan(repeatedYaws(easingTime: 0, input: input), 50)
+        XCTAssertLessThanOrEqual(repeatedYaws(easingTime: 0.045, input: input), 1)
+    }
+
+    /// Easing changes when the camera arrives, not where, and lets go of a drag without a jolt.
+    @MainActor
+    func testAnEasedDragEndsWhereADirectOneDoes() {
+        let direct = draggedController(easingTime: 0)
+        let eased = draggedController(easingTime: 0.045)
+
+        XCTAssertEqual(eased.steps.reduce(0, +), direct.steps.reduce(0, +), accuracy: 0.002)
+        for (step, next) in zip(eased.steps, eased.steps.dropFirst()) {
+            XCTAssertLessThan(abs(next - step), 0.2 * (eased.steps.map(abs).max() ?? 0))
+        }
+    }
+
+    @MainActor
+    func testADirectPanIsEasedAndNoneOfItIsLost() {
+        let controller = OrbitCameraControllerComponent(rig: OrbitCameraRig(distance: 4), input: Input())
+        controller.motionSettings.dragEasingTime = 0.045
+        var expected = controller.rig
+        for _ in 0..<10 {
+            controller.pan(byScreenDelta: Vector2(4, 2), mode: .groundPlane)
+            expected.pan(mouseDelta: Vector2(4, 2), mode: .groundPlane)
+        }
+        XCTAssertEqual(controller.rig.target.x, 0)
+
+        for _ in 0..<120 { controller.update(deltaTime: 1.0 / 120.0) }
+        XCTAssertLessThan((controller.rig.target - expected.target).length(), 0.0001)
+    }
+
+    @MainActor
+    func testASceneBuiltAgainGoesOnWithTheCamerasMotion() {
+        let controller = draggedController(easingTime: 0.045, glideFrames: 5).controller
+        let next = OrbitCameraControllerComponent(rig: controller.rig, motionSettings: controller.motionSettings,
+                                                  input: controller.input)
+        next.continueMotion(of: controller)
+        for _ in 0..<20 {
+            controller.update(deltaTime: 1.0 / 120.0)
+            next.update(deltaTime: 1.0 / 120.0)
+        }
+        XCTAssertEqual(next.rig.yaw, controller.rig.yaw)
+        XCTAssertNotEqual(next.motionSnapshot.yawVelocity, 0)
+    }
+
+    /// How many of 120 frames of a drag with an event in every other one show the view of the frame before.
+    @MainActor
+    private func repeatedYaws(easingTime: Float, input: Input) -> Int {
+        let controller = OrbitCameraControllerComponent(rig: OrbitCameraRig(), input: input)
+        controller.motionSettings.dragEasingTime = easingTime
+        var repeated = 0
+        for frame in 0..<120 {
+            let yaw = controller.rig.yaw
+            input.setMouseDelta(Vector2(frame.isMultiple(of: 2) ? 6 : 0, 0))
+            controller.update(deltaTime: 1.0 / 120.0)
+            if controller.rig.yaw == yaw { repeated += 1 }
+        }
+        return repeated
+    }
+
+    /// A controller dragged for half a second and let go, and how far each frame turned it.
+    @MainActor
+    private func draggedController(easingTime: Float, glideFrames: Int = 240)
+        -> (controller: OrbitCameraControllerComponent, steps: [Float]) {
+        let input = Input()
+        let controller = OrbitCameraControllerComponent(rig: OrbitCameraRig(), input: input)
+        controller.motionSettings.dragEasingTime = easingTime
+        var steps: [Float] = []
+        for frame in 0..<(60 + glideFrames) {
+            let yaw = controller.rig.yaw
+            input.setLeftMouseButtonPressed(frame < 60)
+            input.setMouseDelta(Vector2(frame < 60 ? 3 : 0, 0))
+            controller.update(deltaTime: 1.0 / 120.0)
+            steps.append(controller.rig.yaw - yaw)
+        }
+        return (controller, steps)
+    }
+
     @MainActor
     func testOrbitCanRequireModifier() {
         resetInput()

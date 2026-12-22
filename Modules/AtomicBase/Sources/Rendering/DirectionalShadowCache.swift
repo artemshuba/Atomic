@@ -55,6 +55,9 @@ struct DirectionalShadowCache {
 
     /// Most rectangles one cascade draws in a frame; more merge into their bounds.
     static let maxRectsPerCascade = 8
+    /// Most rectangles kept apart while they are being joined. Past it so much of the map has changed that finding
+    /// which of them join costs more than drawing their bounds: a scene built anew changes thousands of casters.
+    private static let maxRectsWhileMerging = 64
 
     /// What each cascade's slice holds, `nil` when nothing the cache can vouch for.
     private var held: [DirectionalShadowWindow?] = []
@@ -134,31 +137,34 @@ struct DirectionalShadowCache {
     /// Joins rectangles whose bounds cost no more texels than the two drawn apart, and joins them all
     /// once there are more than ``maxRectsPerCascade``.
     static func merged(_ rects: [DirectionalShadowWindow.GridRect]) -> [DirectionalShadowWindow.GridRect] {
-        var rects = rects
-        var joined = true
+        var apart: [DirectionalShadowWindow.GridRect] = []
 
-        while joined {
-            joined = false
-            search: for first in rects.indices {
-                for second in rects.indices where second > first {
-                    let bounds = rects[first].bounds(with: rects[second])
-                    guard bounds.texelCount <= rects[first].texelCount + rects[second].texelCount else { continue }
-                    rects[first] = bounds
-                    rects.remove(at: second)
-                    joined = true
-                    break search
-                }
+        for rect in rects {
+            // A rectangle that grew by joining one may now join another it did not before.
+            var grown = rect
+            while let index = apart.firstIndex(where: {
+                $0.bounds(with: grown).texelCount <= $0.texelCount + grown.texelCount
+            }) {
+                grown = grown.bounds(with: apart.remove(at: index))
             }
+            apart.append(grown)
+
+            guard apart.count <= maxRectsWhileMerging else { return [bounds(of: rects)] }
         }
 
-        if rects.count > maxRectsPerCascade {
-            return [rects.dropFirst().reduce(rects[0]) { $0.bounds(with: $1) }]
-        }
-        return rects
+        return apart.count > maxRectsPerCascade ? [bounds(of: apart)] : apart
+    }
+
+    /// The rectangle round all of `rects`, which has at least one.
+    private static func bounds(of rects: [DirectionalShadowWindow.GridRect]) -> DirectionalShadowWindow.GridRect {
+        rects.dropFirst().reduce(rects[0]) { $0.bounds(with: $1) }
     }
 
     /// The casters that appeared, went or changed from `previous` to `current`. Several casters that
     /// share a key compare as one, in order.
+    ///
+    /// A caster that went where another appeared with the very same depths is no change: a host that builds its scene
+    /// again draws the same meshes in the same places from nodes with new keys.
     static func changes(from previous: [Caster], to current: [Caster]) -> CasterChanges {
         if previous == current { return .none }
         let old = merged(previous)
@@ -169,17 +175,27 @@ struct DirectionalShadowCache {
             if let bounds { changes.bounds.append(bounds) } else { changes.isUnbounded = true }
         }
 
+        var gone: [Int: [Caster]] = [:]
         for (key, was) in old {
-            if let now = new.removeValue(forKey: key) {
-                guard now.signature != was.signature || now.bounds != was.bounds else { continue }
-                record(was.bounds)
-                record(now.bounds)
+            guard let now = new.removeValue(forKey: key) else {
+                gone[was.signature, default: []].append(was)
+                continue
+            }
+            guard now.signature != was.signature || now.bounds != was.bounds else { continue }
+
+            record(was.bounds)
+            record(now.bounds)
+        }
+
+        for now in new.values {
+            if let same = gone[now.signature]?.firstIndex(where: { $0.bounds == now.bounds }) {
+                gone[now.signature]?.remove(at: same)
             } else {
-                record(was.bounds)
+                record(now.bounds)
             }
         }
-        for now in new.values {
-            record(now.bounds)
+        for was in gone.values.joined() {
+            record(was.bounds)
         }
         return changes
     }

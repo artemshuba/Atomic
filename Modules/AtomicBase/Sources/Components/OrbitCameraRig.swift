@@ -156,6 +156,12 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
     public var panDeceleration: Float
     /// Exponential deceleration applied to zoom easing.
     public var zoomDeceleration: Float
+    /// The time, seconds, in which the camera comes most of the way (63 %) to where a drag has taken it. `0`, the
+    /// default, moves it at once.
+    ///
+    /// Pointer events come at a rate of their own, slower than a fast display's and uneven where the app is busy; a
+    /// camera that eases after them moves in every frame.
+    public var dragEasingTime: Float
     /// Orbit velocity threshold below which orbit momentum stops.
     public var minimumOrbitVelocity: Float
     /// Pan velocity threshold below which pan momentum stops.
@@ -169,6 +175,7 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
         orbitDeceleration: Float = 10,
         panDeceleration: Float = 12,
         zoomDeceleration: Float = 14,
+        dragEasingTime: Float = 0,
         minimumOrbitVelocity: Float = 0.02,
         minimumPanVelocity: Float = 0.02,
         minimumZoomVelocity: Float = 0.01
@@ -177,6 +184,7 @@ public struct OrbitCameraMotionSettings: Sendable, Equatable {
         self.orbitDeceleration = orbitDeceleration
         self.panDeceleration = panDeceleration
         self.zoomDeceleration = zoomDeceleration
+        self.dragEasingTime = dragEasingTime
         self.minimumOrbitVelocity = minimumOrbitVelocity
         self.minimumPanVelocity = minimumPanVelocity
         self.minimumZoomVelocity = minimumZoomVelocity
@@ -253,6 +261,9 @@ public struct OrbitCameraMotionSnapshot: Sendable, Equatable {
 /// ``motionSettings``, animates focus changes, and writes the result to the node's transform.
 @MainActor
 public final class OrbitCameraControllerComponent: Component {
+    /// What is left of a drag, pixels, once the camera has come to where it was taken.
+    private static let settledTravel: Float = 0.01
+
     /// Node this component is attached to.
     public weak var node: Node?
     /// Input scope shared with this viewport’s capture and selection. One camera consumes its deltas.
@@ -293,6 +304,9 @@ public final class OrbitCameraControllerComponent: Component {
     /// The pointer's motion over the last moments of an orbit and of a pan, which the glide after it starts from.
     private var orbitDrag = OrbitCameraDragMotion()
     private var panDrag = OrbitCameraDragMotion()
+    /// Pointer travel the camera has yet to follow (``OrbitCameraMotionSettings/dragEasingTime``), pixels.
+    private var pendingOrbit: Vector2 = .zero
+    private var pendingPan: Vector2 = .zero
     private var zoomTargetDistance: Float?
     private var focusAnimation: OrbitCameraFocusAnimation?
 
@@ -426,15 +440,15 @@ public final class OrbitCameraControllerComponent: Component {
             // The Shift + left-drag gesture pans in `shiftLeftPanMode` (e.g. `.groundPlane` for a
             // grab-the-ground pull); right-drag panning stays on `panMode` (e.g. `.screenPlane` height).
             let gestureMode: OrbitCameraPanMode = canPanWithLeftMouse ? shiftLeftPanMode : panMode
-            rig.pan(mouseDelta: mouseDelta, mode: gestureMode)
             panMomentumMode = gestureMode
+            pan(by: mouseDelta)
             panDrag.add(mouseDelta, duration: simulationDeltaTime)
             panVelocity = motionSettings.isEnabled ? panDrag.velocity : .zero
             orbitVelocity = .zero
             orbitDrag = OrbitCameraDragMotion()
         } else if isOrbiting {
             focusAnimation = nil
-            rig.orbit(mouseDelta: mouseDelta)
+            orbit(by: mouseDelta)
             orbitDrag.add(mouseDelta, duration: simulationDeltaTime)
             orbitVelocity = motionSettings.isEnabled ? orbitDrag.velocity : .zero
             panVelocity = .zero
@@ -445,6 +459,7 @@ public final class OrbitCameraControllerComponent: Component {
             applyMomentum(deltaTime: simulationDeltaTime)
             applyFocusAnimation(deltaTime: simulationDeltaTime)
         }
+        followDrag(deltaTime: simulationDeltaTime)
 
         if scrollDelta != 0 {
             focusAnimation = nil
@@ -539,8 +554,24 @@ public final class OrbitCameraControllerComponent: Component {
         panVelocity = .zero
         orbitDrag = OrbitCameraDragMotion()
         panDrag = OrbitCameraDragMotion()
+        pendingOrbit = .zero
+        pendingPan = .zero
         zoomTargetDistance = nil
         focusAnimation = nil
+    }
+
+    /// Goes on with the motion of `other`: its glide, what it has yet to follow of a drag, its zoom and its move to a
+    /// focus. For a scene built again under a moving camera, with ``rig`` taken over too.
+    public func continueMotion(of other: OrbitCameraControllerComponent) {
+        orbitVelocity = other.orbitVelocity
+        panVelocity = other.panVelocity
+        panMomentumMode = other.panMomentumMode
+        orbitDrag = other.orbitDrag
+        panDrag = other.panDrag
+        pendingOrbit = other.pendingOrbit
+        pendingPan = other.pendingPan
+        zoomTargetDistance = other.zoomTargetDistance
+        focusAnimation = other.focusAnimation
     }
 
     /// Repositions the rig so the camera sits at `position` looking along `forward`, keeping the
@@ -572,9 +603,17 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
-    /// Orbits immediately by explicit yaw/pitch angles in radians (no inertia).
+    /// Orbits by explicit yaw/pitch angles in radians without inertia: at once, or eased as a drag is
+    /// (``OrbitCameraMotionSettings/dragEasingTime``).
     public func orbit(yawRadians: Float, pitchRadians: Float = 0) {
         guard yawRadians != 0 || pitchRadians != 0 else { return }
+
+        if easesDrags, rig.orbitSensitivity > 0 {
+            stopGliding()
+            pendingOrbit = pendingOrbit + Vector2(-yawRadians, pitchRadians) / rig.orbitSensitivity
+            return
+        }
+
         resetMotion()
         rig.yaw += yawRadians
         rig.pitch += pitchRadians
@@ -582,9 +621,18 @@ public final class OrbitCameraControllerComponent: Component {
         applyRigToNode()
     }
 
-    /// Pans immediately by a screen-space delta (no inertia).
+    /// Pans by a screen-space delta without inertia: at once, or eased as a drag is
+    /// (``OrbitCameraMotionSettings/dragEasingTime``).
     public func pan(byScreenDelta delta: Vector2, mode: OrbitCameraPanMode? = nil) {
         guard delta != .zero else { return }
+
+        if easesDrags {
+            stopGliding()
+            panMomentumMode = mode ?? panMode
+            pendingPan = pendingPan + delta
+            return
+        }
+
         resetMotion()
         rig.pan(mouseDelta: delta, mode: mode ?? panMode)
         applyRigToNode()
@@ -607,7 +655,62 @@ public final class OrbitCameraControllerComponent: Component {
     }
 
     private var hasMomentum: Bool {
-        orbitVelocity != .zero || panVelocity != .zero || zoomTargetDistance != nil || focusAnimation != nil
+        orbitVelocity != .zero || panVelocity != .zero || pendingOrbit != .zero || pendingPan != .zero
+            || zoomTargetDistance != nil || focusAnimation != nil
+    }
+
+    private var easesDrags: Bool { motionSettings.isEnabled && motionSettings.dragEasingTime > 0 }
+
+    /// Ends every motion but what the camera has yet to follow of a drag.
+    private func stopGliding() {
+        let pending = (orbit: pendingOrbit, pan: pendingPan)
+        resetMotion()
+        (pendingOrbit, pendingPan) = pending
+    }
+
+    private func orbit(by delta: Vector2) {
+        if easesDrags {
+            pendingOrbit = pendingOrbit + delta
+        } else {
+            rig.orbit(mouseDelta: delta)
+        }
+    }
+
+    private func pan(by delta: Vector2) {
+        if easesDrags {
+            pendingPan = pendingPan + delta
+        } else {
+            rig.pan(mouseDelta: delta, mode: panMomentumMode)
+        }
+    }
+
+    /// Moves the camera on to where the drags, and the glides after them, have taken it.
+    private func followDrag(deltaTime: Float) {
+        guard pendingOrbit != .zero || pendingPan != .zero else { return }
+
+        let share = easesDrags ? 1 - exp(-deltaTime / motionSettings.dragEasingTime) : 1
+        if let step = Self.takeStep(share, of: &pendingOrbit) { rig.orbit(mouseDelta: step) }
+        if let step = Self.takeStep(share, of: &pendingPan) { rig.pan(mouseDelta: step, mode: panMomentumMode) }
+    }
+
+    /// Takes `share` of the travel out of `pending`, or all of it once the rest is too little to see.
+    private static func takeStep(_ share: Float, of pending: inout Vector2) -> Vector2? {
+        guard pending != .zero else { return nil }
+
+        let step = pending.length() > settledTravel ? pending * share : pending
+        pending = pending - step
+        return step
+    }
+
+    /// The pointer travel the camera follows, pixels per second, and how fast that changes: of the glide itself, or of
+    /// what is easing after it.
+    private func followedTravel(velocity: Vector2, minimum: Float, deceleration: Float,
+                                pending: Vector2) -> (velocity: Vector2, acceleration: Vector2) {
+        let aimed = velocity.length() > minimum ? velocity : .zero
+        guard easesDrags else { return (aimed, aimed * -max(0, deceleration)) }
+
+        let followed = pending / motionSettings.dragEasingTime
+        return (followed, (aimed - followed) / motionSettings.dragEasingTime)
     }
 
     private func resolvedChannelMotion() -> OrbitCameraChannelMotion {
@@ -634,12 +737,13 @@ public final class OrbitCameraControllerComponent: Component {
         var yawAcceleration: Float = 0
         var pitchVelocity: Float = 0
         var pitchAcceleration: Float = 0
-        if orbitVelocity.length() > motionSettings.minimumOrbitVelocity {
-            yawVelocity = -orbitVelocity.x * rig.orbitSensitivity
-            pitchVelocity = orbitVelocity.y * rig.orbitSensitivity
-            let orbitDeceleration = max(0, motionSettings.orbitDeceleration)
-            yawAcceleration = -orbitDeceleration * yawVelocity
-            pitchAcceleration = -orbitDeceleration * pitchVelocity
+        let orbit = followedTravel(velocity: orbitVelocity, minimum: motionSettings.minimumOrbitVelocity,
+                                   deceleration: motionSettings.orbitDeceleration, pending: pendingOrbit)
+        if orbit.velocity != .zero {
+            yawVelocity = -orbit.velocity.x * rig.orbitSensitivity
+            pitchVelocity = orbit.velocity.y * rig.orbitSensitivity
+            yawAcceleration = -orbit.acceleration.x * rig.orbitSensitivity
+            pitchAcceleration = orbit.acceleration.y * rig.orbitSensitivity
 
             let pressesPastMaximum = rig.pitch >= rig.maxPitch && pitchVelocity > 0
             let pressesPastMinimum = rig.pitch <= rig.minPitch && pitchVelocity < 0
@@ -658,12 +762,12 @@ public final class OrbitCameraControllerComponent: Component {
             }
         }
 
-        if panVelocity.length() > motionSettings.minimumPanVelocity {
-            let panDeceleration = max(0, motionSettings.panDeceleration)
-            let panAcceleration = panVelocity * -panDeceleration
-            let mappedVelocity = mappedPanVelocity(panVelocity, mode: panMomentumMode)
-            let mappedAcceleration = mappedPanVelocity(panAcceleration, mode: panMomentumMode)
-            let mappedYawDerivative = mappedPanYawDerivative(panVelocity, mode: panMomentumMode)
+        let pan = followedTravel(velocity: panVelocity, minimum: motionSettings.minimumPanVelocity,
+                                 deceleration: motionSettings.panDeceleration, pending: pendingPan)
+        if pan.velocity != .zero {
+            let mappedVelocity = mappedPanVelocity(pan.velocity, mode: panMomentumMode)
+            let mappedAcceleration = mappedPanVelocity(pan.acceleration, mode: panMomentumMode)
+            let mappedYawDerivative = mappedPanYawDerivative(pan.velocity, mode: panMomentumMode)
             let panScale = rig.distance * rig.panSensitivity
             let panScaleVelocity = distanceVelocity * rig.panSensitivity
 
@@ -714,14 +818,14 @@ public final class OrbitCameraControllerComponent: Component {
         }
 
         if orbitVelocity.length() > motionSettings.minimumOrbitVelocity {
-            rig.orbit(mouseDelta: orbitVelocity * deltaTime)
+            orbit(by: orbitVelocity * deltaTime)
             orbitVelocity = damped(orbitVelocity, deceleration: motionSettings.orbitDeceleration, deltaTime: deltaTime)
         } else {
             orbitVelocity = .zero
         }
 
         if panVelocity.length() > motionSettings.minimumPanVelocity {
-            rig.pan(mouseDelta: panVelocity * deltaTime, mode: panMomentumMode)
+            pan(by: panVelocity * deltaTime)
             panVelocity = damped(panVelocity, deceleration: motionSettings.panDeceleration, deltaTime: deltaTime)
         } else {
             panVelocity = .zero
