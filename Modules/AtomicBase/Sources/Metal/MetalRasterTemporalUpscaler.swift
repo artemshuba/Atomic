@@ -1,5 +1,3 @@
-// atomic-feature: environment.raster_resolution_scale
-
 import Metal
 
 #if canImport(MetalFX)
