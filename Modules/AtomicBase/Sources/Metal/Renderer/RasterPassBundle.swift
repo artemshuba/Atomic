@@ -22,6 +22,7 @@ struct RasterPassBundle {
     let hiZCullingCoordinator: MetalHiZCullingCoordinator
     let velocityPass: MetalVelocityPass
     let temporalAAPass: MetalTemporalAAPass
+    let rasterTemporalUpscaler: MetalRasterTemporalUpscaler
     let ssgiPass: MetalScreenSpaceGIPass
     let ambientOcclusionPass: MetalAmbientOcclusionPass?
     let volumetricPass: MetalVolumetricPass?

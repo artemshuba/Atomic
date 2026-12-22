@@ -79,7 +79,11 @@ final class MetalFrameContext {
     /// HDR scene-colour target the forward/transparent/SSR nodes write and post reads (`nil` when the
     /// frame writes the drawable directly without an HDR intermediate).
     var sceneColor: MTLTexture? = nil
-    /// Reduced-size drawable-format post output under raster render scale, upscaled to the drawable.
+    /// The scene color as drawn, before the temporal resolve took its place in ``sceneColor``: what a temporal upscale
+    /// is made of. `nil` in every other frame.
+    var unresolvedSceneColor: MTLTexture? = nil
+    /// The post output that is upscaled to the drawable: reduced under raster render scale, in the drawable's format, or
+    /// in linear half floats for a temporal upscale, which full resolution has too.
     var scaledPostOutput: MTLTexture? = nil
     /// Shader-read copy of the scene colour for refraction sampling (refraction-split frames).
     var refraction: MTLTexture? = nil

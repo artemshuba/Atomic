@@ -11,6 +11,15 @@ struct MetalFrameGraphBuilder {
     /// These are the locals the former inline closure wall captured: the frozen frame snapshot, the
     /// worker frame plan booleans, the resolved MSAA/render-scale sizes and depth targets, and the
     /// shadow-stage plan. Bundling them keeps the builder's `build` free of renderer plumbing.
+    /// What a temporal upscale takes besides the frame's own textures.
+    struct TemporalUpscale {
+        /// How far the projection moved the picture, pixels.
+        let jitter: SIMD2<Float>
+        /// The size the view is drawn at while it rests, pixels.
+        let restingWidth: Int
+        let restingHeight: Int
+    }
+
     struct FrameGraphInputs {
         let incrementalShadows: Bool
         /// Seconds between the display's refreshes, which the surface atlas's traces keep a frame within.
@@ -57,6 +66,8 @@ struct MetalFrameGraphBuilder {
         /// and `sceneColorActive == true` (TAA replaces MSAA and resolves the scene-color
         /// intermediate). `viewProjectionMatrix`/`vp` carry the *jittered* projection when active.
         let taaActive: Bool
+        /// Set in a frame MetalFX rebuilds at full size (``MetalRasterTemporalUpscaler``).
+        let temporalUpscale: TemporalUpscale?
         /// History blend factor (``RendererAntiAliasingSettings/temporalFeedback``).
         let taaFeedback: Float
         /// Temporal dither frame shared by every screen-space dither that TAA history should
@@ -203,9 +214,13 @@ struct MetalFrameGraphBuilder {
             : nil
         // Render scale: the post pass writes into this reduced-size drawable-format target (instead of
         // straight to the drawable), which a final upscale pass magnifies to the full-resolution drawable.
-        // Declared at the reduced graph size; `nil` at full scale (post writes the drawable directly).
-        let scaledPostOutputResource: RenderGraph.ResourceHandle? = usesRasterRenderScale
-            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(configuration.metalColorPixelFormat, [.renderTarget, .shaderRead]))
+        // Declared at the reduced graph size; `nil` at full scale (post writes the drawable directly), unless MetalFX
+        // makes the full picture there too.
+        let upscalesPostOutput = usesRasterRenderScale || inputs.temporalUpscale != nil
+        let scaledPostFormat = inputs.temporalUpscale == nil
+            ? configuration.metalColorPixelFormat : MetalRasterTemporalUpscaler.colorFormat
+        let scaledPostOutputResource: RenderGraph.ResourceHandle? = upscalesPostOutput
+            ? graph.declareTransient("rasterScaledColor", descriptor: transientDescriptor(scaledPostFormat, [.renderTarget, .shaderRead]))
             : nil
         let refractionResource: RenderGraph.ResourceHandle? = usesRefractionSplit
             ? graph.declareTransient("refractionSource", descriptor: transientDescriptor(sceneColorFormat, [.shaderRead]))
@@ -1177,6 +1192,15 @@ struct MetalFrameGraphBuilder {
                         return
                     }
                     context.sceneColor = resolved
+                    // The resolved color still feeds the next frame's reflections and bounced light.
+                    if let upscale = inputs.temporalUpscale, let drawableTexture = context.drawableTexture,
+                       passes.rasterTemporalUpscaler.prepare(
+                           for: MetalRasterTemporalUpscaler.Key(
+                               inputWidth: upscale.restingWidth, inputHeight: upscale.restingHeight,
+                               outputWidth: drawableTexture.width, outputHeight: drawableTexture.height,
+                               depthFormat: motionDepth.pixelFormat, motionFormat: motion.pixelFormat)) {
+                        context.unresolvedSceneColor = graphSceneColor
+                    }
                     statsBox.stats.usedTemporalAntiAliasing = true
                 }
 
@@ -1237,19 +1261,19 @@ struct MetalFrameGraphBuilder {
             // At full scale the post pass writes the drawable directly (and marks the world colour done).
             // Under render scale it writes the reduced-size drawable-format target instead, and a
             // following upscale pass magnifies it to the full-resolution drawable.
-            let postWrites: [RenderGraph.ResourceHandle] = usesRasterRenderScale
+            let postWrites: [RenderGraph.ResourceHandle] = upscalesPostOutput
                 ? [scaledPostOutputResource!]
                 : [drawableResource, worldColorCompleteResource]
             graph.addPass("post", reads: postReads, writes: postWrites) {
                 guard context.pipelineFailure == nil else { return }
-                guard let graphSceneColor = context.sceneColor else {
+                guard let graphSceneColor = context.unresolvedSceneColor ?? context.sceneColor else {
                     context.pipelineFailure = .failedRenderEncoding
                     return
                 }
                 statsBox.stats.usedHDRSceneColor = hdrOrderingActive
                 // The post pass writes at the render (reduced) size into the scaled target, or full size
                 // into the drawable; the upscale to the drawable is a separate pass under render scale.
-                let postTarget = usesRasterRenderScale ? context.scaledPostOutput : context.drawableTexture
+                let postTarget = upscalesPostOutput ? context.scaledPostOutput : context.drawableTexture
                 guard let postTarget else {
                     context.pipelineFailure = .failedRenderEncoding
                     return
@@ -1341,12 +1365,34 @@ struct MetalFrameGraphBuilder {
             // fills the whole drawable — so editor chrome (foreground + grid/gizmo/selection/overlays)
             // then draws crisp at full resolution on top. This is the single scene/chrome resolution
             // boundary: scene + post reduced, everything after it full-res.
-            if usesRasterRenderScale, let scaledPostOutputResource {
+            if let scaledPostOutputResource {
                 graph.addPass("rasterScaleUpscale", reads: [scaledPostOutputResource], writes: [drawableResource, worldColorCompleteResource]) {
                     guard context.pipelineFailure == nil else { return }
                     guard let graphScaledPostOutput = context.scaledPostOutput,
                           let drawableTexture = context.drawableTexture else {
                         context.pipelineFailure = .failedRenderEncoding
+                        return
+                    }
+                    if let upscale = inputs.temporalUpscale, context.unresolvedSceneColor != nil,
+                       let motion = velocityPass.motionTexture,
+                       let depth = velocityPass.depthTexture,
+                       let upscaled = passes.rasterTemporalUpscaler.encode(
+                           MetalRasterTemporalUpscaler.Frame(
+                               color: graphScaledPostOutput, depth: depth, motion: motion, jitter: upscale.jitter),
+                           commandBuffer: cmd) {
+                        reducedResolutionCompositePass?.encode(
+                            source: upscaled,
+                            sourceDepth: upscaled,
+                            fullDepth: upscaled,
+                            target: drawableTexture,
+                            filter: .bilinear,
+                            depthSigma: 0.01,
+                            clearsTarget: true,
+                            ditherAmplitude: inputs.outputDithering
+                                ? MetalRenderer.outputDitherAmplitude(for: drawableTexture.pixelFormat) : 0,
+                            commandBuffer: cmd
+                        )
+                        statsBox.stats.usedTemporalRasterUpscaling = true
                         return
                     }
                     // The reduced output is opaque (alpha 1 from the post pass), so a bilinear magnify

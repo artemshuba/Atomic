@@ -43,6 +43,7 @@ final class RendererFeatureDefaultsTests: XCTestCase {
         XCTAssertEqual(renderer.shadowSettings.cascadeCount, 3)
         XCTAssertEqual(renderer.rasterSampleCount, 4)
         XCTAssertEqual(renderer.rasterResolutionScale, 1)
+        XCTAssertEqual(renderer.rasterUpscaling, .bilinear)
         XCTAssertTrue(renderer.bloom.isEnabled)
         XCTAssertTrue(renderer.specularAntialiasing.isEnabled)
         XCTAssertTrue(renderer.useGPULightTiling)

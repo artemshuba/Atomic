@@ -118,6 +118,15 @@ public final class MetalRenderer: @MainActor Renderer {
         get { rasterResolutionScaleStorage }
         set { rasterResolutionScaleStorage = max(0.5, min(1, newValue)) }
     }
+    /// What a live raster view is brought to the window's size with. `.bilinear` by default, which leaves a view at full
+    /// resolution as it is drawn; `.temporal` takes the place of the temporal resolve there.
+    public var rasterUpscaling = RendererRasterUpscaling.bilinear {
+        didSet {
+            guard rasterUpscaling != oldValue else { return }
+            // Settles again: each kind jitters over a cycle of its own.
+            taaHistoryInvalidationPending = true
+        }
+    }
     /// Whether the live raster view lowers its resolution while the camera or something in the scene moves and the GPU
     /// makes frames late, its own load or another program's: down to 0.6 of ``rasterResolutionScale``, in steps, and
     /// back as it recovers. A view at rest is drawn in full, and editor chrome always is. Off by default.
@@ -314,14 +323,14 @@ public final class MetalRenderer: @MainActor Renderer {
     /// Position in the TAA jitter sequence; advances once per live raster frame while TAA is on.
     private var taaFrameIndex: UInt32 = 0
     /// Bounded convergence window for the on-demand keepalive: re-armed to
-    /// ``taaSettleFrameCount`` whenever TAA history restarts converging (camera/content motion,
+    /// the jitter's cycle and ``taaSettleMargin`` whenever TAA history restarts converging (camera/content motion,
     /// invalidation), decremented once per rendered static frame, and reported through
     /// ``wantsContinuousRendering`` while nonzero — *genuine pending work*, never a bare
     /// in-flight flag (the on-demand idle contract).
     private var taaSettleFramesRemaining = 0
-    /// Frames TAA needs to converge after a discontinuity: one full jitter cycle plus the
-    /// ≈10-frame feedback time constant at the default 0.9.
-    private static let taaSettleFrameCount = 12
+    /// Frames TAA needs to converge after a discontinuity besides one full jitter cycle, for the feedback's time
+    /// constant of about 10 frames at the default 0.9.
+    private static let taaSettleMargin = 4
     /// HDR ordering: the scene-color transient's format while the HDR pipeline is active
     /// (TAA/SSGI) — scene-referred linear HDR, precise enough for temporal accumulation. The
     /// display-referred path keeps the native format resolved from `configuration.colorFormat` unchanged.
@@ -935,6 +944,7 @@ public final class MetalRenderer: @MainActor Renderer {
     static let debugVelocityDisplayScalePixels: Float = 16
     private let velocityPass: MetalVelocityPass
     private let temporalAAPass: MetalTemporalAAPass
+    private let rasterTemporalUpscaler: MetalRasterTemporalUpscaler
     private let ssgiPass: MetalScreenSpaceGIPass
     private let viewportOverlayPass: MetalViewportOverlayPass
     private let rasterPostProcessPass: MetalRasterPostProcessPass
@@ -1105,6 +1115,7 @@ public final class MetalRenderer: @MainActor Renderer {
         )
         self.spatialUpscaler = MetalSpatialUpscaler(device: device)
         self.temporalUpscaler = MetalTemporalUpscaler(device: device)
+        self.rasterTemporalUpscaler = MetalRasterTemporalUpscaler(device: device)
         self.temporalDenoisedUpscaler = MetalTemporalDenoisedUpscaler(device: device)
         self.pathTracerPreviewDriver = MetalPathTracerPreviewDriver(
             device: device,
@@ -1562,6 +1573,7 @@ public final class MetalRenderer: @MainActor Renderer {
         pathTracerCoordinator.reset()
         spatialUpscaler.reset()
         temporalUpscaler.reset()
+        rasterTemporalUpscaler.reset()
         temporalDenoisedUpscaler.reset()
         pathTracerPreviewDriver.resetPresentationResources()
         rasterPostProcessPass.reset()
@@ -2474,7 +2486,13 @@ public final class MetalRenderer: @MainActor Renderer {
         let motionScale = adaptsRasterResolution && usesAsyncWorkerSubmission
             ? resolutionMeter.scale(isMoving: isCameraMoving || isSceneMoving, at: motionTime) : 1
         drewReducedForMotion = motionScale < 1
-        let rasterScale = rasterResolutionScaleStorage * motionScale
+        // As bilinear upscaling does, MetalFX takes a frame the resolution of a busy view has been lowered for, but no
+        // smaller than it can rebuild.
+        let upscalesTemporally = rasterUpscaling == .temporal && taaActive && hdrOrderingActive
+            && accumulatedStillTarget == nil && reducedResolutionCompositePass != nil
+            && MetalRasterTemporalUpscaler.supports(device)
+        let rasterScale = max(rasterResolutionScaleStorage * motionScale,
+                              upscalesTemporally ? MetalRasterTemporalUpscaler.minimumScale : 0)
         let drawableWidth = rasterFrameSnapshot.target.width
         let drawableHeight = rasterFrameSnapshot.target.height
         let scaledRenderWidth = max(1, Int((Float(drawableWidth) * rasterScale).rounded()))
@@ -2491,6 +2509,12 @@ public final class MetalRenderer: @MainActor Renderer {
                 colorFormat: forwardColorFormat)
           : nil
         let usesRasterRenderScale = scaledTargets != nil
+        if !upscalesTemporally { rasterTemporalUpscaler.reset() }
+        let jitterSequenceLength = upscalesTemporally
+            ? MetalRasterTemporalUpscaler.jitterSequenceLength(scale: rasterResolutionScaleStorage)
+            : MetalTemporalAAPass.jitterSequenceLength
+        /// Frames the picture takes to settle: a cycle of the jitter and what the history still holds after it.
+        let settleFrameCount = Int(jitterSequenceLength) + Self.taaSettleMargin
         if !usesRasterRenderScale {
             // Release the reduced targets when the frame renders at native resolution.
             scaledForwardColorTexture = nil
@@ -2695,10 +2719,11 @@ public final class MetalRenderer: @MainActor Renderer {
             func restartTemporalHistory() {
                 velocityPass.invalidateHistory()
                 temporalAAPass.invalidateHistory()
+                rasterTemporalUpscaler.invalidateHistory()
                 ssgiPass.invalidateHistory()
                 screenSpaceReflectionPass.invalidateHistory()
                 taaPreviousViewProjection = nil
-                taaSettleFramesRemaining = Self.taaSettleFrameCount
+                taaSettleFramesRemaining = settleFrameCount
             }
             if taaHistoryInvalidationPending {
                 taaHistoryInvalidationPending = false
@@ -2758,12 +2783,12 @@ public final class MetalRenderer: @MainActor Renderer {
             // *unjittered* matrix so jitter itself never re-arms the window.
             let cameraMoved = taaPreviousViewProjection.map { $0.simdMatrix != viewProjectionMatrix.simdMatrix } ?? true
             if cameraMoved || velocityPass.hadObjectMotionLastEncode || contentSettles {
-                taaSettleFramesRemaining = Self.taaSettleFrameCount
+                taaSettleFramesRemaining = settleFrameCount
             } else if taaSettleFramesRemaining > 0 {
                 taaSettleFramesRemaining -= 1
             }
             taaPreviousViewProjection = viewProjectionMatrix
-            taaJitter = MetalTemporalAAPass.jitterOffset(index: taaFrameIndex)
+            taaJitter = MetalTemporalAAPass.jitterOffset(index: taaFrameIndex, sequenceLength: jitterSequenceLength)
             temporalDitherFrame = Float(taaFrameIndex % 1024)
             taaFrameIndex &+= 1
         } else {
@@ -2835,6 +2860,11 @@ public final class MetalRenderer: @MainActor Renderer {
             postForwardDepth: postForwardDepth,
             forwardPipeline: hdrForwardPipeline ?? forwardPipeline,
             taaActive: taaActive,
+            temporalUpscale: upscalesTemporally ? MetalFrameGraphBuilder.TemporalUpscale(
+                jitter: taaJitter,
+                restingWidth: max(renderWidth, Int((Float(drawableWidth) * rasterResolutionScaleStorage).rounded())),
+                restingHeight: max(renderHeight, Int((Float(drawableHeight) * rasterResolutionScaleStorage).rounded())))
+                : nil,
             taaFeedback: antiAliasingStorage.temporalFeedback,
             temporalDitherFrame: temporalDitherFrame,
             unjitteredViewProjectionMatrix: viewProjectionMatrix,
@@ -3075,6 +3105,7 @@ public final class MetalRenderer: @MainActor Renderer {
             hiZCullingCoordinator: hiZCullingCoordinator,
             velocityPass: velocityPass,
             temporalAAPass: temporalAAPass,
+            rasterTemporalUpscaler: rasterTemporalUpscaler,
             ssgiPass: ssgiPass,
             ambientOcclusionPass: ambientOcclusionPass,
             volumetricPass: volumetricPass,

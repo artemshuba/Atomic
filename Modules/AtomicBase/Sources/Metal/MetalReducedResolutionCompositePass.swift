@@ -3,7 +3,7 @@ import Metal
 /// GPU uniforms for ``MetalReducedResolutionCompositePass`` — mirrors the MSL
 /// `ReducedResolutionCompositeUniforms`.
 struct GPUReducedResolutionCompositeUniforms {
-    /// x = mode (0 bilinear / 1 depth-aware), y = depthSigma, zw = reserved.
+    /// x = mode (0 bilinear / 1 depth-aware), y = depthSigma, z = output dither amplitude, w = reserved.
     var params: SIMD4<Float>
 }
 
@@ -54,6 +54,7 @@ final class MetalReducedResolutionCompositePass {
     /// Composites `source` (reduced-res premultiplied HDR) over `target` at full resolution, source-over.
     /// `sourceDepth` / `fullDepth` are only read for `.depthAware` (pass any texture, e.g. 1×1, otherwise).
     /// `clearsTarget` is for the final opaque upscale. RGB is replaced over black and alpha stays opaque.
+    /// `ditherAmplitude` is for a source of more bits than the target; `.bilinear` only.
     func encode(
         source: MTLTexture,
         sourceDepth: MTLTexture,
@@ -62,6 +63,7 @@ final class MetalReducedResolutionCompositePass {
         filter: RendererUpsampleFilter,
         depthSigma: Float,
         clearsTarget: Bool = false,
+        ditherAmplitude: Float = 0,
         commandBuffer: MTLCommandBuffer
     ) {
         guard let pipeline = pipelineState(for: target.pixelFormat) else { return }
@@ -76,7 +78,7 @@ final class MetalReducedResolutionCompositePass {
         encoder.setFragmentTexture(sourceDepth, index: 1)
         encoder.setFragmentTexture(fullDepth, index: 2)
         var uniforms = GPUReducedResolutionCompositeUniforms(
-            params: SIMD4<Float>(filter == .depthAware ? 1 : 0, max(depthSigma, 1e-4), 0, 0)
+            params: SIMD4<Float>(filter == .depthAware ? 1 : 0, max(depthSigma, 1e-4), ditherAmplitude, 0)
         )
         encoder.setFragmentBytes(
             &uniforms,

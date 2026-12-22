@@ -104,9 +104,7 @@ static float raster_post_ign(float2 pixel) {
 // by the amplitude the renderer passed (already in encoded units), decode back.
 //
 // `amplitude <= 0` returns the input untouched — the default, byte-identical path.
-static float3 raster_post_apply_output_dither(float3 color, float2 fragCoord,
-                                              constant RasterPostUniforms& post) {
-    float amplitude = post.viewTransformParams.w;
+static float3 raster_post_apply_output_dither(float3 color, float2 fragCoord, float amplitude) {
     if (amplitude <= 0.0) {
         return color;
     }
@@ -851,7 +849,7 @@ fragment float4 f_raster_bloom_composite(RasterPostOut in [[stage_in]],
     // Output dither is the very last operation: it must sit immediately before the store, because it
     // is calibrated against *that* store's quantisation step and any later operation (grade, vignette)
     // would rescale the offset away from half a step. Amplitude 0 (the default) is a hard no-op.
-    composited = raster_post_apply_output_dither(composited, in.position.xy, post);
+    composited = raster_post_apply_output_dither(composited, in.position.xy, post.viewTransformParams.w);
     return float4(composited, 1.0);
 }
 
@@ -965,7 +963,7 @@ fragment float4 f_bloom_upsample(RasterPostOut in [[stage_in]],
 // bilateral — weights the reduced taps by how well their depth matches the full-res depth at this pixel,
 // so the shell's edge against opaque geometry stays crisp instead of bleeding.
 struct ReducedResolutionCompositeUniforms {
-    float4 params; // x = mode (0 bilinear / 1 depth-aware), y = depthSigma, zw = reserved
+    float4 params; // x = mode (0 bilinear / 1 depth-aware), y = depthSigma, z = output dither amplitude, w = reserved
 };
 
 fragment float4 f_reduced_resolution_composite(
@@ -976,7 +974,8 @@ fragment float4 f_reduced_resolution_composite(
     constant ReducedResolutionCompositeUniforms& u [[buffer(0)]]) {
     constexpr sampler linearSampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     if (u.params.x < 0.5) {
-        return source.sample(linearSampler, in.uv);
+        float4 color = source.sample(linearSampler, in.uv);
+        return float4(raster_post_apply_output_dither(color.rgb, in.position.xy, u.params.z), color.a);
     }
     constexpr sampler pointSampler(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     float2 texel = 1.0 / float2(source.get_width(), source.get_height());

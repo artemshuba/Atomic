@@ -1403,6 +1403,16 @@ public enum RayTracingBackend: String, Codable, CaseIterable, Sendable, Equatabl
     case hardware
 }
 
+/// How the live raster view fills its window, at full resolution or from fewer pixels
+/// (``MetalRenderer/rasterResolutionScale``).
+public enum RendererRasterUpscaling: String, Codable, CaseIterable, Sendable, Equatable {
+    /// Each frame is magnified as it is.
+    case bilinear
+    /// MetalFX rebuilds the full picture from the last frames, whose projections are each moved by a part of a pixel.
+    /// Needs temporal anti-aliasing and a GPU that MetalFX supports; other frames are magnified.
+    case temporal
+}
+
 /// Presentation scaler requested for path-tracer output.
 ///
 /// `.native` keeps the current fullscreen presentation path. The remaining modes ask the Metal
@@ -2848,6 +2858,8 @@ public struct RendererStats: Equatable, Sendable {
     /// ``RendererAntiAliasingMode/temporal``); false when MSAA/no-AA rendered the frame or TAA was
     /// bypassed (no scene-color intermediate / debug view / still). Diagnostics only.
     public var usedTemporalAntiAliasing = false
+    /// True when MetalFX rebuilt this frame at full size (``RendererRasterUpscaling/temporal``). Diagnostics only.
+    public var usedTemporalRasterUpscaling = false
     /// True when this frame ran the scene-color pipeline in scene-referred HDR (HDR ordering:
     /// HDR transient, deferred exposure/tone map in the post composite, OIT composed before the
     /// TAA resolve). False on the classic display-referred path — including the fallback when the

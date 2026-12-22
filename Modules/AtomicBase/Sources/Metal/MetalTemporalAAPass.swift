@@ -63,9 +63,9 @@ final class MetalTemporalAAPass: @unchecked Sendable {
 
     /// The centered Halton(2,3) sub-pixel jitter for frame `index`, in pixels (each component in
     /// `-0.5...0.5`), cycling every ``jitterSequenceLength`` frames. Matches the PT preview's
-    /// jitter sequence so both temporal lanes sample the pixel identically.
-    static func jitterOffset(index: UInt32) -> SIMD2<Float> {
-        let cycled = index % jitterSequenceLength
+    /// jitter sequence so both temporal lanes sample the pixel identically. An upscaled view takes a longer cycle.
+    static func jitterOffset(index: UInt32, sequenceLength: UInt32 = jitterSequenceLength) -> SIMD2<Float> {
+        let cycled = index % sequenceLength
         return SIMD2<Float>(halton(index: cycled &+ 1, base: 2) - 0.5,
                             halton(index: cycled &+ 1, base: 3) - 0.5)
     }
