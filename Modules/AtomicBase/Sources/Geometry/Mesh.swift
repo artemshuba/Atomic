@@ -40,6 +40,9 @@ public struct Mesh: Sendable {
     public let id: UUID
     /// Vertex data. Assigning a new array recomputes ``bounds`` and bumps ``contentVersion`` once.
     ///
+    /// While the mesh has a ``deformation`` these are its rest vertices, and ``deformedVertices`` the ones
+    /// it is drawn with. Editing them ends the deformation.
+    ///
     /// - Important: This `didSet` fires on *every* assignment, including element-wise writes such as
     ///   `mesh.vertices[i] = v` (which Swift lowers to a full get/set of the array). Editing many
     ///   vertices one at a time therefore recomputes the bounding box and bumps the content version —
@@ -88,6 +91,10 @@ public struct Mesh: Sendable {
     /// The lightmapped mesh whose place in the atlas this one reads, for a mesh drawn in another's place
     /// (``readingLightmap(of:)`` sets it with the `uv1` it needs). `nil`, the default: its own place, if any.
     public var lightmapSource: LightmapSource?
+
+    /// The deformation the mesh is drawn with, or `nil` for one drawn as ``vertices`` stand. Set by
+    /// ``deform(with:parameters:bounds:)``.
+    public private(set) var deformation: MeshDeformation?
 
     /// Backing storage for ``vertices``; edited directly by the batch API so element-wise mutation
     /// does not run the ``vertices`` setter's recompute/bump per element.
@@ -154,6 +161,7 @@ public struct Mesh: Sendable {
 
     /// Recomputes ``bounds`` from the current vertices and bumps ``contentVersion`` once.
     private mutating func refreshAfterGeometryChange() {
+        deformation = nil
         bounds = AxisAlignedBoundingBox.enclosing(vertices: storedVertices)
         let generation = Self.nextContentGeneration()
         vertexContentVersion = generation
@@ -206,12 +214,39 @@ public struct Mesh: Sendable {
         _ body: (inout [Vertex]) throws -> R
     ) rethrows -> R {
         defer {
+            deformation = nil
             bounds = conservativeBounds
             let generation = Self.nextContentGeneration()
             vertexContentVersion = generation
             contentVersion = generation
         }
         return try body(&storedVertices)
+    }
+
+    /// Draws the mesh with the vertices `deformer` computes for `parameters`, keeping its identity, its
+    /// indices and their GPU buffer. Bumps ``contentVersion`` once.
+    ///
+    /// The renderer computes the vertices on the GPU before the frame's first pass. ``vertices`` becomes the
+    /// deformer's rest vertices; ``deformedVertices`` computes the drawn ones on the CPU for whoever needs them.
+    ///
+    /// - Parameter bounds: Encloses every deformed vertex. Bounds that are too small make culling and picking
+    ///   lose visible geometry. Pass `nil` only when there are no vertices.
+    /// - Performance: O(1), whatever the vertex count.
+    public mutating func deform(with deformer: MeshDeformer, parameters: [SIMD4<Float>],
+                                bounds: AxisAlignedBoundingBox?) {
+        storedVertices = deformer.restVertices
+        deformation = MeshDeformation(deformer: deformer, parameters: parameters)
+        self.bounds = bounds
+        let generation = Self.nextContentGeneration()
+        vertexContentVersion = generation
+        contentVersion = generation
+    }
+
+    /// The vertices the mesh is drawn with: ``vertices``, or what its ``deformation`` makes of them.
+    /// - Performance: O(1) without a deformation. With one it runs on the CPU at every access, so keep the
+    ///   result rather than indexing into the property.
+    public var deformedVertices: [Vertex] {
+        deformation?.evaluateVertices() ?? storedVertices
     }
 
     /// Edits the index array in one batch, bumping ``contentVersion`` exactly once after `body`

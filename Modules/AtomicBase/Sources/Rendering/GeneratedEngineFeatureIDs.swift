@@ -24,6 +24,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case instanceSets = "geometry.instance_sets"
     case lightmaps = "materials.lightmaps"
     case materialSystem = "materials.architecture"
+    case meshDeformation = "geometry.mesh_deformation"
     case meshDepthBias = "renderer.mesh_depth_bias"
     case meshPipeline = "geometry.mesh_pipeline"
     case nativeAssetPreparation = "assets.native_preparation"

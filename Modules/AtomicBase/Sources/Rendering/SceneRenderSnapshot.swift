@@ -320,7 +320,7 @@ public struct RenderGeometrySnapshot: Sendable {
         self.meshID = item.mesh.id
         self.meshContentVersion = item.mesh.contentVersion
         self.meshTopologyVersion = item.mesh.topologyContentVersion
-        self.vertices = item.mesh.vertices
+        self.vertices = item.mesh.deformedVertices
         self.indices = item.mesh.indices
         self.localBounds = item.mesh.bounds
         self.worldBounds = item.worldBounds

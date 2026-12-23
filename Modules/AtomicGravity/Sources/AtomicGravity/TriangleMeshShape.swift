@@ -63,7 +63,7 @@ public struct TriangleMeshShape: Sendable, Equatable {
     ///
     /// - Throws: The same validation errors as ``init(positions:indices:)``.
     public init(mesh: Mesh) throws {
-        let positions = mesh.vertices.map(\.position)
+        let positions = mesh.deformedVertices.map(\.position)
         let indices = mesh.indices.isEmpty
             ? Array(0..<(positions.count - positions.count % 3))
             : mesh.indices.map { Int($0) }

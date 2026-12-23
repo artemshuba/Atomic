@@ -27,6 +27,8 @@ struct MetalMeshBufferUploadRequest: Sendable {
     let indices: [UInt32]
     let vertexContentVersion: UInt64
     let topologyContentVersion: UInt64
+    /// Computes the drawn vertices from ``vertices``, for a deformed mesh.
+    let deformation: MeshDeformation?
 
     init(mesh: Mesh) {
         self.key = RenderMeshResourceKey(meshID: mesh.id, contentVersion: mesh.contentVersion)
@@ -34,6 +36,7 @@ struct MetalMeshBufferUploadRequest: Sendable {
         self.indices = mesh.indices
         self.vertexContentVersion = mesh.vertexContentVersion
         self.topologyContentVersion = mesh.topologyContentVersion
+        self.deformation = mesh.deformation
     }
 }
 
@@ -63,6 +66,8 @@ final class MetalResourceCache: @unchecked Sendable {
     /// Holds mesh buffers and generated textures, so a frame's submission lists a few heaps rather
     /// than every allocation.
     private let heapArena: MetalResourceHeapArena
+    /// Computes deformed meshes' vertices on the GPU. Without one they are computed on the CPU.
+    private let deformationPass: MetalMeshDeformationPass?
     private let lock = NSLock()
 
     /// Published generations are immutable. Different contents of one logical asset may coexist in
@@ -160,9 +165,12 @@ final class MetalResourceCache: @unchecked Sendable {
         var rejected = 0
     }
 
-    init(device: MTLDevice,
+    /// - Parameter deformationQueue: The queue the frames that draw this cache's meshes are committed to: the
+    ///   GPU orders a deformation before its draws only within one queue.
+    init(device: MTLDevice, deformationQueue: MTLCommandQueue? = nil,
          meshBufferAllocator: (@Sendable (UnsafeRawPointer, Int) -> MTLBuffer?)? = nil) {
         self.device = device
+        self.deformationPass = deformationQueue.map { MetalMeshDeformationPass(device: device, queue: $0) }
         self.meshBufferAllocator = meshBufferAllocator
         let heapArena = MetalResourceHeapArena(device: device)
         self.heapArena = heapArena
@@ -221,6 +229,7 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         meshBufferCache.removeAll()
+        deformationPass?.clear()
         meshBuffersBySlot.removeAll()
         latestMeshResourceKeys.removeAll()
         textureResourceCache.removeAll()
@@ -700,7 +709,22 @@ final class MetalResourceCache: @unchecked Sendable {
             }
             return nil
         }
-        return uploadImmutableBuffers(for: request, stats: &stats)
+        let deformations = deformationPass?.makeBatch(on: nil)
+        defer { deformations?.finish() }
+        return uploadImmutableBuffers(for: request, deformations: deformations, stats: &stats)
+    }
+
+    /// Blocks until the deformation kernels asked for so far are compiled: until then their meshes are
+    /// deformed on the CPU.
+    func waitForDeformationPipelines() {
+        deformationPass?.waitForPipelines()
+    }
+
+    /// Deformers whose rest vertices and constants are on the GPU.
+    var residentDeformerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return deformationPass?.residentDeformerCount ?? 0
     }
 
     func hasValidBuffers(for key: RenderMeshResourceKey) -> Bool {
@@ -712,14 +736,24 @@ final class MetalResourceCache: @unchecked Sendable {
     /// Prepares every nonempty required mesh before encoding. Failure leaves earlier immutable
     /// cache entries valid, but callers must reject the frame rather than draw partial geometry.
     /// Empty vertices contribute no draw; empty indices remain valid non-indexed geometry.
+    ///
+    /// - Parameter commandBuffer: Takes the deformed meshes' kernels, so that they count in the frame's GPU
+    ///   time. The caller must commit it even when the frame fails, for the meshes stay cached. Without one
+    ///   they run in a command buffer committed before this returns.
     @discardableResult
     func uploadBuffers(
         for requests: [MetalMeshBufferUploadRequest],
         frameSlot: Int = 0,
+        commandBuffer: MTLCommandBuffer? = nil,
         stats: inout RendererStats
     ) -> Bool {
-        for request in requests where !request.vertices.isEmpty {
-            guard uploadBuffers(for: request, frameSlot: frameSlot, stats: &stats) != nil else {
+        guard !requests.isEmpty else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        let deformations = deformationPass?.makeBatch(on: commandBuffer)
+        defer { deformations?.finish() }
+        for request in requests where !request.vertices.isEmpty && meshBufferCache[request.key] == nil {
+            guard uploadImmutableBuffers(for: request, deformations: deformations, stats: &stats) != nil else {
                 return false
             }
         }
@@ -734,18 +768,22 @@ final class MetalResourceCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let cached = meshBufferCache[request.key] { return cached }
-        return uploadImmutableBuffers(for: request, stats: &stats)
+        let deformations = deformationPass?.makeBatch(on: nil)
+        defer { deformations?.finish() }
+        return uploadImmutableBuffers(for: request, deformations: deformations, stats: &stats)
     }
 
     /// Caller holds the lock. Sharing an unchanged vertex/index allocation is safe because no
     /// generation ever rewrites it. `frameSlot` remains accepted by callers but grants no write lease.
     private func uploadImmutableBuffers(
         for request: MetalMeshBufferUploadRequest,
+        deformations: MetalMeshDeformationPass.Batch?,
         stats: inout RendererStats
     ) -> GPUMeshBuffers? {
         let existing = latestMeshResourceKeys[request.key.meshID].flatMap { meshBufferCache[$0] }
         guard let buffers = makeOrUpdateBuffers(
             vertices: request.vertices, indices: request.indices,
+            deformation: request.deformation, deformations: deformations,
             contentVersion: request.key.contentVersion,
             vertexContentVersion: request.vertexContentVersion,
             topologyContentVersion: request.topologyContentVersion,
@@ -832,6 +870,7 @@ final class MetalResourceCache: @unchecked Sendable {
         }
         if meshBufferCache.count < countBeforePrune {
             meshBuffersBySlot.removeAll(keepingCapacity: true)
+            deformationPass?.releaseUnusedResources()
             heapArena.releaseEmptyHeaps()
         }
         latestMeshResourceKeys.removeAll(keepingCapacity: true)
@@ -847,6 +886,8 @@ final class MetalResourceCache: @unchecked Sendable {
     private func makeOrUpdateBuffers(
         vertices: [Vertex],
         indices: [UInt32],
+        deformation: MeshDeformation?,
+        deformations: MetalMeshDeformationPass.Batch?,
         contentVersion: UInt64,
         vertexContentVersion: UInt64,
         topologyContentVersion: UInt64,
@@ -859,11 +900,11 @@ final class MetalResourceCache: @unchecked Sendable {
            existing.vertexCount == vertices.count {
             vertexBuffer = existing.vertexBuffer
         } else {
-            guard let updated = makeImmutableBuffer(values: vertices) else {
+            guard let updated = makeVertexBuffer(vertices: vertices, deformation: deformation,
+                                                 deformations: deformations, stats: &stats) else {
                 return nil
             }
             vertexBuffer = updated
-            stats.framePathUploadByteCount += updated.length
         }
         let indexBuffer: MTLBuffer?
         if indices.isEmpty {
@@ -891,6 +932,26 @@ final class MetalResourceCache: @unchecked Sendable {
             vertexContentVersion: vertexContentVersion,
             topologyContentVersion: topologyContentVersion
         )
+    }
+
+    /// The buffer a new vertex generation is drawn from: a copy of `vertices`, or what `deformation` makes of
+    /// them, computed on the GPU when it can take it now.
+    private func makeVertexBuffer(
+        vertices: [Vertex],
+        deformation: MeshDeformation?,
+        deformations: MetalMeshDeformationPass.Batch?,
+        stats: inout RendererStats
+    ) -> MTLBuffer? {
+        if let deformation, let deformed = deformations?.encode(deformation) {
+            stats.gpuDeformedMeshCount += 1
+            stats.framePathUploadByteCount += deformation.parameters.count * MemoryLayout<SIMD4<Float>>.stride
+            return deformed
+        }
+
+        guard let copy = makeImmutableBuffer(values: deformation?.evaluateVertices() ?? vertices) else { return nil }
+        if deformation != nil { stats.cpuDeformedMeshCount += 1 }
+        stats.framePathUploadByteCount += copy.length
+        return copy
     }
 
     private func makeImmutableBuffer<Element>(values: [Element]) -> MTLBuffer? {

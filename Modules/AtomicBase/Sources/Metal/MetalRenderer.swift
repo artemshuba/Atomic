@@ -403,6 +403,9 @@ public final class MetalRenderer: @MainActor Renderer {
         ambientOcclusionPass?.accumulatedTextureForTesting
     }
 
+    /// Test seam: blocks until the mesh deformation kernels asked for so far are compiled.
+    func waitForDeformationPipelinesForTesting() { resourceCache.waitForDeformationPipelines() }
+
     /// Test seam: how many times the sky-occlusion height map has been drawn.
     var skyOcclusionDrawCountForTesting: Int { skyOcclusionPass.drawCount }
 
@@ -1055,7 +1058,8 @@ public final class MetalRenderer: @MainActor Renderer {
         self.objectHighlights = nil
         self.shadowSettings = configuration.shadowSettings.sanitized()
         self.sceneRenderCollector = SceneRenderCollector(maxLights: Self.maxLights)
-        self.resourceCache = MetalResourceCache(device: device, meshBufferAllocator: meshBufferAllocator)
+        self.resourceCache = MetalResourceCache(device: device, deformationQueue: commandQueue,
+                                                meshBufferAllocator: meshBufferAllocator)
         self.resourcePreparer = MetalResourcePreparer(device: device, cache: resourceCache)
         self.graphTransientPool = MetalTransientTexturePool(device: device)
         self.renderWorker = MetalRenderWorker(maxFramesInFlight: Self.maxFramesInFlight)
@@ -2967,6 +2971,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 guard self.resourceCache.uploadBuffers(
                     for: meshUploadRequests,
                     frameSlot: frameSlot,
+                    commandBuffer: cmd,
                     stats: &statsBox.stats
                 ) else {
                     context.pipelineFailure = .failedRenderEncoding

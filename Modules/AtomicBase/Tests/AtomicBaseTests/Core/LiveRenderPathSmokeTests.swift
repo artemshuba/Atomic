@@ -886,6 +886,61 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         edit("pixels") { XCTAssertTrue(pixels.replaceSlice([255, 255, 255, 0])) }
     }
 
+    func testLiveFramesDeformMeshesOnTheGPU() throws {
+        let view = try makeHostedView()
+        let renderer = try MetalRenderer()
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        renderer.collectsDetailedStats = true
+        let driver = DrawDriver()
+        view.delegate = driver
+        let scene = makeStaticScene()
+
+        let rest = Primitives.sphere(radius: 0.5)
+        let kernel = MeshDeformationKernel(identifier: "test.live.lift", functionName: "lift") {
+            try $0.makeLibrary(source: """
+            #include <metal_stdlib>
+            using namespace metal;
+            \(MeshDeformationKernel.vertexDeclaration)
+            kernel void lift(const device AtomicMeshVertex *rest [[buffer(0)]],
+                             device AtomicMeshVertex *deformed [[buffer(1)]],
+                             constant float4 *offset [[buffer(2)]],
+                             uint index [[thread_position_in_grid]]) {
+                AtomicMeshVertex v = rest[index];
+                v.position = float3(v.position) + offset[0].xyz;
+                deformed[index] = v;
+            }
+            """, options: nil)
+        }
+        let deformer = MeshDeformer(restVertices: rest.vertices, kernel: kernel) { vertices, parameters in
+            vertices.map { vertex in
+                var lifted = vertex
+                lifted.position = lifted.position + Vector3(parameters[0].x, parameters[0].y, parameters[0].z)
+                return lifted
+            }
+        }
+        let node = scene.addMesh(name: "Deformed", mesh: rest, material: BasicMaterial(color: Vector3(0.8, 0.4, 0.2)))
+        let component = try XCTUnwrap(node.getComponent(MeshComponent.self))
+        func frame(lift: Float) -> RendererStats {
+            component.mesh.deform(with: deformer, parameters: [SIMD4(0, lift, 0, 0)],
+                                  bounds: AxisAlignedBoundingBox(min: Vector3(-1, -1, -1), max: Vector3(1, 2, 1)))
+            return renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        }
+
+        for step in 0..<4 { _ = frame(lift: Float(step) * 0.1) }
+        renderer.waitForDeformationPipelinesForTesting()
+        for step in 0..<6 {
+            let stats = frame(lift: Float(step) * 0.1)
+            XCTAssertEqual(stats.frameStatus, .rendered)
+            XCTAssertEqual(stats.gpuDeformedMeshCount, 1)
+            XCTAssertEqual(stats.cpuDeformedMeshCount, 0)
+            XCTAssertEqual(stats.meshIndexUploadCount, 0)
+        }
+        let settled = renderFrame(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(settled.gpuDeformedMeshCount, 0, "an unchanged pose is not computed again")
+        XCTAssertEqual(settled.meshUploadCount, 0)
+    }
+
     func testLiveRasterFramePathSettlesOnStaticScene() throws {
         let view = try makeHostedView()
         let renderer = try MetalRenderer()

@@ -49,11 +49,12 @@ public struct MeshAsset: Sendable {
     }
 
     /// Captures an existing immutable geometry generation, including its current conservative
-    /// bounds. Captured arrays remain value copies; subsequent edits detach their generation.
-    /// - Performance: O(1); no vertex scan or element copy.
+    /// bounds. Captured arrays remain value copies; subsequent edits detach their generation. A deformed
+    /// mesh is captured as it is drawn (``Mesh/deformedVertices``).
+    /// - Performance: O(1); no vertex scan or element copy. O(vertices) for a deformed mesh.
     public init(mesh: Mesh) {
         id = mesh.id
-        vertices = mesh.vertices
+        vertices = mesh.deformedVertices
         indices = mesh.indices
         contentVersion = mesh.contentVersion
         vertexContentVersion = mesh.vertexContentVersion

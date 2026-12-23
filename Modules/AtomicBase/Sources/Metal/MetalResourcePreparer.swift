@@ -312,7 +312,7 @@ final class MetalResourcePreparer: @unchecked Sendable {
     private func stageMeshes(job: Job) {
         if !job.isCancelled {
             for (index, mesh) in job.meshes.enumerated() {
-                let vertices = makeStagingBuffer(mesh.vertices)
+                let vertices = makeStagingBuffer(mesh.deformedVertices)
                 let indices = mesh.indices.isEmpty ? nil : makeStagingBuffer(mesh.indices)
                 guard let vertices, mesh.indices.isEmpty || indices != nil else { continue }
                 job.setStagedMesh(StagedMesh(vertices: vertices, indices: indices), at: index)

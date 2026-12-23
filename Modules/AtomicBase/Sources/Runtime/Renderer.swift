@@ -3037,6 +3037,11 @@ public struct RendererStats: Equatable, Sendable {
     public var meshCacheMissCount: Int
     /// Mesh buffer uploads this frame.
     public var meshUploadCount: Int
+    /// Deformed meshes (``Mesh/deformation``) whose new vertices the GPU computed this frame.
+    public var gpuDeformedMeshCount = 0
+    /// Deformed meshes whose new vertices the CPU computed and uploaded this frame: their kernel is still
+    /// compiling, or could not be built.
+    public var cpuDeformedMeshCount = 0
     /// Index-buffer writes this frame. A fixed-topology streaming mesh uploads new vertices while
     /// this stays at `0` after the immutable topology allocation has warmed.
     public var meshIndexUploadCount: Int

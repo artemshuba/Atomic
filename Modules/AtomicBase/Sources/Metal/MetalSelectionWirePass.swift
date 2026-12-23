@@ -293,8 +293,9 @@ final class MetalSelectionWirePass: @unchecked Sendable {
         for mesh: Mesh,
         featureAngleDegrees: Float
     ) -> [GPUSelectionWireVertex] {
+        let vertices = mesh.deformedVertices
         let triangleIndices = mesh.indices.isEmpty
-            ? Array(0..<mesh.vertices.count)
+            ? Array(0..<vertices.count)
             : mesh.indices.map(Int.init)
         guard triangleIndices.count >= 3 else { return [] }
 
@@ -308,15 +309,15 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             let i2 = triangleIndices[index + 2]
             index += 3
 
-            guard i0 < mesh.vertices.count,
-                  i1 < mesh.vertices.count,
-                  i2 < mesh.vertices.count else {
+            guard i0 < vertices.count,
+                  i1 < vertices.count,
+                  i2 < vertices.count else {
                 continue
             }
 
-            let p0 = mesh.vertices[i0].position
-            let p1 = mesh.vertices[i1].position
-            let p2 = mesh.vertices[i2].position
+            let p0 = vertices[i0].position
+            let p1 = vertices[i1].position
+            let p2 = vertices[i2].position
             let faceNormal = Vector3.cross(p1 - p0, p2 - p0).normalized()
             guard faceNormal.length() > 0 else { continue }
 
@@ -325,15 +326,15 @@ final class MetalSelectionWirePass: @unchecked Sendable {
             addEdge(from: p2, to: p0, faceNormal: faceNormal, edges: &edges)
         }
 
-        var vertices: [GPUSelectionWireVertex] = []
-        vertices.reserveCapacity(edges.count * 2)
+        var lineVertices: [GPUSelectionWireVertex] = []
+        lineVertices.reserveCapacity(edges.count * 2)
 
         for edge in edges.values where shouldRender(edge: edge, cosineThreshold: cosineThreshold) {
-            vertices.append(GPUSelectionWireVertex(position: SIMD3<Float>(edge.start.x, edge.start.y, edge.start.z)))
-            vertices.append(GPUSelectionWireVertex(position: SIMD3<Float>(edge.end.x, edge.end.y, edge.end.z)))
+            lineVertices.append(GPUSelectionWireVertex(position: SIMD3<Float>(edge.start.x, edge.start.y, edge.start.z)))
+            lineVertices.append(GPUSelectionWireVertex(position: SIMD3<Float>(edge.end.x, edge.end.y, edge.end.z)))
         }
 
-        return vertices
+        return lineVertices
     }
 
     private func addEdge(

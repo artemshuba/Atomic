@@ -8,16 +8,21 @@ import simd
 /// in its pose.
 ///
 /// Attach it to a character's root node. Skinned meshes added with
-/// ``addSkinnedMesh(_:template:material:castsShadows:name:)`` become child nodes whose vertices are
-/// rewritten in place for every new pose through `Mesh.mutateVertices(conservativeBounds:_:)`, so
-/// each mesh keeps its identity and the renderer treats it as deforming geometry, not new content.
+/// ``addSkinnedMesh(_:template:material:castsShadows:name:)`` become child nodes whose mesh is
+/// deformed in place for every new pose, so it keeps its identity and the renderer treats it as deforming
+/// geometry, not new content.
 /// The skeleton's model space is the root node's local space.
 ///
 /// The component does not tick itself: call ``advance(by:)`` from whatever clock the host uses, or
 /// ``drive(from:)`` to advance once per presented frame.
 ///
-/// - Important: Skinning runs on the CPU on the main actor when the pose changes; budget it with
-///   the host's vertex counts.
+/// With the ``SkinningBackend/gpu`` backend a new pose costs the main actor a matrix per joint, and the
+/// renderer computes the vertices (`Mesh.deform(with:parameters:bounds:)`). Such a mesh's `vertices` stay in
+/// the rest pose; `deformedVertices` computes the posed ones on the CPU, which is also what picking, ray
+/// tracing and the path tracer use.
+///
+/// - Important: With the ``SkinningBackend/cpu`` backend, and for meshes the GPU one leaves to it, skinning
+///   runs on the main actor when the pose changes; budget it with the host's vertex counts.
 @MainActor
 public final class AnimatorComponent: ComponentAttachable {
     public weak var node: Node?
@@ -25,18 +30,25 @@ public final class AnimatorComponent: ComponentAttachable {
     public var wantsFixedUpdate: Bool { false }
 
     public let skeleton: Skeleton
+    /// Where the skinned meshes' vertices are computed.
+    public let skinning: SkinningBackend
     /// The playback state; ``advance(by:)`` moves it on and re-poses.
     public private(set) var player: AnimationPlayer
-    /// The pose currently shown.
+    /// The pose last evaluated or set. ``setModelTransforms(_:)`` shows joints it does not describe.
     public private(set) var pose: SkeletonPose
-    /// Each joint's transform in the root node's local space for ``pose``.
+    /// Each joint's transform in the root node's local space, as currently shown.
     public private(set) var jointModelTransforms: [simd_float4x4] = []
 
     private struct Part {
         let node: Node
         let component: MeshComponent
-        let deformer: SkinDeformer
+        let deformer: Deformer
         var mesh: Mesh
+    }
+
+    private enum Deformer {
+        case gpu(GPUSkin)
+        case cpu(SkinDeformer)
     }
 
     private struct Attachment {
@@ -49,8 +61,9 @@ public final class AnimatorComponent: ComponentAttachable {
     private var attachments: [Attachment] = []
     private var lastFrameTime: CFTimeInterval?
 
-    public init(skeleton: Skeleton) {
+    public init(skeleton: Skeleton, skinning: SkinningBackend = .gpu) {
         self.skeleton = skeleton
+        self.skinning = skinning
         pose = skeleton.bindPose
         player = AnimationPlayer(basePose: skeleton.bindPose)
         skeleton.modelTransforms(for: pose, into: &jointModelTransforms)
@@ -68,16 +81,16 @@ public final class AnimatorComponent: ComponentAttachable {
     ///
     /// - Parameters:
     ///   - geometry: Rest positions, normals, skin and morphs, in the skeleton's model space.
-    ///   - template: The rendered mesh: its UVs, colours and indices are kept; positions and normals
-    ///     (and tangents, when the geometry has them) are replaced by the deformed ones. It must have
-    ///     one vertex per geometry position.
+    ///   - template: The rendered mesh: its UVs, colours and indices are kept; positions, normals
+    ///     and tangents are replaced by the deformed ones. Its own tangents are deformed when the geometry
+    ///     has none. It must have one vertex per geometry position.
     /// - Throws: ``Skin/BindingError`` when the skin names a joint the skeleton lacks.
     @discardableResult
     public func addSkinnedMesh(_ geometry: SkinnedGeometry, template: Mesh, material: any Material,
                                castsShadows: Bool = true, name: String) throws -> Node {
         precondition(template.vertices.count == geometry.positions.count,
                      "the template mesh has \(template.vertices.count) vertices, the geometry \(geometry.positions.count)")
-        let deformer = try SkinDeformer(geometry: geometry, skeleton: skeleton)
+        let deformer = try makeDeformer(geometry, template: template)
         let child = Node(name: name)
         let component = MeshComponent(mesh: template, material: material, castsShadows: castsShadows)
         child.addComponent(component)
@@ -172,7 +185,29 @@ public final class AnimatorComponent: ComponentAttachable {
         apply()
     }
 
+    /// Shows joints the host computed itself: each one's transform in the root node's local space, in the
+    /// skeleton's order. For motion that translation, rotation and scale cannot express, or that comes from a
+    /// simulation. Lasts until playback or ``setPose(_:)`` poses the skeleton again.
+    ///
+    /// Meshes take the matrices as they are; nodes attached to joints take their translation, rotation and
+    /// scale. Morph weights stay those of ``pose``.
+    public func setModelTransforms(_ transforms: [simd_float4x4]) {
+        precondition(transforms.count == skeleton.joints.count, "transforms of another skeleton")
+        jointModelTransforms = transforms
+        publish()
+    }
+
     // MARK: Publishing
+
+    private func makeDeformer(_ geometry: SkinnedGeometry, template: Mesh) throws -> Deformer {
+        if skinning == .gpu, let skin = try GPUSkin(geometry: geometry, template: template, skeleton: skeleton) {
+            return .gpu(skin)
+        }
+
+        var geometry = geometry
+        if geometry.tangents.isEmpty { geometry.tangents = SkinnedAttributes.tangents(of: template.vertices) }
+        return .cpu(try SkinDeformer(geometry: geometry, skeleton: skeleton))
+    }
 
     private func evaluate() {
         player.evaluate(into: &pose)
@@ -181,31 +216,22 @@ public final class AnimatorComponent: ComponentAttachable {
 
     private func apply() {
         skeleton.modelTransforms(for: pose, into: &jointModelTransforms)
+        publish()
+    }
+
+    private func publish() {
         for index in parts.indices { publish(&parts[index]) }
         for attachment in attachments { place(attachment) }
     }
 
     private func publish(_ part: inout Part) {
-        let deformer = part.deformer
-        deformer.update(modelTransforms: jointModelTransforms, morphWeights: pose.morphWeights)
-        let bounds = deformer.bounds.map {
-            AxisAlignedBoundingBox(min: Vector3($0.min.x, $0.min.y, $0.min.z), max: Vector3($0.max.x, $0.max.y, $0.max.z))
-        }
-        part.mesh.mutateVertices(conservativeBounds: bounds) { vertices in
-            deformer.positions.withUnsafeBufferPointer { positions in
-                deformer.normals.withUnsafeBufferPointer { normals in
-                    for index in vertices.indices {
-                        let p = positions[index], n = normals[index]
-                        vertices[index].position = Vector3(p.x, p.y, p.z)
-                        vertices[index].normal = Vector3(n.x, n.y, n.z)
-                    }
-                }
-            }
-            deformer.tangents.withUnsafeBufferPointer { tangents in
-                for index in tangents.indices {
-                    let t = tangents[index]
-                    vertices[index].tangent = VertexTangent(Vector3(t.x, t.y, t.z), bitangentSign: t.w)
-                }
+        switch part.deformer {
+        case .gpu(let skin):
+            skin.pose(&part.mesh, modelTransforms: jointModelTransforms)
+        case .cpu(let deformer):
+            deformer.update(modelTransforms: jointModelTransforms, morphWeights: pose.morphWeights)
+            part.mesh.mutateVertices(conservativeBounds: deformer.bounds.map(AxisAlignedBoundingBox.init(corners:))) {
+                deformer.deformed.write(to: &$0)
             }
         }
         part.component.mesh = part.mesh

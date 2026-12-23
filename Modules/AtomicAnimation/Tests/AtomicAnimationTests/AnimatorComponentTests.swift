@@ -51,7 +51,7 @@ struct AnimatorComponentTests {
         let mesh = meshComponent.mesh
         #expect(mesh.id == identity)
         // The vertex at (0, 2, 0) is one unit above the child; a quarter turn about Z puts it at (-1, 1, 0).
-        let tip = mesh.vertices[1].position
+        let tip = mesh.deformedVertices[1].position
         #expect(abs(tip.x + 1) < 1e-5 && abs(tip.y - 1) < 1e-5)
         // UVs come from the template untouched.
         #expect(mesh.vertices[2].uv == Vector2(2, 0))

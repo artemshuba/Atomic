@@ -202,7 +202,7 @@ public enum ScenePicker {
         worldBounds: AxisAlignedBoundingBox,
         ray: Ray
     ) -> ScenePickResult? {
-        let vertices = mesh.vertices
+        let vertices = mesh.deformedVertices
         guard vertices.count >= 3 else { return nil }
 
         let worldMatrix = node.worldMatrix
