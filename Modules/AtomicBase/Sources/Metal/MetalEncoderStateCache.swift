@@ -56,9 +56,25 @@ final class MetalEncoderStateCache {
     private var preparedMaterials: [ObjectIdentifier: MetalPreparedMaterial] = [:]
     /// The texture cache generation read once for the current encoder (``textureGeneration(of:on:)``).
     private var textureGeneration: UInt64?
+    /// The block of named shader-material inputs bound on the current encoder.
+    private var boundInputBlock: ShaderMaterialInputBlock?
+    /// The input blocks whose textures the current encoder has been told about. ``inputHold`` keeps them alive,
+    /// so an identity is not reused within one encoder.
+    private var residentInputBlocks: Set<ObjectIdentifier> = []
+    /// Keeps the drawn input blocks until the GPU has finished; made with the first block.
+    private var inputHold: ShaderMaterialInputHold?
+    /// The command buffer of the current encoder, which the frame owns.
+    private weak var commandBuffer: MTLCommandBuffer?
 
     /// Starts tracking a fresh encoder, dropping all cached state.
-    func begin(_ encoder: MTLRenderCommandEncoder) {
+    ///
+    /// - Parameter commandBuffer: the buffer `encoder` records into. An encoder that draws shader materials with
+    ///   named inputs needs it, to keep their textures alive until the GPU has finished.
+    func begin(_ encoder: MTLRenderCommandEncoder, commandBuffer: MTLCommandBuffer? = nil) {
+        self.commandBuffer = commandBuffer
+        boundInputBlock = nil
+        residentInputBlocks.removeAll(keepingCapacity: true)
+        inputHold = nil
         encoderID = ObjectIdentifier(encoder)
         pipelineID = nil
         // Seed the fixed-function state with the fresh encoder's DEFAULTS (fill .fill, cull .none):
@@ -215,6 +231,13 @@ final class MetalEncoderStateCache {
         fragmentTextures.compactMap { $0 ?? nil }
     }
 
+    /// How many blocks of named inputs the current encoder has made resident, for tests that check it happens once
+    /// per block rather than per draw.
+    var residentInputBlockCount: Int { residentInputBlocks.count }
+
+    /// The block of named inputs bound last on the current encoder, for tests that check how long it lives.
+    var lastInputBlock: ShaderMaterialInputBlock? { boundInputBlock }
+
     func setFragmentTexture(_ texture: MTLTexture?, index: Int, on encoder: MTLRenderCommandEncoder) {
         reuseOrBegin(encoder)
         if suppressFragmentTextures { return }
@@ -226,6 +249,32 @@ final class MetalEncoderStateCache {
         if case .some(let cached) = fragmentTextures[index], cached == id { return }
         fragmentTextures[index] = .some(id)
         encoder.setFragmentTexture(texture, index: index)
+    }
+
+    /// Binds a shader material's named inputs, skipping a repeat of the bound block.
+    ///
+    /// The first bind of a block on an encoder also makes its textures resident and holds them until the command
+    /// buffer completes. That costs a hundred times more than the bytes, so later draws must not repeat it.
+    func setFragmentInputs(_ block: ShaderMaterialInputBlock, on encoder: MTLRenderCommandEncoder) {
+        reuseOrBegin(encoder)
+        if boundInputBlock === block { return }
+        boundInputBlock = block
+
+        if !block.textures.isEmpty, residentInputBlocks.insert(ObjectIdentifier(block)).inserted {
+            encoder.useResources(block.textures, usage: .read, stages: .fragment)
+            holdUntilCompleted(block)
+        }
+        encoder.setFragmentBytes(block.bytes, length: block.bytes.count, index: ShaderMaterialInputLayout.bufferIndex)
+    }
+
+    private func holdUntilCompleted(_ block: ShaderMaterialInputBlock) {
+        guard let commandBuffer else {
+            assertionFailure("An encoder that draws named shader-material inputs must begin with its command buffer")
+            return
+        }
+        let hold = inputHold ?? ShaderMaterialInputHold(until: commandBuffer)
+        inputHold = hold
+        hold.add(block)
     }
 
     /// Binds the material-texture sampler at fragment slot 0, skipping a repeat of the bound one.

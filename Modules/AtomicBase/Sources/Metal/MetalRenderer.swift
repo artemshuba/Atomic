@@ -1177,7 +1177,9 @@ public final class MetalRenderer: @MainActor Renderer {
     ///
     /// - Parameter definition: Shader ID, fragment function name, and optional host metallib.
     /// - Throws: ``MetalRendererError/functionNotFound(_:)`` when the fragment function does not
-    ///   exist, or ``MetalRendererError/invalidShaderMaterialDefinition(_:)`` for malformed IDs.
+    ///   exist, or ``MetalRendererError/invalidShaderMaterialDefinition(_:)`` for malformed IDs and for a struct of
+    ///   named inputs (``ShaderMaterial/inputs``) with a member of an unsupported type, larger than 4096 bytes, or on
+    ///   a GPU without tier 2 argument buffers.
     public func registerShaderMaterial(_ definition: MetalShaderMaterialDefinition) throws {
         renderWorker.waitUntilIdleEncoding()
         try forwardPass.registerShaderMaterial(definition, defaultLibrary: shaderLibrary())
@@ -4200,6 +4202,7 @@ public final class MetalRenderer: @MainActor Renderer {
                 shadows: forwardShadows,
                 options: forwardOptions,
                 encoder: forwardEncoder,
+                commandBuffer: commandBuffer,
                 stats: &stats,
                 frameSlot: frameSlot,
                 sampleCount: 1,
@@ -4292,6 +4295,7 @@ public final class MetalRenderer: @MainActor Renderer {
                     shadows: forwardShadows,
                     options: forwardOptions,
                     encoder: reducedEncoder,
+                    commandBuffer: commandBuffer,
                     stats: &stats,
                     frameSlot: frameSlot,
                     layerMode: .reducedResolutionOnly,
@@ -4719,6 +4723,7 @@ public final class MetalRenderer: @MainActor Renderer {
             shadows: shadows,
             options: options,
             encoder: encoder,
+            commandBuffer: commandBuffer,
             stats: &stats,
             frameSlot: frameSlot,
             layerMode: .foregroundOnly,

@@ -20,7 +20,8 @@ struct MetalPreparedMaterial {
         /// A shader material: its fallback uniforms, its parameter block and its maps on the custom
         /// slots. `resolvedSlots` holds a bit for each custom slot whose map was resolved: only the
         /// slots the pipeline read when it was prepared, so a map nothing samples is never uploaded.
-        case shader(parameters: ShaderMaterialParameters, resolvedSlots: UInt32)
+        /// `inputs` is the block of named inputs, for a pipeline that reads one.
+        case shader(parameters: ShaderMaterialParameters, resolvedSlots: UInt32, inputs: ShaderMaterialInputBlock?)
     }
 
     let kind: Kind

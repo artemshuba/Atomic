@@ -13,7 +13,12 @@ using namespace metal;
 //   buffer(1)        ShaderMaterialFrame      — leading FrameUniforms fields (viewProj, camera+time, ambient+light count) + atmosphere block
 //   buffer(2)        SceneLight[]             — scene lights; count = uint(frame.ambientColorAndLightCount.w)
 //   buffer(5)        ShaderMaterialParameters — your fixed parameters (16 float4)
-//   texture(18..21)  — your custom textures (ShaderMaterial.textureReferences, in order)
+//   buffer(6)        your own struct          — textures and numbers by name (ShaderMaterial.inputs), when declared:
+//                        struct Inputs { texture2d<float> wear; texture2d_array<half> leaves; float depth; };
+//                        constant Inputs& inputs [[buffer(6)]]
+//                      Members: texture2d / texture2d_array of float or half, and float..float4, 4096 bytes in all.
+//                      A texture that is missing samples opaque white, a number that is missing is 0.
+//   texture(18..21)  — your custom textures by slot (ShaderMaterial.textureReferences, in order)
 //   texture(22)      — atmosphere transmittance LUT
 //   texture(27)/(28) — atmosphere aerial radiance/transmittance froxel LUTs
 //   texture(29)      — atmosphere multiple-scattering LUT

@@ -2026,8 +2026,8 @@ public enum PanelSurface: String, Sendable, Codable {
 /// - Important: Do not store raw Metal objects or shader source strings in the material. Register
 ///   compiled Metal functions on the renderer and keep the material as serializable scene data.
 public final class ShaderMaterial: Material {
-    /// Maximum custom textures bound for a shader material. They are available to the fragment
-    /// function at texture slots 18...21.
+    /// Maximum number of ``textures``, which the fragment function reads at texture slots 18...21. For more,
+    /// use ``inputs``.
     public static let maximumTextureCount = 4
 
     /// Bumped by every stored-property change, so the renderer can reuse this material's captured
@@ -2055,6 +2055,12 @@ public final class ShaderMaterial: Material {
             textures = Array(textures.prefix(Self.maximumTextureCount))
             captureRevision &+= 1
         }
+    }
+    /// Textures and numbers the fragment function reads by name, from its struct at `buffer(6)`. Use them for
+    /// more than ``maximumTextureCount`` textures, or when parts of a surface are written apart. Works beside
+    /// ``textures`` and ``parameters``. Empty by default. Raster only, like both of them.
+    public var inputs: ShaderMaterialInputs {
+        didSet { captureRevision &+= 1 }
     }
     /// Standard surface used by RT/PT paths, depth/shadow passes, and unregistered shader IDs.
     public var fallbackSurface: SurfaceProperties {
@@ -2111,6 +2117,7 @@ public final class ShaderMaterial: Material {
         shaderID: String,
         parameters: ShaderMaterialParameters = ShaderMaterialParameters(),
         textures: [TextureReference] = [],
+        inputs: ShaderMaterialInputs = ShaderMaterialInputs(),
         fallbackSurface: SurfaceProperties = SurfaceProperties(),
         fallbackIsEmissive: Bool = false,
         fallbackLightingEnabled: Bool = true,
@@ -2124,6 +2131,7 @@ public final class ShaderMaterial: Material {
         self.shaderID = shaderID
         self.parameters = parameters
         self.textures = Array(textures.prefix(Self.maximumTextureCount))
+        self.inputs = inputs
         self.fallbackSurface = fallbackSurface
         self.fallbackIsEmissive = fallbackIsEmissive
         self.fallbackLightingEnabled = fallbackLightingEnabled

@@ -877,7 +877,7 @@ public enum RasterMaterialSnapshot: Sendable, Equatable {
             let references = material.frameVaryingReferences
             return references.allSatisfy { $0.frameStamp != nil } ? references : nil
         case .shader(let material):
-            let references = material.textures.filter { !$0.isFrameInvariant }
+            let references = (material.textures + material.inputs.textures.values).filter { !$0.isFrameInvariant }
             return references.allSatisfy { $0.frameStamp != nil } ? references : nil
         case .portalBackdrop, .fallback: return nil
         }
@@ -985,6 +985,8 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
     public let parameters: ShaderMaterialParameters
     /// Custom textures, capped to ``ShaderMaterial/maximumTextureCount``.
     public let textures: [TextureReference]
+    /// Textures and numbers read by name.
+    public let inputs: ShaderMaterialInputs
     /// Standard fallback material used when the shader is not registered or when another render path
     /// cannot execute custom raster code.
     public let fallback: RenderBasicMaterialSnapshot
@@ -1011,6 +1013,7 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         self.textures = material.textures.prefix(ShaderMaterial.maximumTextureCount).map {
             texturePins.pin($0)
         }
+        self.inputs = material.inputs.pinned(with: &texturePins)
         self.fallback = RenderBasicMaterialSnapshot(shaderFallback: material)
         self.rasterBlendMode = material.rasterBlendMode
         self.cullMode = material.cullMode
@@ -1022,6 +1025,7 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         shaderID: String,
         parameters: ShaderMaterialParameters = ShaderMaterialParameters(),
         textures: [TextureReference] = [],
+        inputs: ShaderMaterialInputs = ShaderMaterialInputs(),
         fallback: RenderBasicMaterialSnapshot = RenderBasicMaterialSnapshot(surface: SurfaceProperties()),
         rasterBlendMode: ShaderMaterialRasterBlendMode = .fallbackSurface,
         cullMode: MaterialCullMode = .back,
@@ -1033,6 +1037,7 @@ public struct RasterShaderMaterialSnapshot: Sendable, Equatable {
         self.textures = textures.prefix(ShaderMaterial.maximumTextureCount).map {
             texturePins.pin($0)
         }
+        self.inputs = inputs.pinned(with: &texturePins)
         self.fallback = fallback
         self.rasterBlendMode = rasterBlendMode
         self.cullMode = cullMode

@@ -1522,6 +1522,7 @@ public final class SceneRenderCollector {
             for texture in material.textures {
                 references.insert(texture)
             }
+            references.formUnion(material.inputs.textures.values)
             // The bake the material draws instead, and the path tracer's own stand-in.
             if let baked = material.baked {
                 Self.collectTextureMaterialReferences(from: baked, into: &references)

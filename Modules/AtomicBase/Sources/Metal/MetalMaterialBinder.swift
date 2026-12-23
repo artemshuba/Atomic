@@ -9,6 +9,8 @@ import Metal
 final class MetalMaterialBinder: @unchecked Sendable {
     private let resourceCache: MetalResourceCache
     private let placeholderTexture2D: MTLTexture?
+    /// Fills the named inputs of shader materials.
+    let inputWriter: ShaderMaterialInputWriter
     /// Lighting channels of the draw being bound; set by ``bind(_:usage:lightingChannels:state:encoder:stats:)``.
     private var drawLightingChannels = LightingChannels.all
     /// Where the draw being bound lies in the scene lightmap (`MaterialUniforms.lightmap`); zero for none.
@@ -20,6 +22,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
     init(resourceCache: MetalResourceCache) {
         self.resourceCache = resourceCache
         self.placeholderTexture2D = Self.makePlaceholderTexture2D(device: resourceCache.device)
+        self.inputWriter = ShaderMaterialInputWriter(device: resourceCache.device)
     }
 
     /// Forward `texture2d` material slots. Excludes the IBL cubes (8/9), the BRDF LUT (10), and the
@@ -110,11 +113,13 @@ final class MetalMaterialBinder: @unchecked Sendable {
     ///   forward pipelines, which read the whole material binding set, so they ignore it (`.all`); a
     ///   ``ShaderMaterial`` passes its pipeline's reflected usage and gets only the slots its host
     ///   functions consume.
+    ///   - inputLayout: The struct of named inputs the draw's pipeline reads; nil for a stock pipeline.
     ///   - lightingChannels: The drawn item's ``LightingChannels``, carried in the material payload so
     ///     the forward shader skips lights the item does not receive.
     func bind(
         _ material: RasterMaterialSnapshot,
         usage: RenderPipelineBindingUsage = .all,
+        inputLayout: ShaderMaterialInputLayout? = nil,
         lightingChannels: LightingChannels = .all,
         lightmap: SIMD4<Float> = .zero,
         state: MetalEncoderStateCache,
@@ -133,7 +138,8 @@ final class MetalMaterialBinder: @unchecked Sendable {
         case .portalBackdrop(let material):
             bindPortalBackdropMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
         case .shader(let material):
-            bindShaderMaterial(material, usage: usage, state: state, encoder: encoder, stats: &stats)
+            bindShaderMaterial(material, usage: usage, inputLayout: inputLayout, state: state, encoder: encoder,
+                               stats: &stats)
         case .fallback:
             bindDefaultMaterial(usage: usage, state: state, encoder: encoder)
         }
@@ -147,6 +153,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
     func bind(
         _ material: RasterMaterialBox,
         usage: RenderPipelineBindingUsage = .all,
+        inputLayout: ShaderMaterialInputLayout? = nil,
         lightingChannels: LightingChannels = .all,
         lightmap: SIMD4<Float> = .zero,
         state: MetalEncoderStateCache,
@@ -157,12 +164,14 @@ final class MetalMaterialBinder: @unchecked Sendable {
         drawLightmap = lightmap
         let textureGeneration = state.textureGeneration(of: resourceCache, on: encoder)
         let kept = material.preparedBinding(for: resourceCache.bindingOwner, at: textureGeneration)
-        if let kept = kept as? MetalPreparedMaterialBinding, Self.prepared(kept.prepared, covers: usage) {
-            bind(kept.prepared, usage: usage, state: state, encoder: encoder)
+        if let kept = kept as? MetalPreparedMaterialBinding,
+           Self.prepared(kept.prepared, covers: usage, inputLayout: inputLayout) {
+            bind(kept.prepared, usage: usage, inputLayout: inputLayout, state: state, encoder: encoder)
             return
         }
-        if let prepared = state.preparedMaterial(material, on: encoder), Self.prepared(prepared, covers: usage) {
-            bind(prepared, usage: usage, state: state, encoder: encoder)
+        if let prepared = state.preparedMaterial(material, on: encoder),
+           Self.prepared(prepared, covers: usage, inputLayout: inputLayout) {
+            bind(prepared, usage: usage, inputLayout: inputLayout, state: state, encoder: encoder)
             return
         }
 
@@ -174,7 +183,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         case .texture(let texture):
             prepared = prepareTextureMaterial(texture, stats: &stats)
         case .shader(let shader):
-            prepared = prepareShaderMaterial(shader, usage: usage, stats: &stats)
+            prepared = prepareShaderMaterial(shader, usage: usage, inputLayout: inputLayout, stats: &stats)
         case .grid, .portalBackdrop, .fallback:
             bind(material.value, usage: usage, lightingChannels: lightingChannels, lightmap: lightmap, state: state,
                  encoder: encoder, stats: &stats)
@@ -188,7 +197,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
         } else {
             state.storePreparedMaterial(prepared, for: material)
         }
-        bind(prepared, usage: usage, state: state, encoder: encoder)
+        bind(prepared, usage: usage, inputLayout: inputLayout, state: state, encoder: encoder)
     }
 
     /// Resolves a material map for a preparation, noting a map that changes from frame to frame.
@@ -197,16 +206,23 @@ final class MetalMaterialBinder: @unchecked Sendable {
         return resourceCache.resolveTexture(reference, stats: &stats)
     }
 
-    /// Whether `prepared` resolved every map a draw reading `usage` samples.
-    private static func prepared(_ prepared: MetalPreparedMaterial, covers usage: RenderPipelineBindingUsage) -> Bool {
-        guard case .shader(_, let resolvedSlots) = prepared.kind else { return true }
+    /// Whether `prepared` resolved every map a draw reading `usage` samples, and holds the named inputs for
+    /// `inputLayout`. A draw that reads no named inputs is covered whatever block there is.
+    private static func prepared(
+        _ prepared: MetalPreparedMaterial,
+        covers usage: RenderPipelineBindingUsage,
+        inputLayout: ShaderMaterialInputLayout?
+    ) -> Bool {
+        guard case .shader(_, let resolvedSlots, let inputs) = prepared.kind else { return true }
+        guard inputLayout == nil || inputs?.layout === inputLayout else { return false }
         return customTextureSlots(readBy: usage) & ~resolvedSlots == 0
     }
 
-    /// Replays a prepared binding for a draw whose pipeline reads `usage`.
+    /// Replays a prepared binding for a draw whose pipeline reads `usage` and the named inputs of `inputLayout`.
     private func bind(
         _ prepared: MetalPreparedMaterial,
         usage: RenderPipelineBindingUsage,
+        inputLayout: ShaderMaterialInputLayout? = nil,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder
     ) {
@@ -229,7 +245,7 @@ final class MetalMaterialBinder: @unchecked Sendable {
                                                  populatedSlots: populatedSlots)
             setMaterialUniforms(&uniforms, encoder: encoder)
 
-        case .shader(var parameters, _):
+        case .shader(var parameters, _, let inputs):
             sanitizeStandardMaterialTextureSlots(state: state, encoder: encoder, usage: usage)
             if usage.readsFragmentBuffer(0) {
                 setMaterialUniforms(&uniforms, encoder: encoder)
@@ -243,6 +259,10 @@ final class MetalMaterialBinder: @unchecked Sendable {
             // otherwise unused.
             if usage.readsVertexBuffer(5) {
                 encoder.setVertexBytes(&parameters, length: MemoryLayout<ShaderMaterialParameters>.stride, index: 5)
+            }
+
+            if inputLayout != nil, let inputs {
+                state.setFragmentInputs(inputs, on: encoder)
             }
 
             // Custom texture slots the fragment reads: an empty one gets the 2D placeholder, not nil.
@@ -555,20 +575,22 @@ final class MetalMaterialBinder: @unchecked Sendable {
     private func bindShaderMaterial(
         _ material: RasterShaderMaterialSnapshot,
         usage: RenderPipelineBindingUsage,
+        inputLayout: ShaderMaterialInputLayout?,
         state: MetalEncoderStateCache,
         encoder: MTLRenderCommandEncoder,
         stats: inout RendererStats
     ) {
-        bind(prepareShaderMaterial(material, usage: usage, stats: &stats), usage: usage, state: state,
-             encoder: encoder)
+        let prepared = prepareShaderMaterial(material, usage: usage, inputLayout: inputLayout, stats: &stats)
+        bind(prepared, usage: usage, inputLayout: inputLayout, state: state, encoder: encoder)
     }
 
-    /// Decodes a shader material's fallback uniforms and resolves the maps of the custom slots `usage`
-    /// reads. Slots the fragment never reads are left alone, and their maps are never resolved (no
-    /// upload for a map nothing samples).
+    /// Decodes a shader material's fallback uniforms, resolves the maps of the custom slots `usage` reads and fills the
+    /// named inputs of `inputLayout`. Slots the fragment never reads are left alone, and their maps are never resolved
+    /// (no upload for a map nothing samples).
     private func prepareShaderMaterial(
         _ material: RasterShaderMaterialSnapshot,
         usage: RenderPipelineBindingUsage,
+        inputLayout: ShaderMaterialInputLayout?,
         stats: inout RendererStats
     ) -> MetalPreparedMaterial {
         // The cutout channel is inert for shader materials (see
@@ -584,8 +606,14 @@ final class MetalMaterialBinder: @unchecked Sendable {
                 maps.append(MetalPreparedMaterial.Map(index: Self.customTextureBaseSlot + slot, texture: texture))
             }
         }
-        return MetalPreparedMaterial(kind: .shader(parameters: material.parameters, resolvedSlots: resolvedSlots),
-                                     uniforms: uniforms, maps: maps)
+        let inputs = inputLayout.map { layout in
+            inputWriter.block(for: material.inputs, layout: layout, shaderID: material.shaderID) {
+                resolveMap($0, stats: &stats)
+            }
+        }
+        return MetalPreparedMaterial(
+            kind: .shader(parameters: material.parameters, resolvedSlots: resolvedSlots, inputs: inputs),
+            uniforms: uniforms, maps: maps)
     }
 
     /// The custom texture slots (bit `n` for slot `customTextureBaseSlot + n`) whose maps `usage` reads.

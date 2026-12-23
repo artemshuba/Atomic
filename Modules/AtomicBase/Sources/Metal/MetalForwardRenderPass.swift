@@ -757,6 +757,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
     ///   the features the frame needs (``MetalForwardPipelineStore/specializedTwin(of:features:)``). Live
     ///   frames only: a build lands in the background, so an offscreen still keeps the general pipeline
     ///   and stays deterministic.
+    /// - Parameter commandBuffer: The uncommitted command buffer `encoder` records into.
     /// - Parameter frameSlot: Frames-in-flight slot whose per-frame light/tiling buffers this call
     ///   may rewrite. Live frames pass the slot acquired from `MetalFramesInFlight`; synchronous
     ///   offscreen renders pass a dedicated slot that no live frame uses.
@@ -772,6 +773,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
         shadows: ShadowBindings,
         options: RenderOptions,
         encoder: MTLRenderCommandEncoder,
+        commandBuffer: MTLCommandBuffer,
         stats: inout RendererStats,
         frameSlot: Int,
         layerMode: LayerMode = .all,
@@ -822,7 +824,7 @@ final class MetalForwardRenderPass: @unchecked Sendable {
             : MetalForwardDrawEncoder.OpaquePipelines(nonDiscarding: opaquePipeline, discarding: pipeline,
                                                       nonDiscardingUsage: opaqueUsage)
         defer { drawEncoder.opaquePipelines = nil }
-        drawEncoder.encoderState.begin(encoder)
+        drawEncoder.encoderState.begin(encoder, commandBuffer: commandBuffer)
         drawEncoder.encoderState.suppressFragmentTextures = !bindsFragmentResources
         drawEncoder.bindsFragmentResources = bindsFragmentResources
         let instanceFrame = drawEncoder.prepareInstanceFrame(

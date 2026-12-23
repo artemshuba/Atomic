@@ -766,6 +766,54 @@ final class LiveRenderPathSmokeTests: XCTestCase {
         XCTAssertEqual(stats.forwardMeshDrawCallCount, 4)
     }
 
+    /// The same coverage for named inputs: an opaque, a blended and a reduced-resolution material read a texture
+    /// through the struct at `buffer(6)`, and the debug layer checks that each is resident.
+    func testLiveFramePathDrawsNamedShaderMaterialInputsInEveryLayer() throws {
+        let view = try makeHostedView(size: 128)
+        let renderer = try MetalRenderer()
+        defer { renderer.teardown() }
+        try renderer.attachTo(view: view)
+        renderer.updateDrawableSize(to: view.drawableSize)
+        let driver = DrawDriver()
+        view.delegate = driver
+        let source = try ShaderMaterialABISource.header() + """
+        struct NamedInputs { texture2d<float> wear; float4 tint; };
+        fragment float4 f_named_inputs(ShaderMaterialVertex in [[stage_in]],
+                                       constant NamedInputs& inputs [[buffer(6)]]) {
+            constexpr sampler s;
+            return inputs.wear.sample(s, in.uv) * inputs.tint;
+        }
+        """
+        let shaderID = "atomic.test.named.inputs"
+        try renderer.registerShaderMaterial(MetalShaderMaterialDefinition(
+            shaderID: shaderID, fragmentFunctionName: "f_named_inputs",
+            library: renderer.device.makeLibrary(source: source, options: nil)))
+        func makeMaterial(_ red: UInt8, _ blendMode: ShaderMaterialRasterBlendMode,
+                          reduced: RendererReducedResolutionSettings? = nil) -> ShaderMaterial {
+            var inputs = ShaderMaterialInputs()
+            inputs[texture: "wear"] = .generated(TextureAsset(width: 1, height: 1, bytes: [red, 0, 0, 255]))
+            inputs[value: "tint"] = SIMD4(1, 1, 1, 0.5)
+            return ShaderMaterial(shaderID: shaderID, inputs: inputs,
+                                  fallbackSurface: SurfaceProperties(transmission: blendMode == .opaque ? 0 : 0.5),
+                                  rasterBlendMode: blendMode, reducedResolution: reduced)
+        }
+
+        let scene = Scene()
+        scene.addCamera(position: Vector3(0, 0, 6), lookAt: .zero)
+        scene.addMesh(name: "opaque", mesh: Primitives.cube(size: 1), material: makeMaterial(50, .opaque),
+                      position: Vector3(1.5, 0, 0), castsShadows: false)
+        scene.addMesh(name: "blend", mesh: Primitives.sphere(radius: 0.6), material: makeMaterial(100, .alphaBlend),
+                      position: Vector3(0, 1, 0), castsShadows: false)
+        scene.addMesh(name: "reduced", mesh: Primitives.sphere(radius: 1.2),
+                      material: makeMaterial(150, .alphaBlend, reduced: RendererReducedResolutionSettings(
+                        scale: 0.5, upsample: .bilinear)),
+                      castsShadows: false)
+
+        let stats = renderUntilShaderMaterialsAreReady(renderer: renderer, scene: scene, view: view, driver: driver)
+        XCTAssertEqual(stats.frameStatus, .rendered)
+        XCTAssertEqual(stats.forwardMeshDrawCallCount, 4, "three layers and the reduced depth prepass")
+    }
+
     /// A shader material's pipeline takes up to half a second to compile on a cold Metal cache, and entering a
     /// view of twenty held the app for ten: the first live frame asks for it and keeps the renderer drawing.
     func testLiveFrameDoesNotBuildShaderMaterialPipelines() throws {

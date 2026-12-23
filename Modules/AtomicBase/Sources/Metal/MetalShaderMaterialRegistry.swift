@@ -8,7 +8,8 @@ import Metal
 /// Register definitions on ``MetalRenderer`` before rendering a scene that contains matching
 /// ``ShaderMaterial`` instances. The fragment function must use Atomic's forward vertex ABI:
 /// `VSOut [[stage_in]]`, `ShaderMaterialParameters [[buffer(5)]]`, and optional custom textures at
-/// texture slots 18...21.
+/// texture slots 18...21. Textures and numbers set by name (``ShaderMaterialInputs``) arrive in one struct at
+/// `[[buffer(6)]]`, which the fragment and the weighted-OIT fragment each declare for themselves.
 public struct MetalShaderMaterialDefinition: @unchecked Sendable {
     /// Stable shader ID matched against ``ShaderMaterial/shaderID``.
     public var shaderID: String
@@ -59,6 +60,9 @@ struct ShaderMaterialPipeline: @unchecked Sendable {
     /// forward path binds these for the draw — and nothing else, so a procedural fragment that reads
     /// only its parameter block is not handed the shading frame resources it would leave unread.
     let bindingUsage: RenderPipelineBindingUsage
+    /// The struct of named inputs the fragment reads, or nil when it reads none. Only a pipeline with a layout
+    /// gets the block: the stock pipelines' ``bindingUsage`` also claims the slot.
+    var inputLayout: ShaderMaterialInputLayout?
 }
 
 /// The host's shader-material definitions and the pipelines built from them.
@@ -73,6 +77,8 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         var oitFragmentFunctionName: String?
         var vertexFunctionName: String?
         var library: MTLLibrary?
+        var inputLayout: ShaderMaterialInputLayout?
+        var oitInputLayout: ShaderMaterialInputLayout?
     }
 
     /// The pass a pipeline draws in.
@@ -96,6 +102,20 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
         var fragmentLibrary: MTLLibrary
 
         func run() -> ShaderMaterialPipeline? {
+            guard var pipeline = makePipeline() else { return nil }
+            guard pipeline.bindingUsage.readsFragmentBuffer(ShaderMaterialInputLayout.bufferIndex) else {
+                return pipeline
+            }
+
+            if case .weightedOIT = target {
+                pipeline.inputLayout = definition.oitInputLayout
+            } else {
+                pipeline.inputLayout = definition.inputLayout
+            }
+            return pipeline
+        }
+
+        private func makePipeline() -> ShaderMaterialPipeline? {
             switch target {
             case let .forward(color, depth, sampleCount, isBlendingEnabled, writesCoverage):
                 return try? MetalPipelineFactory.makeShaderMaterialForwardPipelineState(
@@ -176,12 +196,22 @@ final class MetalShaderMaterialRegistry: @unchecked Sendable {
             }
         }
 
+        let supportsTextureHandles = fragmentLibrary.device.argumentBuffersSupport == .tier2
+        let inputLayout = try ShaderMaterialInputLayout.make(
+            functionName: functionName, library: fragmentLibrary, supportsTextureHandles: supportsTextureHandles)
+        let oitInputLayout = try oitFunctionName.flatMap {
+            try ShaderMaterialInputLayout.make(
+                functionName: $0, library: fragmentLibrary, supportsTextureHandles: supportsTextureHandles)
+        }
+
         lock.withLock {
             definitions[shaderID] = StoredDefinition(
                 fragmentFunctionName: functionName,
                 oitFragmentFunctionName: oitFunctionName,
                 vertexFunctionName: vertexFunctionName,
-                library: definition.library
+                library: definition.library,
+                inputLayout: inputLayout,
+                oitInputLayout: oitInputLayout
             )
             removeEntries(of: shaderID)
         }
