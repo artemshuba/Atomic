@@ -5,7 +5,7 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 private typealias RenderViewPlatformRepresentable = NSViewRepresentable
-#elseif os(iOS)
+#elseif canImport(UIKit)
 import UIKit
 private typealias RenderViewPlatformRepresentable = UIViewRepresentable
 #endif
@@ -58,7 +58,7 @@ private struct RenderViewMetalContainer: RenderViewPlatformRepresentable {
     }
     #endif
 
-    #if os(iOS)
+    #if canImport(UIKit)
     func makeUIView(context: Context) -> MTKView {
         configure(MTKView(frame: .zero, device: surface.device), coordinator: context.coordinator)
     }

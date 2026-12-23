@@ -24,7 +24,10 @@ let assistantSettings: [SwiftSetting] = [.defaultIsolation(MainActor.self), .swi
 let package = Package(
     name: "Atomic",
     platforms: [
-        .macOS(.v27)
+        .macOS(.v27),
+        .iOS(.v27),
+        // MetalFX came to tvOS in 27.2.
+        .tvOS("27.2")
     ],
     products: [
         .library(name: "AtomicAssets", targets: ["AtomicAssets"]),

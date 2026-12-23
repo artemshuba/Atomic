@@ -1516,6 +1516,12 @@ public final class MetalRenderer: @MainActor Renderer {
         resourcePreparer.setExecutor(executor)
     }
 
+    /// Hands the GPU every frame whose encoding has begun, without waiting for the GPU to finish. An app going to the
+    /// background calls it before the system starts to refuse GPU work.
+    func finishSubmittingFrames() {
+        renderWorker.waitUntilIdleEncoding()
+    }
+
     /// Test seam: holds every preparation upload on the GPU until `event` reaches `value`.
     func setResourcePreparationUploadGate(_ event: MTLSharedEvent?, value: UInt64 = 1) {
         resourcePreparer.setUploadGate(event, value: value)
@@ -2966,8 +2972,8 @@ public final class MetalRenderer: @MainActor Renderer {
             minimumPresentationDuration: view.flatMap { view in
                 MetalFramePacer.minimumPresentationDuration(
                     preferredFPS: view.preferredFramesPerSecond,
-                    maximumFPS: view.window?.screen?.maximumFramesPerSecond ?? 0,
-                    displaySyncEnabled: (view.layer as? CAMetalLayer)?.displaySyncEnabled == true)
+                    maximumFPS: view.displayMaximumFramesPerSecond ?? 0,
+                    displaySyncEnabled: view.isDisplaySyncEnabled)
             },
             uploadBuffers: {
                 guard self.resourceCache.uploadBuffers(

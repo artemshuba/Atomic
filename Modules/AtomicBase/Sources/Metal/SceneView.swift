@@ -5,7 +5,7 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
-#elseif os(iOS)
+#elseif canImport(UIKit)
 import UIKit
 #endif
 
@@ -45,7 +45,7 @@ public struct SceneView: View {
     }
 }
 
-#if os(iOS)
+#if canImport(UIKit)
 private typealias PlatformViewRepresentable = UIViewRepresentable
 #else
 private typealias PlatformViewRepresentable = NSViewRepresentable
@@ -89,7 +89,7 @@ private struct SceneMetalContainerView: PlatformViewRepresentable {
     }
     #endif
 
-    #if os(iOS)
+    #if canImport(UIKit)
     func makeUIView(context: Context) -> MTKView {
         setup(mtkView: SceneMTKView(), context: context)
     }
@@ -114,17 +114,18 @@ private final class SceneMTKView: MTKView {
         // window is dragged to another display, so refresh the target rate here.
         updatePreferredFrameRateForDisplay()
     }
+    #else
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updatePreferredFrameRateForDisplay()
+    }
     #endif
 
     /// Renders at the active display's refresh rate — up to 120 Hz on ProMotion, 60 Hz on a
     /// standard display. The system caps the request to what the display can actually drive,
     /// so the fallback (used before the view is attached to a window) is safe to set high.
     func updatePreferredFrameRateForDisplay() {
-        #if os(macOS)
-        preferredFramesPerSecond = window?.screen?.maximumFramesPerSecond ?? 120
-        #else
-        preferredFramesPerSecond = window?.screen.maximumFramesPerSecond ?? 120
-        #endif
+        preferredFramesPerSecond = displayMaximumFramesPerSecond ?? 120
     }
 }
 
@@ -136,10 +137,41 @@ private extension SceneMetalContainerView {
         private weak var view: MTKView?
         private var renderingMode: SceneViewRenderingMode = .continuous
         private var continuousRenderUntil: CFTimeInterval = 0
+        #if canImport(UIKit)
+        /// The system refuses GPU work from an app in the background.
+        private var isInBackground = false
+        #endif
 
         init(runtime: SceneRuntime) {
             self.runtime = runtime
+            super.init()
+            #if canImport(UIKit)
+            observeAppInBackground()
+            #endif
         }
+
+        #if canImport(UIKit)
+        private func observeAppInBackground() {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(didEnterBackground),
+                name: UIApplication.didEnterBackgroundNotification, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(willEnterForeground),
+                name: UIApplication.willEnterForegroundNotification, object: nil)
+        }
+
+        @objc private func didEnterBackground() {
+            isInBackground = true
+            // A frame still on its way must reach the GPU before this returns.
+            (runtime.renderer as? MetalRenderer)?.finishSubmittingFrames()
+        }
+
+        @objc private func willEnterForeground() {
+            isInBackground = false
+            lastFrameTime = CACurrentMediaTime()
+            requestRender()
+        }
+        #endif
 
         func attach(to view: MTKView, renderingMode: SceneViewRenderingMode) {
             self.view = view
@@ -194,6 +226,10 @@ private extension SceneMetalContainerView {
         }
 
         func draw(in view: MTKView) {
+            #if canImport(UIKit)
+            guard !isInBackground else { return }
+            #endif
+
             let now = CACurrentMediaTime()
             let deltaTime = Float(now - lastFrameTime)
             lastFrameTime = now

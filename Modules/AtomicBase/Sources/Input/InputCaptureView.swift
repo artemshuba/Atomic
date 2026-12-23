@@ -1062,7 +1062,8 @@ final class SystemPointerLock: PointerLockSystem {
         return CGPoint(x: screenPoint.x, y: primaryHeight - screenPoint.y)
     }
 }
-#else
+#elseif !os(iOS)
+/// Apple TV has neither a pointer nor touches on screen: a host reads its controllers itself.
 private struct PlatformInputCaptureView: View {
     let input: Input
     let onFocusLost: (() -> Void)?
