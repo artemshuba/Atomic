@@ -139,6 +139,8 @@ extension MetalMeshDeformationPass {
         private let suppliedCommandBuffer: MTLCommandBuffer?
         private var ownCommandBuffer: MTLCommandBuffer?
         private var encoder: MTLComputeCommandEncoder?
+        /// The pipeline `encoder` holds, so meshes that share a kernel do not set it again.
+        private var boundPipeline: MTLComputePipelineState?
 
         fileprivate init(pass: MetalMeshDeformationPass, commandBuffer: MTLCommandBuffer?) {
             self.pass = pass
@@ -157,7 +159,12 @@ extension MetalMeshDeformationPass {
                   let encoder = openEncoder() else { return nil }
 
             output.label = "Deformed Vertices"
-            encoder.setComputePipelineState(pipeline)
+
+            if boundPipeline !== pipeline {
+                encoder.setComputePipelineState(pipeline)
+                boundPipeline = pipeline
+            }
+
             encoder.setBuffer(resources.restVertices, offset: 0, index: MeshDeformationKernel.restVertexBufferIndex)
             encoder.setBuffer(output, offset: 0, index: MeshDeformationKernel.deformedVertexBufferIndex)
             for (index, constant) in resources.constants.enumerated() {
@@ -175,6 +182,7 @@ extension MetalMeshDeformationPass {
         func finish() {
             encoder?.endEncoding()
             encoder = nil
+            boundPipeline = nil
             ownCommandBuffer?.commit()
             ownCommandBuffer = nil
         }
