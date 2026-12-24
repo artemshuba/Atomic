@@ -11,7 +11,7 @@ import PackageDescription
 // modules it uses. (It was dynamic while the editor loaded in-process plug-ins against the shared copy;
 // that system is gone.)
 
-/// Debug builds of the hot inner loops (skinning, terrain meshing) still optimise, so tests and the
+/// Debug builds of the hot inner loops (skinning, terrain meshing, wind) still optimise, so tests and the
 /// editor stay usable in Debug.
 let hotLoops: [SwiftSetting] = [.unsafeFlags(["-O"], .when(configuration: .debug))]
 
@@ -163,7 +163,7 @@ let package = Package(
 
         // MARK: AtomicEnvironment
 
-        .target(name: "AtomicEnvironment", path: "Modules/AtomicEnvironment/Sources"),
+        .target(name: "AtomicEnvironment", path: "Modules/AtomicEnvironment/Sources", swiftSettings: hotLoops),
         .testTarget(name: "AtomicEnvironmentTests", dependencies: ["AtomicEnvironment"],
                     path: "Modules/AtomicEnvironment/Tests"),
 

@@ -17,6 +17,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case dynamicLightOverlay = "lighting.dynamic_light_overlay"
     case environmentSurfaceFire = "environment.surface_fire"
     case environmentWind = "environment.wind"
+    case environmentWindBodies = "environment.wind_bodies"
     case fog = "environment.fog"
     case frameDiagnostics = "renderer.frame_diagnostics"
     case gizmosOverlays = "editor.gizmos_overlays"

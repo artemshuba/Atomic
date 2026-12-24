@@ -27,6 +27,17 @@ struct WindFieldTests {
         #expect(field.velocity(at: SIMD2(6, 0)) == initial)
     }
 
+    @Test func gustinessWidensTheRipples() {
+        func speeds(_ field: WindField) -> [Float] {
+            (0..<48).map { simd_length(field.velocity(at: SIMD2(Float($0) * 0.25, 0))) }
+        }
+        let steady = speeds(WindField(speed: 2, gustiness: 0)), puffs = speeds(WindField(speed: 2, gustiness: 0.8))
+        #expect(steady.allSatisfy { abs($0 - 2) < 1e-5 })
+        #expect(abs((puffs.min() ?? 0) - 0.4) < 0.05 && abs((puffs.max() ?? 0) - 3.6) < 0.05)
+        #expect(speeds(WindField(speed: 2)) == speeds(WindField(speed: 2, gustiness: 0.32)))
+        #expect(WindField(speed: 2, gustiness: .nan).gustiness == 0 && WindField(speed: 2, gustiness: 5).gustiness == 1)
+    }
+
     @Test func calmAndInvalidUpdates() {
         var field = WindField(direction: .zero, speed: .nan)
         field.launchGust(at: .zero, strength: 4, radius: 0, travelSpeed: 3)

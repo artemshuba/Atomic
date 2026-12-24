@@ -8,6 +8,8 @@ public struct WindField: Sendable {
     public let direction: SIMD2<Float>
     /// Background speed. Invalid or negative values select calm.
     public let speed: Float
+    /// How much the ripples add and take, as a share of ``speed`` from 0 to 1.
+    public let gustiness: Float
     /// Downwind distance travelled by the ripples, wrapped at a full wavelength.
     public private(set) var phase: Float = 0
     /// The current gust, if any. Starting another replaces it.
@@ -26,10 +28,12 @@ public struct WindField: Sendable {
     }
 
     /// Starts with a steady heading and no gust. Pass a nonzero heading for directional gusts in calm air.
-    public init(direction: SIMD2<Float> = SIMD2(1, 0), speed: Float = 0) {
+    /// - Parameter gustiness: Near 1 the air comes in soft puffs with lulls between them.
+    public init(direction: SIMD2<Float> = SIMD2(1, 0), speed: Float = 0, gustiness: Float = 0.32) {
         let length = simd_length(direction)
         self.direction = length.isFinite && length > 0 ? direction / length : SIMD2(1, 0)
         self.speed = speed.isFinite ? max(0, speed) : 0
+        self.gustiness = gustiness.isFinite ? min(max(0, gustiness), 1) : 0
     }
 
     /// Launches a band centred on a world position. Ignores invalid or nonpositive parameters.
@@ -57,7 +61,7 @@ public struct WindField: Sendable {
         let along = simd_dot(direction, position)
         let across = simd_dot(SIMD2(-direction.y, direction.x), position)
         let wave = sin((along - phase) * (.pi / 6) + 0.7 * sin(across * 0.8))
-        var local = speed * (1 + 0.32 * wave)
+        var local = speed * (1 + gustiness * wave)
         if let gust {
             let u = min(1, abs(along - gust.crest) / gust.radius)
             local += gust.strength * (1 - u * u * (3 - 2 * u))
