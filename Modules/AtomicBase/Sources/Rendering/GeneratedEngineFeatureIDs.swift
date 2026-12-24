@@ -45,6 +45,7 @@ public enum EngineFeatureID: String, CaseIterable, Hashable, Sendable {
     case realtimePathTracing = "path_tracing.realtime_preview"
     case renderGraph = "renderer.render_graph"
     case runtimeHierarchyTiming = "runtime.hierarchy_timing"
+    case runtimePositionedSound = "runtime.positioned_sound"
     case sceneCollection = "renderer.scene_collection"
     case scenePersistence = "editor.scene_persistence"
     case screenSpaceGI = "environment.screen_space_gi"

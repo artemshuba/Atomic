@@ -82,6 +82,8 @@ let package = Package(
         .library(name: "AtomicAnimation", targets: ["AtomicAnimation"]),
         // Horizontal wind samples and spreading surface fire.
         .library(name: "AtomicEnvironment", targets: ["AtomicEnvironment"]),
+        // AtomicSound: positioned sound through Apple's PHASE.
+        .library(name: "AtomicSound", targets: ["AtomicSound"]),
         // AtomicTerrain: heightfield terrain; the core has no AtomicBase.
         .library(name: "AtomicTerrainCore", targets: ["AtomicTerrainCore"]),
         .library(name: "AtomicTerrain", targets: ["AtomicTerrain"])
@@ -359,6 +361,15 @@ let package = Package(
             name: "AtomicAnimationTests",
             dependencies: ["AtomicAnimation", "AtomicAnimationCore", "AtomicBase"],
             path: "Modules/AtomicAnimation/Tests/AtomicAnimationTests"
+        ),
+
+        // MARK: AtomicSound
+
+        .target(name: "AtomicSound", dependencies: ["AtomicBase"], path: "Modules/AtomicSound/Sources"),
+        .testTarget(
+            name: "AtomicSoundTests",
+            dependencies: ["AtomicSound", "AtomicBase"],
+            path: "Modules/AtomicSound/Tests"
         ),
 
         // MARK: AtomicTerrain
