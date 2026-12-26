@@ -8,18 +8,11 @@ import PackageDescription
 // that does not name them never compiles them, and `AtomicBase` carries none of their semantics.
 //
 // `AtomicBase` is an automatic-linkage library: each app links it statically together with the optional
-// modules it uses. (It was dynamic while the editor loaded in-process plug-ins against the shared copy;
-// that system is gone.)
+// modules it uses.
 
-/// Debug builds of the hot inner loops (skinning, terrain meshing, wind) still optimise, so tests and the
-/// editor stay usable in Debug.
+/// Debug builds of the hot inner loops (skinning, terrain meshing, wind) still optimise, so tests and
+/// apps stay usable in Debug.
 let hotLoops: [SwiftSetting] = [.unsafeFlags(["-O"], .when(configuration: .debug))]
-
-/// Settings of the AppKit/SwiftUI-facing optional modules, which run on the main actor.
-let mainActorByDefault: [SwiftSetting] = [.defaultIsolation(MainActor.self)]
-
-/// AtomicAssistantCore predates Swift 6 strict concurrency.
-let assistantSettings: [SwiftSetting] = [.defaultIsolation(MainActor.self), .swiftLanguageMode(.v5)]
 
 let package = Package(
     name: "Atomic",
@@ -55,21 +48,6 @@ let package = Package(
 
         // Optional modules (Modules/<Module>). Each product is opt-in for hosts.
 
-        // AtomicGraph: the node-graph core, its SwiftUI canvas, the material graph and the Swift
-        // material authoring SDK. Foundation/SwiftUI only, no AtomicBase.
-        .library(name: "GraphCore", targets: ["GraphCore"]),
-        .library(name: "GraphCanvasUI", targets: ["GraphCanvasUI"]),
-        .library(name: "MaterialGraphDomain", targets: ["MaterialGraphDomain"]),
-        .library(name: "MaterialAuthoring", targets: ["MaterialAuthoring"]),
-        // AtomicAssetLibrary: compiles material graphs and code materials for the renderer, bakes
-        // `.amaterial` fallbacks, generates procedural furniture and ships the standard libraries.
-        .library(name: "AtomicAssetLibrary", targets: ["AtomicAssetLibrary"]),
-        // AtomicRoom: the floor-plan domain, its scene builder and its canvas.
-        .library(name: "AtomicPlanDomain", targets: ["AtomicPlanDomain"]),
-        .library(name: "AtomicPlanScene", targets: ["AtomicPlanScene"]),
-        .library(name: "AtomicPlanCanvas", targets: ["AtomicPlanCanvas"]),
-        // AtomicAssistant: the editor assistant's model-independent core.
-        .library(name: "AtomicAssistantCore", targets: ["AtomicAssistantCore"]),
         // AtomicGravity: rigid-body physics, destruction, cloth and the collision core.
         .library(name: "AtomicGravity", targets: ["AtomicGravity"]),
         .library(name: "AtomicDestruction", targets: ["AtomicDestruction"]),
@@ -80,7 +58,7 @@ let package = Package(
         // AtomicAnimation: skeletal animation and skinning; the core has no AtomicBase.
         .library(name: "AtomicAnimationCore", targets: ["AtomicAnimationCore"]),
         .library(name: "AtomicAnimation", targets: ["AtomicAnimation"]),
-        // Horizontal wind samples and spreading surface fire.
+        // AtomicEnvironment: wind, light litter and surface fire; has no AtomicBase.
         .library(name: "AtomicEnvironment", targets: ["AtomicEnvironment"]),
         // AtomicSound: positioned sound through Apple's PHASE.
         .library(name: "AtomicSound", targets: ["AtomicSound"]),
@@ -166,122 +144,6 @@ let package = Package(
         .target(name: "AtomicEnvironment", path: "Modules/AtomicEnvironment/Sources", swiftSettings: hotLoops),
         .testTarget(name: "AtomicEnvironmentTests", dependencies: ["AtomicEnvironment"],
                     path: "Modules/AtomicEnvironment/Tests"),
-
-        // MARK: AtomicGraph
-
-        .target(name: "GraphCore", path: "Modules/AtomicGraph/Sources/GraphCore"),
-        .target(
-            name: "GraphCanvasUI",
-            dependencies: ["GraphCore"],
-            path: "Modules/AtomicGraph/Sources/GraphCanvasUI"
-        ),
-        .target(
-            name: "MaterialGraphDomain",
-            dependencies: ["GraphCore"],
-            path: "Modules/AtomicGraph/Sources/MaterialGraphDomain"
-        ),
-        .target(
-            name: "MaterialAuthoring",
-            dependencies: ["GraphCore", "MaterialGraphDomain"],
-            path: "Modules/AtomicGraph/Sources/MaterialAuthoring"
-        ),
-        .testTarget(
-            name: "GraphCoreTests",
-            dependencies: ["GraphCore"],
-            path: "Modules/AtomicGraph/Tests/GraphCoreTests"
-        ),
-        .testTarget(
-            name: "GraphCanvasUITests",
-            dependencies: ["GraphCanvasUI"],
-            path: "Modules/AtomicGraph/Tests/GraphCanvasUITests"
-        ),
-        .testTarget(
-            name: "MaterialGraphDomainTests",
-            dependencies: ["MaterialGraphDomain"],
-            path: "Modules/AtomicGraph/Tests/MaterialGraphDomainTests"
-        ),
-        .testTarget(
-            name: "MaterialAuthoringTests",
-            dependencies: ["MaterialAuthoring"],
-            path: "Modules/AtomicGraph/Tests/MaterialAuthoringTests"
-        ),
-
-        // MARK: AtomicAssetLibrary
-
-        .target(
-            name: "AtomicAssetLibrary",
-            dependencies: ["AtomicBase", "MaterialAuthoring", "MaterialGraphDomain", "GraphCore"],
-            path: "Modules/AtomicAssetLibrary/Sources",
-            resources: [
-                .copy("Resources/StandardMaterials.amateriallibrary"),
-                .copy("Resources/StandardAssets.aassetlibrary")
-            ]
-        ),
-        // The starter materials Composer copies into a new Swift material package
-        // (Examples/SwiftMaterials), compiled here so their visual regressions stay covered. Test-only:
-        // not a product.
-        .target(
-            name: "SwiftMaterialExamples",
-            dependencies: ["MaterialAuthoring"],
-            path: "Examples/SwiftMaterials/Sources/SwiftMaterialExamples"
-        ),
-        .testTarget(
-            name: "AtomicAssetLibraryTests",
-            dependencies: ["AtomicAssetLibrary", "SwiftMaterialExamples"],
-            path: "Modules/AtomicAssetLibrary/Tests"
-        ),
-
-        // MARK: AtomicRoom
-
-        .target(name: "AtomicPlanDomain", path: "Modules/AtomicRoom/Sources/AtomicPlanDomain"),
-        .target(
-            name: "AtomicPlanScene",
-            dependencies: ["AtomicPlanDomain", "AtomicBase"],
-            path: "Modules/AtomicRoom/Sources/AtomicPlanScene",
-            swiftSettings: mainActorByDefault
-        ),
-        .target(
-            name: "AtomicPlanCanvas",
-            dependencies: ["AtomicPlanDomain"],
-            path: "Modules/AtomicRoom/Sources/AtomicPlanCanvas",
-            swiftSettings: mainActorByDefault
-        ),
-        .target(
-            name: "AtomicPlanTestSupport",
-            dependencies: ["AtomicPlanDomain"],
-            path: "Modules/AtomicRoom/Tests/AtomicPlanTestSupport"
-        ),
-        .testTarget(
-            name: "AtomicPlanDomainTests",
-            dependencies: ["AtomicPlanDomain", "AtomicPlanTestSupport"],
-            path: "Modules/AtomicRoom/Tests/AtomicPlanDomainTests",
-            exclude: ["Fixtures"]
-        ),
-        .testTarget(
-            name: "AtomicPlanSceneTests",
-            dependencies: ["AtomicPlanScene", "AtomicPlanTestSupport", "AtomicBase"],
-            path: "Modules/AtomicRoom/Tests/AtomicPlanSceneTests",
-            exclude: ["Fixtures"]
-        ),
-        .testTarget(
-            name: "AtomicPlanCanvasTests",
-            dependencies: ["AtomicPlanCanvas", "AtomicPlanDomain"],
-            path: "Modules/AtomicRoom/Tests/AtomicPlanCanvasTests"
-        ),
-
-        // MARK: AtomicAssistant
-
-        .target(
-            name: "AtomicAssistantCore",
-            path: "Modules/AtomicAssistant/Sources/AtomicAssistantCore",
-            swiftSettings: assistantSettings
-        ),
-        .testTarget(
-            name: "AtomicAssistantCoreTests",
-            dependencies: ["AtomicAssistantCore"],
-            path: "Modules/AtomicAssistant/Tests/AtomicAssistantCoreTests",
-            swiftSettings: assistantSettings
-        ),
 
         // MARK: AtomicGravity
 

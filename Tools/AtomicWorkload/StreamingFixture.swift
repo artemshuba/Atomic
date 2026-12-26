@@ -127,7 +127,7 @@ final class StreamingFixture: WorkloadFixture {
         func count(_ state: StreamCellState) -> Int { states.filter { $0 == state }.count }
         func mebibytes(_ bytes: Int) -> String { String(format: "%.1f MiB", Double(bytes) / 1_048_576) }
         let lines = [
-            "Streaming referee — \(scenario.rawValue) driver (\(scenario == .naive ? "S0" : "S1"))",
+            "Streaming referee — \(scenario.rawValue) driver",
             "leg \(currentLeg.rawValue)   tick \(lastTick % path.tickCount)/\(path.tickCount)   pass \(lastTick / path.tickCount + 1)",
             "cells   attached \(count(.attached))   preparing \(count(.preparing))   evicted \(count(.evicted))   unloaded \(count(.unloaded))",
             String(format: "frame   sync loads %d (%.1f ms)   upload %@   re-decodes %d   mesh re-uploads %d   index rebuilds %d",

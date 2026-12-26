@@ -292,10 +292,9 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
     /// Structural gate for the forward-lighting binding ABI. Every surface-shader host (hand-written or
     /// graph-generated) binds this exact set of textures; the list lives once in the header's
     /// `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` X-macro, and the fragment signature, `atomic_shade_surface`,
-    /// and its `shade_surface` forward all expand from it. Any change to the list is an ABI change with a
-    /// ~12-app blast radius, so it must land deliberately: update this golden AND add a `CHANGELOG.md` line
-    /// (the signature gate). Pinning order+slot+type also catches the silent-miswire this refactor removes
-    /// — swapping two same-typed textures (e.g. specular ↔ brdfLUT) trips it.
+    /// and its `shade_surface` forward all expand from it. Any change to the list is an ABI change for
+    /// every host with its own fragment, so it must land deliberately, together with this golden. Pinning
+    /// order+slot+type also catches a silent miswire: swapping two same-typed textures (e.g. specular ↔ brdfLUT) trips it.
     func testForwardLightingTextureBindingListIsPinned() throws {
         let header = try String(contentsOf: metalDirectory.appendingPathComponent("AtomicSurfaceShader.h"), encoding: .utf8)
         XCTAssertEqual(Self.parseLightingTextureList(header), [
@@ -312,7 +311,7 @@ final class ShaderMaterialSurfaceShaderTests: XCTestCase {
             "texture3d<float> atmosphereAerialRadianceLUT @27",
             "texture3d<float> atmosphereAerialTransmittanceLUT @28",
             "texture2d_array<float> rtShadowMask @23",
-        ], "forward-lighting binding ABI changed — update this golden and add a CHANGELOG.md entry (the signature gate)")
+        ], "forward-lighting binding ABI changed — update this golden deliberately")
     }
 
     /// Extracts the `X(type, name, slot)` rows from the `ATOMIC_FORWARD_LIGHTING_TEXTURE_LIST` macro block,

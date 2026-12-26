@@ -602,8 +602,8 @@ static float sample_point_shadow(float3 worldPos,
 // where a wrong slot or a reordered same-typed texture compiles clean and renders wrong — the list
 // lives here once, as an X-macro. A host fragment declares the whole engine block with one token and
 // forwards it with one token; `atomic_shade_surface` builds its own signature and its `shade_surface`
-// call from the same list. Adding a lighting texture is a one-line row here (+ the CHANGELOG line and
-// golden-test update the gate forces); no consumer signature changes, and misordering is impossible
+// call from the same list. Adding a lighting texture is a one-line row here (+ the golden-test
+// update the gate forces); no consumer signature changes, and misordering is impossible
 // because there is exactly one order. This mirrors how Unity URP hosts pull the engine binding set from
 // a shared `#include` rather than re-declaring it — adapted to MSL, whose fragment resource arguments
 // must live on the entry point.

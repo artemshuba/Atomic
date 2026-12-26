@@ -1,12 +1,12 @@
 # =============================================================================
-# ATOMIC FOUNDATION - GITIGNORE
+# ATOMIC
 # =============================================================================
 
 # =============================================================================
 # XCODE & SWIFT PACKAGES
 # =============================================================================
 
-# Xcode (**/ so these match whether a project lives at the repo root or under a subfolder like Editor/)
+# Xcode (at the root or in any subfolder)
 **/*.xcodeproj/xcuserdata/
 **/*.xcodeproj/project.xcworkspace/xcuserdata/
 **/*.xcodeproj/project.xcworkspace/xcshareddata/
@@ -191,12 +191,7 @@ secrets.json
 # CUSTOM PROJECT FILES
 # =============================================================================
 
-# Project-specific ignores
-# Add any project-specific files here
-
-# Third-party benchmark maps. 36 MB of CC0 Poly Haven PNGs that the RT/PT fixture reads but that do
-# not belong in this repository's history; PROVENANCE.json pins their sources and hashes, and
-# Fixtures/RTPTBenchmark.md says how to restore them.
+# Benchmark maps from Poly Haven. Fixtures/RTPTBenchmark.md says how to download them.
 Fixtures/RTPTBenchmark.atomicproject/Assets/Textures/
 
 # =============================================================================

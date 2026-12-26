@@ -65,7 +65,7 @@ final class ShadowBudgetConfigurationTests: XCTestCase {
 
     // MARK: - Slot assignment at a non-default budget
 
-    /// A 12-slot assigner grants all 12 slices to distinct casters — the a host app case of
+    /// A 12-slot assigner grants all 12 slices to distinct casters — the case of
     /// 8–12 shadowed interior point lights actually shadows them all within budget.
     func testTwelveSlotAssignerGrantsTwelveDistinctSlices() {
         var assigner = MetalShadowSlotAssigner(slotCount: 12)
