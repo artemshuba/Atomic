@@ -188,12 +188,5 @@ secrets.json
 .gitattributes~
 
 # =============================================================================
-# CUSTOM PROJECT FILES
-# =============================================================================
-
-# Benchmark maps from Poly Haven. Fixtures/RTPTBenchmark.md says how to download them.
-Fixtures/RTPTBenchmark.atomicproject/Assets/Textures/
-
-# =============================================================================
 # END OF GITIGNORE
 # =============================================================================
