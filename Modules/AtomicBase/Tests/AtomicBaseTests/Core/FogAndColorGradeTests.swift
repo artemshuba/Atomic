@@ -179,6 +179,80 @@ final class FogAndColorGradeTests: XCTestCase {
         XCTAssertEqual(GPURasterPostUniforms.identity.bloomOptions, RendererBloomSettings().gpuOptions)
     }
 
+    // MARK: - Contrast curve
+
+    /// Raising the contrast must darken shadows without cutting them to black: a straight line through mid-gray
+    /// sends every channel below a threshold to zero, which loses dark detail and shifts its hue.
+    func testRaisedContrastKeepsShadowsAndHighlightsApart() async throws {
+        let shadow = Vector3(0.14, 0.10, 0.06)
+        let original = try await gradedPixel(of: shadow, contrast: 1)
+        let raised = try await gradedPixel(of: shadow, contrast: 1.2)
+
+        XCTAssertLessThan(raised.x, original.x)
+        XCTAssertLessThan(raised.y, original.y)
+        XCTAssertLessThan(raised.z, original.z)
+        XCTAssertGreaterThan(raised.x, raised.y)
+        XCTAssertGreaterThan(raised.y, raised.z)
+        XCTAssertGreaterThan(raised.z, 0)
+
+        let highlight = try await gradedPixel(of: Vector3(0.94, 0.90, 0.86), contrast: 1.2)
+        XCTAssertLessThan(highlight.x, 255)
+        XCTAssertGreaterThan(highlight.x, highlight.y)
+        XCTAssertGreaterThan(highlight.y, highlight.z)
+        XCTAssertGreaterThan(highlight.z, 0.86 * 255)
+    }
+
+    func testContrastFollowsTheCurveOnBothSidesOfMidGray() async throws {
+        let levels = Vector3(0.1, 0.3, 0.8)
+        for contrast: Float in [0.5, 1.04, 2] {
+            let pixel = try await gradedPixel(of: levels, contrast: contrast)
+            XCTAssertEqual(pixel.x, 255 * 0.5 * pow(0.2, contrast), accuracy: 1.5, "contrast \(contrast)")
+            XCTAssertEqual(pixel.y, 255 * 0.5 * pow(0.6, contrast), accuracy: 1.5, "contrast \(contrast)")
+            XCTAssertEqual(pixel.z, 255 * (1 - 0.5 * pow(0.4, contrast)), accuracy: 1.5, "contrast \(contrast)")
+        }
+    }
+
+    func testContrastKeepsBlackMidGrayAndWhite() async throws {
+        for contrast: Float in [0.5, 1.2, 4] {
+            let pixel = try await gradedPixel(of: Vector3(0, 0.5, 1), contrast: contrast)
+            XCTAssertEqual(pixel.x, 0, "contrast \(contrast)")
+            // The scene color is stored in 8 bits, and the curve multiplies that rounding by its slope.
+            XCTAssertEqual(pixel.y, 127.5, accuracy: 1 + 0.5 * contrast, "contrast \(contrast)")
+            XCTAssertEqual(pixel.z, 255, "contrast \(contrast)")
+        }
+    }
+
+    func testZeroContrastIsFlatMidGray() async throws {
+        let pixel = try await gradedPixel(of: Vector3(0, 0.3, 1), contrast: 0)
+        XCTAssertEqual(pixel.x, 127.5, accuracy: 1)
+        XCTAssertEqual(pixel.y, 127.5, accuracy: 1)
+        XCTAssertEqual(pixel.z, 127.5, accuracy: 1)
+    }
+
+    /// The displayed 0...255 value of a flat surface of an sRGB `color` after grading with `contrast` alone.
+    private func gradedPixel(of color: Vector3, contrast: Float) async throws -> SIMD3<Float> {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device is unavailable") }
+        let renderer = try MetalRenderer(configuration: RenderConfiguration())
+        renderer.bloom.isEnabled = false
+        renderer.colorGrading = RendererColorGradeSettings(isEnabled: true, contrast: contrast)
+
+        let scene = Scene()
+        let camera = scene.addCamera(position: Vector3(0, 0, 3), lookAt: .zero, fov: 60)
+        scene.addMesh(
+            name: "Swatch",
+            mesh: Primitives.cube(size: 2),
+            material: BasicMaterial(color: color, isEmissive: true, lightingEnabled: false)
+        )
+
+        let rendered = await renderer.renderImage(
+            scene: scene, camera: camera, size: CGSize(width: 32, height: 32),
+            options: RenderImageOptions(supersampleFactor: 1, includesPostProcessing: true))
+        let image = try XCTUnwrap(rendered)
+        let center: Int = (image.height / 2 * image.width + image.width / 2) * 4
+        let pixels = image.rgba8Pixels
+        return SIMD3(Float(pixels[center]), Float(pixels[center + 1]), Float(pixels[center + 2]))
+    }
+
     // MARK: - Bloom settings + packing
 
     func testBloomDefaultsPreserveConservativeRasterBloom() {

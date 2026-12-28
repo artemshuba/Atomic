@@ -563,7 +563,10 @@ public struct RendererColorGradeSettings: Equatable, Sendable {
     public var tint: Vector3
     /// Saturation: `0` is grayscale, `1` is unchanged, `>1` boosts. Clamped to `0...4`.
     public var saturation: Float
-    /// Contrast about mid-gray (0.5): `1` is unchanged. Clamped to `0...4`.
+    /// Contrast about mid-gray, the middle of the sRGB scale: `1` is unchanged, higher values darken shadows
+    /// and brighten highlights, lower values pull both towards mid-gray. The curve keeps black and white in
+    /// place, so raising the contrast doesn't clip dark or bright detail. `0` turns the image into flat mid-gray.
+    /// Clamped to `0...4`.
     public var contrast: Float
     /// Lift added to all channels after grading, raising the black floor. Clamped to `-1...1`.
     public var lift: Float

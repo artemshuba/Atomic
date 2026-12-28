@@ -708,13 +708,30 @@ static float raster_ssao_upsample(float2 uv,
     return aoAccum / weightSum;
 }
 
+// Contrast as an S-curve through black, mid-gray and white, evaluated on sRGB-encoded channels. Each half
+// is a power curve that starts at its end of the range, and the halves meet at encoded 0.5 with slope
+// `contrast`. Shadows and highlights therefore compress towards the ends without reaching them. A straight
+// line through mid-gray would cut everything below a threshold to zero, one channel at a time, which loses
+// the detail in dark areas and shifts their hue.
+static float3 raster_post_apply_contrast(float3 color, float contrast) {
+    float3 encoded = linear_to_srgb_encoded(saturate(color));
+    bool3 isBright = encoded > float3(0.5);
+    float3 distanceToEnd = select(encoded, 1.0 - encoded, isBright);
+    // The floor keeps the power defined at contrast 0, which turns every color into mid-gray.
+    float3 curve = 0.5 * pow(max(2.0 * distanceToEnd, float3(1e-6)), float3(contrast));
+    return srgb_encoded_to_linear(select(curve, 1.0 - curve, isBright));
+}
+
 // Final-image color grade applied after the bloom composite and tone mapping. Order: tint multiply,
-// contrast about mid-gray (0.5), saturation, then lift; result clamped to [0,1]. Identity params
+// contrast about mid-gray, saturation, then lift; result clamped to [0,1]. Identity params
 // (tint 1, contrast 1, saturation 1, lift 0) leave the input unchanged.
 static float3 apply_color_grade(float3 color, constant RasterPostUniforms& post) {
     float3 graded = color * post.tintAndSaturation.rgb;
     float contrast = post.gradeParams.y;
-    graded = (graded - float3(0.5)) * contrast + float3(0.5);
+    // Neutral contrast skips the round trip through the encoding and its rounding.
+    if (contrast != 1.0) {
+        graded = raster_post_apply_contrast(graded, contrast);
+    }
     float luma = raster_post_luminance(graded);
     graded = mix(float3(luma), graded, post.tintAndSaturation.w);
     graded += float3(post.gradeParams.z);
