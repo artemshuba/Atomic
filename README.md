@@ -27,6 +27,10 @@ Atomic is a rendering engine for Apple platforms, written in Swift and Metal. It
 
 *[Quinta](https://github.com/artemshuba/quintaapp), an app for designing your home on the Mac. It is on the [App Store](https://apps.apple.com/app/id6839095478).*
 
+![A man fires a pistol at a skinless dog on a dark street: flat and blocky on the left, with smoke, leaves and soft light on the right](docs/images/shr.jpg)
+
+*[SHR](https://github.com/artemshuba/shr), a port of the first Silent Hill to Swift. Left: the original look. Right: the same moment with modern lighting and effects. You need your own copy of the game to play it.*
+
 A few more demos built with Atomic:
 
 | | |

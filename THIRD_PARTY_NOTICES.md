@@ -49,3 +49,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Quake screenshot
 
 `docs/images/quake.webp` shows levels, models and textures from Quake, copyright id Software. The Apache License of this repository does not cover them. No game files are included.
+
+## Silent Hill screenshot
+
+`docs/images/shr.jpg` shows levels, models and textures from Silent Hill, copyright Konami. The Apache License of this repository does not cover them. No game files are included.
